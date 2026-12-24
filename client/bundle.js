@@ -38,14 +38,12 @@ window.__ModuleLoader__.load({
     var index_exports = {};
     __export(index_exports, {
       BUNDLE_ID: () => BUNDLE_ID,
-      SCHEMA_VERSION: () => SCHEMA_VERSION,
       SETTINGS_RPC_CHANNEL: () => SETTINGS_RPC_CHANNEL,
       apply: () => apply,
       createCommandRpcClient: () => createCommandRpcClient,
       createHostRpcClient: () => createHostRpcClient,
       inject: () => inject,
-      name: () => name,
-      parseEnvelopeText: () => parseEnvelopeText
+      name: () => name
     });
     module.exports = __toCommonJS(index_exports);
     var import_react3 = __toESM(require("react"), 1);
@@ -53,34 +51,7 @@ window.__ModuleLoader__.load({
     // client/RoleModelSettings.tsx
     var import_react = __toESM(require("react"), 1);
 
-    // client/numeric-drafts.js
-    function numericRuleFor(key) {
-      if (key === "workflow.defaultDesignRounds" || key === "workflow.defaultReviewRounds") {
-        return { min: 1, max: 20 };
-      }
-      if (/^roles\.[A-Za-z0-9]+\.totalTimeoutSec$/u.test(key)) return { min: 30, max: 7200 };
-      return null;
-    }
-    function isValidNumericText(raw, rule) {
-      if (typeof raw !== "string" || raw.trim() === "") return false;
-      const value = Number(raw);
-      return Number.isFinite(value) && Number.isInteger(value) && value >= rule.min && value <= rule.max;
-    }
-    var PUREAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u;
-    function isActiveNumericDraft(key, config) {
-      const match = PUREAGY_TIMEOUT_KEY_RE.exec(key);
-      if (!match) return true;
-      return config?.roles?.[match[1]]?.runner === "pureagy";
-    }
-    function listInvalidNumericDrafts(drafts, config) {
-      return Object.keys(drafts).filter((key) => {
-        if (!isActiveNumericDraft(key, config)) return false;
-        const rule = numericRuleFor(key);
-        return rule !== null && !isValidNumericText(drafts[key], rule);
-      });
-    }
-
-    // client/RoleModelSettings.tsx
+    // client/role-meta.ts
     var ROLE_META = [
       { key: "design", label: "设计", desc: "架构与方案设计", core: true, pureagy: true },
       { key: "designReview", label: "设计审查", desc: "评审设计文档与契约", core: true, pureagy: true },
@@ -90,6 +61,41 @@ window.__ModuleLoader__.load({
       { key: "scout", label: "侦察", desc: "本地只读快速侦察", core: false, pureagy: false },
       { key: "research", label: "调研", desc: "只读联网深度调研", core: false, pureagy: false }
     ];
+    function roleLabel(role) {
+      return ROLE_META.find((meta) => meta.key === role)?.label ?? role;
+    }
+
+    // client/numeric-drafts.js
+    var PUREAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u;
+    function numericRuleFor(key) {
+      if (key === "workflow.defaultDesignRounds" || key === "workflow.defaultReviewRounds") {
+        return { min: 1, max: 20 };
+      }
+      if (PUREAGY_TIMEOUT_KEY_RE.test(key)) return { min: 30, max: 7200 };
+      return null;
+    }
+    function isValidNumericText(raw, rule) {
+      if (typeof raw !== "string" || raw.trim() === "") return false;
+      const value = Number(raw);
+      return Number.isFinite(value) && Number.isInteger(value) && value >= rule.min && value <= rule.max;
+    }
+    function isActiveNumericDraft(key, config) {
+      const match = PUREAGY_TIMEOUT_KEY_RE.exec(key);
+      if (!match) return true;
+      return config?.roles?.[match[1]]?.runner === "pureagy";
+    }
+    function isInvalidNumericDraft(drafts, key, config) {
+      if (!isActiveNumericDraft(key, config)) return false;
+      const raw = drafts?.[key];
+      if (raw === void 0) return false;
+      const rule = numericRuleFor(key);
+      return rule !== null && !isValidNumericText(raw, rule);
+    }
+    function listInvalidNumericDrafts(drafts, config) {
+      return Object.keys(drafts).filter((key) => isInvalidNumericDraft(drafts, key, config));
+    }
+
+    // client/RoleModelSettings.tsx
     var AUX_ROLES = ROLE_META.filter((role) => !role.core);
     function roleMeta(key) {
       return ROLE_META.find((meta) => meta.key === key);
@@ -316,13 +322,7 @@ window.__ModuleLoader__.load({
       const dirty = Boolean(config) && snapshotConfig(config) !== baseline;
       const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : [];
       const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0;
-      const numericInvalid = (key) => {
-        if (!config || !isActiveNumericDraft(key, config)) return false;
-        const raw = numericDrafts[key];
-        if (raw === void 0) return false;
-        const rule = numericRuleFor(key);
-        return rule !== null && !isValidNumericText(raw, rule);
-      };
+      const numericInvalid = (key) => isInvalidNumericDraft(numericDrafts, key, config);
       const renderRoleCard = (meta) => {
         const rc = config?.roles?.[meta.key];
         if (!rc) {
@@ -334,7 +334,7 @@ window.__ModuleLoader__.load({
         const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey);
         const dshCurrentRouteInGroups = dshGroups.some((group) => group.provider === rc.provider && group.models.some((item) => item.model === rc.model));
         const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ""), String(rc.model ?? ""));
-        const dshEffortChoices = rc.reasoningEffort === "off" || dshEffortOptions.includes(rc.reasoningEffort) ? dshEffortOptions : [...dshEffortOptions, rc.reasoningEffort];
+        const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort) ? dshEffortOptions : [...dshEffortOptions, rc.reasoningEffort];
         const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : "high";
         return /* @__PURE__ */ import_react.default.createElement("article", { key: meta.key, className: `dsh-pure-card dsh-pure-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "dsh-pure-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-role-desc" }, meta.desc), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label", id: `dsh-pure-runner-${meta.key}` }, "执行器"), allowPureagy ? /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-segmented", role: "group", "aria-labelledby": `dsh-pure-runner-${meta.key}` }, /* @__PURE__ */ import_react.default.createElement(
           "button",
@@ -435,16 +435,6 @@ window.__ModuleLoader__.load({
     function numberText(value) {
       const n = Number(value ?? 0);
       return Number.isFinite(n) ? n.toLocaleString("en-US") : "0";
-    }
-    function roleLabel(role) {
-      if (role === "design") return "设计";
-      if (role === "designReview") return "设计审查";
-      if (role === "dev") return "开发";
-      if (role === "review") return "开发审查";
-      if (role === "standaloneReview") return "独立审查";
-      if (role === "scout") return "侦察";
-      if (role === "research") return "调研";
-      return role;
     }
     function ContextAuditPanel({
       rpc,
@@ -912,6 +902,11 @@ window.__ModuleLoader__.load({
     }
     `;
 
+    // client/ctx-helper.ts
+    function getClientService(ctx, name2) {
+      return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
+    }
+
     // client/index.tsx
     var SCHEMA_VERSION = 1;
     var BUNDLE_ID = "@local/dsh-pure";
@@ -928,7 +923,7 @@ window.__ModuleLoader__.load({
     }
     function createHostRpcClient(ctx) {
       async function invoke(endpoint, payload) {
-        const connection = typeof ctx?.get === "function" ? ctx.get("connection") : ctx?.connection;
+        const connection = getClientService(ctx, "connection");
         const rpc = connection?.rpc;
         if (!rpc || typeof rpc.call !== "function") {
           throw new Error("DSH-Pure 需要 Host 连接服务（connection）才能读写配置");
@@ -950,7 +945,7 @@ window.__ModuleLoader__.load({
       async function invoke(cmd, payload) {
         if (!sessionId) throw new Error("DSH-Pure requires an active session");
         const line = `/${cmd} ${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}`;
-        const remote = typeof ctx?.get === "function" ? ctx.get("remote") : ctx?.remote;
+        const remote = getClientService(ctx, "remote");
         const commands = remote?.commands;
         if (!commands || typeof commands.execute !== "function") {
           throw new Error("DSH-Pure requires the commands Remote");
@@ -964,13 +959,7 @@ window.__ModuleLoader__.load({
         const text = execution?.result && typeof execution.result.text === "string" ? execution.result.text : "";
         return parseEnvelopeText(text);
       }
-      return {
-        transport: "commands",
-        getConfig: () => invoke("pure-config", { op: "get" }),
-        saveConfig: (config) => invoke("pure-config", { op: "save", config }),
-        listModels: () => invoke("pure-models", { op: "list" }),
-        getAudit: () => invoke("pure-audit", { op: "audit" })
-      };
+      return { getAudit: () => invoke("pure-audit", { op: "audit" }) };
     }
     function createSettingsSection(rpc) {
       return function DshPureSettingsSection(props) {
@@ -993,7 +982,7 @@ window.__ModuleLoader__.load({
     var name = "dsh-pure-client";
     var inject = ["slots", "connection", "remote", "remote.commands"];
     function apply(ctx) {
-      const slots = typeof ctx?.get === "function" ? ctx.get("slots") : ctx?.slots;
+      const slots = getClientService(ctx, "slots");
       if (!slots || typeof slots.inject !== "function" || typeof slots.register !== "function") {
         throw new Error("dsh-pure client: slots service is unavailable");
       }

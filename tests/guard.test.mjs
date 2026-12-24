@@ -55,6 +55,9 @@ test('bash pre-execute guardrail rejects direct agy_run.py invocations including
     'python3 skills/pureagy/scripts/agy_*.py --mode review',
     'python3 agy_run*.py --mode review',
     'python3 agy_run.p? --help',
+    // scripts dir derived from the bundled runner location must match Windows separators too
+    'python3 skills\\pureagy\\scripts\\agy_run.py --mode review',
+    'python3 skills\\pureagy\\scripts\\a*.py --mode review',
   ]
   for (const cmd of blockedCommands) {
     assert.equal(isDirectAgyRunnerBashCommand(cmd), true, `should block: ${cmd}`)

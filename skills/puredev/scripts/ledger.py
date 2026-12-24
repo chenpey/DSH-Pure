@@ -178,7 +178,6 @@ def summary(data: dict) -> dict:
         "task": data.get("task", ""), "counters": counters, "caps": caps,
         "remaining": {
             "d": caps["d"] - counters["d"], "r": caps["r"] - counters["r"],
-            "stage_review": max(0, caps["r"] - 2 - counters["r"]),
             "attempt": {issue: caps["attempt"] - used for issue, used in data["attempts"].items()},
         },
         "events": len(data["events"]),

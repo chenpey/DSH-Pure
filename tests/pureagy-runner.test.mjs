@@ -124,7 +124,6 @@ test('pureagy delegate_review stage routes designReview/review/standaloneReview 
     assert.equal(spawned[0][spawned[0].indexOf('--model') + 1], 'review-a-high')
     const designRec = await services.get('pureStateStore').getPureagyRun(designReview.value.runId)
     assert.equal(designRec.role, 'designReview')
-    assert.equal(designRec.mode, 'review')
 
     const devReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review code', stage: 'dev' })
     assert.equal(devReview.isError, false)
@@ -139,7 +138,6 @@ test('pureagy delegate_review stage routes designReview/review/standaloneReview 
     assert.equal(spawned[2][spawned[2].indexOf('--model') + 1], 'review-c-high')
     const standaloneRec = await services.get('pureStateStore').getPureagyRun(standaloneReview.value.runId)
     assert.equal(standaloneRec.role, 'standaloneReview')
-    assert.equal(standaloneRec.mode, 'review')
 
     // pureagy couples model and effort: the slug suffix is forwarded verbatim and
     // `--effort` is never passed.

@@ -25,12 +25,13 @@
 import { spawn } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
+import { isMainModule } from './lib/cli-utils.mjs'
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const ROOT = PACKAGE_ROOT
 
-export const PROBES = Object.freeze([
+const PROBES = Object.freeze([
   {
     id: 'probe-1',
     title: 'subagent/descriptor truth table + agent/created tools.restrict + .volatile() + archive non-GC',
@@ -70,7 +71,7 @@ export const PROBES = Object.freeze([
   },
 ])
 
-export function detectLiveDsh(env = process.env) {
+function detectLiveDsh(env = process.env) {
   const dshDir = env.DSH_INSTALL_DIR ?? null
   const nodeBin = env.DSH_NODE_EXECUTABLE ?? null
   const cliEntry = env.DSH_CLI_ENTRY ?? (dshDir ? join(dshDir, 'lib', 'bin.js') : null)
@@ -180,7 +181,10 @@ async function main() {
     }
   })
 
-  const passedAll = probes.every(probe => probe.status === 'passed')
+  // No probe can reach `passed` on its own: everything the SDK smoke verifies is
+  // `partial`, and the rest needs a live session + model call. The ids listed
+  // here are the manual release gates a human still has to sign off.
+  const manualGates = probes.filter(probe => probe.status !== 'passed').map(probe => probe.id)
   console.log(JSON.stringify({
     ...live,
     executed: true,
@@ -193,20 +197,20 @@ async function main() {
       details: smoke.details,
     },
     probes,
-    passedAll,
+    manualGates,
   }, null, 2))
 
   if (!smoke.ok) {
     console.error('\nPhase 0 live SDK smoke FAILED (see liveSmoke.stderr).')
     process.exit(1)
   }
-  if (!passedAll) {
-    console.error('\nPhase 0 live SDK smoke passed, but live-model/subagent probes remain manual release gates (exit 3).')
+  if (manualGates.length > 0) {
+    console.error(`\nPhase 0 live SDK smoke passed, but manual release gates remain: ${manualGates.join(', ')} (exit 3).`)
     process.exit(3)
   }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().catch(error => {
     console.error(error instanceof Error ? error.stack ?? error.message : String(error))
     process.exit(1)

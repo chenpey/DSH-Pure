@@ -1,0 +1,330 @@
+/**
+ * Model-catalog + config surface shared by `settings-rpc.js` (root realm) and
+ * `pure-service.js` (preset-isolated realm).
+ *
+ * Deliberately depends on no preset-isolated service (`pureStateStore`), so
+ * the root-scoped settings RPC can reuse it without instantiating a second
+ * full PureService.
+ */
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { normalizePureConfig } from '../config.js'
+import { getService } from '../ctx-service.js'
+
+const execFileAsync = promisify(execFile)
+
+function parseAgyModelsOutput(stdout) {
+  const models = []
+  for (const rawLine of String(stdout ?? '').split(/\r?\n/u)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#') || /^model\b/i.test(line) || /^[-=]+$/u.test(line)) continue
+    const token = line.split(/\s+/u)[0]
+    if (token && /^[a-z0-9][a-z0-9._:-]*$/iu.test(token) && !models.includes(token)) {
+      models.push(token)
+    }
+  }
+  return models
+}
+
+async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
+  try {
+    const { stdout } = await execFileAsync(agyBin, ['models'], {
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      maxBuffer: 256 * 1024,
+    })
+    return {
+      available: true,
+      models: parseAgyModelsOutput(stdout),
+      error: null,
+    }
+  } catch (error) {
+    return {
+      available: false,
+      models: [],
+      error: error instanceof Error ? error.message : String(error),
+    }
+  }
+}
+
+function normalizeDshCatalogEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const provider = String(raw.provider ?? '')
+  const model = String(raw.model ?? raw.id ?? '')
+  if (!provider || !model) return null
+  const providerName = String(raw.providerName ?? raw.providerDisplayName ?? provider)
+  const modelName = String(raw.modelName ?? raw.modelLabel ?? raw.label ?? raw.name ?? model)
+  const reasoning = raw.reasoning && typeof raw.reasoning === 'object' ? raw.reasoning : null
+  const efforts = Array.isArray(reasoning?.efforts)
+    ? reasoning.efforts
+      .map(effort => ({ id: String(effort?.id ?? ''), name: String(effort?.name ?? effort?.id ?? '') }))
+      .filter(effort => effort.id.length > 0 && effort.id.toLowerCase() !== 'off')
+    : []
+  const entry = { provider, providerName, model, modelName }
+  if (efforts.length > 0) entry.reasoningEfforts = efforts
+  // `off` is retired in DSH-Pure (DSH subagent roles default to `high`); never
+  // surface it as a default hint either.
+  if (typeof reasoning?.defaultEffort === 'string' && reasoning.defaultEffort
+    && reasoning.defaultEffort.toLowerCase() !== 'off') {
+    entry.defaultReasoningEffort = reasoning.defaultEffort
+  }
+  return entry
+}
+
+/** Flatten `modelController.catalog()` groups (or a legacy flat list) into UI options. */
+function normalizeDshCatalog(result) {
+  const entries = []
+  const seen = new Set()
+  const push = raw => {
+    const entry = normalizeDshCatalogEntry(raw)
+    if (!entry) return
+    const key = `${entry.provider}\0${entry.model}`
+    if (seen.has(key)) return
+    seen.add(key)
+    entries.push(entry)
+  }
+  if (Array.isArray(result)) {
+    for (const raw of result) push(raw)
+  } else if (result && typeof result === 'object' && Array.isArray(result.groups)) {
+    for (const group of result.groups) {
+      const provider = String(group?.id ?? group?.provider ?? '')
+      const providerName = String(group?.name ?? group?.providerName ?? provider)
+      for (const model of Array.isArray(group?.models) ? group.models : []) {
+        push({
+          provider,
+          providerName,
+          model: model?.id ?? model?.model ?? '',
+          modelName: model?.name ?? model?.modelName ?? model?.label ?? model?.id ?? '',
+          reasoning: model?.reasoning,
+        })
+      }
+    }
+  }
+  return entries
+}
+
+export function createModelCatalog(ctx, internals = {}) {
+  const listAgyModelsFn = internals.listAgyModels ?? defaultListAgyModels
+  const now = internals.now ?? (() => Date.now())
+  const agyModelsTtlMs = internals.agyModelsTtlMs ?? 30_000
+  let agyModelsCache = null
+  let agyModelsInFlight = null
+
+  // `pure-models` is user-refreshed, never polled. A short TTL plus in-flight
+  // de-duplication prevents repeated `agy models` subprocesses when the panel
+  // is refreshed or several tabs ask at once.
+  const listAgyModelsCached = () => {
+    if (agyModelsTtlMs > 0 && agyModelsCache && now() < agyModelsCache.expiresAt) {
+      return Promise.resolve(agyModelsCache.value)
+    }
+    if (agyModelsInFlight) return agyModelsInFlight
+    agyModelsInFlight = Promise.resolve()
+      .then(() => listAgyModelsFn())
+      .then(result => {
+        const value = result && typeof result === 'object'
+          ? result
+          : { available: false, models: [], error: 'listAgyModels returned an invalid result' }
+        // Cache only successful catalog reads: a transient `agy` timeout or a
+        // just-fixed PATH/login must not keep showing the failure for 30s.
+        if (agyModelsTtlMs > 0 && value.available === true) {
+          agyModelsCache = { value, expiresAt: now() + agyModelsTtlMs }
+        }
+        return value
+      })
+      .finally(() => { agyModelsInFlight = null })
+    return agyModelsInFlight
+  }
+
+  const getDshAuthorizedModels = async ({ allowCatalogFallback = false } = {}) => {
+    const subagents = getService(ctx, 'subagents')
+    const selection = getService(ctx, 'subagentModelSelection')
+    const catalog = getService(ctx, 'modelCatalog')
+    const readDefaultRoute = () => {
+      if (!selection || typeof selection.defaultRoute !== 'function') return undefined
+      try {
+        const route = selection.defaultRoute()
+        if (route && typeof route.provider === 'string' && route.provider && typeof route.model === 'string' && route.model) {
+          return { provider: route.provider, model: route.model }
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure service: failed to read DSH default subagent route: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      return undefined
+    }
+    try {
+      // Compatibility with shims/tests that expose an explicit allowlist method.
+      if (subagents && typeof subagents.listAuthorizedModels === 'function') {
+        const list = await subagents.listAuthorizedModels()
+        return { models: Array.isArray(list) ? list : [], source: 'allowlist', enabled: true, defaultRoute: readDefaultRoute() }
+      }
+      if (subagents && typeof subagents.getModelSelectionAllowlist === 'function') {
+        const list = await subagents.getModelSelectionAllowlist()
+        return { models: Array.isArray(list) ? list : [], source: 'allowlist', enabled: true, defaultRoute: readDefaultRoute() }
+      }
+      // DSH 0.3.x Host setting service. `allowedRoutes()` returns the live
+      // authorized routes, or undefined when explicit selection is disabled.
+      if (selection && typeof selection.allowedRoutes === 'function') {
+        const routes = selection.allowedRoutes()
+        const defaultRoute = readDefaultRoute()
+        if (Array.isArray(routes)) {
+          return {
+            models: routes
+              .map(route => ({ provider: String(route?.provider ?? ''), model: String(route?.model ?? '') }))
+              .filter(route => route.provider.length > 0 && route.model.length > 0),
+            source: 'allowlist',
+            enabled: true,
+            defaultRoute,
+          }
+        }
+        // `allowedRoutes()` returned undefined: the official setting is off, so
+        // only parent inheritance is authorized. A generic catalog must never
+        // be presented as an authorized allowlist.
+        return { models: [], source: 'allowlist', enabled: false, defaultRoute }
+      }
+      if (allowCatalogFallback && catalog && typeof catalog.list === 'function') {
+        const list = await catalog.list()
+        return { models: Array.isArray(list) ? list : [], source: 'catalog_fallback', enabled: null, defaultRoute: readDefaultRoute() }
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-pure service: failed to read DSH model allowlist: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return { models: [], source: 'unavailable', enabled: null, defaultRoute: readDefaultRoute() }
+  }
+
+  // Same model catalog the official Plugins → 子智能体 settings page uses:
+  // `modelController.catalog()` builds provider groups (display names and live
+  // reasoning efforts) from the Host LLM registry. Fall back to the `llm`
+  // registry itself and then to the legacy `modelCatalog` shim.
+  const getDshModelCatalog = async () => {
+    const controller = getService(ctx, 'modelController')
+    if (controller && typeof controller.catalog === 'function') {
+      try {
+        return { models: normalizeDshCatalog(await controller.catalog()), source: 'modelController' }
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure service: failed to read modelController catalog: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const llm = getService(ctx, 'llm')
+    if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
+      try {
+        const models = []
+        const providers = await llm.listProviders()
+        for (const provider of Array.isArray(providers) ? providers : []) {
+          const providerId = String(provider?.id ?? '')
+          if (!providerId) continue
+          const providerName = String(provider?.name ?? providerId)
+          // One failing provider must not hide the others (same isolation as the official catalog).
+          let listed
+          try {
+            listed = await llm.listModels(providerId)
+          } catch (error) {
+            ctx.logger?.warn?.(`dsh-pure service: failed to list models for provider "${providerId}": ${error instanceof Error ? error.message : String(error)}`)
+            continue
+          }
+          for (const model of Array.isArray(listed) ? listed : []) {
+            const modelId = String(model?.id ?? '')
+            if (!modelId) continue
+            let resolved
+            if (typeof llm.resolveModelInfo === 'function') {
+              try {
+                resolved = await llm.resolveModelInfo(providerId, modelId)
+              } catch (error) {
+                ctx.logger?.warn?.(`dsh-pure service: failed to resolve model "${providerId}/${modelId}": ${error instanceof Error ? error.message : String(error)}`)
+              }
+            }
+            models.push(normalizeDshCatalogEntry({
+              provider: providerId,
+              providerName,
+              model: modelId,
+              modelName: model?.name ?? resolved?.name ?? modelId,
+              reasoning: resolved?.reasoning,
+            }))
+          }
+        }
+        return { models, source: 'llm' }
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure service: failed to read llm model catalog: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    const catalog = getService(ctx, 'modelCatalog')
+    if (catalog && typeof catalog.list === 'function') {
+      try {
+        return { models: normalizeDshCatalog(await catalog.list()), source: 'catalog_fallback' }
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure service: failed to read legacy modelCatalog: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return { models: [], source: 'unavailable' }
+  }
+
+  return {
+    getConfig() {
+      const cfgSvc = getService(ctx, 'pureConfig')
+      return cfgSvc ? cfgSvc.get() : normalizePureConfig({})
+    },
+
+    async saveConfig(nextConfig) {
+      const cfgSvc = getService(ctx, 'pureConfig')
+      if (!cfgSvc) throw new Error('dsh-pure config service is unavailable')
+      if (typeof cfgSvc.updateWithMeta === 'function') {
+        const { config, persisted } = await cfgSvc.updateWithMeta(nextConfig, { persist: true })
+        return { ...config, persisted }
+      }
+      const saved = await cfgSvc.update(nextConfig, { persist: true })
+      return { ...saved, persisted: Boolean(cfgSvc.lastPersisted) }
+    },
+
+    async listModels() {
+      const [dshAuth, agy, dshCatalog] = await Promise.all([
+        getDshAuthorizedModels({ allowCatalogFallback: true }),
+        listAgyModelsCached(),
+        getDshModelCatalog(),
+      ])
+      const dshModels = dshAuth.models
+      return {
+        dshAuthorizedSource: dshAuth.source,
+        dshAuthorized: dshModels.map(entry => ({
+          provider: String(entry.provider ?? ''),
+          model: String(entry.model ?? entry.id ?? ''),
+          label: entry.label ? String(entry.label) : undefined,
+        })),
+        dshSelectionEnabled: dshAuth.enabled,
+        dshDefaultRoute: dshAuth.defaultRoute ?? null,
+        dshCatalogSource: dshCatalog.source,
+        dshCatalog: dshCatalog.models,
+        pureagyCli: {
+          available: Boolean(agy.available),
+          models: [...(agy.models ?? [])],
+          error: agy.error ?? null,
+        },
+      }
+    },
+
+    async validateDshModelAllowlist(provider, model) {
+      if (provider === 'inherit' && model === 'inherit') {
+        return { ok: true }
+      }
+      // Security: authorization pre-check MUST ONLY trust dedicated subagent allowlist APIs,
+      // never generic modelCatalog.list()
+      const { models: allowlist } = await getDshAuthorizedModels({ allowCatalogFallback: false })
+      if (allowlist.length === 0) {
+        return {
+          ok: false,
+          reason: `DSH subagentModelSelection allowlist is empty or unavailable; cannot verify ${provider}/${model}`,
+        }
+      }
+      const matched = allowlist.some(entry => {
+        const pOk = provider === 'inherit' || entry.provider === provider
+        const mOk = model === 'inherit' || entry.model === model || entry.id === model
+        return pOk && mOk
+      })
+      if (!matched) {
+        return {
+          ok: false,
+          reason: `Model ${provider}/${model} is not in Host subagentModelSelection allowlist`,
+        }
+      }
+      return { ok: true }
+    },
+  }
+}

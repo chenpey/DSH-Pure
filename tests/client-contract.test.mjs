@@ -7,6 +7,7 @@ import { buildClientBundle } from '../scripts/build-client.mjs'
 import {
   numericRuleFor,
   isActiveNumericDraft,
+  isInvalidNumericDraft,
   listInvalidNumericDrafts,
 } from '../client/numeric-drafts.js'
 
@@ -162,13 +163,27 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(bundle, /部分子会话当前不可读/u)
 
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const roleMetaSource = readFileSync(join(ROOT, 'client', 'role-meta.ts'), 'utf8')
   assert.ok(!settings.includes('Number(e.target.value)'), 'TSX source must not write 0/NaN on clear')
   assert.match(settings, /if \(patch\.runner !== undefined && patch\.runner !== 'pureagy'\)/u)
-  assert.match(settings, /key: 'design', label: '设计'/u)
-  assert.match(settings, /key: 'designReview', label: '设计审查'/u)
-  assert.match(settings, /key: 'dev', label: '开发'/u)
-  assert.match(settings, /key: 'review', label: '开发审查'/u)
-  assert.match(settings, /key: 'standaloneReview', label: '独立审查'/u)
+  // Role labels are shared by the settings page and the audit table, so they
+  // live in client/role-meta.ts; the settings page must import them from there.
+  assert.match(settings, /import \{ ROLE_META, type RoleMeta \} from '\.\/role-meta\.ts'/u)
+  for (const [key, label] of [
+    ['design', '设计'],
+    ['designReview', '设计审查'],
+    ['dev', '开发'],
+    ['review', '开发审查'],
+    ['standaloneReview', '独立审查'],
+    ['scout', '侦察'],
+    ['research', '调研'],
+  ]) {
+    assert.ok(
+      roleMetaSource.includes(`key: '${key}', label: '${label}'`),
+      `client/role-meta.ts must declare ${key} → ${label}`,
+    )
+    assert.ok(bundle.includes(label), `generated bundle must carry the ${label} role label`)
+  }
   assert.ok(!settings.includes('Commands (Manual Refresh)'), 'the old session-panel settings chrome is gone')
 
   // DSH subagent model options mirror the official 子智能体 settings page:
@@ -194,7 +209,12 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.ok(!settings.includes('熔断预算'), 'budget section must be removed')
   assert.ok(!/config\?\.budgets|saved\.budgets|budgets\./u.test(settings), 'client must not read or write config.budgets')
   assert.ok(!settings.includes('modelTierConflict'), 'the tier conflict gate is gone with coupled agy model/effort')
-  // `off` is retired and DSH roles start from the high default effort.
+  // `off` is retired (the Host migrates it to `high` before config/get) and
+  // DSH roles start from the high default effort.
+  assert.ok(
+    !settings.includes("rc.reasoningEffort === 'off'"),
+    'the client must not special-case the retired off effort',
+  )
   const dshEffortsLine = settings.split('\n').find(line => line.startsWith('const DSH_EFFORTS ='))
   assert.ok(dshEffortsLine && !dshEffortsLine.includes("'off'"), 'DSH_EFFORTS must not offer off')
   // Both DSH-effort fallbacks (switching in, and an unrecognized value) must be high.
@@ -226,7 +246,13 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   }
   assert.ok(!auditPanel.includes('<th>步数</th>'), 'audit table must not keep the 步数 column')
   assert.ok(!auditPanel.includes('<th>熔断</th>'), 'audit table must not keep the 熔断 column')
-  assert.match(auditPanel, /if \(role === 'standaloneReview'\) return '独立审查'/u)
+  assert.match(auditPanel, /import \{ roleLabel \} from '\.\/role-meta\.ts'/u)
+  assert.match(roleMetaSource, /export function roleLabel\(role: string\): string/u)
+  assert.match(roleMetaSource, /key: 'standaloneReview', label: '独立审查'/u)
+  assert.ok(
+    !/if \(role === 'standaloneReview'\) return/u.test(auditPanel),
+    'the audit panel must not keep its own role-label ladder',
+  )
   assert.match(auditPanel, /部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入/u)
   assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
@@ -267,4 +293,61 @@ test('hidden non-pureagy timeout drafts no longer lock Save', () => {
   assert.deepEqual(listInvalidNumericDrafts(drafts, switched), [])
   // Retired budget keys have no numeric rule at all.
   assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
+})
+
+test('the per-field invalid flag and the Save gate share one predicate', () => {
+  const config = {
+    roles: {
+      design: { runner: 'pureagy', totalTimeoutSec: 1200 },
+      review: { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit' },
+    },
+  }
+  const drafts = {
+    'roles.design.totalTimeoutSec': '',
+    'roles.review.totalTimeoutSec': '',
+    'workflow.defaultDesignRounds': '0',
+  }
+  assert.equal(isInvalidNumericDraft(drafts, 'roles.design.totalTimeoutSec', config), true)
+  // Hidden pureagy timeout draft: neither flagged nor blocking.
+  assert.equal(isInvalidNumericDraft(drafts, 'roles.review.totalTimeoutSec', config), false)
+  // In-range workflow rounds are valid; out-of-range is not.
+  assert.equal(isInvalidNumericDraft(drafts, 'workflow.defaultDesignRounds', config), true)
+  assert.equal(isInvalidNumericDraft({ 'workflow.defaultDesignRounds': '3' }, 'workflow.defaultDesignRounds', config), false)
+  // A key with no draft, or no numeric rule at all, is never invalid.
+  assert.equal(isInvalidNumericDraft({}, 'roles.design.totalTimeoutSec', config), false)
+  assert.equal(isInvalidNumericDraft({ 'budgets.design.maxToolCalls': 'x' }, 'budgets.design.maxToolCalls', config), false)
+  assert.deepEqual(listInvalidNumericDrafts(drafts, config), [
+    'roles.design.totalTimeoutSec',
+    'workflow.defaultDesignRounds',
+  ])
+})
+
+test('client service lookups and role labels are single-sourced helpers', () => {
+  const index = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
+  const ctxHelper = readFileSync(join(ROOT, 'client', 'ctx-helper.ts'), 'utf8')
+  const roleMetaSource = readFileSync(join(ROOT, 'client', 'role-meta.ts'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+
+  // One context-shape probe, three call sites.
+  assert.match(ctxHelper, /export function getClientService\(ctx: any, name: string\): any/u)
+  assert.match(ctxHelper, /typeof ctx\?\.get === 'function' \? ctx\.get\(name\) : ctx\?\.\[name\]/u)
+  assert.match(index, /import \{ getClientService \} from '\.\/ctx-helper\.ts'/u)
+  assert.equal(
+    index.split('typeof ctx?.get').length - 1,
+    0,
+    'client/index.tsx must not re-inline the context-shape probe',
+  )
+  for (const service of ['connection', 'remote', 'slots']) {
+    assert.ok(index.includes(`getClientService(ctx, '${service}')`), `index.tsx must resolve ${service} via getClientService`)
+  }
+  assert.match(bundle, /getClientService/u)
+
+  // 7 roles, one table.
+  for (const key of ['design', 'designReview', 'dev', 'review', 'standaloneReview', 'scout', 'research']) {
+    assert.ok(roleMetaSource.includes(`key: '${key}'`), `role-meta.ts must declare ${key}`)
+  }
+  assert.ok(
+    !readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8').includes('function roleLabel'),
+    'roleLabel must live only in role-meta.ts',
+  )
 })

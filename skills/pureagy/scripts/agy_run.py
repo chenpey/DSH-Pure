@@ -10,8 +10,9 @@ internal error) goes through the single finalize path, which publishes
 meta.json before final.json from the same metadata dictionary.
 """
 
-from __future__ import annotations
-
+# No `from __future__ import annotations`: annotations are evaluated eagerly so that
+# `RunState` (a dataclass) is defined without consulting sys.modules, which is absent
+# when a loader execs this file without registering it first.
 import argparse
 import errno
 import json
@@ -29,6 +30,7 @@ import threading
 import time
 import unicodedata
 from collections import deque
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
@@ -60,9 +62,11 @@ RESULT_STOP_GRACE_SECONDS = 2.0
 RESULT_KILL_WAIT_SECONDS = 1.0
 RESULT_REAP_WAIT_SECONDS = 0.5
 RESULT_READER_JOIN_SECONDS = 0.5
-# Unified poll window for detached progress checks (wait default, start hint, and the
-# skill's job_output timeout_ms all use this cadence). Kept below DSH's 60 s
-# foreground bash default so `wait` returns RUNNING before the host kills it.
+# Default poll window for detached progress checks: `wait`'s default --timeout and
+# the `start` hint both use it. It is deliberately below DSH's 60 s foreground bash
+# default so a polling `wait` prints RUNNING and exits 0 before the host kills the
+# command. The host tool `pureagy_wait` keeps its own, longer default (120 s, max
+# 300 s), so one tool call may still observe RUNNING and must be polled again.
 DEFAULT_WAIT_TIMEOUT = "45s"
 
 # Environment names passed to agy: an explicit whitelist, never inherited.
@@ -113,6 +117,19 @@ class _Canceled(BaseException):
     def __init__(self, signum: int):
         BaseException.__init__(self, "canceled by signal %s" % signum)
         self.signum = int(signum)
+
+
+class _StartupError(Exception):
+    """Fatal preflight failure after argument validation (exit code 1, no artifacts)."""
+
+
+class _FileReadLimit(Exception):
+    """An open descriptor is not a regular file within the caller's byte limit."""
+
+    def __init__(self, reason: str, size: int = 0):
+        Exception.__init__(self, reason)
+        self.reason = reason
+        self.size = size
 
 
 def parse_duration(value: str) -> float:
@@ -287,14 +304,14 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
-def _signal_group(state: Dict[str, Any], sig: int) -> bool:
-    pgid = state.get("pgid")
-    if pgid is None or state.get("group_gone"):
+def _signal_group(state: "RunState", sig: int) -> bool:
+    pgid = state.pgid
+    if pgid is None or state.group_gone:
         return False
     try:
         os.killpg(pgid, sig)
     except ProcessLookupError:
-        state["group_gone"] = True
+        state.group_gone = True
         return False
     except OSError as exc:
         _warn(
@@ -305,38 +322,38 @@ def _signal_group(state: Dict[str, Any], sig: int) -> bool:
     return True
 
 
-def _stop_process(state: Dict[str, Any], grace: float = 5.0, kill_wait: float = 5.0) -> None:
+def _stop_process(state: "RunState", grace: float = 5.0, kill_wait: float = 5.0) -> None:
     """Terminate the agy process group with TERM once, then KILL once.
 
     grace bounds the TERM wait and kill_wait bounds the wait after SIGKILL.
     """
-    pgid = state.get("pgid")
-    if pgid is None or state.get("group_gone"):
+    pgid = state.pgid
+    if pgid is None or state.group_gone:
         return
-    proc = state.get("proc")
+    proc = state.proc
     if proc is not None and proc.returncode is None:
         try:
             proc.poll()
         except OSError:
             pass
-    if state.get("group_term_sent") and state.get("group_kill_sent"):
+    if state.group_term_sent and state.group_kill_sent:
         # A repeated stop only reaps/probes; TERM and KILL were each sent once.
         if not _group_alive(pgid):
-            state["group_gone"] = True
+            state.group_gone = True
         return
-    if not state.get("group_term_sent"):
-        state["group_term_sent"] = True
+    if not state.group_term_sent:
+        state.group_term_sent = True
         if not _group_alive(pgid):
-            state["group_gone"] = True
+            state.group_gone = True
             return
         _signal_group(state, signal.SIGTERM)
-        if state.get("group_gone"):
+        if state.group_gone:
             return
 
-    deadline = state.get("group_term_deadline")
+    deadline = state.group_term_deadline
     if deadline is None:
         deadline = time.monotonic() + grace
-        state["group_term_deadline"] = deadline
+        state.group_term_deadline = deadline
     while True:
         if proc is not None and proc.returncode is None:
             try:
@@ -344,17 +361,17 @@ def _stop_process(state: Dict[str, Any], grace: float = 5.0, kill_wait: float = 
             except subprocess.TimeoutExpired:
                 pass
         if not _group_alive(pgid):
-            state["group_gone"] = True
+            state.group_gone = True
             return
         now = time.monotonic()
         if now >= deadline:
             break
         time.sleep(min(0.05, deadline - now))
 
-    if not state.get("group_kill_sent"):
-        state["group_kill_sent"] = True
+    if not state.group_kill_sent:
+        state.group_kill_sent = True
         _signal_group(state, signal.SIGKILL)
-        if state.get("group_gone"):
+        if state.group_gone:
             return
 
     hard_deadline = time.monotonic() + max(0.0, kill_wait)
@@ -365,7 +382,7 @@ def _stop_process(state: Dict[str, Any], grace: float = 5.0, kill_wait: float = 
             except subprocess.TimeoutExpired:
                 pass
         if not _group_alive(pgid):
-            state["group_gone"] = True
+            state.group_gone = True
             return
         now = time.monotonic()
         if now >= hard_deadline:
@@ -374,30 +391,53 @@ def _stop_process(state: Dict[str, Any], grace: float = 5.0, kill_wait: float = 
         time.sleep(min(0.05, hard_deadline - now))
 
 
+def _read_regular_file(fd: int, limit: int, *, detect_growth: bool) -> bytes:
+    """Read an open regular file that must hold at most ``limit`` bytes.
+
+    Raises _FileReadLimit when the descriptor is not a regular file
+    ("not_regular"), already holds more than ``limit`` bytes ("too_large"), or
+    grows past ``limit`` while being read ("grew", only with ``detect_growth``).
+    """
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise _FileReadLimit("not_regular")
+    if info.st_size > limit:
+        raise _FileReadLimit("too_large", info.st_size)
+    chunks: List[bytes] = []
+    total = 0
+    while True:
+        want = 65536 if not detect_growth else min(65536, limit + 1 - total)
+        chunk = os.read(fd, want)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        total += len(chunk)
+        if detect_growth and total > limit:
+            raise _FileReadLimit("grew", total)
+
+
 def _read_brief(args: argparse.Namespace) -> str:
-    if args.brief_file is not None:
-        if not args.brief_file:
-            raise _UsageError("brief-file must not be empty")
-        fd = os.open(args.brief_file, os.O_RDONLY | _O_CLOEXEC | os.O_NONBLOCK)
+    if args.brief_file is None:
+        return args.brief or ""
+    if not args.brief_file:
+        raise _UsageError("brief-file must not be empty")
+    # The brief path is user-supplied and may legitimately be a symlink, so this
+    # open omits O_NOFOLLOW; the type and size checks happen on the opened fd.
+    fd = os.open(args.brief_file, os.O_RDONLY | _O_CLOEXEC | os.O_NONBLOCK)
+    try:
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
+            raw = _read_regular_file(fd, _MAX_BRIEF_BYTES, detect_growth=True)
+        except _FileReadLimit as exc:
+            if exc.reason == "not_regular":
                 raise _UsageError("brief-file is not a regular file: %s" % args.brief_file)
-            if st.st_size > _MAX_BRIEF_BYTES:
+            if exc.reason == "too_large":
                 raise _UsageError(
-                    "brief-file is too large: %d bytes (limit %d bytes)"
-                    % (st.st_size, _MAX_BRIEF_BYTES)
+                    "brief-file is too large: %d bytes (limit %d bytes)" % (exc.size, _MAX_BRIEF_BYTES)
                 )
-            with os.fdopen(fd, "rb") as fh:
-                fd = -1
-                raw = fh.read(_MAX_BRIEF_BYTES + 1)
-            if len(raw) > _MAX_BRIEF_BYTES:
-                raise _UsageError("brief-file grew past the %d-byte limit while being read" % _MAX_BRIEF_BYTES)
-            return raw.decode("utf-8")
-        finally:
-            if fd >= 0:
-                os.close(fd)
-    return args.brief or ""
+            raise _UsageError("brief-file grew past the %d-byte limit while being read" % _MAX_BRIEF_BYTES)
+        return raw.decode("utf-8")
+    finally:
+        os.close(fd)
 
 
 def _utf8_length(text: str) -> int:
@@ -496,11 +536,43 @@ def _require_secure_dir_support() -> None:
         )
 
 
-def _prepare_run_dir(requested: Optional[str]):
-    """Return (display path, held dirfd) for a private new or empty run dir."""
-    _require_secure_dir_support()
-    created = False
-    st = None
+def _check_run_dir_stat(path: str, st: os.stat_result) -> None:
+    """Reject a run-directory candidate that is a symlink, non-dir, or not ours."""
+    if stat.S_ISLNK(st.st_mode):
+        raise _RunDirError("--run-dir must not be a symlink: %s" % path)
+    if not stat.S_ISDIR(st.st_mode):
+        raise _RunDirError("--run-dir is not a directory: %s" % path)
+    if st.st_uid != os.geteuid():
+        raise _RunDirError("--run-dir is not owned by the current user: %s" % path)
+
+
+def _open_run_dir_fd(path: str, expected: Optional[os.stat_result]) -> int:
+    """Open a run directory safely and verify it is still the validated one."""
+    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise _RunDirError("cannot open run directory %s safely: %s" % (path, exc))
+    try:
+        try:
+            fst = os.fstat(fd)
+        except OSError as exc:
+            raise _RunDirError("cannot inspect opened run directory %s: %s" % (path, exc))
+        if not stat.S_ISDIR(fst.st_mode):
+            raise _RunDirError("--run-dir is not a directory: %s" % path)
+        if fst.st_uid != os.geteuid():
+            raise _RunDirError("--run-dir is not owned by the current user: %s" % path)
+        if expected is not None:
+            if (fst.st_dev, fst.st_ino, fst.st_uid) != (expected.st_dev, expected.st_ino, expected.st_uid,):
+                raise _RunDirError("--run-dir changed while it was being validated: %s" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _create_or_inspect_run_dir(requested: Optional[str]):
+    """Return (path, validated lstat or None) for a new or pre-existing run dir."""
     if requested is None:
         try:
             tempfile.gettempdir().encode("utf-8")
@@ -518,82 +590,68 @@ def _prepare_run_dir(requested: Optional[str]):
             except OSError:
                 pass
             raise _RunDirError("default run directory path must be valid UTF-8")
-        created = True
-    else:
-        text = str(requested)
-        if not text:
-            raise _RunDirError("--run-dir must not be empty")
-        path = os.path.abspath(os.path.expanduser(text))
-        try:
-            path.encode("utf-8")
-        except UnicodeEncodeError:
-            raise _RunDirError("--run-dir must be valid UTF-8")
-        try:
-            st = os.lstat(path)
-        except FileNotFoundError:
-            try:
-                os.mkdir(path, 0o700)
-                created = True
-            except FileExistsError:
-                pass
-            except OSError as exc:
-                raise _RunDirError("cannot create --run-dir %s: %s" % (path, exc))
-            if not created:
-                try:
-                    st = os.lstat(path)
-                except OSError as exc:
-                    raise _RunDirError("cannot inspect --run-dir %s: %s" % (path, exc))
-        except OSError as exc:
-            raise _RunDirError("cannot inspect --run-dir %s: %s" % (path, exc))
-        if created:
-            st = None
-        else:
-            if stat.S_ISLNK(st.st_mode):
-                raise _RunDirError("--run-dir must not be a symlink: %s" % path)
-            if not stat.S_ISDIR(st.st_mode):
-                raise _RunDirError("--run-dir is not a directory: %s" % path)
-            if st.st_uid != os.geteuid():
-                raise _RunDirError("--run-dir is not owned by the current user: %s" % path)
+        return path, None
 
-    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    text = str(requested)
+    if not text:
+        raise _RunDirError("--run-dir must not be empty")
+    path = os.path.abspath(os.path.expanduser(text))
     try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise _RunDirError("cannot open run directory %s safely: %s" % (path, exc))
+        path.encode("utf-8")
+    except UnicodeEncodeError:
+        raise _RunDirError("--run-dir must be valid UTF-8")
+    created = False
     try:
+        st = os.lstat(path)
+    except FileNotFoundError:
         try:
-            fst = os.fstat(fd)
+            os.mkdir(path, 0o700)
+            created = True
+        except FileExistsError:
+            pass
         except OSError as exc:
-            raise _RunDirError("cannot inspect opened run directory %s: %s" % (path, exc))
-        if not stat.S_ISDIR(fst.st_mode):
-            raise _RunDirError("--run-dir is not a directory: %s" % path)
-        if fst.st_uid != os.geteuid():
-            raise _RunDirError("--run-dir is not owned by the current user: %s" % path)
-        if not created and st is not None:
-            if (fst.st_dev, fst.st_ino, fst.st_uid) != (st.st_dev, st.st_ino, st.st_uid,):
-                raise _RunDirError("--run-dir changed while it was being validated: %s" % path)
+            raise _RunDirError("cannot create --run-dir %s: %s" % (path, exc))
+        if not created:
+            try:
+                st = os.lstat(path)
+            except OSError as exc:
+                raise _RunDirError("cannot inspect --run-dir %s: %s" % (path, exc))
+    except OSError as exc:
+        raise _RunDirError("cannot inspect --run-dir %s: %s" % (path, exc))
+    if created:
+        return path, None
+    _check_run_dir_stat(path, st)
+    return path, st
+
+
+def _require_empty_run_dir(path: str, fd: int) -> None:
+    """Fail unless the opened run directory still holds no entries."""
+    try:
+        entries = os.listdir(fd)
+    except OSError as exc:
+        raise _RunDirError("cannot list run directory %s: %s" % (path, exc))
+    if entries:
+        raise _RunDirError("--run-dir is not empty (it must be new or empty): %s" % path)
+
+
+def _prepare_run_dir(requested: Optional[str]):
+    """Return (display path, held dirfd) for a private new or empty run dir."""
+    _require_secure_dir_support()
+    path, expected = _create_or_inspect_run_dir(requested)
+    fd = _open_run_dir_fd(path, expected)
+    try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise _RunDirError("--run-dir is already locked by another run: %s" % path)
         except OSError as exc:
             raise _RunDirError("cannot lock run directory %s: %s" % (path, exc))
-        try:
-            entries = os.listdir(fd)
-        except OSError as exc:
-            raise _RunDirError("cannot list run directory %s: %s" % (path, exc))
-        if entries:
-            raise _RunDirError("--run-dir is not empty (it must be new or empty): %s" % path)
+        _require_empty_run_dir(path, fd)
         try:
             os.fchmod(fd, 0o700)
         except OSError as exc:
             raise _RunDirError("cannot set permissions on run directory %s: %s" % (path, exc))
-        try:
-            entries = os.listdir(fd)
-        except OSError as exc:
-            raise _RunDirError("cannot list run directory %s: %s" % (path, exc))
-        if entries:
-            raise _RunDirError("--run-dir is not empty (it must be new or empty): %s" % path)
+        _require_empty_run_dir(path, fd)
     except BaseException:
         os.close(fd)
         raise
@@ -609,11 +667,28 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[written:]
 
 
-def _create_text_file(dirfd: int, name: str, text: str) -> None:
-    """Exclusively create a 0600 artifact and write its complete contents."""
+def _close_fd_quietly(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _open_private_artifact(dirfd: int, name: str) -> int:
+    """Exclusively create a 0600 artifact and return its raw descriptor."""
     fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dirfd,)
     try:
         os.fchmod(fd, 0o600)
+    except BaseException:
+        _close_fd_quietly(fd)
+        raise
+    return fd
+
+
+def _create_text_file(dirfd: int, name: str, text: str) -> None:
+    """Exclusively create a 0600 artifact and write its complete contents."""
+    fd = _open_private_artifact(dirfd, name)
+    try:
         _write_all(fd, text.encode("utf-8"))
         os.fsync(fd)
     finally:
@@ -622,57 +697,41 @@ def _create_text_file(dirfd: int, name: str, text: str) -> None:
 
 def _open_text_file_new(dirfd: int, name: str):
     """Exclusively create a 0600 artifact and return the single text handle."""
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dirfd,)
+    fd = _open_private_artifact(dirfd, name)
     try:
-        os.fchmod(fd, 0o600)
         os.fsync(fd)
         return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
     except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        _close_fd_quietly(fd)
         raise
 
 
 def _write_temp_file(dirfd: int, data: bytes) -> str:
-    name = None
-    fd = None
-    for _ in range(64):
-        candidate = ".pureagy-tmp-%s" % secrets.token_hex(12)
-        try:
-            fd = os.open(
-                candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dirfd,
-            )
-        except FileExistsError:
-            continue
-        name = candidate
-        break
-    if name is None or fd is None:
-        raise OSError("cannot allocate a temporary file in the run directory")
+    name, fd = _allocate_temp_file(dirfd)
     try:
-        os.fchmod(fd, 0o600)
         _write_all(fd, data)
         os.fsync(fd)
     except BaseException:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        try:
-            os.unlink(name, dir_fd=dirfd)
-        except OSError:
-            pass
+        _close_fd_quietly(fd)
+        _remove_temp(dirfd, name)
         raise
     try:
         os.close(fd)
     except BaseException:
-        try:
-            os.unlink(name, dir_fd=dirfd)
-        except OSError:
-            pass
+        _remove_temp(dirfd, name)
         raise
     return name
+
+
+def _allocate_temp_file(dirfd: int):
+    """Reserve a unique private temporary name; return (name, open fd)."""
+    for _ in range(64):
+        candidate = ".pureagy-tmp-%s" % secrets.token_hex(12)
+        try:
+            return candidate, _open_private_artifact(dirfd, candidate)
+        except FileExistsError:
+            continue
+    raise OSError("cannot allocate a temporary file in the run directory")
 
 
 def _remove_temp(dirfd: int, name: str) -> None:
@@ -741,16 +800,76 @@ def _publish_meta(dirfd: int, meta: Dict[str, Any]) -> None:
 
 
 def _empty_init() -> Dict[str, Any]:
+    # "cwd" is recorded only as a persisted diagnostic output field (it is published
+    # through meta.json["init"] and final.json["pureagy"]["init"]); nothing in the
+    # runner reads it back.
     return {
         "seen": False, "cwd": None, "permission_mode": None, "permission_mode_valid": False, "tools": None,
         "tool_count": None, "checked": False, "warnings": [],
     }
 
 
+@dataclass
+class RunState:
+    """Mutable per-run state shared by the runner, its reader threads and the finalizer.
+
+    ``meta`` and ``init`` are persisted artifacts as well as state: ``meta["warnings"]``
+    is the same list object as ``warnings`` and ``meta["init"]`` the same dict object as
+    ``init``, so the finalize path publishes exactly what the run observed.
+    """
+
+    args: argparse.Namespace
+    run_dir: str
+    dirfd: int
+    meta: Dict[str, Any]
+    init: Dict[str, Any]
+    warnings: List[str]
+    reader_errors: List[str]
+    reader_lock: Any
+    result: Optional[Dict[str, Any]]
+    timed_out: bool
+    killed_after_result: bool
+    cancel_signal: Optional[int]
+    defer_signals: bool
+    fatal_error: Optional[str]
+    internal_error: Optional[str]
+    start_failed: Optional[str]
+    events: int
+    conversation_id: Optional[str]
+    non_string_cid_warned: bool
+    warning_stats: Dict[str, Dict[str, int]]
+    last_usage: Optional[Dict[str, Any]]
+    result_structured_nonfinite: bool
+    stderr_tail: Deque[str]
+    stderr_lock: Any
+    stdout_complete: bool
+    stderr_complete: bool
+    stdout_eof: bool
+    stderr_eof: bool
+    stdout_thread: Any
+    stderr_thread: Any
+    events_fh: Any
+    stderr_fh: Any
+    proc: Any
+    pgid: Optional[int]
+    group_term_sent: bool
+    group_term_deadline: Optional[float]
+    group_kill_sent: bool
+    group_gone: bool
+    exit_code: int
+    finalized: bool
+    monotonic_start: float
+    timeout_s: float
+    grace_s: float
+    heartbeat_s: float
+    stall_after_s: float
+    schema: Optional[Dict[str, Any]] = None
+
+
 def _new_state(
     args: argparse.Namespace, run_dir: str, dirfd: int, timeout_s: float, grace_s: float, heartbeat_s: float,
-    stall_after_s: float, started_at: str,
-) -> Dict[str, Any]:
+    stall_after_s: float, started_at: str, schema: Optional[Dict[str, Any]] = None,
+) -> RunState:
     init_state = _empty_init()
     meta = {
         "mode": args.mode, "model": args.model, "effort": args.effort, "resumed_from": args.resume_conversation,
@@ -767,35 +886,36 @@ def _new_state(
         "structured_output_valid": False, "warnings": [], "stdout_complete": False, "stderr_complete": False,
         "reader_errors": [],
     }
-    return {
-        "args": args, "run_dir": run_dir, "dirfd": dirfd, "meta": meta, "init": init_state,
-        "warnings": meta["warnings"], "reader_errors": [], "reader_lock": threading.Lock(), "result": None,
-        "timed_out": False, "killed_after_result": False, "cancel_signal": None, "defer_signals": False,
-        "fatal_error": None, "internal_error": None, "start_failed": None, "events": 0, "conversation_id": None,
-        "non_string_cid_warned": False, "warning_stats": {}, "last_usage": None,
-        "result_structured_nonfinite": False, "stderr_tail": deque(maxlen=30), "stderr_lock": threading.Lock(),
-        "stdout_complete": False, "stderr_complete": False, "stdout_eof": False, "stderr_eof": False,
-        "stdout_thread": None, "stderr_thread": None, "events_fh": None, "stderr_fh": None, "proc": None,
-        "pgid": None, "group_term_sent": False, "group_term_deadline": None, "group_kill_sent": False,
-        "group_gone": False, "exit_code": -1, "finalized": False, "monotonic_start": time.monotonic(),
-        "timeout_s": timeout_s, "grace_s": grace_s, "heartbeat_s": heartbeat_s, "stall_after_s": stall_after_s,
-    }
+    return RunState(
+        args=args, run_dir=run_dir, dirfd=dirfd, meta=meta, init=init_state,
+        # Same list object as meta["warnings"]: the finalizer publishes one list.
+        warnings=meta["warnings"], reader_errors=[], reader_lock=threading.Lock(), result=None,
+        timed_out=False, killed_after_result=False, cancel_signal=None, defer_signals=False,
+        fatal_error=None, internal_error=None, start_failed=None, events=0, conversation_id=None,
+        non_string_cid_warned=False, warning_stats={}, last_usage=None, result_structured_nonfinite=False,
+        stderr_tail=deque(maxlen=30), stderr_lock=threading.Lock(), stdout_complete=False,
+        stderr_complete=False, stdout_eof=False, stderr_eof=False, stdout_thread=None, stderr_thread=None,
+        events_fh=None, stderr_fh=None, proc=None, pgid=None, group_term_sent=False, group_term_deadline=None,
+        group_kill_sent=False, group_gone=False, exit_code=-1, finalized=False,
+        monotonic_start=time.monotonic(), timeout_s=timeout_s, grace_s=grace_s, heartbeat_s=heartbeat_s,
+        stall_after_s=stall_after_s, schema=schema,
+    )
 
 
-def _warn(state: Dict[str, Any], message: str, init: bool = False) -> None:
+def _warn(state: RunState, message: str, init: bool = False) -> None:
     message = _truncate_error(message)
-    state["warnings"].append(message)
+    state.warnings.append(message)
     if init:
-        state["init"]["warnings"].append(message)
+        state.init["warnings"].append(message)
     say("[pureagy] WARN %s" % message)
 
 
 _NON_JSON_CATEGORY = "non-JSON stdout"
 
 
-def _warn_limited(state: Dict[str, Any], category: str, message: str, init: bool = False) -> None:
+def _warn_limited(state: RunState, category: str, message: str, init: bool = False) -> None:
     """Keep the first 3 warnings per category; count the rest for summary."""
-    stats = state.setdefault("warning_stats", {})
+    stats = state.warning_stats
     entry = stats.get(category)
     if entry is None:
         entry = {"total": 0, "warned": 0, "reported": 0}
@@ -807,8 +927,8 @@ def _warn_limited(state: Dict[str, Any], category: str, message: str, init: bool
         _warn(state, message, init=init)
 
 
-def _report_limited_warning_progress(state: Dict[str, Any]) -> None:
-    for category, entry in state.get("warning_stats", {}).items():
+def _report_limited_warning_progress(state: RunState) -> None:
+    for category, entry in state.warning_stats.items():
         total = entry.get("total", 0)
         reported = entry.get("reported", 0)
         if total <= reported:
@@ -820,9 +940,9 @@ def _report_limited_warning_progress(state: Dict[str, Any]) -> None:
         entry["reported"] = total
 
 
-def _final_limited_warning_summaries(state: Dict[str, Any]) -> List[str]:
+def _final_limited_warning_summaries(state: RunState) -> List[str]:
     summaries = []
-    for category, entry in state.get("warning_stats", {}).items():
+    for category, entry in state.warning_stats.items():
         total = entry.get("total", 0)
         warned = entry.get("warned", 0)
         if total <= warned:
@@ -842,37 +962,37 @@ def _final_limited_warning_summaries(state: Dict[str, Any]) -> List[str]:
     return summaries
 
 
-def _record_reader_error(state: Dict[str, Any], message: str) -> None:
-    lock = state.get("reader_lock")
+def _record_reader_error(state: RunState, message: str) -> None:
+    lock = state.reader_lock
     if lock is None:
-        state["reader_errors"].append(message)
+        state.reader_errors.append(message)
         return
     with lock:
-        state["reader_errors"].append(message)
+        state.reader_errors.append(message)
 
 
-def _reader_error_snapshot(state: Dict[str, Any]) -> List[str]:
-    lock = state.get("reader_lock")
+def _reader_error_snapshot(state: RunState) -> List[str]:
+    lock = state.reader_lock
     if lock is None:
-        return list(state["reader_errors"])
+        return list(state.reader_errors)
     with lock:
-        return list(state["reader_errors"])
+        return list(state.reader_errors)
 
 
-def _note_conversation_id(state: Dict[str, Any], value: Any, replace: bool = False) -> None:
+def _note_conversation_id(state: RunState, value: Any, replace: bool = False) -> None:
     if value is _MISSING:
         return
     if isinstance(value, str):
-        if value and (replace or not state["conversation_id"]):
-            state["conversation_id"] = value
+        if value and (replace or not state.conversation_id):
+            state.conversation_id = value
         return
-    if not state.get("non_string_cid_warned"):
-        state["non_string_cid_warned"] = True
+    if not state.non_string_cid_warned:
+        state.non_string_cid_warned = True
         _warn(state, "ignored non-string conversation_id (type=%s)" % type(value).__name__,)
 
 
-def _observe_init(obj: Dict[str, Any], state: Dict[str, Any]) -> None:
-    init_state = state["init"]
+def _observe_init(obj: Dict[str, Any], state: RunState) -> None:
+    init_state = state.init
     if init_state["seen"]:
         _warn_limited(state, "duplicate init event ignored", "duplicate init event ignored",)
         return
@@ -891,8 +1011,8 @@ def _observe_init(obj: Dict[str, Any], state: Dict[str, Any]) -> None:
             % type(payload).__name__
         )
         _warn(state, message, init=True)
-        if state["fatal_error"] is None:
-            state["fatal_error"] = message
+        if state.fatal_error is None:
+            state.fatal_error = message
         return
 
     _note_conversation_id(state, payload.get("conversation_id", _MISSING))
@@ -919,13 +1039,13 @@ def _observe_init(obj: Dict[str, Any], state: Dict[str, Any]) -> None:
     if not permission_valid:
         message = "init permission_mode is %s, expected 'request-review'" % (_bounded_repr(permission_mode),)
         _warn(state, message, init=True)
-        if state["fatal_error"] is None:
-            state["fatal_error"] = message
+        if state.fatal_error is None:
+            state.fatal_error = message
         return
     say(
         "[pureagy] INIT conversation=%s permission=%s tools=%s"
         % (
-            _bounded_text(state["conversation_id"] or "?"), _bounded_text(permission_mode),
+            _bounded_text(state.conversation_id or "?"), _bounded_text(permission_mode),
             init_state["tool_count"]
             if init_state["tool_count"] is not None
             else "?",
@@ -934,10 +1054,10 @@ def _observe_init(obj: Dict[str, Any], state: Dict[str, Any]) -> None:
 
 
 def _observe_result(
-    obj: Dict[str, Any], state: Dict[str, Any], start: float, structured_nonfinite: bool = False,
+    obj: Dict[str, Any], state: RunState, start: float, structured_nonfinite: bool = False,
 ) -> None:
-    state["result_structured_nonfinite"] = bool(structured_nonfinite)
-    if state["result"] is not None:
+    state.result_structured_nonfinite = bool(structured_nonfinite)
+    if state.result is not None:
         _warn_limited(state, "multiple result events; last one wins", "multiple result events; last one wins",)
     payload = obj.get("result")
     if isinstance(payload, dict):
@@ -955,7 +1075,7 @@ def _observe_result(
             state, "result payload is not an object", "result payload is not an object (type=%s); marked ERROR"
             % type(payload).__name__,
         )
-    state["result"] = result
+    state.result = result
     if "conversation_id" in result:
         cid = result["conversation_id"]
         if isinstance(cid, str) and cid:
@@ -1010,15 +1130,17 @@ def _truncate_error(text: str) -> str:
     return text[:head] + marker + (text[-tail:] if tail else "")
 
 
+def _progress_line(elapsed: float, quiet: int, events: int, last_step: Optional[str]) -> str:
+    """Format the one progress line shared by the runner heartbeat and `wait`."""
+    suffix = (" last_step=%s" % last_step) if last_step else ""
+    return "[pureagy] RUNNING elapsed=%s quiet=%ss events=%d%s" % (clock(elapsed), quiet, events, suffix)
+
+
 def _print_heartbeat(
-    now: float, start: float, last_event: float, state: Dict[str, Any], last_step: Optional[str],
+    now: float, start: float, last_event: float, state: RunState, last_step: Optional[str],
 ) -> None:
     quiet = max(0, int(now - last_event))
-    suffix = (" last_step=%s" % last_step) if last_step else ""
-    say(
-        "[pureagy] RUNNING elapsed=%s quiet=%ss events=%d%s"
-        % (clock(now - start), quiet, state["events"], suffix)
-    )
+    say(_progress_line(now - start, quiet, state.events, last_step))
 
 
 _SCHEMA_ANNOTATIONS = {"$schema", "$id", "title", "description"}
@@ -1171,9 +1293,9 @@ def _schema_errors(instance: Any, schema: Any, path: str = "$") -> List[str]:
 # --- process monitoring -------------------------------------------------------
 
 
-def _join_readers(state: Dict[str, Any], timeout: float = 1.0) -> None:
-    out_thread = state.get("stdout_thread")
-    err_thread = state.get("stderr_thread")
+def _join_readers(state: RunState, timeout: float = 1.0) -> None:
+    out_thread = state.stdout_thread
+    err_thread = state.stderr_thread
     if out_thread is not None:
         out_thread.join(timeout=timeout)
     if err_thread is not None:
@@ -1183,281 +1305,325 @@ def _join_readers(state: Dict[str, Any], timeout: float = 1.0) -> None:
     # Capture errors after the liveness checks: a reader publishes its error
     # before it terminates, so a completed thread's error is always visible.
     errors = _reader_error_snapshot(state)
-    state["stdout_complete"] = bool(
-        state.get("stdout_eof")
+    state.stdout_complete = bool(
+        state.stdout_eof
         and out_thread is not None
         and not out_alive
         and not any(item.startswith("stdout:") for item in errors)
     )
-    state["stderr_complete"] = bool(
-        state.get("stderr_eof")
+    state.stderr_complete = bool(
+        state.stderr_eof
         and err_thread is not None
         and not err_alive
         and not any(item.startswith("stderr:") for item in errors)
     )
 
 
-def execute(proc: subprocess.Popen, state: Dict[str, Any]) -> None:
+def _read_stdout_stream(proc: subprocess.Popen, out_q, state: RunState) -> None:
+    """Reader thread body: queue every agy stdout line, then an EOF/ERROR marker."""
+    try:
+        with proc.stdout:
+            for line in iter(proc.stdout.readline, ""):
+                out_q.put(line)
+    except BaseException as exc:
+        _record_reader_error(state, "stdout: %s: %s" % (type(exc).__name__, exc))
+        out_q.put(_STDOUT_ERROR)
+    else:
+        out_q.put(_STDOUT_EOF)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def _read_stderr_stream(proc: subprocess.Popen, fh, state: RunState) -> None:
+    """Reader thread body: mirror agy stderr into stderr.log and the tail buffer."""
+    write_error_recorded = False
+    try:
+        while True:
+            line = proc.stderr.readline()
+            if line == "":
+                state.stderr_eof = True
+                break
+            with state.stderr_lock:
+                state.stderr_tail.append(line.rstrip("\n"))
+            try:
+                fh.write(line)
+                fh.flush()
+            except Exception as exc:
+                if not write_error_recorded:
+                    _record_reader_error(state, "stderr: write failed: %s: %s" % (type(exc).__name__, exc),)
+                    write_error_recorded = True
+    except BaseException as exc:
+        _record_reader_error(state, "stderr: %s: %s" % (type(exc).__name__, exc))
+    finally:
+        if fh is not None:
+            try:
+                fh.close()
+            except Exception:
+                pass
+        try:
+            proc.stderr.close()
+        except Exception:
+            pass
+
+
+@dataclass
+class _StreamMonitor:
+    """Heartbeat, stall and deadline bookkeeping for the stream monitor loop."""
+
+    start: float
+    deadline: float
+    heartbeat_s: float
+    stall_after_s: float
+    next_heartbeat: float
+    last_event: float
+    next_stall: Optional[float] = None
+    result_deadline: Optional[float] = None
+    last_step_text: Optional[str] = None
+
+    @classmethod
+    def started(cls, state: RunState) -> "_StreamMonitor":
+        start = time.monotonic()
+        stall_after_s = state.stall_after_s
+        return cls(
+            start=start, deadline=start + state.timeout_s + state.grace_s, heartbeat_s=state.heartbeat_s,
+            stall_after_s=stall_after_s, next_heartbeat=start + state.heartbeat_s, last_event=start,
+            next_stall=start + stall_after_s if stall_after_s > 0 else None,
+        )
+
+    def effective_deadline(self) -> float:
+        if self.result_deadline is not None:
+            return min(self.deadline, self.result_deadline)
+        return self.deadline
+
+    def next_wait(self, now: float) -> float:
+        waits = [self.next_heartbeat - now, self.effective_deadline() - now]
+        if self.next_stall is not None:
+            waits.append(self.next_stall - now)
+        return max(0.0, min(waits))
+
+    def report_due(self, now: float, state: RunState) -> None:
+        if now >= self.next_heartbeat:
+            _print_heartbeat(now, self.start, self.last_event, state, self.last_step_text)
+            _report_limited_warning_progress(state)
+            self.next_heartbeat = now + self.heartbeat_s
+        if self.next_stall is not None and now >= self.next_stall:
+            say(
+                "[pureagy] STALL no new event for %ss (stall-after=%ss); "
+                "warning only; the process is still running. "
+                "Ask the user whether to wait or cancel."
+                % (int(now - self.last_event), int(self.stall_after_s))
+            )
+            self.next_stall = now + self.stall_after_s
+
+    def note_activity(self, state: RunState) -> None:
+        self.last_event = time.monotonic()
+        if self.stall_after_s > 0:
+            self.next_stall = self.last_event + self.stall_after_s
+        if self.result_deadline is None and state.result is not None:
+            self.result_deadline = min(self.deadline, time.monotonic() + RESULT_DRAIN_SECONDS)
+
+
+def _handle_stream_line(line: str, state: RunState, monitor: _StreamMonitor) -> bool:
+    """Record one agy stdout line; return True when it counts as stream activity."""
+    state.events += 1
+    fh = state.events_fh
+    fh.write(line if line.endswith("\n") else line + "\n")
+    fh.flush()
+    try:
+        obj = json.loads(line, parse_constant=_reject_json_constant)
+    except (ValueError, RecursionError):
+        _warn_limited(state, _NON_JSON_CATEGORY, "non-JSON stdout line ignored (%d chars)" % len(line),)
+        return False
+    if not isinstance(obj, dict):
+        _warn_limited(
+            state, "non-object stdout JSON line ignored", "non-object stdout JSON line ignored (type=%s)"
+            % type(obj).__name__,
+        )
+        return False
+    raw_result = obj.get("result")
+    structured_nonfinite = False
+    if isinstance(raw_result, dict):
+        _, structured_nonfinite, _ = _sanitize_json_value(raw_result.get("structured_output"))
+    obj, had_nonfinite, had_surrogate = _sanitize_json_value(obj)
+    event = obj.get("event")
+    if had_surrogate:
+        _warn_limited(
+            state, "replaced lone UTF-16 surrogate(s) with U+FFFD",
+            "replaced lone UTF-16 surrogate(s) with U+FFFD in %s event"
+            % _bounded_text(event or "unknown"),
+        )
+    if had_nonfinite and event != "result":
+        _warn_limited(
+            state, "ignored non-finite float event", "ignored %s event with non-finite float (overflow)"
+            % _bounded_text(event or "unknown"),
+        )
+        return False
+    _note_conversation_id(state, obj.get("conversation_id", _MISSING))
+    if event == "init":
+        _observe_init(obj, state)
+    elif event == "step_update":
+        step = obj.get("step_update")
+        if not isinstance(step, dict):
+            _warn_limited(
+                state, "step_update payload is not an object",
+                "step_update payload is not an object (type=%s); ignored"
+                % type(step).__name__,
+            )
+            return True
+        _note_conversation_id(state, step.get("conversation_id", _MISSING))
+        usage = step.get("usage")
+        if isinstance(usage, dict) and usage:
+            state.last_usage = usage
+        description = _describe_step(step)
+        if description != monitor.last_step_text:
+            suffix = ""
+            usage_state = state.last_usage
+            if isinstance(usage_state, dict) and usage_state:
+                suffix = " in=%s out=%s" % (
+                    _bounded_text(usage_state.get("input_tokens", "?")),
+                    _bounded_text(usage_state.get("output_tokens", "?")),
+                )
+            say("[pureagy %s] %s%s" % (clock(time.monotonic() - monitor.start), description, suffix))
+            monitor.last_step_text = description
+    elif event == "result":
+        if had_nonfinite:
+            _warn_limited(
+                state, "result event contained non-finite float",
+                "result event contained non-finite float (overflow); "
+                "replaced with null",
+            )
+        _observe_result(obj, state, monitor.start, structured_nonfinite)
+    return True
+
+
+def _start_reader_threads(proc: subprocess.Popen, state: RunState, out_q) -> None:
+    """Start the stdout/stderr readers with signal delivery briefly deferred."""
+    stderr_fh = state.stderr_fh
+    out_thread = threading.Thread(
+        target=_read_stdout_stream, args=(proc, out_q, state), name="pureagy-stdout", daemon=True,
+    )
+    err_thread = threading.Thread(
+        target=_read_stderr_stream, args=(proc, stderr_fh, state), name="pureagy-stderr", daemon=True,
+    )
+    previous_defer = state.defer_signals
+    state.defer_signals = True
+    try:
+        state.stdout_thread = out_thread
+        try:
+            out_thread.start()
+        except BaseException:
+            state.stdout_thread = None
+            raise
+        # Transfer the stderr handle before starting its reader; restore the
+        # main-owned state if the thread cannot start.
+        state.stderr_thread = err_thread
+        state.stderr_fh = None
+        try:
+            err_thread.start()
+        except BaseException:
+            state.stderr_thread = None
+            state.stderr_fh = stderr_fh
+            raise
+    finally:
+        state.defer_signals = previous_defer
+
+
+def _mark_deadline_exceeded(state: RunState) -> None:
+    if state.result is not None:
+        state.killed_after_result = True
+    else:
+        state.timed_out = True
+
+
+def _stop_after_deadline(state: RunState) -> None:
+    if state.killed_after_result:
+        _stop_process(state, grace=RESULT_STOP_GRACE_SECONDS, kill_wait=RESULT_KILL_WAIT_SECONDS,)
+    else:
+        _stop_process(state)
+
+
+def _pump_stdout(proc: subprocess.Popen, state: RunState, out_q, monitor: _StreamMonitor) -> bool:
+    """Consume queued stdout lines until EOF, reader error, fatal init or deadline.
+
+    Returns True when the child was already stopped here (stdout reader error).
+    """
+    while True:
+        now = time.monotonic()
+        if now >= monitor.effective_deadline():
+            return False
+        try:
+            line = out_q.get(timeout=monitor.next_wait(now))
+        except queue.Empty:
+            now = time.monotonic()
+            if now >= monitor.effective_deadline():
+                return False
+            monitor.report_due(now, state)
+            continue
+        if line is _STDOUT_EOF:
+            state.stdout_eof = True
+            return False
+        if line is _STDOUT_ERROR:
+            # A stdout reader error is not EOF: stop promptly instead of
+            # waiting silently for the full deadline.
+            if state.result is not None:
+                state.killed_after_result = True
+            _stop_after_deadline(state)
+            return True
+        if _handle_stream_line(line, state, monitor):
+            monitor.note_activity(state)
+        if state.fatal_error is not None:
+            return False
+        monitor.report_due(time.monotonic(), state)
+
+
+def _wait_after_stdout(proc: subprocess.Popen, state: RunState, monitor: _StreamMonitor) -> None:
+    """Stop the child, or keep reporting progress, once the stdout stream ended."""
+    if state.fatal_error is not None:
+        _stop_process(state)
+    elif state.stdout_eof:
+        # stdout closed; keep reporting progress while waiting for the child.
+        while proc.poll() is None:
+            now = time.monotonic()
+            if now >= monitor.effective_deadline():
+                _mark_deadline_exceeded(state)
+                _stop_after_deadline(state)
+                return
+            monitor.report_due(now, state)
+            now = time.monotonic()
+            try:
+                proc.wait(timeout=monitor.next_wait(now))
+            except subprocess.TimeoutExpired:
+                pass
+    else:
+        # The deadline was reached while stdout was still open.
+        _mark_deadline_exceeded(state)
+        _stop_after_deadline(state)
+
+
+def execute(proc: subprocess.Popen, state: RunState) -> None:
     """Monitor the child, accumulate events, and stop it on timeout/fatal init.
 
     This function never builds or writes final.json/meta.json; main calls the
     single finalize path after stopping and joining.
     """
-    timeout_s = state["timeout_s"]
-    grace_s = state["grace_s"]
-    heartbeat_s = state["heartbeat_s"]
-    stall_after_s = state["stall_after_s"]
-    start = time.monotonic()
-    deadline = start + timeout_s + grace_s
-    next_heartbeat = start + heartbeat_s
-    last_event = start
-    last_step_text: Optional[str] = None
-    next_stall = start + stall_after_s if stall_after_s > 0 else None
-    result_deadline: Optional[float] = None
-    stderr_fh = state.get("stderr_fh")
     # shortcut: unbounded queue/readline/artifact files, upgrade if untrusted providers can flood output
     out_q: "queue.Queue[object]" = queue.Queue()
-
-    def read_stdout() -> None:
-        try:
-            with proc.stdout:
-                for line in iter(proc.stdout.readline, ""):
-                    out_q.put(line)
-        except BaseException as exc:
-            _record_reader_error(state, "stdout: %s: %s" % (type(exc).__name__, exc))
-            out_q.put(_STDOUT_ERROR)
-        else:
-            out_q.put(_STDOUT_EOF)
-        finally:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-
-    def read_stderr(fh) -> None:
-        write_error_recorded = False
-        try:
-            while True:
-                line = proc.stderr.readline()
-                if line == "":
-                    state["stderr_eof"] = True
-                    break
-                with state["stderr_lock"]:
-                    state["stderr_tail"].append(line.rstrip("\n"))
-                try:
-                    fh.write(line)
-                    fh.flush()
-                except Exception as exc:
-                    if not write_error_recorded:
-                        _record_reader_error(state, "stderr: write failed: %s: %s" % (type(exc).__name__, exc),)
-                        write_error_recorded = True
-        except BaseException as exc:
-            _record_reader_error(state, "stderr: %s: %s" % (type(exc).__name__, exc))
-        finally:
-            if fh is not None:
-                try:
-                    fh.close()
-                except Exception:
-                    pass
-            try:
-                proc.stderr.close()
-            except Exception:
-                pass
-
-    def handle_line(line: str) -> bool:
-        nonlocal last_step_text
-        state["events"] += 1
-        fh = state["events_fh"]
-        fh.write(line if line.endswith("\n") else line + "\n")
-        fh.flush()
-        try:
-            obj = json.loads(line, parse_constant=_reject_json_constant)
-        except (ValueError, RecursionError):
-            _warn_limited(state, _NON_JSON_CATEGORY, "non-JSON stdout line ignored (%d chars)" % len(line),)
-            return False
-        if not isinstance(obj, dict):
-            _warn_limited(
-                state, "non-object stdout JSON line ignored", "non-object stdout JSON line ignored (type=%s)"
-                % type(obj).__name__,
-            )
-            return False
-        raw_result = obj.get("result")
-        structured_nonfinite = False
-        if isinstance(raw_result, dict):
-            _, structured_nonfinite, _ = _sanitize_json_value(raw_result.get("structured_output"))
-        obj, had_nonfinite, had_surrogate = _sanitize_json_value(obj)
-        event = obj.get("event")
-        if had_surrogate:
-            _warn_limited(
-                state, "replaced lone UTF-16 surrogate(s) with U+FFFD",
-                "replaced lone UTF-16 surrogate(s) with U+FFFD in %s event"
-                % _bounded_text(event or "unknown"),
-            )
-        if had_nonfinite and event != "result":
-            _warn_limited(
-                state, "ignored non-finite float event", "ignored %s event with non-finite float (overflow)"
-                % _bounded_text(event or "unknown"),
-            )
-            return False
-        _note_conversation_id(state, obj.get("conversation_id", _MISSING))
-        if event == "init":
-            _observe_init(obj, state)
-        elif event == "step_update":
-            step = obj.get("step_update")
-            if not isinstance(step, dict):
-                _warn_limited(
-                    state, "step_update payload is not an object",
-                    "step_update payload is not an object (type=%s); ignored"
-                    % type(step).__name__,
-                )
-                return True
-            _note_conversation_id(state, step.get("conversation_id", _MISSING))
-            usage = step.get("usage")
-            if isinstance(usage, dict) and usage:
-                state["last_usage"] = usage
-            description = _describe_step(step)
-            if description != last_step_text:
-                suffix = ""
-                usage_state = state["last_usage"]
-                if isinstance(usage_state, dict) and usage_state:
-                    suffix = " in=%s out=%s" % (
-                        _bounded_text(usage_state.get("input_tokens", "?")),
-                        _bounded_text(usage_state.get("output_tokens", "?")),
-                    )
-                say("[pureagy %s] %s%s" % (clock(time.monotonic() - start), description, suffix))
-                last_step_text = description
-        elif event == "result":
-            if had_nonfinite:
-                _warn_limited(
-                    state, "result event contained non-finite float",
-                    "result event contained non-finite float (overflow); "
-                    "replaced with null",
-                )
-            _observe_result(obj, state, start, structured_nonfinite)
-        return True
-
-    out_thread = threading.Thread(target=read_stdout, name="pureagy-stdout", daemon=True)
-    err_thread = threading.Thread(target=read_stderr, args=(stderr_fh,), name="pureagy-stderr", daemon=True)
-    previous_defer = state["defer_signals"]
-    state["defer_signals"] = True
-    try:
-        state["stdout_thread"] = out_thread
-        try:
-            out_thread.start()
-        except BaseException:
-            state["stdout_thread"] = None
-            raise
-        # Transfer the stderr handle before starting its reader; restore the
-        # main-owned state if the thread cannot start.
-        state["stderr_thread"] = err_thread
-        state["stderr_fh"] = None
-        try:
-            err_thread.start()
-        except BaseException:
-            state["stderr_thread"] = None
-            state["stderr_fh"] = stderr_fh
-            raise
-    finally:
-        state["defer_signals"] = previous_defer
-    if state["cancel_signal"] is not None:
-        raise _Canceled(state["cancel_signal"])
-
-    def report_due(now: float) -> None:
-        nonlocal next_heartbeat, next_stall
-        if now >= next_heartbeat:
-            _print_heartbeat(now, start, last_event, state, last_step_text)
-            _report_limited_warning_progress(state)
-            next_heartbeat = now + heartbeat_s
-        if next_stall is not None and now >= next_stall:
-            say(
-                "[pureagy] STALL no new event for %ss (stall-after=%ss); "
-                "warning only; the process is still running. "
-                "Ask the user whether to wait or cancel."
-                % (int(now - last_event), int(stall_after_s))
-            )
-            next_stall = now + stall_after_s
-
-    def next_wait(now: float) -> float:
-        waits = [next_heartbeat - now, effective_deadline() - now]
-        if next_stall is not None:
-            waits.append(next_stall - now)
-        return max(0.0, min(waits))
-
-    def effective_deadline() -> float:
-        if result_deadline is not None:
-            return min(deadline, result_deadline)
-        return deadline
-
-    def mark_deadline_exceeded() -> None:
-        if state["result"] is not None:
-            state["killed_after_result"] = True
-        else:
-            state["timed_out"] = True
-
-    def stop_after_deadline() -> None:
-        if state["killed_after_result"]:
-            _stop_process(state, grace=RESULT_STOP_GRACE_SECONDS, kill_wait=RESULT_KILL_WAIT_SECONDS,)
-        else:
-            _stop_process(state)
-
-    while True:
-        now = time.monotonic()
-        if now >= effective_deadline():
-            break
-        try:
-            line = out_q.get(timeout=next_wait(now))
-        except queue.Empty:
-            now = time.monotonic()
-            if now >= effective_deadline():
-                break
-            report_due(now)
-            continue
-        if line is _STDOUT_EOF:
-            state["stdout_eof"] = True
-            break
-        if line is _STDOUT_ERROR:
-            # A stdout reader error is not EOF: stop promptly instead of
-            # waiting silently for the full deadline.
-            if state["result"] is not None:
-                state["killed_after_result"] = True
-            stop_after_deadline()
-            return
-        if handle_line(line):
-            last_event = time.monotonic()
-            if stall_after_s > 0:
-                next_stall = last_event + stall_after_s
-            if result_deadline is None and state["result"] is not None:
-                result_deadline = min(deadline, time.monotonic() + RESULT_DRAIN_SECONDS)
-        if state["fatal_error"] is not None:
-            break
-        report_due(time.monotonic())
-
-    if state["fatal_error"] is not None:
-        _stop_process(state)
-    elif state["stdout_eof"]:
-        # stdout closed; keep reporting progress while waiting for the child.
-        while proc.poll() is None:
-            now = time.monotonic()
-            if now >= effective_deadline():
-                mark_deadline_exceeded()
-                stop_after_deadline()
-                return
-            report_due(now)
-            now = time.monotonic()
-            try:
-                proc.wait(timeout=next_wait(now))
-            except subprocess.TimeoutExpired:
-                pass
-    else:
-        # The deadline was reached while stdout was still open.
-        mark_deadline_exceeded()
-        stop_after_deadline()
+    monitor = _StreamMonitor.started(state)
+    _start_reader_threads(proc, state, out_q)
+    if state.cancel_signal is not None:
+        raise _Canceled(state.cancel_signal)
+    if _pump_stdout(proc, state, out_q, monitor):
+        return
+    _wait_after_stdout(proc, state, monitor)
 
 
-def _shutdown_child(state: Dict[str, Any]) -> None:
-    fast_stop = bool(state.get("killed_after_result"))
+def _shutdown_child(state: RunState) -> None:
+    fast_stop = bool(state.killed_after_result)
     reader_timeout = RESULT_READER_JOIN_SECONDS if fast_stop else 1.0
-    proc = state.get("proc")
+    proc = state.proc
     if proc is None:
         _join_readers(state, timeout=reader_timeout)
         return
@@ -1468,8 +1634,8 @@ def _shutdown_child(state: Dict[str, Any]) -> None:
             else:
                 _stop_process(state)
         except BaseException as exc:
-            if state["internal_error"] is None:
-                state["internal_error"] = (
+            if state.internal_error is None:
+                state.internal_error = (
                     "failed to stop the agy process group: %s: %s"
                     % (type(exc).__name__, exc)
                 )
@@ -1480,16 +1646,16 @@ def _shutdown_child(state: Dict[str, Any]) -> None:
                 except subprocess.TimeoutExpired:
                     proc.poll()
         except BaseException as exc:
-            if state["internal_error"] is None:
-                state["internal_error"] = ("failed to reap the agy process: %s: %s" % (type(exc).__name__, exc))
+            if state.internal_error is None:
+                state.internal_error = ("failed to reap the agy process: %s: %s" % (type(exc).__name__, exc))
     finally:
-        state["exit_code"] = (proc.returncode if isinstance(proc.returncode, int) else -1)
+        state.exit_code = (proc.returncode if isinstance(proc.returncode, int) else -1)
         _join_readers(state, timeout=reader_timeout)
 
 
-def _close_events(state: Dict[str, Any]) -> None:
-    fh = state.get("events_fh")
-    state["events_fh"] = None
+def _close_events(state: RunState) -> None:
+    fh = state.events_fh
+    state.events_fh = None
     if fh is not None:
         try:
             try:
@@ -1500,24 +1666,24 @@ def _close_events(state: Dict[str, Any]) -> None:
             _warn(state, "failed to close events.ndjson cleanly: %s: %s" % (type(exc).__name__, exc),)
 
 
-def _close_streams(state: Dict[str, Any]) -> None:
+def _close_streams(state: RunState) -> None:
     """Close main-owned handles and pipes whose reader thread never started."""
-    fh = state.get("stderr_fh")
-    state["stderr_fh"] = None
+    fh = state.stderr_fh
+    state.stderr_fh = None
     if fh is not None:
         try:
             fh.close()
         except Exception as exc:
             _warn(state, "failed to close stderr.log cleanly: %s: %s" % (type(exc).__name__, exc),)
-    proc = state.get("proc")
-    if state.get("stdout_thread") is None:
+    proc = state.proc
+    if state.stdout_thread is None:
         stream = getattr(proc, "stdout", None) if proc is not None else None
         if stream is not None:
             try:
                 stream.close()
             except Exception:
                 pass
-    if state.get("stderr_thread") is None:
+    if state.stderr_thread is None:
         stream = getattr(proc, "stderr", None) if proc is not None else None
         if stream is not None:
             try:
@@ -1526,7 +1692,7 @@ def _close_streams(state: Dict[str, Any]) -> None:
                 pass
 
 
-def _cleanup_run(state: Dict[str, Any]) -> None:
+def _cleanup_run(state: RunState) -> None:
     """Join the child and close runner-owned files in the one safe order."""
     _shutdown_child(state)
     _close_events(state)
@@ -1536,18 +1702,18 @@ def _cleanup_run(state: Dict[str, Any]) -> None:
 # --- signal handling ----------------------------------------------------------
 
 
-def _install_signal_handlers(state: Dict[str, Any]) -> Dict[int, Any]:
+def _install_signal_handlers(state: RunState) -> Dict[int, Any]:
     if threading.current_thread() is not threading.main_thread():
         return {}
 
     def handler(signum, frame):
-        if state["finalized"]:
+        if state.finalized:
             return
-        if state["cancel_signal"] is None:
-            state["cancel_signal"] = int(signum)
-        if state["defer_signals"]:
+        if state.cancel_signal is None:
+            state.cancel_signal = int(signum)
+        if state.defer_signals:
             return
-        state["defer_signals"] = True
+        state.defer_signals = True
         raise _Canceled(signum)
 
     installed: Dict[int, Any] = {}
@@ -1598,7 +1764,7 @@ def _signal_name(signum: int) -> str:
 # --- single finalization path -------------------------------------------------
 
 
-def _emit_final(final: Dict[str, Any], state: Dict[str, Any], pending_from: int) -> None:
+def _emit_final(final: Dict[str, Any], state: RunState, pending_from: int) -> None:
     _print_result_brief(final)
     status = final.get("status")
     if status != "SUCCESS":
@@ -1606,31 +1772,29 @@ def _emit_final(final: Dict[str, Any], state: Dict[str, Any], pending_from: int)
         if error is None or error == "":
             error = "status=%s" % status
         say("[pureagy] error=%s" % _truncate_error(str(error)))
-    for message in state["warnings"][pending_from:]:
+    for message in state.warnings[pending_from:]:
         say("[pureagy] WARN %s" % _truncate_error(str(message)))
-    say("[pureagy] result=%s" % os.path.join(state["run_dir"], "final.json"))
-    say("[pureagy] meta=%s" % os.path.join(state["run_dir"], "meta.json"))
+    say("[pureagy] result=%s" % os.path.join(state.run_dir, "final.json"))
+    say("[pureagy] meta=%s" % os.path.join(state.run_dir, "meta.json"))
 
 
-def _finalize(state: Dict[str, Any]) -> int:
-    if state.get("finalized"):
-        previous = state["meta"].get("runner_exit_code")
-        return previous if isinstance(previous, int) else EXIT_ERROR
-    state["finalized"] = True
-    state["defer_signals"] = True
+def _build_final_result(state: RunState) -> Tuple[Dict[str, Any], bool]:
+    """Build the final.json payload and return (final, structured_valid).
 
-    meta = state["meta"]
-    args = state["args"]
-    result = state["result"]
-    init = state["init"]
-    warnings = state["warnings"]
-    cancel_signal = state["cancel_signal"]
-    start_failed = state["start_failed"]
-    internal_error = state["internal_error"]
-    fatal_error = state["fatal_error"] or internal_error
-    pending_from = len(warnings)
+    Warnings raised here (an overridden earlier outcome, a SUCCESS result without a
+    validated request-review init, a schema mismatch) are appended to
+    ``state.warnings``; callers capture the pending offset before calling.
+    """
+    args = state.args
+    result = state.result
+    init = state.init
+    warnings = state.warnings
+    cancel_signal = state.cancel_signal
+    start_failed = state.start_failed
+    internal_error = state.internal_error
+    fatal_error = state.fatal_error or internal_error
     if internal_error is not None and (
-        state["fatal_error"] is not None
+        state.fatal_error is not None
         or cancel_signal is not None
         or start_failed is not None
     ):
@@ -1660,34 +1824,33 @@ def _finalize(state: Dict[str, Any]) -> int:
             final["status"] = "ERROR"
             final["error"] = "success result without validated request-review init"
             warnings.append("success result without validated request-review init")
-    elif state["timed_out"]:
+    elif state.timed_out:
         final = {
-            "status": "TIMED_OUT", "response": "", "conversation_id": state["conversation_id"],
+            "status": "TIMED_OUT", "response": "", "conversation_id": state.conversation_id,
             "error": "timeout: agy did not finish within %s (+%s grace)"
             % (_normalise_duration(args.timeout), _normalise_duration(args.grace),),
         }
     else:
-        exit_code = state["exit_code"] if isinstance(state["exit_code"], int) else -1
-        with state["stderr_lock"]:
-            err_lines = [line for line in list(state["stderr_tail"])[-3:] if line]
+        exit_code = state.exit_code if isinstance(state.exit_code, int) else -1
+        with state.stderr_lock:
+            err_lines = [line for line in list(state.stderr_tail)[-3:] if line]
         err = " | ".join(err_lines)
         error = "agy exited without a result event; exit_code=%s%s" % (
             exit_code, ("; stderr: " + err) if err else "",
         )
         final = {
-            "status": "NO_RESULT", "response": "", "conversation_id": state["conversation_id"], "error": error,
+            "status": "NO_RESULT", "response": "", "conversation_id": state.conversation_id, "error": error,
         }
 
-    if not final.get("conversation_id") and state["conversation_id"]:
-        final["conversation_id"] = state["conversation_id"]
+    if not final.get("conversation_id") and state.conversation_id:
+        final["conversation_id"] = state.conversation_id
 
-    status = final.get("status")
     structured_valid = False
-    if status == "SUCCESS":
+    if final.get("status") == "SUCCESS":
         structured_output = final.get("structured_output")
         if isinstance(structured_output, dict):
-            schema_errors = _schema_errors(structured_output, state.get("schema"))
-            if state.get("result_structured_nonfinite"):
+            schema_errors = _schema_errors(structured_output, state.schema)
+            if state.result_structured_nonfinite:
                 schema_errors.append("$: structured_output contained non-finite float")
             structured_valid = not schema_errors
             if schema_errors:
@@ -1706,69 +1869,71 @@ def _finalize(state: Dict[str, Any]) -> int:
                 "SUCCESS result has no structured_output object; "
                 "structured_output_valid=false; inspect response manually"
             )
+    return final, structured_valid
 
-    for summary in _final_limited_warning_summaries(state):
-        warnings.append(_truncate_error(summary))
 
-    if cancel_signal is not None:
-        code = 128 + int(cancel_signal)
-    elif start_failed is not None:
-        code = EXIT_ERROR
-    elif internal_error is not None:
-        code = EXIT_ERROR
-    elif fatal_error is not None:
-        code = EXIT_RESULT_ERROR
-    elif result is not None:
-        if status == "SUCCESS":
-            code = EXIT_OK if structured_valid else EXIT_RESULT_ERROR
-        else:
-            code = EXIT_RESULT_ERROR
-    elif state["timed_out"]:
-        code = EXIT_TIMEOUT
-    else:
-        code = EXIT_ERROR
+def _final_exit_code(state: RunState, final: Dict[str, Any], structured_valid: bool) -> int:
+    """Map the terminal outcome to the runner's documented exit code."""
+    if state.cancel_signal is not None:
+        return 128 + int(state.cancel_signal)
+    if state.start_failed is not None or state.internal_error is not None:
+        return EXIT_ERROR
+    if state.fatal_error is not None:
+        return EXIT_RESULT_ERROR
+    if state.result is not None:
+        if final.get("status") == "SUCCESS":
+            return EXIT_OK if structured_valid else EXIT_RESULT_ERROR
+        return EXIT_RESULT_ERROR
+    if state.timed_out:
+        return EXIT_TIMEOUT
+    return EXIT_ERROR
 
-    ended_at = utc_now()
-    duration = max(0.0, round(time.monotonic() - state["monotonic_start"], 3))
-    meta["ended_at"] = ended_at
-    meta["duration_seconds"] = duration
+
+def _apply_final_meta(state: RunState, final: Dict[str, Any], code: int, structured_valid: bool) -> None:
+    """Write the terminal meta fields and project them into final["pureagy"]."""
+    meta = state.meta
+    meta["ended_at"] = utc_now()
+    meta["duration_seconds"] = max(0.0, round(time.monotonic() - state.monotonic_start, 3))
     meta["state"] = "finished"
-    meta["exit_code"] = state["exit_code"] if isinstance(state["exit_code"], int) else -1
+    meta["exit_code"] = state.exit_code if isinstance(state.exit_code, int) else -1
     meta["runner_exit_code"] = code
-    meta["final_status"] = status
-    meta["timed_out"] = bool(state["timed_out"])
-    meta["killed_after_result"] = bool(state["killed_after_result"])
-    meta["canceled"] = cancel_signal is not None
-    meta["cancel_signal"] = cancel_signal
-    meta["events"] = int(state["events"])
+    meta["final_status"] = final.get("status")
+    meta["timed_out"] = bool(state.timed_out)
+    meta["killed_after_result"] = bool(state.killed_after_result)
+    meta["canceled"] = state.cancel_signal is not None
+    meta["cancel_signal"] = state.cancel_signal
+    meta["events"] = int(state.events)
     meta["conversation_id"] = final.get("conversation_id")
-    meta["last_usage"] = state["last_usage"]
-    meta["init"] = init
+    meta["last_usage"] = state.last_usage
+    meta["init"] = state.init
     meta["structured_output_valid"] = structured_valid
-    meta["warnings"] = warnings
-    meta["stdout_complete"] = bool(state["stdout_complete"])
-    meta["stderr_complete"] = bool(state["stderr_complete"])
+    meta["warnings"] = state.warnings
+    meta["stdout_complete"] = bool(state.stdout_complete)
+    meta["stderr_complete"] = bool(state.stderr_complete)
     meta["reader_errors"] = _reader_error_snapshot(state)
-    meta["allow_credits"] = bool(args.allow_credits)
-
+    meta["allow_credits"] = bool(state.args.allow_credits)
     final["pureagy"] = {field: meta.get(field) for field in PUREAGY_FIELDS}
 
+
+def _publish_artifacts(state: RunState, final: Dict[str, Any]) -> bool:
+    """Publish meta.json then final.json; return False when the run cannot commit."""
+    meta = state.meta
     try:
-        _publish_meta(state["dirfd"], meta)
+        _publish_meta(state.dirfd, meta)
     except Exception as exc:
         _report_write_error("meta.json", exc)
-        return EXIT_ERROR
+        return False
     try:
-        _publish_final(state["dirfd"], final)
+        _publish_final(state.dirfd, final)
     except Exception as exc:
         detail = "%s: %s" % (type(exc).__name__, exc)
-        warnings.append(_truncate_error("final.json publish failed: %s" % detail))
+        state.warnings.append(_truncate_error("final.json publish failed: %s" % detail))
         meta["runner_exit_code"] = EXIT_ERROR
         meta["final_status"] = "ERROR"
         meta["structured_output_valid"] = False
-        meta["warnings"] = warnings
+        meta["warnings"] = state.warnings
         try:
-            _publish_meta(state["dirfd"], meta)
+            _publish_meta(state.dirfd, meta)
         except Exception as meta_exc:
             _report_write_error("meta.json downgrade after final failure", meta_exc)
             try:
@@ -1779,8 +1944,25 @@ def _finalize(state: Dict[str, Any]) -> int:
             except Exception:
                 pass
         _report_write_error("final.json", exc)
-        return EXIT_ERROR
+        return False
+    return True
 
+
+def _finalize(state: RunState) -> int:
+    """The single terminal path: build, publish meta.json then final.json, report."""
+    if state.finalized:
+        previous = state.meta.get("runner_exit_code")
+        return previous if isinstance(previous, int) else EXIT_ERROR
+    state.finalized = True
+    state.defer_signals = True
+    pending_from = len(state.warnings)
+    final, structured_valid = _build_final_result(state)
+    for summary in _final_limited_warning_summaries(state):
+        state.warnings.append(_truncate_error(summary))
+    code = _final_exit_code(state, final, structured_valid)
+    _apply_final_meta(state, final, code, structured_valid)
+    if not _publish_artifacts(state, final):
+        return EXIT_ERROR
     _emit_final(final, state, pending_from)
     return code
 
@@ -1984,22 +2166,11 @@ SUPERVISOR_POLL_INTERVAL = 0.1
 def _read_run_file(dirfd: int, name: str, limit: int = 1024 * 1024) -> Optional[bytes]:
     try:
         fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dirfd)
-    except FileNotFoundError:
-        return None
     except OSError:
         return None
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            return None
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        return b"".join(chunks)
-    except OSError:
+        return _read_regular_file(fd, limit, detect_growth=False)
+    except (_FileReadLimit, OSError):
         return None
     finally:
         os.close(fd)
@@ -2024,22 +2195,8 @@ def _open_control_dir(requested: str):
         st = os.lstat(path)
     except OSError as exc:
         raise _RunDirError("cannot inspect --run-dir %s: %s" % (path, exc))
-    if stat.S_ISLNK(st.st_mode):
-        raise _RunDirError("--run-dir must not be a symlink: %s" % path)
-    if not stat.S_ISDIR(st.st_mode):
-        raise _RunDirError("--run-dir is not a directory: %s" % path)
-    if st.st_uid != os.geteuid():
-        raise _RunDirError("--run-dir is not owned by the current user: %s" % path)
-    flags = os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
-    try:
-        fd = os.open(path, flags)
-    except OSError as exc:
-        raise _RunDirError("cannot open run directory %s safely: %s" % (path, exc))
-    fst = os.fstat(fd)
-    if (fst.st_dev, fst.st_ino, fst.st_uid) != (st.st_dev, st.st_ino, st.st_uid):
-        os.close(fd)
-        raise _RunDirError("--run-dir changed while it was being validated: %s" % path)
-    return path, fd
+    _check_run_dir_stat(path, st)
+    return path, _open_run_dir_fd(path, st)
 
 
 def _runner_lock_held(dirfd: int) -> bool:
@@ -2084,6 +2241,22 @@ def _cleanup_supervisor_log(identity: Dict[str, Any]) -> None:
         pass
 
 
+def _read_events_progress(dirfd: int, limit: int = 2 * 1024 * 1024):
+    """Return (bytes, mtime) of events.ndjson from one open, or (b"", None)."""
+    try:
+        fd = os.open("events.ndjson", os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return b"", None
+    try:
+        mtime = os.fstat(fd).st_mtime
+        raw = _read_regular_file(fd, limit, detect_growth=False)
+    except (_FileReadLimit, OSError):
+        return b"", None
+    finally:
+        os.close(fd)
+    return raw, mtime
+
+
 def _progress_snapshot(dirfd: int, identity: Dict[str, Any]) -> str:
     started = identity.get("started_epoch")
     started = float(started) if isinstance(started, (int, float)) and math.isfinite(started) else time.time()
@@ -2091,7 +2264,7 @@ def _progress_snapshot(dirfd: int, identity: Dict[str, Any]) -> str:
     count = 0
     last_step = ""
     last_activity = started
-    raw = _read_run_file(dirfd, "events.ndjson", limit=2 * 1024 * 1024)
+    raw, events_mtime = _read_events_progress(dirfd)
     if raw:
         for line in raw.decode("utf-8", "replace").splitlines():
             if not line.strip():
@@ -2103,18 +2276,10 @@ def _progress_snapshot(dirfd: int, identity: Dict[str, Any]) -> str:
                 continue
             if isinstance(event, dict) and event.get("event") == "step_update" and isinstance(event.get("step_update"), dict):
                 last_step = _describe_step(event["step_update"])
-        try:
-            ev = os.open("events.ndjson", os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC, dir_fd=dirfd)
-            try:
-                last_activity = max(last_activity, os.fstat(ev).st_mtime)
-            finally:
-                os.close(ev)
-        except OSError:
-            pass
+        if events_mtime is not None:
+            last_activity = max(last_activity, events_mtime)
     quiet = max(0, int(now - last_activity))
-    text = "[pureagy] RUNNING elapsed=%s quiet=%ss events=%d" % (clock(max(0.0, now - started)), quiet, count)
-    if last_step:
-        text += " last_step=%s" % last_step
+    text = _progress_line(max(0.0, now - started), quiet, count, last_step)
     meta = _read_run_json(dirfd, "meta.json") or {}
     stall_raw = meta.get("stall_after")
     if not last_step and isinstance(meta.get("started_at"), str):
@@ -2126,6 +2291,19 @@ def _progress_snapshot(dirfd: int, identity: Dict[str, Any]) -> str:
     if stall_after > 0 and quiet >= stall_after:
         text += " STALL warning-only process-alive quiet>=%ss" % ("%g" % stall_after)
     return text
+
+
+def _report_terminal_run(path: str, final: Dict[str, Any], identity: Dict[str, Any], extra: str = "") -> int:
+    """Print a finished run's terminal summary and return its runner exit code."""
+    _print_result_brief(final)
+    print("[pureagy] result=%s" % os.path.join(path, "final.json"))
+    print("[pureagy] meta=%s" % os.path.join(path, "meta.json"))
+    if extra:
+        print(extra)
+    _cleanup_supervisor_log(identity)
+    pure = final.get("pureagy") if isinstance(final.get("pureagy"), dict) else {}
+    code = pure.get("runner_exit_code")
+    return code if isinstance(code, int) else EXIT_ERROR
 
 
 def _wait_run_dir(run_dir: str, timeout_raw: str) -> int:
@@ -2152,26 +2330,14 @@ def _wait_run_dir(run_dir: str, timeout_raw: str) -> int:
         while True:
             final = _read_run_json(dirfd, "final.json")
             if final is not None:
-                _print_result_brief(final)
-                print("[pureagy] result=%s" % os.path.join(path, "final.json"))
-                print("[pureagy] meta=%s" % os.path.join(path, "meta.json"))
-                pure = final.get("pureagy") if isinstance(final.get("pureagy"), dict) else {}
-                code = pure.get("runner_exit_code")
-                _cleanup_supervisor_log(identity)
-                return code if isinstance(code, int) else EXIT_ERROR
+                return _report_terminal_run(path, final, identity)
             held = _runner_lock_held(dirfd)
             if not held:
                 # One last look closes the race where final.json was published
                 # immediately before the runner released its lock.
                 final = _read_run_json(dirfd, "final.json")
                 if final is not None:
-                    _print_result_brief(final)
-                    print("[pureagy] result=%s" % os.path.join(path, "final.json"))
-                    print("[pureagy] meta=%s" % os.path.join(path, "meta.json"))
-                    pure = final.get("pureagy") if isinstance(final.get("pureagy"), dict) else {}
-                    code = pure.get("runner_exit_code")
-                    _cleanup_supervisor_log(identity)
-                    return code if isinstance(code, int) else EXIT_ERROR
+                    return _report_terminal_run(path, final, identity)
                 print("[pureagy] ERROR runner exited without final.json (run_dir=%s)" % path)
                 _cleanup_supervisor_log(identity)
                 return EXIT_ERROR
@@ -2233,14 +2399,10 @@ def _cancel_run_dir(run_dir: str, timeout_raw: Optional[str]) -> int:
         while time.monotonic() < deadline:
             final = _read_run_json(dirfd, "final.json")
             if final is not None:
-                _print_result_brief(final)
-                print("[pureagy] result=%s" % os.path.join(path, "final.json"))
-                print("[pureagy] meta=%s" % os.path.join(path, "meta.json"))
-                print("[pureagy] CANCELED status=%s run_dir=%s" % (final.get("status", "UNKNOWN"), path))
-                _cleanup_supervisor_log(identity)
-                pure = final.get("pureagy") if isinstance(final.get("pureagy"), dict) else {}
-                code = pure.get("runner_exit_code")
-                return code if isinstance(code, int) else EXIT_ERROR
+                return _report_terminal_run(
+                    path, final, identity,
+                    "[pureagy] CANCELED status=%s run_dir=%s" % (final.get("status", "UNKNOWN"), path),
+                )
             time.sleep(SUPERVISOR_POLL_INTERVAL)
         print("[pureagy] ERROR cancellation requested but no terminal result within %ss (run_dir=%s)" % (timeout_raw or "grace+15s", path))
         return EXIT_ERROR
@@ -2355,20 +2517,8 @@ def _supervisor_main(argv: List[str]) -> int:
     return _cancel_run_dir(args.run_dir, args.timeout)
 
 
-def main(argv: Optional[List[str]] = None) -> int:
-    if argv is None:
-        argv = sys.argv[1:]
-    if argv and argv[0] in ("start", "wait", "cancel"):
-        return _supervisor_main(list(argv))
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    for name, value in vars(args).items():
-        if isinstance(value, str):
-            try:
-                value.encode("utf-8")
-            except UnicodeEncodeError:
-                print("pureagy: --%s must be valid UTF-8" % name.replace("_", "-"), file=sys.stderr,)
-                return EXIT_USAGE
+def _parse_timing(parser: argparse.ArgumentParser, args: argparse.Namespace):
+    """Parse the Go-style duration flags; parser.error() exits on invalid input."""
     try:
         timeout_s = parse_duration(args.timeout)
         grace_s = parse_duration(args.grace)
@@ -2380,7 +2530,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--heartbeat must be at least 50ms")
     if args.stall_after.strip() and stall_after_s < 0.05:
         parser.error("--stall-after must be at least 50ms when enabled")
+    return timeout_s, grace_s, heartbeat_s, stall_after_s
 
+
+def _validate_cli_args(args: argparse.Namespace) -> Optional[int]:
+    """Validate the flag values argparse cannot check; return an exit code or None."""
     if not args.agy.strip():
         print("pureagy: --agy must not be empty", file=sys.stderr)
         return EXIT_USAGE
@@ -2409,66 +2563,63 @@ def main(argv: Optional[List[str]] = None) -> int:
         if value is not None and "\x00" in value:
             print("pureagy: %s must not contain a NUL byte" % label, file=sys.stderr,)
             return EXIT_USAGE
+    return None
 
+
+def _load_brief(args: argparse.Namespace) -> str:
+    """Return the validated brief text, or raise _UsageError with the CLI message."""
     try:
         brief = _read_brief(args)
-    except _UsageError as exc:
-        print("pureagy: %s" % exc, file=sys.stderr)
-        return EXIT_USAGE
     except (OSError, UnicodeDecodeError) as exc:
-        print("pureagy: cannot read brief: %s" % exc, file=sys.stderr)
-        return EXIT_USAGE
+        raise _UsageError("cannot read brief: %s" % exc)
     if not brief.strip():
-        print("pureagy: brief is empty", file=sys.stderr)
-        return EXIT_USAGE
+        raise _UsageError("brief is empty")
     if "\x00" in brief:
-        print("pureagy: brief contains a NUL byte", file=sys.stderr)
-        return EXIT_USAGE
+        raise _UsageError("brief contains a NUL byte")
     brief_bytes = _utf8_length(brief)
     if brief_bytes > _MAX_BRIEF_BYTES:
-        print(
-            "pureagy: brief is too large: %d bytes UTF-8 (limit %d bytes)"
-            % (brief_bytes, _MAX_BRIEF_BYTES), file=sys.stderr,
+        raise _UsageError(
+            "brief is too large: %d bytes UTF-8 (limit %d bytes)" % (brief_bytes, _MAX_BRIEF_BYTES)
         )
-        return EXIT_USAGE
+    return brief
 
-    try:
-        cwd = _resolve_cwd(args.cwd)
-    except _UsageError as exc:
-        print("pureagy: %s" % exc, file=sys.stderr)
-        return EXIT_USAGE
+
+def _resolve_workspace(args: argparse.Namespace) -> str:
+    """Resolve and validate --cwd; return the absolute workspace path."""
+    cwd = _resolve_cwd(args.cwd)
     try:
         str(cwd).encode("utf-8")
     except UnicodeEncodeError:
-        print("pureagy: --cwd must be valid UTF-8", file=sys.stderr)
-        return EXIT_USAGE
-    args.cwd = str(cwd)
+        raise _UsageError("--cwd must be valid UTF-8")
+    return str(cwd)
 
-    schema_path = ASSETS_DIR / ("%s.schema.json" % args.mode)
-    prompt_path = ASSETS_DIR / ("%s-prompt.md" % args.mode)
+
+def _load_prompt_assets(mode: str, brief: str):
+    """Load the mode's schema and compose its prompt; raise _StartupError on failure."""
+    schema_path = ASSETS_DIR / ("%s.schema.json" % mode)
+    prompt_path = ASSETS_DIR / ("%s-prompt.md" % mode)
     if not schema_path.is_file():
-        print("pureagy: schema not found: %s" % schema_path, file=sys.stderr)
-        return EXIT_ERROR
+        raise _StartupError("schema not found: %s" % schema_path)
     if not prompt_path.is_file():
-        print("pureagy: prompt template not found: %s" % prompt_path, file=sys.stderr,)
-        return EXIT_ERROR
+        raise _StartupError("prompt template not found: %s" % prompt_path)
     try:
         schema = json.loads(
             schema_path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant,
             parse_float=_parse_finite_float,
         )
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
-        print("pureagy: cannot load schema %s: %s" % (schema_path, exc), file=sys.stderr,)
-        return EXIT_ERROR
+        raise _StartupError("cannot load schema %s: %s" % (schema_path, exc))
     if not isinstance(schema, dict):
-        print("pureagy: cannot load schema %s: root must be a JSON object" % schema_path, file=sys.stderr,)
-        return EXIT_ERROR
+        raise _StartupError("cannot load schema %s: root must be a JSON object" % schema_path)
     try:
-        prompt = _compose_prompt(args.mode, brief)
+        prompt = _compose_prompt(mode, brief)
     except (OSError, UnicodeDecodeError) as exc:
-        print("pureagy: cannot read prompt template %s: %s" % (prompt_path, exc), file=sys.stderr,)
-        return EXIT_ERROR
+        raise _StartupError("cannot read prompt template %s: %s" % (prompt_path, exc))
+    return schema, prompt, schema_path
 
+
+def _check_argv_budget(args: argparse.Namespace, prompt: str) -> Optional[int]:
+    """Reject an argv argument that cannot fit the platform's per-string limit."""
     argv_limit = _max_argv_bytes()
     for label, value in (("prompt", prompt), ("--agy", args.agy), ("--model", args.model or ""),):
         size = _utf8_length(value)
@@ -2480,116 +2631,171 @@ def main(argv: Optional[List[str]] = None) -> int:
                 % (label, size, argv_limit, sys.platform), file=sys.stderr,
             )
             return EXIT_USAGE
+    return None
 
+
+def _create_run_artifacts(state: RunState, args: argparse.Namespace, brief: str, prompt: str) -> None:
+    """Create prompt/brief/settings/meta (and the supervisor identity) in the run dir."""
+    dirfd = state.dirfd
+    _create_text_file(dirfd, "prompt.md", prompt)
+    _create_text_file(dirfd, "brief.md", brief)
+    _create_text_file(dirfd, "settings.json", _json_text(readonly_settings(args.allow_credits)),)
+    state.events_fh = _open_text_file_new(dirfd, "events.ndjson")
+    state.stderr_fh = _open_text_file_new(dirfd, "stderr.log")
+    _create_text_file(dirfd, "meta.json", _json_text(state.meta))
+    if os.environ.get("PUREAGY_SUPERVISOR") == "1":
+        identity = {
+            "version": 1, "runner_pid": os.getpid(), "pgid": os.getpgrp(),
+            "started_epoch": time.time(), "log_path": os.environ.get("PUREAGY_SUPERVISOR_LOG", ""),
+        }
+        _create_text_file(dirfd, SUPERVISOR_IDENTITY, _json_text(identity))
+
+
+def _announce_start(args: argparse.Namespace, run_dir: str) -> None:
+    """Print the START banner that the host and the skill parse."""
+    resume_suffix = (
+        " resume=%s" % _bounded_text(args.resume_conversation)
+        if args.resume_conversation
+        else ""
+    )
+    say(
+        "[pureagy] START mode=%s model=%s effort=%s timeout=%s grace=%s "
+        "allow_credits=%s%s"
+        % (
+            args.mode, _bounded_text(args.model or "agy-default"),
+            _bounded_text(args.effort or "agy-default"),
+            _bounded_text(_normalise_duration(args.timeout)),
+            _bounded_text(_normalise_duration(args.grace)), str(bool(args.allow_credits)).lower(),
+            resume_suffix,
+        )
+    )
+    say("[pureagy] run_dir=%s" % run_dir)
+
+
+def _spawn_child(state: RunState, args: argparse.Namespace, prompt: str, schema_path: Path) -> None:
+    """Start agy in its own session and record the process handle on the state."""
+    cmd = _build_command(args, prompt, str(schema_path), os.path.join(state.run_dir, "settings.json"))
+    # Briefly defer signal delivery across Popen and recording the child so
+    # a cancel that lands right after Popen cannot lose the process handle.
+    state.defer_signals = True
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=args.cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                start_new_session=True, close_fds=True, env=_child_environment(),
+            )
+        except OSError as exc:
+            state.start_failed = _start_failure_message(args.agy, exc)
+        else:
+            state.proc = proc
+            state.pgid = proc.pid
+    finally:
+        state.defer_signals = False
+
+
+def _run_job(
+    args: argparse.Namespace, run_dir: str, dirfd: int, brief: str, prompt: str, schema: Dict[str, Any],
+    schema_path: Path, timing: Tuple[float, float, float, float],
+) -> int:
+    """Create the run artifacts, supervise agy, and finalize exactly once."""
+    timeout_s, grace_s, heartbeat_s, stall_after_s = timing
+    started_at = utc_now()
+    state = _new_state(
+        args, run_dir, dirfd, timeout_s, grace_s, heartbeat_s, stall_after_s, started_at, schema=schema,
+    )
+    installed: Optional[Dict[int, Any]] = None
+    restore_errors: List[Any] = []
+    code = EXIT_ERROR
+    try:
+        try:
+            installed = _install_signal_handlers(state)
+            _create_run_artifacts(state, args, brief, prompt)
+            _announce_start(args, run_dir)
+            _spawn_child(state, args, prompt, schema_path)
+            if state.cancel_signal is not None:
+                raise _Canceled(state.cancel_signal)
+            if state.proc is not None:
+                execute(state.proc, state)
+        except _Canceled as exc:
+            state.defer_signals = True
+            if state.cancel_signal is None:
+                state.cancel_signal = int(exc.signum)
+        except KeyboardInterrupt:
+            state.defer_signals = True
+            if state.cancel_signal is None:
+                state.cancel_signal = int(signal.SIGINT)
+        except BaseException as exc:
+            state.defer_signals = True
+            if state.internal_error is None:
+                state.internal_error = "%s: %s" % (type(exc).__name__, exc)
+        finally:
+            state.defer_signals = True
+            _cleanup_run(state)
+        code = _finalize(state)
+    except (_Canceled, KeyboardInterrupt) as exc:
+        # A signal can land between the inner try body and its finally.  Clean
+        # up idempotently and finalize here instead of leaking the child or
+        # escaping without a terminal result.
+        state.defer_signals = True
+        signum = (int(exc.signum) if isinstance(exc, _Canceled) else int(signal.SIGINT))
+        if state.cancel_signal is None:
+            state.cancel_signal = signum
+        _cleanup_run(state)
+        code = _finalize(state)
+    finally:
+        restore_errors = _restore_signal_handlers(installed)
+    for sig, exc in restore_errors:
+        try:
+            print("pureagy: cannot restore signal handler %s: %s" % (sig, exc), file=sys.stderr, flush=True,)
+        except Exception:
+            pass
+    return code
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] in ("start", "wait", "cancel"):
+        return _supervisor_main(list(argv))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    for name, value in vars(args).items():
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeEncodeError:
+                print("pureagy: --%s must be valid UTF-8" % name.replace("_", "-"), file=sys.stderr,)
+                return EXIT_USAGE
+    timing = _parse_timing(parser, args)
+    rc = _validate_cli_args(args)
+    if rc is not None:
+        return rc
+    try:
+        brief = _load_brief(args)
+        args.cwd = _resolve_workspace(args)
+        schema, prompt, schema_path = _load_prompt_assets(args.mode, brief)
+    except _UsageError as exc:
+        print("pureagy: %s" % exc, file=sys.stderr)
+        return EXIT_USAGE
+    except _StartupError as exc:
+        print("pureagy: %s" % exc, file=sys.stderr)
+        return EXIT_ERROR
+    rc = _check_argv_budget(args, prompt)
+    if rc is not None:
+        return rc
     try:
         run_dir, dirfd = _prepare_run_dir(args.run_dir)
     except _RunDirError as exc:
         print("pureagy: %s" % exc, file=sys.stderr)
         return EXIT_USAGE
-
     try:
-        started_at = utc_now()
-        state = _new_state(args, run_dir, dirfd, timeout_s, grace_s, heartbeat_s, stall_after_s, started_at,)
-        state["schema"] = schema
-        installed: Optional[Dict[int, Any]] = None
-        restore_errors = []
-        code = EXIT_ERROR
-        try:
-            try:
-                installed = _install_signal_handlers(state)
-                settings_file = os.path.join(run_dir, "settings.json")
-                _create_text_file(dirfd, "prompt.md", prompt)
-                _create_text_file(dirfd, "brief.md", brief)
-                _create_text_file(dirfd, "settings.json", _json_text(readonly_settings(args.allow_credits)),)
-                state["events_fh"] = _open_text_file_new(dirfd, "events.ndjson")
-                state["stderr_fh"] = _open_text_file_new(dirfd, "stderr.log")
-                _create_text_file(dirfd, "meta.json", _json_text(state["meta"]))
-                if os.environ.get("PUREAGY_SUPERVISOR") == "1":
-                    identity = {
-                        "version": 1, "runner_pid": os.getpid(), "pgid": os.getpgrp(),
-                        "started_epoch": time.time(), "log_path": os.environ.get("PUREAGY_SUPERVISOR_LOG", ""),
-                    }
-                    _create_text_file(dirfd, SUPERVISOR_IDENTITY, _json_text(identity))
-                resume_suffix = (
-                    " resume=%s" % _bounded_text(args.resume_conversation)
-                    if args.resume_conversation
-                    else ""
-                )
-                say(
-                    "[pureagy] START mode=%s model=%s effort=%s timeout=%s grace=%s "
-                    "allow_credits=%s%s"
-                    % (
-                        args.mode, _bounded_text(args.model or "agy-default"),
-                        _bounded_text(args.effort or "agy-default"),
-                        _bounded_text(_normalise_duration(args.timeout)),
-                        _bounded_text(_normalise_duration(args.grace)), str(bool(args.allow_credits)).lower(),
-                        resume_suffix,
-                    )
-                )
-                say("[pureagy] run_dir=%s" % run_dir)
-                cmd = _build_command(args, prompt, str(schema_path), settings_file)
-                proc = None
-                # Briefly defer signal delivery across Popen and recording the child so
-                # a cancel that lands right after Popen cannot lose the process handle.
-                state["defer_signals"] = True
-                try:
-                    try:
-                        proc = subprocess.Popen(
-                            cmd, cwd=args.cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", bufsize=1,
-                            start_new_session=True, close_fds=True, env=_child_environment(),
-                        )
-                    except OSError as exc:
-                        state["start_failed"] = _start_failure_message(args.agy, exc)
-                    else:
-                        state["proc"] = proc
-                        state["pgid"] = proc.pid
-                finally:
-                    state["defer_signals"] = False
-                if state["cancel_signal"] is not None:
-                    raise _Canceled(state["cancel_signal"])
-                if proc is not None:
-                    execute(proc, state)
-            except _Canceled as exc:
-                state["defer_signals"] = True
-                if state["cancel_signal"] is None:
-                    state["cancel_signal"] = int(exc.signum)
-            except KeyboardInterrupt:
-                state["defer_signals"] = True
-                if state["cancel_signal"] is None:
-                    state["cancel_signal"] = int(signal.SIGINT)
-            except BaseException as exc:
-                state["defer_signals"] = True
-                if state["internal_error"] is None:
-                    state["internal_error"] = "%s: %s" % (type(exc).__name__, exc)
-            finally:
-                state["defer_signals"] = True
-                _cleanup_run(state)
-            code = _finalize(state)
-        except (_Canceled, KeyboardInterrupt) as exc:
-            # A signal can land between the inner try body and its finally.  Clean
-            # up idempotently and finalize here instead of leaking the child or
-            # escaping without a terminal result.
-            state["defer_signals"] = True
-            signum = (int(exc.signum) if isinstance(exc, _Canceled) else int(signal.SIGINT))
-            if state["cancel_signal"] is None:
-                state["cancel_signal"] = signum
-            _cleanup_run(state)
-            code = _finalize(state)
-        finally:
-            restore_errors = _restore_signal_handlers(installed)
+        return _run_job(args, run_dir, dirfd, brief, prompt, schema, schema_path, timing)
     finally:
         try:
             os.close(dirfd)
         except OSError:
             pass
-    if restore_errors:
-        for sig, exc in restore_errors:
-            try:
-                print("pureagy: cannot restore signal handler %s: %s" % (sig, exc), file=sys.stderr, flush=True,)
-            except Exception:
-                pass
-    return code
 
 
 if __name__ == "__main__":

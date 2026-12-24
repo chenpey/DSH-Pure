@@ -7,9 +7,11 @@
  * into any Session log.
  *
  * Only owner Peers may read or save configuration. All inputs are validated
- * here and again by `pureConfig` / `pureService` before reaching storage.
+ * here and again by `pureConfig` before reaching storage.
  */
-import { createPureService } from './pure-service.js'
+import { createModelCatalog } from './lib/model-catalog.js'
+import { getService } from './ctx-service.js'
+import { isPlainObject } from './lib/shared.js'
 
 export const name = 'dsh-pure-settings-rpc'
 // `connection` is resolved at call time / via optional ctx.inject so the
@@ -18,11 +20,7 @@ export const inject = []
 
 export const SETTINGS_RPC_CHANNEL = '/dsh-pure'
 export const SETTINGS_REQUEST_MAX_BYTES = 64 * 1024
-export const SETTINGS_RESPONSE_MAX_BYTES = 32 * 1024
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
+const SETTINGS_RESPONSE_MAX_BYTES = 32 * 1024
 
 function failure(code, message) {
   return { ok: false, error: { code, message, details: {} } }
@@ -76,12 +74,15 @@ export function createSettingsRpcHandler(service) {
 }
 
 export function apply(ctx) {
-  const handler = createSettingsRpcHandler(createPureService(ctx))
+  // Root-scoped: only the config/model-catalog surface is needed. The preset's
+  // isolated `pureService` cannot be injected from here, and back then building
+  // a full PureService duplicated the model catalog + agy models cache.
+  const handler = createSettingsRpcHandler(createModelCatalog(ctx))
   // Inject both `connection` and `webServer`: `connection.rpc.handle()`
   // registers a physical route through the caller scope's WebServer service,
   // so a scope with only `connection` fails with "RPC channels require a WebServer".
   const register = scope => {
-    const connection = scope?.connection ?? (scope?.get ? scope.get('connection') : undefined)
+    const connection = getService(scope, 'connection')
     if (connection && typeof connection.rpc?.handle === 'function') {
       connection.rpc.handle(SETTINGS_RPC_CHANNEL, handler)
     }

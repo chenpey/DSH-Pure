@@ -5,9 +5,9 @@ import {
   apply as applyRoleDelegation,
   compactPureagyFinalJson,
   createRoleDelegation,
-  isVerifiedUserForkRoot,
   ROLE_TOOL_ALLOWLISTS,
 } from '../plugin/role-delegation.js'
+import { isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createPureService } from '../plugin/pure-service.js'
 
@@ -74,7 +74,7 @@ test('delegate_* uses delivery:"parent" and returns {childId,name,role,runner} i
 
   const rec = await store.getSubagent(res.value.childId)
   assert.equal(rec.status, 'active')
-  assert.equal(rec.published, true)
+  assert.equal(Object.hasOwn(rec, 'published'), false, 'records carry no write-only published flag')
 
   // Settle completion asynchronously -> status becomes completed
   resolveChild({ ok: true })
@@ -175,25 +175,21 @@ test('state-store 7-day lazy GC preserves archived/live/unrecoverable-unknown re
   const { store } = makeHarness({ sessions, now: () => clock })
 
   await store.reserveSubagent({ childId: 'archived-child', parentSessionId: 'p1', role: 'review', allowedTools: ['read'] })
-  await store.markSubagentPublished('archived-child')
   await store.updateSubagentStatus('archived-child', 'completed')
 
   await store.reserveSubagent({ childId: 'live-completed', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] })
-  await store.markSubagentPublished('live-completed')
   await store.updateSubagentStatus('live-completed', 'completed')
 
   await store.reserveSubagent({ childId: 'deleted-child', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
-  await store.markSubagentPublished('deleted-child')
   await store.updateSubagentStatus('deleted-child', 'completed')
 
   await store.reserveSubagent({ childId: 'cold-null-child', parentSessionId: 'p1', role: 'review', allowedTools: ['read'] })
-  await store.markSubagentPublished('cold-null-child')
   await store.updateSubagentStatus('cold-null-child', 'completed')
 
   await store.reserveSubagent({ childId: 'aborted-child', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
   await store.updateSubagentStatus('aborted-child', 'aborted')
 
-  // Unpublished active records are only removed once their session is proven gone.
+  // Active records without a live handle are only removed once their session is proven gone.
   await store.reserveSubagent({ childId: 'orphan-unpublished', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
   await store.reserveSubagent({ childId: 'orphan-deleted', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
 
@@ -211,12 +207,11 @@ test('state-store 7-day lazy GC preserves archived/live/unrecoverable-unknown re
   assert.equal(await store.getSubagent('orphan-deleted'), undefined, 'unpublished record whose session is permanently deleted should be GCd')
 })
 
-test('state-store 7-day lazy GC preserves unpublished records with a live handle or a still-existing session', async () => {
+test('state-store 7-day lazy GC preserves records with a live handle or a still-existing session', async () => {
   let clock = 1_000_000
   const sessions = { async getMeta(id) { return { id, status: 'active' } } }
   const { store } = makeHarness({ sessions, now: () => clock })
 
-  // markSubagentPublished failure leaves published=false while the child is alive.
   await store.reserveSubagent({ childId: 'active-publish-failed', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] })
   await store.reserveSubagent({ childId: 'live-handle-publish-failed', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
   store.activeHandles.set('live-handle-publish-failed', { dispose: async () => {} })
@@ -819,7 +814,6 @@ test('state-store GC uses DSH rc.5 sessionPersistence/workspaceRegistry and pres
 
   for (const childId of ['archived-child', 'persisted-child', 'deleted-child']) {
     await store.reserveSubagent({ childId, parentSessionId: 'p1', role: 'review', allowedTools: ['read'] })
-    await store.markSubagentPublished(childId)
     await store.updateSubagentStatus(childId, 'completed')
   }
 

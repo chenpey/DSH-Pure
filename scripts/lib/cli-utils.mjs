@@ -1,0 +1,34 @@
+/**
+ * Helpers shared by the package's `scripts/*.mjs` CLIs.
+ *
+ * Dependency direction is one-way: `scripts/` may import `plugin/lib/*`, never
+ * the other way round (the Host plugin must load without `scripts/`). This
+ * module therefore only re-exports what already lives under `plugin/lib/`.
+ */
+import { realpathSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+export { MANAGED_MARKER, STORAGE_DOMAIN, resolveDshHome, writeFileAtomic } from '../../plugin/lib/shared.js'
+
+/** `npm_execpath` basenames that are a pnpm JS entry (runnable through node). */
+export const PNPM_JS_ENTRY_RE = /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu
+/** `npm_execpath` basenames that are a native pnpm binary. */
+export const PNPM_BINARY_RE = /^pnpm(?:\.exe|\.cmd)?$/iu
+
+/**
+ * True when the module at `importMetaUrl` is the script node was started with.
+ * Realpath equality first (so a symlinked launcher still matches), then a
+ * lexical `resolve` comparison when a path does not exist; win32 compares
+ * case-insensitively.
+ */
+export function isMainModule(importMetaUrl) {
+  if (!process.argv[1]) return false
+  const self = fileURLToPath(importMetaUrl)
+  const normalize = path => (process.platform === 'win32' ? path.toLowerCase() : path)
+  try {
+    return normalize(realpathSync(process.argv[1])) === normalize(realpathSync(self))
+  } catch {
+    return normalize(resolve(process.argv[1])) === normalize(resolve(self))
+  }
+}

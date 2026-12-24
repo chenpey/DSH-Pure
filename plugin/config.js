@@ -8,6 +8,7 @@
  */
 import { createRequire } from 'node:module'
 import { getService } from './ctx-service.js'
+import { isPlainObject } from './lib/shared.js'
 
 export const name = 'dsh-pure-config'
 // Cordis inject declarations are service-key arrays; configEditor is read
@@ -26,12 +27,12 @@ export const EFFORTS = Object.freeze(['inherit', 'none', 'minimal', 'low', 'medi
 // `off` was retired as an effort option; persisted configs carrying it are
 // normalized to the default effort (see migrateLegacyRoleConfig), so the Cordis
 // schema still accepts the legacy value before migration runs.
-export const LEGACY_EFFORTS = Object.freeze(['off'])
+const LEGACY_EFFORTS = Object.freeze(['off'])
 const SCHEMA_EFFORTS = Object.freeze([...EFFORTS, ...LEGACY_EFFORTS])
 export const DEFAULT_ROLE_EFFORT = 'high'
 // pureagy couples model and reasoning effort: the agy model slug carries its
 // tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
-export const PUREAGY_EFFORT = 'inherit'
+const PUREAGY_EFFORT = 'inherit'
 const ROLE_FIELDS = Object.freeze({
   dsh_subagent: Object.freeze(['runner', 'provider', 'model', 'reasoningEffort']),
   pureagy: Object.freeze(['runner', 'model', 'reasoningEffort', 'totalTimeoutSec']),
@@ -48,7 +49,7 @@ function assertOnlyKeys(obj, allowed, label) {
   }
 }
 
-export const ROLE_ALLOWED_RUNNERS = Object.freeze({
+const ROLE_ALLOWED_RUNNERS = Object.freeze({
   scout: Object.freeze(['dsh_subagent']),
   design: Object.freeze(['pureagy', 'dsh_subagent']),
   designReview: Object.freeze(['pureagy', 'dsh_subagent']),
@@ -108,10 +109,6 @@ export const DEFAULT_CONFIG = Object.freeze({
     defaultDesignRounds: 2,
   }),
 })
-
-function isPlainObject(value) {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
 
 function validateSafeString(value, label, { allowEmpty = false } = {}) {
   if (typeof value !== 'string') {
@@ -182,10 +179,10 @@ export function validateRoleConfig(role, raw) {
 }
 
 export function normalizePureConfig(raw = {}) {
-  if (raw !== undefined && !isPlainObject(raw)) {
+  if (!isPlainObject(raw)) {
     throw new TypeError('dsh-pure config must be an object')
   }
-  const input = raw ?? {}
+  const input = raw
   for (const key of Object.keys(input)) {
     if (!TOP_FIELDS.includes(key)) {
       throw new TypeError(`dsh-pure config has unknown top-level field "${key}"`)
@@ -350,7 +347,6 @@ if (_cordisConfigSchema === null && _cordisConfigError) {
   } catch { /* console may be unavailable */ }
 }
 export const Config = _cordisConfigSchema
-export const __configSchemaError = _cordisConfigError
 
 /**
  * Cordis plugin entry: exposes `ctx.pureConfig` with volatile in-place updates
@@ -388,7 +384,6 @@ export function apply(ctx, config = {}) {
   }
 
   const service = {
-    isVolatile: true,
     get lastPersisted() {
       return lastPersisted
     },

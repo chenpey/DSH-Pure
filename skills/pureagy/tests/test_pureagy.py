@@ -29,6 +29,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -452,7 +453,7 @@ def _assert_rc(result, expected, *context):
 
 def _assert_fields(mapping, **expected):
     for key, want in expected.items():
-        got = mapping[key]
+        got = mapping[key] if isinstance(mapping, dict) else getattr(mapping, key)
         if want is None or isinstance(want, bool):
             assert got is want, (key, got, want)
         else:
@@ -488,14 +489,14 @@ def _finalize_fixture(module, td, run_dir, *, result=None, warnings=(), grace=0.
     dirfd = _open_dirfd(run_dir)
     args = _in_process_args(module, td, run_dir)
     state = module._new_state(args, str(run_dir), dirfd, 5.0, grace, 0.05, 2.0, module.utc_now())
-    state["schema"] = _load(ROOT / "assets" / "review.schema.json")
-    state["init"]["seen"] = True
-    state["init"]["permission_mode"] = "request-review"
-    state["init"]["permission_mode_valid"] = True
-    state["init"]["checked"] = True
-    state["result"] = result
+    state.schema = _load(ROOT / "assets" / "review.schema.json")
+    state.init["seen"] = True
+    state.init["permission_mode"] = "request-review"
+    state.init["permission_mode_valid"] = True
+    state.init["checked"] = True
+    state.result = result
     for message in warnings:
-        state["warnings"].append(message)
+        state.warnings.append(message)
     return state, dirfd
 
 
@@ -1717,10 +1718,10 @@ def test_stdout_and_stderr_reader_errors_mark_incomplete():
         for with_result in (True, False):
             run_dir = td / ("run-result" if with_result else "run-no-result")
             state, dirfd = _finalize_fixture(module, td, run_dir, grace=0.5)
-            state["events_fh"], state["stderr_fh"], state["pgid"] = io.StringIO(), io.StringIO(), None
+            state.events_fh, state.stderr_fh, state.pgid = io.StringIO(), io.StringIO(), None
             first_lines = [json.dumps({"event": "result", "result": REVIEW_SUCCESS_RESULT}) + "\n"] if with_result else []
             proc = FakeProc(RaisingStream("simulated stdout read failure", first_lines), io.StringIO(""), None)
-            state["proc"] = proc
+            state.proc = proc
             started = time.monotonic()
             try:
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -1733,16 +1734,16 @@ def test_stdout_and_stderr_reader_errors_mark_incomplete():
                 os.close(dirfd)
             assert elapsed < 3.0, ("execute waited %.2fs after a stdout reader error" % elapsed)
             _assert_fields(state, timed_out=False, stdout_complete=False)
-            assert len(state["reader_errors"]) == 1 and state["reader_errors"][0].startswith("stdout: OSError:"), state["reader_errors"]
-            assert "simulated stdout read failure" in state["reader_errors"][0]
+            assert len(state.reader_errors) == 1 and state.reader_errors[0].startswith("stdout: OSError:"), state.reader_errors
+            assert "simulated stdout read failure" in state.reader_errors[0]
             final, meta = _load_final_meta(run_dir)
             pure = final["pureagy"]
             assert code == (0 if with_result else 1), (code, final, meta)
-            assert (state["result"] is not None) is with_result
-            assert state["killed_after_result"] is with_result
+            assert (state.result is not None) is with_result
+            assert state.killed_after_result is with_result
             assert final["status"] == ("SUCCESS" if with_result else "NO_RESULT"), final
-            _assert_fields(pure, timed_out=False, stdout_complete=False, killed_after_result=with_result, reader_errors=state["reader_errors"])
-            _assert_fields(meta, stdout_complete=False, killed_after_result=with_result, reader_errors=state["reader_errors"])
+            _assert_fields(pure, timed_out=False, stdout_complete=False, killed_after_result=with_result, reader_errors=state.reader_errors)
+            _assert_fields(meta, stdout_complete=False, killed_after_result=with_result, reader_errors=state.reader_errors)
 
         for case, needle, err_msg in (
             ("read", "stderr: OSError:", "simulated stderr read failure"),
@@ -1750,13 +1751,13 @@ def test_stdout_and_stderr_reader_errors_mark_incomplete():
         ):
             run_dir = td / ("run-stderr-" + case)
             state, dirfd = _finalize_fixture(module, td, run_dir, grace=0.5)
-            state["events_fh"], state["stderr_fh"], state["pgid"] = io.StringIO(), io.StringIO(), None
+            state.events_fh, state.stderr_fh, state.pgid = io.StringIO(), io.StringIO(), None
             if case == "read":
                 proc = FakeProc(io.StringIO(""), RaisingStream(err_msg), 0)
             else:
                 proc = FakeProc(io.StringIO(""), io.StringIO("line\n"), 0)
-                state["stderr_fh"] = FailingWriter()
-            state["proc"] = proc
+                state.stderr_fh = FailingWriter()
+            state.proc = proc
             try:
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                     module.execute(proc, state)
@@ -1766,11 +1767,11 @@ def test_stdout_and_stderr_reader_errors_mark_incomplete():
                 code, _, _ = _run_finalize(module, state)
             finally:
                 os.close(dirfd)
-            assert code == 1 and state["stderr_complete"] is False, (case, code, state)
-            assert len(state["reader_errors"]) == 1 and needle in state["reader_errors"][0] and err_msg in state["reader_errors"][0], state["reader_errors"]
+            assert code == 1 and state.stderr_complete is False, (case, code, state)
+            assert len(state.reader_errors) == 1 and needle in state.reader_errors[0] and err_msg in state.reader_errors[0], state.reader_errors
             final, meta = _load_final_meta(run_dir)
-            _assert_fields(final["pureagy"], stderr_complete=False, reader_errors=state["reader_errors"])
-            _assert_fields(meta, stderr_complete=False, reader_errors=state["reader_errors"])
+            _assert_fields(final["pureagy"], stderr_complete=False, reader_errors=state.reader_errors)
+            _assert_fields(meta, stderr_complete=False, reader_errors=state.reader_errors)
 
 
 def test_garbage_stdout_lines_warn_and_are_preserved():
@@ -1929,10 +1930,10 @@ def test_repeated_non_object_lines_are_aggregated_and_preserved():
 
 def test_join_readers_observes_errors_published_after_join():
     module = _runner_module()
-    state = {
-        "stdout_thread": None, "stderr_thread": None, "stdout_eof": True, "stderr_eof": False, "reader_errors": [],
-        "reader_lock": threading.Lock(), "stdout_complete": False, "stderr_complete": False,
-    }
+    state = types.SimpleNamespace(
+        stdout_thread=None, stderr_thread=None, stdout_eof=True, stderr_eof=False, reader_errors=[],
+        reader_lock=threading.Lock(), stdout_complete=False, stderr_complete=False,
+    )
 
     class LateErrorThread:
         def join(self, timeout=None):
@@ -1942,10 +1943,10 @@ def test_join_readers_observes_errors_published_after_join():
             module._record_reader_error(state, "stdout: boom")
             return False
 
-    state["stdout_thread"] = LateErrorThread()
+    state.stdout_thread = LateErrorThread()
     module._join_readers(state)
-    assert state["stdout_complete"] is False
-    assert state["reader_errors"] == ["stdout: boom"], state["reader_errors"]
+    assert state.stdout_complete is False
+    assert state.reader_errors == ["stdout: boom"], state.reader_errors
 
 
 def test_publish_meta_failure_leaves_no_final():
@@ -2447,7 +2448,8 @@ def test_finalize_error_and_cancel_precedence_matrix():
         for name, updates, want_rc, want_status, err_in, err_not, warn, cancel_sig in cases:
             run_dir = td / ("case-" + name)
             state, dirfd = _finalize_fixture(module, td, run_dir)
-            state.update(updates)
+            for key, value in updates.items():
+                setattr(state, key, value)
             rc, out_text, _ = _run_finalize(module, state, close_dirfd=dirfd)
             assert rc == want_rc, (name, rc, out_text)
             final, meta = _load_final_meta(run_dir)
@@ -2558,7 +2560,7 @@ def test_reader_errors_use_lock_and_meta_snapshot():
     # meta snapshot during publish need internal state to make the interleaving
     # deterministic from the CLI.
     module = _runner_module()
-    state = {"reader_errors": [], "reader_lock": threading.Lock()}
+    state = types.SimpleNamespace(reader_errors=[], reader_lock=threading.Lock())
 
     def record(index):
         for item in range(50):
@@ -2569,9 +2571,9 @@ def test_reader_errors_use_lock_and_meta_snapshot():
         thread.start()
     for thread in threads:
         thread.join(timeout=10)
-    assert len(state["reader_errors"]) == 8 * 50, len(state["reader_errors"])
+    assert len(state.reader_errors) == 8 * 50, len(state.reader_errors)
     snapshot = module._reader_error_snapshot(state)
-    state["reader_errors"].append("late")
+    state.reader_errors.append("late")
     assert len(snapshot) == 8 * 50, len(snapshot)
     assert "late" not in snapshot
 
@@ -2585,7 +2587,7 @@ def test_reader_errors_use_lock_and_meta_snapshot():
             published.append(meta)
             # Simulate a reader publishing another error while meta.json is
             # being written: the already-captured snapshot must not change.
-            inner["reader_errors"].append("mutated during publish")
+            inner.reader_errors.append("mutated during publish")
             return original_publish_meta(publish_dirfd, meta)
 
         try:
@@ -2603,14 +2605,14 @@ def test_reader_errors_use_lock_and_meta_snapshot():
         assert len(published) == 1, len(published)
         captured = published[0]
         assert captured["reader_errors"] == ["stdout: late reader error"], captured["reader_errors"]
-        assert captured["reader_errors"] is not inner["reader_errors"]
-        assert inner["reader_errors"] == [
+        assert captured["reader_errors"] is not inner.reader_errors
+        assert inner.reader_errors == [
             "stdout: late reader error", "mutated during publish",
-        ], inner["reader_errors"]
+        ], inner.reader_errors
         final, meta = _load_final_meta(run_dir)
         assert meta["reader_errors"] == ["stdout: late reader error"], meta["reader_errors"]
         assert final["pureagy"]["reader_errors"] == ["stdout: late reader error"], final["pureagy"]["reader_errors"]
-        inner["reader_errors"].append("mutated after publish")
+        inner.reader_errors.append("mutated after publish")
         assert "mutated after publish" not in captured["reader_errors"]
         assert _load(run_dir / "meta.json")["reader_errors"] == ["stdout: late reader error"]
         assert _load(run_dir / "final.json")["pureagy"]["reader_errors"] == ["stdout: late reader error"]
@@ -2871,8 +2873,8 @@ def test_cancel_overrides_timeout_or_fatal_and_deferred_handler():
         for key, value in (("timed_out", True), ("fatal_error", "fatal: fixture")):
             run_dir = td / ("run-cancel-priority-" + key)
             state, dirfd = _finalize_fixture(module, td, run_dir)
-            state[key] = value
-            state["cancel_signal"] = int(signal.SIGTERM)
+            setattr(state, key, value)
+            state.cancel_signal = int(signal.SIGTERM)
             rc, _, _ = _run_finalize(module, state, close_dirfd=dirfd)
             final = _load(run_dir / "final.json")
             assert rc == 143, (key, rc)
@@ -2887,10 +2889,10 @@ def test_cancel_overrides_timeout_or_fatal_and_deferred_handler():
         try:
             handler = signal.getsignal(signal.SIGTERM)
             assert callable(handler)
-            state["defer_signals"] = True
+            state.defer_signals = True
             handler(signal.SIGTERM, None)
-            assert state["cancel_signal"] == int(signal.SIGTERM)
-            state["defer_signals"] = False
+            assert state.cancel_signal == int(signal.SIGTERM)
+            state.defer_signals = False
             rc, _, _ = _run_finalize(module, state)
         finally:
             module._restore_signal_handlers(installed)
@@ -2903,11 +2905,11 @@ def test_cancel_overrides_timeout_or_fatal_and_deferred_handler():
         state, dirfd = _finalize_fixture(module, td, run_dir)
         installed = module._install_signal_handlers(state)
         try:
-            state["finalized"] = True
+            state.finalized = True
             handler = signal.getsignal(signal.SIGTERM)
             assert callable(handler)
             handler(signal.SIGTERM, None)
-            assert state["cancel_signal"] is None
+            assert state.cancel_signal is None
         finally:
             module._restore_signal_handlers(installed)
             os.close(dirfd)
@@ -2921,7 +2923,7 @@ def test_cleanup_warning_is_printed_to_stdout():
             def close(self):
                 raise OSError(errno.EIO, "simulated close failure")
 
-        state["events_fh"] = BrokenClose()
+        state.events_fh = BrokenClose()
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
@@ -2930,8 +2932,8 @@ def test_cleanup_warning_is_printed_to_stdout():
             os.close(dirfd)
         assert any(
             "failed to close events.ndjson cleanly" in item
-            for item in state["warnings"]
-        ), state["warnings"]
+            for item in state.warnings
+        ), state.warnings
         assert "[pureagy] WARN failed to close events.ndjson cleanly" in out.getvalue()
 
 
@@ -2942,7 +2944,7 @@ def test_install_signal_handlers_respects_inherited_sig_ignore():
     module = _runner_module()
     old = signal.getsignal(signal.SIGHUP)
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    state = {"finalized": False, "cancel_signal": None, "defer_signals": False}
+    state = types.SimpleNamespace(finalized=False, cancel_signal=None, defer_signals=False)
     installed = {}
     try:
         installed = module._install_signal_handlers(state)
@@ -3033,15 +3035,15 @@ def test_stop_process_reuses_group_term_deadline():
                 time.sleep(timeout)
             raise subprocess.TimeoutExpired("fake-agy", timeout)
 
-    state = {
-        "pgid": 999999, "proc": FakeProc(), "group_term_sent": True,
-        "group_term_deadline": time.monotonic() + 0.08, "group_kill_sent": False, "group_gone": False, "warnings": [],
-    }
+    state = types.SimpleNamespace(
+        pgid=999999, proc=FakeProc(), group_term_sent=True,
+        group_term_deadline=time.monotonic() + 0.08, group_kill_sent=False, group_gone=False, warnings=[],
+    )
 
     def fake_signal(current, sig):
         recorded.append(sig)
         if sig == signal.SIGKILL:
-            current["group_gone"] = True
+            current.group_gone = True
         return True
 
     started = time.monotonic()
@@ -3176,11 +3178,11 @@ def test_shutdown_child_uses_short_waits_after_result():
     with _patch(module, _stop_process=lambda s, grace=5.0, kill_wait=5.0: recorded["stop"].append((grace, kill_wait)), _join_readers=lambda s, timeout=1.0: recorded["join"].append(timeout)):
         for killed_after_result, (stop_args, wait_t, join_t) in ((False, ((5.0, 5.0), 5.0, 1.0)), (True, ((2.0, 1.0), 0.5, 0.5))):
             for k in recorded: recorded[k] = []
-            module._shutdown_child({"proc": FakeProc(), "killed_after_result": killed_after_result, "internal_error": None})
+            module._shutdown_child(types.SimpleNamespace(proc=FakeProc(), killed_after_result=killed_after_result, internal_error=None))
             assert recorded == {"stop": [stop_args], "wait": [wait_t], "join": [join_t]}, (killed_after_result, recorded)
         for killed_after_result, join_t in ((False, 1.0), (True, 0.5)):
             recorded["join"] = []
-            module._shutdown_child({"proc": None, "killed_after_result": killed_after_result})
+            module._shutdown_child(types.SimpleNamespace(proc=None, killed_after_result=killed_after_result))
             assert recorded["join"] == [join_t], (killed_after_result, recorded)
 
 

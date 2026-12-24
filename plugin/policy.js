@@ -6,7 +6,9 @@
  * `subagent/descriptor` truth table) are skipped here because
  * `role-delegation.js` installs each role's narrower `tools.restrict` mask.
  */
-import { classifySession } from './role-delegation.js'
+import { getService } from './ctx-service.js'
+import { classifySession } from './lib/session-classifier.js'
+import { COMMAND_NAME_RE, isPlainObject } from './lib/shared.js'
 
 export const name = 'dsh-pure-policy'
 export const inject = ['tools', 'agentPresets']
@@ -20,47 +22,9 @@ export const OWN_TOOLS = Object.freeze([
 
 const FORBIDDEN_TOOLS = Object.freeze(new Set(['run_code', 'subagent']))
 const CUA_HOST_TOOL = 'cua_run_code'
-const TOOL_NAME = /^[a-z][a-z0-9_-]*$/
-
-let globalSyncing = 0
-const pendingGlobalTasks = []
-let drainingPending = false
-
-function runGlobal(task, fail) {
-  globalSyncing++
-  try {
-    task()
-  } catch (error) {
-    try { fail?.(error) } catch {}
-  } finally {
-    globalSyncing--
-    if (globalSyncing === 0) drainPending()
-  }
-}
-
-function drainPending() {
-  if (drainingPending) return
-  drainingPending = true
-  try {
-    while (globalSyncing === 0 && pendingGlobalTasks.length > 0) {
-      const { task, fail } = pendingGlobalTasks.shift()
-      runGlobal(task, fail)
-    }
-  } finally {
-    drainingPending = false
-  }
-}
-
-function runExclusive(task, fail) {
-  if (globalSyncing > 0) {
-    pendingGlobalTasks.push({ task, fail })
-    return
-  }
-  runGlobal(task, fail)
-}
 
 export function normalizeConfig(config) {
-  if (config === null || config === undefined || typeof config !== 'object' || Array.isArray(config)) {
+  if (!isPlainObject(config)) {
     throw new TypeError('dsh-pure policy config must be an object with presetId and allow')
   }
   const { presetId, allow } = config
@@ -72,7 +36,7 @@ export function normalizeConfig(config) {
   }
   const seen = new Set()
   for (const tool of allow) {
-    if (typeof tool !== 'string' || !TOOL_NAME.test(tool)) {
+    if (typeof tool !== 'string' || !COMMAND_NAME_RE.test(tool)) {
       throw new TypeError(`dsh-pure policy allow contains an invalid tool name: ${String(tool)}`)
     }
     if (FORBIDDEN_TOOLS.has(tool)) {
@@ -88,13 +52,52 @@ export function apply(ctx, config) {
   const cfg = normalizeConfig(config)
   const { presetId } = cfg
   const allow = [...cfg.allow]
+
+  // Serialize global tool-restriction mutations for this plugin instance only
+  // (no module-level queue shared across instances or hot reloads).
+  let globalSyncing = 0
+  const pendingGlobalTasks = []
+  let drainingPending = false
+
+  const drainPending = () => {
+    if (drainingPending) return
+    drainingPending = true
+    try {
+      while (globalSyncing === 0 && pendingGlobalTasks.length > 0) {
+        const { task, fail } = pendingGlobalTasks.shift()
+        runGlobal(task, fail)
+      }
+    } finally {
+      drainingPending = false
+    }
+  }
+
+  const runGlobal = (task, fail) => {
+    globalSyncing++
+    try {
+      task()
+    } catch (error) {
+      try { fail?.(error) } catch {}
+    } finally {
+      globalSyncing--
+      if (globalSyncing === 0) drainPending()
+    }
+  }
+
+  const runExclusive = (task, fail) => {
+    if (globalSyncing > 0) {
+      pendingGlobalTasks.push({ task, fail })
+      return
+    }
+    runGlobal(task, fail)
+  }
   // cua_run_code is a host-level CUA tool: excluded from tools.restrict({allow}) but
   // intentionally permitted in deny/pre-execute fallbacks (consistent with the design allowlist).
   const restrictAllow = allow.filter(name => name !== CUA_HOST_TOOL)
   if (restrictAllow.length === 0) {
     throw new TypeError('dsh-pure policy allow must name at least one restrictable tool')
   }
-  const presets = ctx.get?.('agentPresets')
+  const presets = getService(ctx, 'agentPresets')
   if (presets === undefined || typeof presets.composedPreset !== 'function') {
     throw new Error('dsh-pure policy requires agentPresets.composedPreset')
   }
@@ -178,7 +181,6 @@ export function apply(ctx, config) {
       const ownVisible = restrictAllow.filter(name => visible.includes(name))
       try {
         entry.dispose = agent.ctx.tools.restrict({ allow: ownVisible })
-        entry.allow = ownVisible
         entry.kind = ownVisible.length === restrictAllow.length ? 'allow' : 'subset'
         entry.installed = true
         return
@@ -218,14 +220,12 @@ export function apply(ctx, config) {
     installed: false,
     removed: false,
     dispose: null,
-    allow: [],
     deny: [],
   })
 
   const buildEntry = (agent, entry, inheritedDeny = []) => {
     try {
       entry.dispose = agent.ctx.tools.restrict({ allow: restrictAllow })
-      entry.allow = [...restrictAllow]
       entry.kind = 'allow'
       entry.installed = true
     } catch (allowError) {
@@ -272,7 +272,7 @@ export function apply(ctx, config) {
       for (const entry of [...live]) {
         if (entry.ref.deref() === undefined) drop(entry)
       }
-      const agents = ctx.get?.('agents')
+      const agents = getService(ctx, 'agents')
       if (agents === undefined) return
       const list = agents.list()
       const liveAgents = new Set(list)

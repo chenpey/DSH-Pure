@@ -1,4 +1,5 @@
 import { getService } from './ctx-service.js'
+import { COMMAND_NAME_RE, MAX_PAYLOAD_BYTES, isPlainObject } from './lib/shared.js'
 /**
  * DSH-Pure Session Commands Remote interface (`commands.js`).
  *
@@ -11,6 +12,9 @@ import { getService } from './ctx-service.js'
  *  - ALL three commands set `recordInput: false` (still acknowledging that DSH
  *    logs `command/done` with `result.text`), so outputs are minimized, never
  *    carry secrets/credentials, and are hard-capped at 32 KiB.
+ *  - `pure-config` / `pure-models` are kept as a Session-command fallback (the
+ *    Plugins-page settings card talks to `settings-rpc.js` instead); the
+ *    session panel only uses `pure-audit`.
  *  - Both `rawInput` and `CommandResult.text` use versioned JSON envelopes
  *    (`schemaVersion: 1`).
  *
@@ -21,11 +25,11 @@ import { getService } from './ctx-service.js'
 export const name = 'dsh-pure-commands'
 export const inject = ['commands', 'pureService']
 
-export const SCHEMA_VERSION = 1
-export const MAX_RESULT_BYTES = 32768
-export const COMMAND_NAME_RE = /^[a-z][a-z0-9_-]*$/
+const SCHEMA_VERSION = 1
+export const MAX_RESULT_BYTES = MAX_PAYLOAD_BYTES
+export { COMMAND_NAME_RE }
 
-export const COMMAND_NAMES = Object.freeze({
+const COMMAND_NAMES = Object.freeze({
   CONFIG: 'pure-config',
   MODELS: 'pure-models',
   AUDIT: 'pure-audit',
@@ -57,7 +61,7 @@ function errorResult(message) {
   })
 }
 
-export function parseCommandEnvelope(rawInput, { allowEmpty = false, defaultOp = null } = {}) {
+function parseCommandEnvelope(rawInput, { allowEmpty = false, defaultOp = null } = {}) {
   const trimmed = typeof rawInput === 'string' ? rawInput.trim() : ''
   if (trimmed === '') {
     if (allowEmpty) return { ok: true, envelope: { schemaVersion: SCHEMA_VERSION, op: defaultOp } }
@@ -136,17 +140,16 @@ export function apply(ctx) {
           return okResult(service.getConfig())
         }
         if (op === 'save') {
-          const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
-          if (!isPlain(config)) {
+          if (!isPlainObject(config)) {
             return errorResult('op "save" requires a non-null "config" object')
           }
-          if (!isPlain(config.roles) || !isPlain(config.workflow)) {
+          if (!isPlainObject(config.roles) || !isPlainObject(config.workflow)) {
             return errorResult('op "save" requires a complete config with "roles" and "workflow" objects')
           }
           const saved = await service.saveConfig(config)
-          const persisted = typeof saved?.persisted === 'boolean'
-            ? saved.persisted
-            : (typeof service.lastSavePersisted === 'function' ? service.lastSavePersisted() : true)
+          // The config service reports persistence; a service stub that omits it
+          // is treated as persisted (its update already resolved).
+          const persisted = saved?.persisted !== false
           return okResult({ ...saved, persisted })
         }
         return errorResult(`Unsupported pure-config op: ${op}`)

@@ -23,27 +23,28 @@
  * `--check` (default) only prints the plan. Restart DSH afterwards.
  */
 import { spawnSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, unlinkSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { basename, dirname, join, resolve } from 'node:path'
+import { PACKAGE_ROOT, isPlainObject, isStrictlyInside } from '../plugin/lib/shared.js'
+import {
+  MANAGED_MARKER,
+  PNPM_BINARY_RE,
+  PNPM_JS_ENTRY_RE,
+  STORAGE_DOMAIN,
+  isMainModule,
+  resolveDshHome,
+  writeFileAtomic,
+} from './lib/cli-utils.mjs'
 
-const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-export const PACKAGE_NAME = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).name
+const PACKAGE_NAME = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).name
 /** Top-level rows this package's own `cordis.patch.yml` inserts into a profile. */
 export const OWNED_ROW_IDS = Object.freeze(['preset-dsh-pure', 'pure-client-host', 'pure-config', 'pure-rules-sync', 'pure-settings-rpc'])
 const OWNED_MODULE_PREFIX = `${PACKAGE_NAME}/`
-const MANAGED_MARKER = '<!-- dsh-pure:managed'
-const STORAGE_DOMAIN = 'dsh_pure'
+const UNINSTALL_WRITE_OPTIONS = { tempTag: 'dsh-pure-uninstall', preserveMode: true }
 const TEMP_RUN_ROOT = 'dsh-pure-pureagy'
 const TEMP_RUN_DIR_RE = /^pureagy-[A-Za-z0-9_]+$/u
 const TEMP_DETACHED_LOG_RE = /^pureagy-detached-[A-Za-z0-9_]+\.log$/u
-
-function isInsideDir(parentDir, childPath) {
-  const rel = relative(resolve(parentDir), resolve(childPath))
-  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
-}
 
 function lstatOrUndefined(path) {
   try {
@@ -74,25 +75,9 @@ function realInside(parentDir, childPath) {
   const stat = lstatOrUndefined(childPath)
   if (stat === undefined || stat.isSymbolicLink()) return false
   try {
-    return isInsideDir(realpathSync(parentDir), realpathSync(childPath))
+    return isStrictlyInside(realpathSync(parentDir), realpathSync(childPath))
   } catch {
     return false
-  }
-}
-
-function writeFileAtomic(path, text) {
-  const existing = lstatOrUndefined(path)
-  const mode = existing?.isFile() === true ? existing.mode & 0o777 : 0o600
-  const tmp = `${path}.dsh-pure-uninstall-${randomBytes(4).toString('hex')}`
-  try {
-    writeFileSync(tmp, text, { mode, flag: 'wx' })
-    chmodSync(tmp, mode)
-    renameSync(tmp, path)
-  } catch (error) {
-    try {
-      unlinkSync(tmp)
-    } catch { /* the temp file was never created */ }
-    throw error
   }
 }
 
@@ -101,7 +86,7 @@ function ownedDependencyKeys(profileDir, manifest) {
   const dependencies = manifest?.dependencies ?? {}
   const nodeModules = join(profileDir, 'node_modules')
   return Object.keys(dependencies).filter(key => key === PACKAGE_NAME
-    || (isInsideDir(nodeModules, join(nodeModules, key))
+    || (isStrictlyInside(nodeModules, join(nodeModules, key))
       && readJson(join(nodeModules, key, 'package.json'))?.name === PACKAGE_NAME))
 }
 
@@ -185,7 +170,6 @@ function isOwnedPatchItem(body) {
   if (keys.has('insert')) return false
   if (!keys.has('id')) return false
   const id = scalarValue(keys.get('id'))
-  if (id === undefined) return false
   if (keys.has('name')) {
     const name = scalarValue(keys.get('name'))
     return name === PACKAGE_NAME || name.startsWith(OWNED_MODULE_PREFIX)
@@ -217,16 +201,6 @@ export function rewritePatch(text) {
 }
 
 // --- plan --------------------------------------------------------------------
-
-function defaultDshHome(profileDir, home) {
-  // The profile's own `$DSH_HOME/profiles/<name>` layout wins over the ambient
-  // DSH_HOME so a stray environment value can never point deletions at another
-  // installation's state.
-  const parent = dirname(profileDir)
-  if (basename(parent) === 'profiles') return dirname(parent)
-  const envHome = process.env.DSH_HOME?.trim()
-  return envHome !== undefined && envHome.length > 0 ? envHome : join(home, '.dsh')
-}
 
 function planPaths(dshHome, tmpDir) {
   const actions = []
@@ -284,13 +258,16 @@ export function planUninstall(options = {}) {
   const home = options.home ?? homedir()
   const pick = value => (typeof value === 'string' && value.trim().length > 0 ? resolve(value) : undefined)
   const profileDir = pick(options.profileDir) ?? resolve(process.cwd())
-  const dshHome = pick(options.dshHome) ?? resolve(defaultDshHome(profileDir, home))
+  // The profile's own `$DSH_HOME/profiles/<name>` layout wins over the ambient
+  // DSH_HOME so a stray environment value can never point deletions at another
+  // installation's state.
+  const dshHome = pick(options.dshHome) ?? resolve(resolveDshHome(home, { profileDir, preferProfile: true }))
   const tmpDir = pick(options.tmpDir) ?? resolve(tmpdir())
   const manifest = readJson(join(profileDir, 'package.json'))
   const profile = manifest?.dsh?.profile
   // A DSH profile declares a `dsh.profile` object in its manifest; this package
   // itself (same directory shape, `dsh.bundle` instead) is never a profile.
-  if (profile === null || typeof profile !== 'object' || Array.isArray(profile) || manifest.name === PACKAGE_NAME) {
+  if (!isPlainObject(profile) || manifest.name === PACKAGE_NAME) {
     return { ok: false, error: `not a DSH profile directory: ${profileDir}`, profileDir, dshHome, tmpDir, actions: [] }
   }
 
@@ -330,10 +307,10 @@ function pnpmRemoveInvocation(keys) {
   const npmExecPath = process.env.npm_execpath
   if (!npmExecPath) return null
   const name = basename(npmExecPath)
-  if (/^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu.test(name)) return { command: process.execPath, args: [npmExecPath, 'remove', ...keys] }
+  if (PNPM_JS_ENTRY_RE.test(name)) return { command: process.execPath, args: [npmExecPath, 'remove', ...keys] }
   // A native pnpm binary works directly; pnpm.cmd on Windows is not spawned
   // through a shell (argument injection), so it falls back to direct removal.
-  if (/^pnpm(?:\.exe|\.cmd)?$/iu.test(name)) return { command: npmExecPath, args: ['remove', ...keys] }
+  if (PNPM_BINARY_RE.test(name)) return { command: npmExecPath, args: ['remove', ...keys] }
   return null
 }
 
@@ -356,7 +333,7 @@ function dropDependency(profileDir, keys) {
         changed = true
       }
     }
-    if (changed) writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+    if (changed) writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, UNINSTALL_WRITE_OPTIONS)
   }
   const nodeModules = join(profileDir, 'node_modules')
   const skipped = []
@@ -406,7 +383,7 @@ function planBinShims(profileDir, keys) {
         }
         const target = resolve(dirname(shim), link)
         const realTarget = realpathOrSelf(target)
-        const inside = (list, value) => list.some(root => value === root || isInsideDir(root, value))
+        const inside = (list, value) => list.some(root => isStrictlyInside(root, value, { allowSame: true }))
         if (inside(roots, target) || inside(realRoots, realTarget)) shims.push(shim)
       } else if (stat.isFile()) {
         let text
@@ -439,7 +416,7 @@ function dropBundleEntries(profileDir, names) {
   const kept = bundles.filter(name => !names.includes(name))
   if (kept.length === bundles.length) return
   manifest.dsh.profile.bundles = kept
-  writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`)
+  writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, UNINSTALL_WRITE_OPTIONS)
 }
 
 /** Apply the plan: delete everything `planUninstall()` reported. */
@@ -472,7 +449,7 @@ export function applyUninstall(options = {}) {
       for (const shim of action.targets) rmSync(shim, { force: true })
     } else if (action.type === 'remove_patch_row') {
       const patchPath = join(plan.profileDir, 'cordis.patch.yml')
-      writeFileAtomic(patchPath, rewritePatch(readFileSync(patchPath, 'utf8')).text)
+      writeFileAtomic(patchPath, rewritePatch(readFileSync(patchPath, 'utf8')).text, UNINSTALL_WRITE_OPTIONS)
     } else if (action.type === 'remove_path') {
       rmSync(action.target, { recursive: true, force: true })
     }
@@ -491,18 +468,7 @@ function formatAction(action) {
   return `remove  ${action.target} (${action.detail})`
 }
 
-function isMainModule() {
-  if (!process.argv[1]) return false
-  const self = fileURLToPath(import.meta.url)
-  const normalize = path => (process.platform === 'win32' ? path.toLowerCase() : path)
-  try {
-    return normalize(realpathSync(process.argv[1])) === normalize(realpathSync(self))
-  } catch {
-    return normalize(resolve(process.argv[1])) === normalize(resolve(self))
-  }
-}
-
-if (isMainModule()) {
+if (isMainModule(import.meta.url)) {
   const rawArgs = process.argv.slice(2)
   const VALUE_FLAGS = { '--profile-dir': 'profileDir', '--dsh-home': 'dshHome', '--tmp-dir': 'tmpDir' }
   const options = {}

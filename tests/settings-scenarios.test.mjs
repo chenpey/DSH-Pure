@@ -129,11 +129,19 @@ test('subagent records carry no circuit-breaker fields', async () => {
 
 test('settings page groups three scenarios, drops the budget section, and pins pureagy effort', () => {
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  // Role labels are shared with the audit table and live in client/role-meta.ts.
+  const roleMetaSource = readFileSync(join(ROOT, 'client', 'role-meta.ts'), 'utf8')
   assert.ok(!settings.includes('熔断预算'), 'budget section must be gone')
   assert.ok(!/saved\.budgets|config\?\.budgets/u.test(settings), 'client must not read config.budgets')
-  assert.match(settings, /key: 'standaloneReview', label: '独立审查'/u)
-  assert.match(settings, /key: 'designReview', label: '设计审查'/u)
-  assert.match(settings, /key: 'review', label: '开发审查'/u)
+  assert.match(settings, /import \{ ROLE_META, type RoleMeta \} from '\.\/role-meta\.ts'/u)
+  assert.ok(roleMetaSource.includes("key: 'standaloneReview', label: '独立审查'"), 'standaloneReview profile label')
+  assert.ok(roleMetaSource.includes("key: 'designReview', label: '设计审查'"), 'designReview profile label')
+  assert.ok(roleMetaSource.includes("key: 'review', label: '开发审查'"), 'review profile label')
+  // Every scenario profile the settings page groups is declared in ROLE_META.
+  for (const role of ['design', 'designReview', 'dev', 'review', 'standaloneReview']) {
+    assert.ok(settings.includes(`roleMeta('${role}')`), `settings page must group ${role}`)
+    assert.ok(roleMetaSource.includes(`key: '${role}'`), `role-meta.ts must declare ${role}`)
+  }
   const pureagyBranch = settings.slice(
     settings.indexOf("if (nextRunner === 'pureagy') {"),
     settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'pureagy') {")),

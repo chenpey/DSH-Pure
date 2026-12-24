@@ -1,8 +1,10 @@
 /**
  * DSH-Pure Web client (`client/index.tsx`).
  *
- * Single source of the Web client; `scripts/build-client.mjs` compiles this
- * file and its components into `client/bundle.js`.
+ * Entry point of the Web client; `scripts/build-client.mjs` compiles this file
+ * with its sibling modules (`RoleModelSettings.tsx`, `ContextAuditPanel.tsx`,
+ * `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`, `styles.ts`) into
+ * `client/bundle.js`.
  *
  * Surfaces:
  *  - `plugins.bundle.config` keyed by `@local/dsh-pure`: the global role/model
@@ -17,8 +19,10 @@ import React, { useState, useCallback, useMemo, useEffect } from 'react'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
 import { PURE_STYLES } from './styles.ts'
+import { getClientService } from './ctx-helper.ts'
 
-export const SCHEMA_VERSION = 1
+// Internal only: `plugin/commands.js` owns the envelope contract on the Host.
+const SCHEMA_VERSION = 1
 export const BUNDLE_ID = '@local/dsh-pure'
 export const SETTINGS_RPC_CHANNEL = '/dsh-pure'
 
@@ -32,14 +36,10 @@ export interface HostSettingsRpcClient {
 
 /** Session-scoped command RPC face consumed by the Context Audit view. */
 export interface PureRpcClient {
-  transport: 'commands'
-  getConfig(): Promise<any>
-  saveConfig(config: any): Promise<any>
-  listModels(): Promise<any>
   getAudit(): Promise<any>
 }
 
-export function parseEnvelopeText(text: string): any {
+function parseEnvelopeText(text: string): any {
   const parsed = JSON.parse(text)
   if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== SCHEMA_VERSION) {
     throw new Error(`Invalid DSH-Pure RPC response schemaVersion (expected ${SCHEMA_VERSION})`)
@@ -57,7 +57,7 @@ export function parseEnvelopeText(text: string): any {
  */
 export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
   async function invoke(endpoint: string, payload: Record<string, unknown>) {
-    const connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection
+    const connection = getClientService(ctx, 'connection')
     const rpc = connection?.rpc
     if (!rpc || typeof rpc.call !== 'function') {
       throw new Error('DSH-Pure 需要 Host 连接服务（connection）才能读写配置')
@@ -85,7 +85,7 @@ export function createCommandRpcClient(ctx: any, sessionId: string | undefined):
   async function invoke(cmd: string, payload: Record<string, unknown>) {
     if (!sessionId) throw new Error('DSH-Pure requires an active session')
     const line = `/${cmd} ${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}`
-    const remote = typeof ctx?.get === 'function' ? ctx.get('remote') : ctx?.remote
+    const remote = getClientService(ctx, 'remote')
     const commands = remote?.commands
     if (!commands || typeof commands.execute !== 'function') {
       throw new Error('DSH-Pure requires the commands Remote')
@@ -102,17 +102,16 @@ export function createCommandRpcClient(ctx: any, sessionId: string | undefined):
     return parseEnvelopeText(text)
   }
 
-  return {
-    transport: 'commands',
-    getConfig: () => invoke('pure-config', { op: 'get' }),
-    saveConfig: (config: any) => invoke('pure-config', { op: 'save', config }),
-    listModels: () => invoke('pure-models', { op: 'list' }),
-    getAudit: () => invoke('pure-audit', { op: 'audit' }),
-  }
+  // `/pure-config` and `/pure-models` stay available on the Host for other
+  // clients; this view only needs the session-scoped audit snapshot.
+  return { getAudit: () => invoke('pure-audit', { op: 'audit' }) }
 }
 
 function createSettingsSection(rpc: HostSettingsRpcClient) {
   return function DshPureSettingsSection(props: { view?: string }) {
+    // DSH host slot contract: the Plugins list card renders with
+    // `view: 'summary'` and must stay empty; only the bundle detail page (no
+    // `view`) mounts the settings form. Do not delete.
     if (props?.view === 'summary') return null
     return (
       <div className="dsh-pure-root">
@@ -165,7 +164,7 @@ export const inject = ['slots', 'connection', 'remote', 'remote.commands']
  * without inject`.
  */
 export function apply(ctx: any) {
-  const slots = typeof ctx?.get === 'function' ? ctx.get('slots') : ctx?.slots
+  const slots = getClientService(ctx, 'slots')
   if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') {
     throw new Error('dsh-pure client: slots service is unavailable')
   }

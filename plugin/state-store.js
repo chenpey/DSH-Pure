@@ -1,4 +1,5 @@
 import { getService } from './ctx-service.js'
+import { STORAGE_DOMAIN } from './lib/shared.js'
 /**
  * DSH-Pure persistent state store backed by DSH 0.3.0-rc.5
  * `ctx.storageDomain` (the schema-validated KV domain form over `ctx.storage`).
@@ -11,7 +12,7 @@ import { getService } from './ctx-service.js'
  *       sessions can be restored via unarchiveSession).
  *     - 7-day lazy GC ONLY cleans `aborted` records and records whose session
  *       is truly permanently deleted/unrecoverable (never a live handle).
- *  2. pureagy run records (`runId` -> runDir, parentSessionId, role, mode, status)
+ *  2. pureagy run records (`runId` -> runDir, parentSessionId, role, status)
  *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
  *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
  *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
@@ -27,8 +28,7 @@ export const name = 'dsh-pure-state-store'
 export const inject = ['storage']
 
 // DSH storage `UNIT_NAME_RE` is /^[a-z][a-z0-9_]*$/ — the domain name must use
-// underscores rather than the package-style hyphen.
-export const STORAGE_DOMAIN = 'dsh_pure'
+// underscores rather than the package-style hyphen (shared constant).
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 
 // DSH per-record storage keys must be path-safe (/^[a-zA-Z0-9_-]+$/);
@@ -284,7 +284,6 @@ export function createStateStore(ctx, options = {}) {
 
   const store = {
     activeHandles: handles,
-    STORAGE_DOMAIN,
 
     // --- Subagent Role Records ---
 
@@ -303,9 +302,7 @@ export function createStateStore(ctx, options = {}) {
           childId: record.childId,
           parentSessionId: record.parentSessionId ?? null,
           role: record.role,
-          runner: record.runner ?? 'dsh_subagent',
           status: 'active',
-          published: false,
           allowedTools: [...(record.allowedTools ?? [])],
           createdAt: ts,
           updatedAt: ts,
@@ -333,13 +330,6 @@ export function createStateStore(ctx, options = {}) {
         const finalRecord = { ...outcome.record, updatedAt: now() }
         await writeJson(key, finalRecord)
         return outcome.result !== undefined ? outcome.result : finalRecord
-      })
-    },
-
-    async markSubagentPublished(childId) {
-      return this.mutateSubagent(childId, existing => {
-        if (!existing) throw new Error(`subagent record not found: ${childId}`)
-        return { write: true, record: { ...existing, published: true } }
       })
     },
 
@@ -376,7 +366,6 @@ export function createStateStore(ctx, options = {}) {
           runDir: record.runDir,
           parentSessionId: record.parentSessionId ?? null,
           role: record.role,
-          mode: record.mode,
           status: 'starting',
           createdAt: ts,
           updatedAt: ts,
@@ -431,8 +420,7 @@ export function createStateStore(ctx, options = {}) {
       // 1. Subagent records: NEVER delete active/completed records for live or
       // archived sessions. Only delete `aborted` records, or records whose session
       // is proven permanently deleted, after 7 days. A record without a live handle
-      // (including an unpublished one left by a failed markSubagentPublished) is
-      // still only removed once `isSessionPermanentlyDeleted` proves the session gone.
+      // is still only removed once `isSessionPermanentlyDeleted` proves the session gone.
       // Each decision+delete runs under the per-key lock and re-reads the record (no TOCTOU).
       const subKeys = await listKeys(SUBAGENT_PREFIX)
       for (const key of subKeys) {

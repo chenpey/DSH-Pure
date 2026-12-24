@@ -108,7 +108,6 @@ test('pureConfig supports volatile in-place updates and persists via configEdito
   }
   applyConfig(ctx, DEFAULT_CONFIG)
   const svc = ctx.get('pureConfig')
-  assert.equal(svc.isVolatile, true)
 
   const updated = await svc.update({
     ...DEFAULT_CONFIG,

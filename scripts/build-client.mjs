@@ -12,12 +12,13 @@
  *   node scripts/build-client.mjs --check  # exit 1 if the committed bundle is stale
  */
 import { readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
+import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
+import { isMainModule } from './lib/cli-utils.mjs'
 
-const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-export const BUNDLE_ID = '@local/dsh-pure'
-export const BUNDLE_PATH = join(ROOT, 'client', 'bundle.js')
+const ROOT = PACKAGE_ROOT
+const BUNDLE_ID = '@local/dsh-pure'
+const BUNDLE_PATH = join(ROOT, 'client', 'bundle.js')
 
 const GENERATED_HEADER = [
   '/**',
@@ -84,7 +85,7 @@ async function main() {
   console.log(`wrote client/bundle.js (${Buffer.byteLength(bundled, 'utf8')} bytes)`)
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (isMainModule(import.meta.url)) {
   main().catch(error => {
     const message = error instanceof Error ? error.message : String(error)
     if (/Cannot find package 'esbuild'|Cannot find module 'esbuild'/u.test(message)) {

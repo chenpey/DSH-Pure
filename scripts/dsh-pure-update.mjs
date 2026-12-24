@@ -9,20 +9,13 @@
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, join } from 'node:path'
 import { homedir } from 'node:os'
+import { PNPM_BINARY_RE, PNPM_JS_ENTRY_RE, resolveDshHome } from './lib/cli-utils.mjs'
 
 const profileDir = process.cwd()
 const packageDir = join(profileDir, 'node_modules', '@local', 'dsh-pure')
 const packageFile = join(packageDir, 'package.json')
-
-/** `$DSH_HOME` of this profile: `<dshHome>/profiles/<name>` wins over the ambient env. */
-function resolveDshHome() {
-  const parent = dirname(profileDir)
-  if (basename(parent) === 'profiles') return resolve(dirname(parent))
-  const env = process.env.DSH_HOME?.trim()
-  return env !== undefined && env.length > 0 ? resolve(env) : join(homedir(), '.dsh')
-}
 
 function readVersion() {
   try {
@@ -45,8 +38,7 @@ if (args.length > 0) {
 
 const before = readVersion()
 const npmExecPath = process.env.npm_execpath
-const pnpmJsEntry = npmExecPath
-  && /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu.test(basename(npmExecPath))
+const pnpmJsEntry = npmExecPath && PNPM_JS_ENTRY_RE.test(basename(npmExecPath))
 if (!npmExecPath) {
   console.error('dsh-pure-update: 请在 dsh plugin 环境中运行（例如 dsh plugin --profile desktop exec dsh-pure-update）')
   process.exit(1)
@@ -57,7 +49,7 @@ if (!npmExecPath) {
 let command = process.execPath
 let commandArgs = [npmExecPath, 'update', '@local/dsh-pure']
 if (!pnpmJsEntry) {
-  if (/^pnpm(?:\.exe|\.cmd)?$/iu.test(basename(npmExecPath))) {
+  if (PNPM_BINARY_RE.test(basename(npmExecPath))) {
     command = npmExecPath
     commandArgs = ['update', '@local/dsh-pure']
   } else {
@@ -95,7 +87,7 @@ if (!existsSync(syncScript)) {
   const synced = spawnSync(process.execPath, [syncScript, '--apply'], {
     cwd: profileDir,
     stdio: 'inherit',
-    env: { ...process.env, DSH_HOME: resolveDshHome() },
+    env: { ...process.env, DSH_HOME: resolveDshHome(homedir(), { profileDir, preferProfile: true }) },
   })
   if (synced.error) console.warn(`dsh-pure-update: 全局规则同步失败：${synced.error.message}`)
   else if (synced.status !== 0) console.warn(`dsh-pure-update: 全局规则同步未完成（dsh-pure-sync 退出码 ${synced.status ?? 'null'}）`)

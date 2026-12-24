@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { applySync, planSync, rollbackSync } from '../scripts/dsh-pure-sync.mjs'
+import { applySync, planSync, rollbackSync } from '../plugin/lib/rules-sync-core.js'
+import { isMainModule } from '../scripts/lib/cli-utils.mjs'
 
 test('dsh-pure-sync takes over legacy symlink, removes managed shadowing skills, backs up, and rolls back cleanly', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-'))
@@ -290,5 +291,39 @@ test('an unreadable AGENTS.md or SKILL.md is reported as unreadable instead of c
     }
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
+  }
+})
+
+test('isMainModule matches the launched script by realpath and rejects anything else', () => {
+  const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+  const scriptUrl = pathToFileURL(script).href
+  const saved = process.argv[1]
+  const root = mkdtempSync(join(tmpdir(), 'dsh-pure-main-module-'))
+  try {
+    process.argv[1] = script
+    assert.equal(isMainModule(scriptUrl), true)
+
+    // A symlinked launcher still resolves to the same real file.
+    const link = join(root, 'sync-link.mjs')
+    symlinkSync(script, link)
+    process.argv[1] = link
+    assert.equal(isMainModule(scriptUrl), true)
+
+    process.argv[1] = fileURLToPath(new URL('../plugin/lib/rules-sync-core.js', import.meta.url))
+    assert.equal(isMainModule(scriptUrl), false, 'another script is not the main module')
+    process.argv[1] = script
+    assert.equal(isMainModule(import.meta.url), false, 'the test module itself is not the launched script')
+    delete process.argv[1]
+    assert.equal(isMainModule(scriptUrl), false, 'no argv[1] means no main module')
+
+    // When neither path can be realpath'd the lexical comparison decides.
+    const missing = join(root, 'missing.mjs')
+    process.argv[1] = missing
+    assert.equal(isMainModule(pathToFileURL(missing).href), true)
+    assert.equal(isMainModule(scriptUrl), false)
+  } finally {
+    if (saved === undefined) delete process.argv[1]
+    else process.argv[1] = saved
+    rmSync(root, { recursive: true, force: true })
   }
 })

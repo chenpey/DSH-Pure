@@ -26,11 +26,12 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { isAbsolute, join, resolve } from 'node:path'
 import { CONFIG_ROLES, PUREAGY_ELIGIBLE_ROLES, REVIEW_STAGE_ROLES, ROLES } from './config.js'
 import { TERMINAL_PUREAGY_STATUSES } from './state-store.js'
 import { getService } from './ctx-service.js'
+import { BUNDLED_AGY_RUNNER, isStrictlyInside, resolveRealWithTail } from './lib/shared.js'
+import { classifySession } from './lib/session-classifier.js'
 
 export const name = 'dsh-pure-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
@@ -83,7 +84,7 @@ export function resolveRoleForArgs(role, args) {
   return { ok: false, unknown: true, reason: `Unknown DSH-Pure role: ${String(role)}` }
 }
 
-export const ROLE_TOOL_NAMES = Object.freeze({
+const ROLE_TOOL_NAMES = Object.freeze({
   scout: 'delegate_scout',
   design: 'delegate_design',
   dev: 'delegate_dev',
@@ -91,143 +92,16 @@ export const ROLE_TOOL_NAMES = Object.freeze({
   research: 'delegate_research',
 })
 
-// Based on agy_run.py SUPERVISOR_START_TIMEOUT (15s) + 45s safety margin = 60s.
-export const STARTING_GRACE_MS = 60_000
-export const PUREAGY_DEFAULT_WAIT_SEC = 120
-export const PUREAGY_GRACE_SEC = 30
+// Based on the bundled runner's 15s supervisor start timeout + 45s safety margin.
+const STARTING_GRACE_MS = 60_000
+const PUREAGY_DEFAULT_WAIT_SEC = 120
+const PUREAGY_GRACE_SEC = 30
 const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
 
-const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/pureagy/scripts/agy_run.py', import.meta.url))
 const SUPERVISOR_IDENTITY_FILE = '.pureagy-supervisor.json'
 
 function defaultPureagyRoot() {
   return join(tmpdir(), 'dsh-pure-pureagy')
-}
-
-function getSessionEvents(agent) {
-  const session = agent?.session
-  if (!session) return []
-  // Legacy/test shims
-  if (typeof session.getEvents === 'function') return session.getEvents() ?? []
-  if (Array.isArray(session.events)) return session.events
-  // DSH 0.3.0-rc.5 Session: synchronous snapshotEvents() (readEvents() is the
-  // async full-log variant) rather than a flat events array or getEvents().
-  if (typeof session.snapshotEvents === 'function') return session.snapshotEvents() ?? []
-  if (typeof session.ownEvents === 'function') return session.ownEvents() ?? []
-  return []
-}
-
-/**
- * Resolve the nearest existing ancestor via `realpathSync` and join the remaining tail.
- * Ensures macOS `/var/...` vs `/private/var/...` compare canonically even when target does not yet exist.
- */
-function resolveRealWithTail(targetPath) {
-  const abs = resolve(targetPath)
-  const tail = []
-  let probe = abs
-  for (;;) {
-    try {
-      lstatSync(probe)
-      break
-    } catch (err) {
-      if (err?.code !== 'ENOENT') throw err
-      const parent = dirname(probe)
-      if (parent === probe) return abs
-      tail.unshift(basename(probe))
-      probe = parent
-    }
-  }
-  const realBase = realpathSync(probe)
-  return tail.length > 0 ? join(realBase, ...tail) : realBase
-}
-
-function isStrictlyInside(parentReal, childReal) {
-  const rel = relative(parentReal, childReal)
-  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
-}
-
-function isSameOrInside(parentReal, childReal) {
-  const rel = relative(parentReal, childReal)
-  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
-}
-
-/**
- * Find the `subagent/descriptor` event persisted during `agents.create()` setup.
- */
-export function findSubagentDescriptor(agent) {
-  if (agent?.session?.subagentDescriptor && typeof agent.session.subagentDescriptor === 'object') {
-    return agent.session.subagentDescriptor
-  }
-  const events = getSessionEvents(agent)
-  for (const ev of events) {
-    if (ev && typeof ev === 'object' && ev.type === 'subagent/descriptor') {
-      // DSH SessionEvent stores the descriptor payload under `.data`; older
-      // shims/tests used `.descriptor` or a flat event object.
-      return ev.descriptor ?? ev.data ?? ev
-    }
-  }
-  return null
-}
-
-/**
- * Strictly verify whether an agent carries DSH-verified user fork independent
- * root session metadata. Never guesses from agent name, label, or storage records.
- */
-export function isVerifiedUserForkRoot(agent) {
-  const session = agent?.session
-  const header = session?.header
-  if (header && typeof header === 'object') {
-    // Explicit verified fork metadata when a host version supplies it.
-    const forkMeta = header.userForkRoot ?? header.fork
-    if (forkMeta && typeof forkMeta === 'object' && forkMeta.verified === true && forkMeta.isIndependentRoot === true) {
-      return true
-    }
-    // DSH 0.3.0-rc.5 authoritative classification: subagent children are
-    // stamped `origin: "subagent"`; an ordinary user fork is a seeded session
-    // with no subagent origin (`isSeeded: true`, `origin` absent). A side or
-    // rewind child is likewise not a managed subagent, and DSH forbids a side
-    // conversation from a subagent source.
-    if (header.origin === 'subagent') return false
-    if (header.isSeeded === true) {
-      // DSH rc.5 `buildForkCreation()` requires a fork boundary event, so an
-      // ordinary user fork always inherits at least one event. Requiring the
-      // positive count keeps seeded-but-unproven hosts on the managed side.
-      const inherited = session?.inheritedEventCount
-      if (typeof inherited === 'number' && inherited > 0) return true
-    }
-  }
-  // Legacy host shims: an explicit session/fork event.
-  const events = getSessionEvents(agent)
-  for (const ev of events) {
-    if (ev && typeof ev === 'object' && ev.type === 'session/fork') {
-      const meta = ev.meta ?? ev.data ?? ev
-      if (meta && meta.origin === 'user' && meta.independentRoot === true && meta.verified === true) {
-        return true
-      }
-    }
-  }
-  return false
-}
-
-/**
- * Single truth table for `agent/created` (§4.1.2):
- *  1. No `subagent/descriptor` -> `{ kind: 'main' }`
- *  2. Has `subagent/descriptor` + verified user fork root -> `{ kind: 'user_fork_root' }`
- *  3. Has `subagent/descriptor`, all other cases -> `{ kind: 'managed_subagent', childId }`
- */
-export function classifySession(agent) {
-  const descriptor = findSubagentDescriptor(agent)
-  if (!descriptor) {
-    return { kind: 'main', childId: null, descriptor: null }
-  }
-  if (isVerifiedUserForkRoot(agent)) {
-    return { kind: 'user_fork_root', childId: null, descriptor }
-  }
-  const descriptorChildId = descriptor.childId ?? descriptor.sessionId ?? null
-  const sessionId = agent?.session?.id ?? agent?.id ?? null
-  const childIdMismatch = Boolean(descriptorChildId && sessionId && descriptorChildId !== sessionId)
-  const childId = descriptorChildId ?? sessionId ?? null
-  return { kind: 'managed_subagent', childId, childIdMismatch, descriptor }
 }
 
 /**
@@ -371,7 +245,7 @@ function resolveWorkspaceCwd(agent, rawCwd) {
   try {
     const sessionReal = resolveRealWithTail(sessionCwd)
     const requestedReal = resolveRealWithTail(resolve(sessionCwd, rawCwd.trim()))
-    if (!isSameOrInside(sessionReal, requestedReal)) {
+    if (!isStrictlyInside(sessionReal, requestedReal, { allowSame: true })) {
       return { ok: false, reason: 'Requested cwd escapes active session workspace' }
     }
     return { ok: true, cwd: requestedReal }
@@ -794,7 +668,6 @@ export function createRoleDelegation(ctx, internals = {}) {
         childId,
         parentSessionId,
         role,
-        runner: 'dsh_subagent',
         allowedTools,
       })
     } catch (error) {
@@ -845,7 +718,6 @@ export function createRoleDelegation(ctx, internals = {}) {
           childId: effectiveChildId,
           parentSessionId,
           role,
-          runner: 'dsh_subagent',
           allowedTools,
         })
         await store.updateSubagentStatus(childId, 'aborted')
@@ -862,11 +734,6 @@ export function createRoleDelegation(ctx, internals = {}) {
         try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
         return makeToolError(reason, 'CHILD_ID_MISMATCH')
       }
-    }
-    try {
-      await store.markSubagentPublished(effectiveChildId)
-    } catch (error) {
-      ctx.logger?.warn?.(`dsh-pure role-delegation: failed to mark subagent ${effectiveChildId} published: ${error instanceof Error ? error.message : String(error)}`)
     }
     const handlesMap = getHandles()
     handlesMap.set(effectiveChildId, activation)
@@ -916,9 +783,9 @@ export function createRoleDelegation(ctx, internals = {}) {
       return makeToolError(`${roleToolLabel(role)} is not configured for the pureagy runner`, 'INVALID_RUNNER')
     }
     const mode = role === 'design' ? 'design' : 'review'
-    const brief = typeof args?.prompt === 'string' ? args.prompt : (typeof args?.brief === 'string' ? args.brief : '')
+    const brief = typeof args?.prompt === 'string' ? args.prompt : ''
     if (!brief.trim()) {
-      return makeToolError(`${roleToolLabel(role)} (pureagy) requires a non-empty prompt/brief`, 'INVALID_ARGS')
+      return makeToolError(`${roleToolLabel(role)} (pureagy) requires a non-empty prompt`, 'INVALID_ARGS')
     }
 
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
@@ -956,7 +823,6 @@ export function createRoleDelegation(ctx, internals = {}) {
         runDir: dirCheck.path,
         parentSessionId,
         role,
-        mode,
       })
     } catch (error) {
       return makeToolError(

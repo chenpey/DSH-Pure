@@ -91,9 +91,7 @@ def walk_files(root: str, deadline: float) -> Iterator[str]:
     for base, dirs, files in os.walk(root):
         rel = os.path.relpath(base, root)
         depth = 0 if rel == "." else rel.count(os.sep) + 1
-        if depth > MAX_DEPTH:
-            dirs[:] = []
-            continue
+        # depth == MAX_DEPTH clears dirs[:] below, so os.walk never yields deeper bases.
         if time.monotonic() > deadline:
             break
         dirs[:] = (

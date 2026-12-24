@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { apply, resolveDshHome, syncGlobalRules } from '../plugin/rules-sync.js'
-import { applySync } from '../scripts/dsh-pure-sync.mjs'
+import { applySync } from '../plugin/lib/rules-sync-core.js'
 
 const REPO_RULES = readFileSync(new URL('../rules/AGENTS.md', import.meta.url), 'utf8')
 
@@ -155,6 +155,31 @@ test('resolveDshHome prefers a non-empty DSH_HOME and falls back to ~/.dsh', () 
     assert.equal(resolveDshHome(fixture.home), fixture.dshHome)
     process.env.DSH_HOME = join(fixture.root, 'custom')
     assert.equal(resolveDshHome(fixture.home), join(fixture.root, 'custom'))
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    fixture.cleanup()
+  }
+})
+
+test('resolveDshHome follows the profile layout only when preferProfile is set', () => {
+  const fixture = makeHome()
+  const previous = process.env.DSH_HOME
+  try {
+    const profileDir = join(fixture.home, 'profiles', 'desktop')
+    mkdirSync(profileDir, { recursive: true })
+    const envHome = join(fixture.root, 'custom')
+    process.env.DSH_HOME = envHome
+    // The sync CLI reads the ambient env first.
+    assert.equal(resolveDshHome(fixture.home), envHome)
+    // Install/update/uninstall must never point at another installation.
+    assert.equal(resolveDshHome(fixture.home, { profileDir, preferProfile: true }), fixture.home)
+
+    // No `profiles/<name>` layout: env wins, then ~/.dsh.
+    const elsewhere = join(fixture.root, 'elsewhere')
+    assert.equal(resolveDshHome(fixture.home, { profileDir: elsewhere, preferProfile: true }), envHome)
+    delete process.env.DSH_HOME
+    assert.equal(resolveDshHome(fixture.home, { profileDir: elsewhere, preferProfile: true }), fixture.dshHome)
   } finally {
     if (previous === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previous

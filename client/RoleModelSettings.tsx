@@ -23,30 +23,14 @@
  */
 import React, { useState, useCallback, useEffect } from 'react'
 import type { HostSettingsRpcClient } from './index.tsx'
+import { ROLE_META, type RoleMeta } from './role-meta.ts'
 import {
   numericRuleFor,
   isValidNumericText,
-  isActiveNumericDraft,
+  isInvalidNumericDraft,
   listInvalidNumericDrafts,
 } from './numeric-drafts.js'
 
-interface RoleMeta {
-  key: string
-  label: string
-  desc: string
-  core: boolean
-  pureagy: boolean
-}
-
-const ROLE_META: readonly RoleMeta[] = [
-  { key: 'design', label: '设计', desc: '架构与方案设计', core: true, pureagy: true },
-  { key: 'designReview', label: '设计审查', desc: '评审设计文档与契约', core: true, pureagy: true },
-  { key: 'dev', label: '开发', desc: '编码实现与测试', core: true, pureagy: false },
-  { key: 'review', label: '开发审查', desc: '审查实现与代码终审', core: true, pureagy: true },
-  { key: 'standaloneReview', label: '独立审查', desc: '不绑定设计/开发的独立审查任务', core: true, pureagy: true },
-  { key: 'scout', label: '侦察', desc: '本地只读快速侦察', core: false, pureagy: false },
-  { key: 'research', label: '调研', desc: '只读联网深度调研', core: false, pureagy: false },
-]
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
 
 interface ScenarioMeta {
@@ -329,13 +313,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline
   const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
   const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0
-  const numericInvalid = (key: string): boolean => {
-    if (!config || !isActiveNumericDraft(key, config)) return false
-    const raw = numericDrafts[key]
-    if (raw === undefined) return false
-    const rule = numericRuleFor(key)
-    return rule !== null && !isValidNumericText(raw, rule)
-  }
+  // Same predicate as the Save gate, so `aria-invalid` and the blocked Save
+  // button can never disagree.
+  const numericInvalid = (key: string): boolean => isInvalidNumericDraft(numericDrafts, key, config)
 
   const renderRoleCard = (meta: RoleMeta) => {
     const rc = config?.roles?.[meta.key]
@@ -361,7 +341,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       group.provider === rc.provider && group.models.some(item => item.model === rc.model)
     ))
     const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ''), String(rc.model ?? ''))
-    const dshEffortChoices = rc.reasoningEffort === 'off' || dshEffortOptions.includes(rc.reasoningEffort)
+    // `off` is retired on the Host (migrated to `high` before config/get), so an
+    // unsupported saved value is simply shown as an extra, labelled option.
+    const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort)
       ? dshEffortOptions
       : [...dshEffortOptions, rc.reasoningEffort]
     const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : 'high'

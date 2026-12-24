@@ -8,15 +8,12 @@
  * explicit `dsh-pure-sync --apply` run.
  */
 import { homedir } from 'node:os'
-import { resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { applySync, resolveDshHome } from '../scripts/dsh-pure-sync.mjs'
+import { applySync, resolveDshHome } from './lib/rules-sync-core.js'
+import { PACKAGE_ROOT } from './lib/shared.js'
 
 export const name = 'dsh-pure-rules-sync'
 export const inject = []
 export { resolveDshHome }
-
-const PACKAGE_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)))
 
 /**
  * Bring `$DSH_HOME/AGENTS.md` in line with this package's bundled rules.

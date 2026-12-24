@@ -7,21 +7,11 @@
  */
 import React, { useState, useCallback } from 'react'
 import type { PureRpcClient } from './index.tsx'
+import { roleLabel } from './role-meta.ts'
 
 function numberText(value: unknown): string {
   const n = Number(value ?? 0)
   return Number.isFinite(n) ? n.toLocaleString('en-US') : '0'
-}
-
-function roleLabel(role: string): string {
-  if (role === 'design') return '设计'
-  if (role === 'designReview') return '设计审查'
-  if (role === 'dev') return '开发'
-  if (role === 'review') return '开发审查'
-  if (role === 'standaloneReview') return '独立审查'
-  if (role === 'scout') return '侦察'
-  if (role === 'research') return '调研'
-  return role
 }
 
 export function ContextAuditPanel({

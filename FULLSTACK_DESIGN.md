@@ -87,19 +87,32 @@ DSH-Pure/
 ├── plugin/                         # DSH Host Cordis 插件层
 │   ├── preset.js                   # 唯一预设 dsh-pure 注册入口
 │   ├── config.js                   # Cordis Config (.volatile() runner 判别校验 Schema) + configEditor 持久化
-│   ├── rules-sync.js               # profile 加载时自动写入/刷新托管 $DSH_HOME/AGENTS.md（auto 模式）
-│   ├── pure-service.js             # Host 共享核心服务（配置读写 / Host 模型目录 / agy models / 审计）
-│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长）
-│   ├── settings-rpc.js             # Plugins 页配置 Host RPC（/dsh-pure owner-only config/get · config/save · models/list）
+│   ├── rules-sync.js               # profile 加载时自动写入/刷新托管 $DSH_HOME/AGENTS.md（auto 模式，核心在 lib/rules-sync-core.js）
+│   ├── pure-service.js             # Host 共享核心服务（组合 lib/model-catalog.js + lib/audit-aggregator.js）
+│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长；前两者为兼容兜底）
+│   ├── settings-rpc.js             # Plugins 页配置 Host RPC（/dsh-pure owner-only config/get · config/save · models/list；复用 lib/model-catalog.js）
 │   ├── state-store.js              # 基于 DSH storage/storage-domain 的会话角色/工具白名单 + pureagy run 映射库
 │   ├── role-delegation.js          # 5 角色委派工具（parent delivery 立即返回） + pureagy_wait/cancel + 共享 activeHandles + agent/created 裁剪
 │   ├── policy.js                   # 主模式工具白名单（严禁暴露通用 subagent）
-│   ├── guard.js                    # 纯 JS 轻量命令/写入/路径护栏 + 预 spill 脱敏 + bash 直启 agy_run.py 拒绝
+│   ├── guard.js                    # 薄装配层：装配 tools/pre-execute · execute · post-execute hook 并再导出公共 API
+│   ├── guard/rules.js              # 脱敏规则包加载/校验与 redactText/sanitize 原语
+│   ├── guard/path-guard.js         # 敏感路径判定（.env/凭据目录/realpath 回退）
+│   ├── guard/command-guard.js      # 命令表/tokenize/checkCommand/checkWritePayload + bash 直启 agy_run.py 拒绝
+│   ├── guard/result-guard.js       # 工具结果脱敏决策核（execute 与 post-execute 共用）
+│   ├── ctx-service.js              # 可选服务访问器（ctx.get 单通道）
+│   ├── lib/shared.js               # 跨 plugin/scripts 的公共常量与纯函数（isPlainObject/路径包含/事件读取/resolveDshHome）
+│   ├── lib/session-classifier.js   # 会话归类与 subagent/descriptor 判定（policy 与 role-delegation 共用）
+│   ├── lib/model-catalog.js        # 配置读写 + Host/agy 模型目录（不依赖隔离态 pureStateStore）
+│   ├── lib/audit-aggregator.js     # 会话审计聚合（依赖 pureStateStore + 只读会话服务）
+│   ├── lib/rules-sync-core.js      # 规则安全同步核心（plan/apply/rollback + 归属校验/备份/原子写）
+│   ├── lib/rules-compose.js        # rules/AGENTS.md 合成
 │   └── preset-locale/dsh-pure/     # 唯一预设中英文文案
 ├── client/                         # DSH Client Slot 原生 React 组件（Plugins 页配置卡 + 会话上下文审计）
-│   ├── index.tsx                   # 唯一手写入口：plugins.bundle.config 配置卡（/dsh-pure RPC）+ 会话侧栏审计（commands）
+│   ├── index.tsx                   # Web 客户端入口：plugins.bundle.config 配置卡（/dsh-pure RPC）+ 会话侧栏审计（commands）
 │   ├── RoleModelSettings.tsx       # 三场景（设计/开发/独立审查）+ 辅助角色共 7 个模型配置档与工作流轮次配置
 │   ├── ContextAuditPanel.tsx       # 零上下文开销审计视图（借鉴 pi-context-view）
+│   ├── role-meta.ts                # 统一角色元数据与中文标签（配置卡与审计面板共用）
+│   ├── ctx-helper.ts               # 客户端可选服务访问器
 │   ├── styles.ts                   # 使用 --dsw-* 主题 token 的组件样式（明暗主题自适应）
 │   ├── numeric-drafts.js           # 共享数字草稿校验纯函数（可直测）
 │   └── bundle.js                   # 生成物：scripts/build-client.mjs 编译输出（禁止手改）
@@ -118,11 +131,12 @@ DSH-Pure/
 │   ├── pureagy/                    # 未修改 agy 无头 CLI 只读执行器（agy_run.py + 收口后的 SKILL.md）
 │   └── easyresearch/               # 联网深度调研编排（调 delegate_research）
 ├── scripts/                        # 规则合成/安全迁移器/探针与冒烟
-│   ├── compose-rules.mjs           # 合成 rules/AGENTS.md
-│   ├── build-client.mjs            # esbuild 由 client/index.tsx 单源生成 client/bundle.js（--check 校验同步）
-│   ├── dsh-pure-sync.mjs           # 安全迁移器（归属校验/备份/check/apply/rollback）
+│   ├── compose-rules.mjs           # 薄 CLI：合成 rules/AGENTS.md（核心在 plugin/lib/rules-compose.js）
+│   ├── build-client.mjs            # esbuild 由 client/index.tsx + 兄弟模块生成 client/bundle.js（--check 校验同步）
+│   ├── dsh-pure-sync.mjs           # 安全迁移器 CLI（plan/apply/rollback 在 plugin/lib/rules-sync-core.js）
 │   ├── dsh-pure-update.mjs         # 包更新封装脚本（更新后以新装包跑 dsh-pure-sync --apply）
 │   ├── dsh-pure-uninstall.mjs      # 完整卸载器（依赖/选择/patch 行/state/备份/AGENTS.md/临时运行）
+│   ├── lib/cli-utils.mjs           # CLI 公共 helper（isMainModule/pnpm 入口正则/共享常量再导出）
 │   ├── phase0-probes.mjs           # Phase 0 实机探针清单与就绪检查
 │   └── sdk-smoke.mjs               # 隔离 SDK 冒烟脚本（initialize 校验）
 └── tests/                          # Node 回归测试（Python 测试位于 guards/ 与 skills/*/tests/）
@@ -134,10 +148,10 @@ DSH-Pure/
 flowchart TB
     Dev["开发者"] --> SettingsUI["Plugins 页 DSH-Pure 配置卡 (plugins.bundle.config)"]
     SettingsUI <-->|"/dsh-pure Connection RPC<br/>config/get · config/save · models/list"| SettingsRpc["settings-rpc.js（owner-only）"]
-    SettingsRpc <--> Svc["共享核心服务 (pure-service.js)<br/>configEditor.edit() / Host 模型目录 / agy models"]
+    SettingsRpc <--> Svc["模型目录与配置 (lib/model-catalog.js)<br/>configEditor.edit() / Host 模型目录 / agy models"]
     Dev --> AuditUI["会话面板 DSH-Pure 审计 (pure-audit)"]
     AuditUI <-->|"commands Remote (JSON-in-text)<br/>pure-audit"| Cmds["Session Commands (commands.js)<br/>recordInput=false"]
-    Cmds <--> Svc
+    Cmds <--> Svc2["pure-service.js（model-catalog + audit-aggregator）"]
     Svc <--> HostCfg["DSH Profile Config (.volatile())<br/>+ Host subagentModelSelection 授权白名单"]
 
     Dev --> Pure["DSH 唯一模式: dsh-pure<br/>无通用 subagent · 5 角色委派 + subagent-control + pureagy_wait/cancel"]
@@ -182,8 +196,8 @@ flowchart TB
    - **不再把“storage 有记录或属于 live subagent tree”作为进入子会话检查的前置条件**。父会话离线、live tree 不可得或 storage 丢记录时，不能因此漏判；唯一豁免必须是上述已验证的 fork 元数据，不能靠 agent name、label 或角色记录猜测。若某版本 DSH 无法可靠提供 fork 证明，则一律按第 3 条 fail-closed（把子会话 fork 视为不支持）。
    - 仍不依赖延迟写入的父 catalog。
 3. **`state-store` 持久化与生命周期（DSH `storage` / `storage-domain`）**：
-   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `failed`（子代理结果 Promise 拒绝时写回）。记录只含 `childId/parentSessionId/role/runner/status/published/allowedTools/createdAt/updatedAt`（v3.5 去掉 `budget/counts/tripReason` 与 `tripped` 状态）。
-   - **保留策略（不破坏正常冷恢复）**：只要对应的子 Session 仍存在且可恢复，其角色记录（`active` / `completed` / `failed`）**永久保留、不按 7 天删除**；归档与自动归档只是可逆隐藏，可通过 `unarchiveSession` 恢复，**不得清理角色记录**。7 天惰性 GC **仅清理** `aborted` 记录，以及**真实持久化删除、已不可恢复**的子 Session 记录（未发布记录同样需 `isSessionPermanentlyDeleted` 证成且无在线 handle，避免误删 `markSubagentPublished` 瞬时失败的存活记录）。
+   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `failed`（子代理结果 Promise 拒绝时写回）。记录只含 `childId/parentSessionId/role/status/allowedTools/createdAt/updatedAt`（v3.5 去掉 `budget/counts/tripReason` 与 `tripped` 状态；随后清理了只写不读的 `runner` / `published` 字段与 `markSubagentPublished` 写入）。
+   - **保留策略（不破坏正常冷恢复）**：只要对应的子 Session 仍存在且可恢复，其角色记录（`active` / `completed` / `failed`）**永久保留、不按 7 天删除**；归档与自动归档只是可逆隐藏，可通过 `unarchiveSession` 恢复，**不得清理角色记录**。7 天惰性 GC **仅清理** `aborted` 记录，以及**真实持久化删除、已不可恢复**的子 Session 记录（无在线 handle 的存活记录同样需 `isSessionPermanentlyDeleted` 证成，避免误删在线子代理的记录）。
    - **`storage` 不可用**：任何读写异常均按 fail-closed 处理，拒绝派发或恢复子会话。
 4. **委派工具的返回与 delivery 契约**：
    - 五个 `delegate_*` 使用 `ctx.subagents.startActivation({..., delivery: "parent"})`，**立即返回纯 JSON** `{childId, name, role, runner}`，不等待 `result` Promise、不阻塞主会话；子代理完成结果由 DSH completion notice 异步投递。启动/校验失败直接返回工具错误。
@@ -216,7 +230,7 @@ flowchart TB
   - 配置卡挂载后立即 `config/get` 渲染表单，`models/list` 独立并行加载（`agy models` 慢或不可用不阻塞表单/保存），支持显式「重新加载」与「保存更改」；不轮询。保存结果经 `pureConfig.updateWithMeta(..., { persist: true })` 热更新并返回 `persisted`。
   - `RoleModelSettings.tsx` 使用 `--dsw-*` 主题 token 与 CSS 状态样式（加载骨架、未保存/已同步状态、内联错误），按三个核心场景分区：**设计**（`design` + `designReview`）、**开发**（`dev` + `review`）、**独立审查**（`standaloneReview`），另有「工作流软预算」与「辅助角色」（`scout` / `research`）。`pureagy` 卡片只读展示 `reasoningEffort: inherit`（随模型名后缀），`dsh_subagent` 卡片保留推理深度下拉；`dsh_subagent` 的模型选择改为与官方「子智能体」设置页同源的下拉：`models/list` 返回 `dshCatalog`（Host `modelController.catalog()` 的提供方分组、显示名；缺服务时回退 `llm` 注册表或兼容 `modelCatalog`）、`dshAuthorized`/`dshSelectionEnabled`/`dshDefaultRoute`（Host `subagentModelSelection` 实时授权），下拉固定含「与父 Agent 相同（inherit，继承主代理）」，仅已授权路由可选，未授权模型置灰并标注，官方开关关闭或授权列表为空时给出提示并只允许 `inherit`；推理深度下拉取所选模型目录的 `reasoningEfforts` 并按 `DSH_EFFORTS` 裁剪，`off` 在 Host 归一化与客户端双重剔除，未设置、切换模型后不支持或无法识别的值回落 `high`（已保存但不支持的值仍显示并标注「当前模型不支持」）；保存 payload 只有 `{ roles, workflow }`。
 - **通信协议（会话面板审计 Commands Remote）**：
-  - `plugin/pure-service.js` 承载全部核心逻辑，与 Host 角色工具、`settings-rpc.js` 复用同一实现。
+  - `plugin/lib/model-catalog.js` 承载配置读写与 Host/agy 模型目录（不依赖隔离态 `pureStateStore`，根层 `settings-rpc.js` 直接复用，避免实例化第二份 pureService）；`plugin/lib/audit-aggregator.js` 承载审计聚合；`plugin/pure-service.js` 只做两者组合并提供 `pureService` 服务。
   - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**（保留给工作流/兼容调用；会话面板只使用 **`pure-audit`**）。
   - **输入协议**：`commands.execute(agent, line, ...)` 的 `line` 使用 `/pure-config <JSON>` 形式；`rawInput` 必须是版本化 JSON 信封。`pure-config` 支持 `{"schemaVersion":1,"op":"get"}` 与 `{"schemaVersion":1,"op":"save","config":{...}}`；`pure-models` / `pure-audit` 的 `op` 可省略（默认分别为 `list` / `audit`）。解析失败返回结构化错误，不修改配置。
   - **输出协议**：`CommandResult.text` 固定输出 `{"schemaVersion":1,"ok":true,"data":...}`（失败为 `{"schemaVersion":1,"ok":false,"error":"..."}`）；UI 必须校验 `schemaVersion` 并解析 JSON。
@@ -227,7 +241,7 @@ flowchart TB
   - 工具调用数、工具耗时、各角色耗时来自 `tool/call` / `tool/result` 与 `state-store` 的角色映射；跨子代理统计必须读取对应子 Session，不能只读主会话日志。
   - `contextBreakdown` 的 system/tools/message 与“静态基线/历史/工具输出”均属启发式估算，不是账单或精确归因；UI 必须标注估算口径。只输出计数、耗时和 token 汇总，不返回 prompt、模型输出或工具原文；目标 ≤4 KiB，并受统一 32 KiB 硬上限保护。
   - **冷子会话读取**：子会话统计以受限并发（当前 4）读取 `sessionQuery.observeSession()`；该调用返回带 `[Symbol.dispose]()` 的 `SessionObservation` 租约，聚合复制完成后必须在 `finally` 中释放（兼容 `dispose()`/`close()` 旧 shim），避免“刷新审计”泄漏观察句柄。
-- **Web 客户端单源构建**：`client/index.tsx` 是唯一手写入口，`scripts/build-client.mjs` 用 esbuild 编译 `client/*.tsx`（React 外置）并包成 DSH `window.__ModuleLoader__.load({id, factory})` 工厂输出 `client/bundle.js`；`npm test` 校验产物与源同步（`--check`），禁止手工维护第二份实现。
+- **Web 客户端单源构建**：`client/index.tsx` 是 Web 客户端入口，与 `RoleModelSettings.tsx`、`ContextAuditPanel.tsx`、`role-meta.ts`、`ctx-helper.ts`、`numeric-drafts.js`、`styles.ts` 等兄弟模块一起由 `scripts/build-client.mjs` 用 esbuild 编译（React 外置）并包成 DSH `window.__ModuleLoader__.load({id, factory})` 工厂输出 `client/bundle.js`；`npm test` 校验产物与源同步（`--check`），禁止手工维护第二份实现。
 - **runner 判别校验 Config（`.volatile()`；先套 runner 默认值，再经共享的 `migrateLegacyRoleConfig` 迁移旧字段，最后由 `validateRoleConfig` 校验并补全 runner 对应字段，避免联合分支默认值串字段，也避免 Loader 在 `apply()` 前拒绝旧持久化配置）**：
   - `runner: "dsh_subagent"` → `{ runner, provider, model, reasoningEffort }`（参与 Host `subagentModelSelection` 白名单预检；`reasoningEffort` 可选 `inherit|none|minimal|low|medium|high|xhigh|max`，**默认 `high`**；`off` 已移除，旧值迁移为 `high`）；
   - `runner: "pureagy"` → `{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不参与 Host allowlist 预检；`reasoningEffort` 只允许 `inherit`，Host 不传 `--effort`，档位由模型名后缀决定）；
@@ -241,14 +255,14 @@ flowchart TB
 ### Phase 0：冻结基线 + 3 项活跃实机探针（探针 2 已随 v3.5 移除；半天）
 1. **冻结工作区基线**：提交/整理当前 `DSH-Pi` 未提交修改与删除。
 2. **探针 1（`subagent/descriptor` 判定 + `agent/created` 强裁剪 + `storage`）**：验证“无 descriptor 放行、descriptor 默认进入子会话检查、仅已验证用户 fork root 豁免”的单一真理表，并验证 storage 丢失/父会话离线时仍 fail-closed；实测**用户从子会话 fork 出的独立根会话**是否继承 descriptor，并确认可可靠识别的 fork 信号（若无则明确拒绝子会话 fork）；强制断言**冷恢复受管子代理始终保留 `header.origin === "subagent"`**，**普通用户 fork 的 `inheritedEventCount` 必然 > 0**，且 `isSeeded` 但无正向继承计数或带 `origin: "subagent"` 的会话绝不被豁免为 user fork root；验证 `tools.restrict` 早于首步读取工具面；验证 `.volatile()` 编辑不撤限制；验证归档/取消归档不会触发角色记录 GC。
-3. **探针 2（已随 v3.5 移除）**：原「冷恢复 + 插件重启后的三层硬熔断」探针作废；`scripts/phase0-probes.mjs` 已删除该条目。剩余探针 1/3/4 继续覆盖 descriptor 判定、命令协议与 pureagy Runner。
+3. **探针 2（已随 v3.5 移除）**：原「冷恢复 + 插件重启后的三层硬熔断」探针作废；`scripts/phase0-probes.mjs` 已删除该条目。剩余探针 1/3/4 继续覆盖 descriptor 判定、命令协议与 pureagy Runner。探针输出以 `manualGates` 列出仍需人工核验的探针 id，退出码语义不变（无 live DSH 为 2、smoke 失败为 1、smoke 通过但人工门未清为 3）。
 4. **探针 3（Commands Remote JSON-in-text / 正式 `@Remote` 可行性）**：验证会话侧栏 Slot 调用 `pure-config` / `pure-models` / `pure-audit`、输入 JSON 信封与 `configEditor.edit()`；确认 `command/run`、`command/done`（含 `result.text`）被写入会话日志的副作用，并验证不轮询、结果上限与最小化策略；验证 `pure-audit` 从 `tokenMeter`/tool events/子 Session 聚合且不返回原文、目标 ≤4 KiB；确认是否具备正式 `@Remote` 装配条件。
 5. **探针 4（`pureagy` Host Runner 与重启恢复）**：验证 `${totalTimeoutSec}s` 参数、**启动前写入 `starting` 的 `runId → runDir`** 后调用 `start`、归属与受控路径校验、重启后的 `wait(45s)`/`cancel` 及 `--timeout` 进程清理；验证 `starting` 崩溃后由 wait/cancel 根据 runner 锁与 `meta.json`/`final.json` 自愈为 running/终态/aborted，以及终态记录 7 天保留与清理。
 
 ### Phase 1：单仓融合、旧技能清理与安全迁移器（1–2 天）
 1. 更名 `@local/dsh-pure`，`engines.dsh` 锁定 `^0.3.0-rc.5`；迁入 `easy_ai` 的 `rules/`、`guards/`、`skills/{puredev,pureagy,easyresearch}`（更新 `pureagy/SKILL.md` 收口调用路径，舍弃 `bench/` 与多宿主脚本）。
 2. `dsh-skill-filesystem` 配置 `bundledSkillDir` 挂载包内 `skills/`；`plugin/guard.js` 在 Host 进程内纯 JS 执行命令/写入/路径守卫，并加载同仓 `guards/redaction-rules.json`。
-3. 实现 `scripts/dsh-pure-sync.mjs`（保留归属校验、冲突阻断、备份、`--check`、`--rollback`）：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理 `~/.agents/skills/{puredev,pureagy,easyresearch}` 受管遮蔽副本（见 `SHADOWED_SKILLS`）。`plugin/rules-sync.js`（行 `pure-rules-sync`）在每次 profile 加载时以 `auto` 模式调用同一套 `planSync/applySync`：只写带托管标记的 `AGENTS.md`（缺失或过期才写，原子替换），符号链接、未托管文件与遮蔽技能副本留给显式 `dsh-pure-sync --apply`；`dsh-pure-update` 更新成功后以新装包里的 `dsh-pure-sync --apply` 子进程跑一次完整同步，因此安装与更新无需手工 sync。
+3. 实现 `plugin/lib/rules-sync-core.js`（归属校验、冲突阻断、备份、`--check`、`--rollback`）与薄 CLI `scripts/dsh-pure-sync.mjs`：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理 `~/.agents/skills/{puredev,pureagy,easyresearch}` 受管遮蔽副本。`plugin/rules-sync.js`（行 `pure-rules-sync`）在每次 profile 加载时以 `auto` 模式调用同一套 `planSync/applySync`：只写带托管标记的 `AGENTS.md`（缺失或过期才写，原子替换），符号链接、未托管文件与遮蔽技能副本留给显式 `dsh-pure-sync --apply`；`dsh-pure-update` 更新成功后以新装包里的 `dsh-pure-sync --apply` 子进程跑一次完整同步，因此安装与更新无需手工 sync。
 4. 在 `plugin/guard.js` 的 bash pre-execute 增加 DSH-Pure 专属规则：拒绝模型直接经 `bash` 执行包内 `agy_run.py`（含等价绝对路径/脚本名）；Host 角色工具直启 runner 不受影响，并补充回归测试。
 
 ### Phase 2：角色委派与会话侧栏 UI（2–3 天）

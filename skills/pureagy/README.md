@@ -9,7 +9,7 @@
 
 - **架构设计**：调用 `delegate_design`（`roles.design.runner == "pureagy"`，Host 以 `--mode design` 启动）。
 - **审查任务**：调用 `delegate_review` 并按 `stage` 路由——`stage: "design"` → `roles.designReview`（设计审查）、`stage: "dev"` → `roles.review`（开发/代码终审）、省略或 `stage: "standalone"` → `roles.standaloneReview`（独立审查）；开发/代码终审**必须显式传 `stage: "dev"`**。
-- **等待 / 取消**：调用 `pureagy_wait(runId, timeoutSec=45)` / `pureagy_cancel(runId)`。
+- **等待 / 取消**：调用 `pureagy_wait(runId, timeoutSec=120)` / `pureagy_cancel(runId)`。
 - **运行护栏**：`plugin/guard.js` 会在 `tools/pre-execute` 拒绝模型经 `bash` 直接调用 `agy_run.py`。
 
 ## 验证
