@@ -433,6 +433,39 @@ test('dispatchDshSubagent passes signal/cwd/agentOptions and honors DSH rc.5 sta
   }
 })
 
+test('delegate_design on the dsh_subagent runner carries the design pairing reminder', async () => {
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+    startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+  }
+  const { ctx, delegation } = makeHarness({ subagents })
+  await ctx.get('pureConfig').update({
+    ...DEFAULT_CONFIG,
+    roles: {
+      ...DEFAULT_CONFIG.roles,
+      design: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+    },
+  }, { persist: false })
+
+  const parent = { id: 'parent-design', session: { id: 'parent-design', header: { cwd: process.cwd() }, events: [] } }
+  const res = await delegation.dispatchRole(parent, 'design', { prompt: 'Design module X' })
+  assert.equal(res.isError, false)
+  assert.equal(res.value.role, 'design')
+  assert.equal(res.value.runner, 'dsh_subagent')
+  assert.equal(res.value.model, 'deepseek-official/deepseek-flash')
+  // design must be followed by a design-stage review regardless of runner.
+  assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"design")')
+  const rec = await ctx.get('pureStateStore').getSubagent(res.value.childId)
+  assert.equal(rec.role, 'design')
+  assert.equal(rec.runner, 'dsh_subagent')
+
+  // Roles with no pairing obligation still carry no reminder.
+  const scout = await delegation.dispatchRole(parent, 'scout', { prompt: 'Scan repo' })
+  assert.equal(scout.isError, false)
+  assert.equal(scout.value.runner, 'dsh_subagent')
+  assert.equal(Object.hasOwn(scout.value, 'nextRequiredStep'), false)
+})
+
 test('registered delegate tools declare DSH output contracts, expose cwd only for design/review, and return canonical values', async () => {
   const registered = new Map()
   const services = new Map([

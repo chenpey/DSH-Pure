@@ -83,7 +83,9 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
 // transport code to an actionable hint so a user who opened a delegated
 // sub-session gets guidance instead of the raw English transport error.
 const SUBAGENT_BUSY_CODE = 'session/agent-busy'
-const SUBAGENT_BUSY_HINT = '子代理会话不支持在此生成审计快照，请在父会话查看上下文审计。'
+// The Host side is not verified to raise this code only on subagent sessions,
+// so the hint covers a busy session as well.
+const SUBAGENT_BUSY_HINT = '子代理会话或会话正忙时无法在此生成审计快照，请在父会话查看上下文审计。'
 
 /**
  * RemoteResult.error shape is not contractually fixed (Host may put the code in
@@ -91,17 +93,25 @@ const SUBAGENT_BUSY_HINT = '子代理会话不支持在此生成审计快照，�
  * detect the subagent refusal on both faces and fall back to the original
  * message for every other error.
  */
+function errorCodeTokens(code: any): string[] {
+  if (Array.isArray(code)) return code.map(String)
+  if (typeof code === 'string') return [code]
+  if (code && typeof code === 'object') return Object.values(code).map(String)
+  return []
+}
+
+/**
+ * Token-exact match on `error.code` (no substring/joined matching, so an
+ * unrelated code such as `x/session/agent-busy` stays untouched) plus a
+ * bounded prefix match on `message` (`code`, `code:...`, `code ...`).
+ */
 function describeCommandError(error: any): string {
   const rawMessage = typeof error?.message === 'string' ? error.message : ''
-  const rawCode = error?.code
-  const codeText = Array.isArray(rawCode)
-    ? rawCode.map(String).join(',')
-    : rawCode && typeof rawCode === 'object'
-      ? Object.values(rawCode).map(String).join(',')
-      : String(rawCode ?? '')
-  if (codeText.includes(SUBAGENT_BUSY_CODE) || rawMessage.includes(SUBAGENT_BUSY_CODE)) {
-    return SUBAGENT_BUSY_HINT
-  }
+  const isBusyCode = errorCodeTokens(error?.code).some(token => token === SUBAGENT_BUSY_CODE)
+  const isBusyMessage = rawMessage === SUBAGENT_BUSY_CODE
+    || rawMessage.startsWith(`${SUBAGENT_BUSY_CODE}:`)
+    || rawMessage.startsWith(`${SUBAGENT_BUSY_CODE} `)
+  if (isBusyCode || isBusyMessage) return SUBAGENT_BUSY_HINT
   return rawMessage || 'DSH-Pure command failed'
 }
 

@@ -790,7 +790,11 @@ export function createRoleDelegation(ctx, internals = {}) {
       model,
       // Pairing reminder for the two roles that must be followed by an
       // independent review; scout/research/review carry no such obligation.
-      ...(role === 'dev' ? { nextRequiredStep: 'delegate_review(stage:"dev")' } : {}),
+      // `design` can also run on the dsh_subagent runner (config allows both
+      // runners), so it carries the same reminder as on the pureagy runner.
+      ...(role === 'dev'
+        ? { nextRequiredStep: 'delegate_review(stage:"dev")' }
+        : (role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {})),
     })
   }
 
@@ -1012,13 +1016,17 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     // Terminal payload shared by both final.json paths: report the model the run
     // was dispatched with and, for a design run, the pairing review reminder.
+    // The reminder only applies to a `completed` design run: failed/canceled/
+    // timed_out/aborted runs produced no design to review.
     const terminalPayload = (status, finalPath, finalJson) => ({
       runId: record.runId,
       status,
       terminal: true,
       model: record.model ?? null,
       result: compactPureagyFinalJson(finalJson, finalPath),
-      ...(record.role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {}),
+      ...(status === 'completed' && record.role === 'design'
+        ? { nextRequiredStep: 'delegate_review(stage:"design")' }
+        : {}),
     })
 
     if (TERMINAL_PUREAGY_STATUSES.has(record.status)) {

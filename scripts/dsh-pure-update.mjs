@@ -60,7 +60,7 @@ if (!pnpmJsEntry) {
     // Windows `pnpm.cmd` is a shell wrapper: spawning it without a shell fails
     // (EINVAL on Node >= 22.19) and a shell would be an injection surface, so it is
     // reported instead of attempted. Other non-pnpm launchers keep the generic error.
-    console.error(`dsh-pure-update: 检测到 Windows pnpm.cmd（${npmExecPath}）：它是 shell 包装脚本，不经 shell 无法直接启动；请通过 pnpm 的 JS 入口（pnpm.cjs / pnpm.mjs）或合适的 shell 运行 dsh-pure-update`)
+    console.error(`dsh-pure-update: 检测到 Windows pnpm.cmd（${npmExecPath}）：它是 shell 包装脚本，不经 shell 无法直接启动；请通过 pnpm 的 JS 入口（pnpm.cjs / pnpm.mjs）或合适的 shell 运行 dsh-pure-update，或直接运行 pnpm update @local/dsh-pure 后执行 dsh-pure-sync --apply`)
     process.exit(1)
   } else {
     console.error(`dsh-pure-update: npm_execpath 不是 pnpm 入口（${npmExecPath}）；请通过 pnpm 执行 dsh-pure-update`)

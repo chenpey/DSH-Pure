@@ -571,6 +571,9 @@ test('pureagy_wait reports the dispatched model and the design pairing reminder 
     assert.equal(live.value.model, 'design-y-high')
     assert.equal(live.value.nextRequiredStep, 'delegate_review(stage:"design")')
 
+    // Only a completed design run asks for a review; see the dedicated
+    // non-completed terminal test below for failed/canceled/aborted/timed_out.
+
     // A review run reports its model but never asks for a further review.
     const reviewDir = join(pureagyRoot, 'run-review-done')
     mkdirSync(reviewDir, { recursive: true })
@@ -581,6 +584,66 @@ test('pureagy_wait reports the dispatched model and the design pairing reminder 
     assert.equal(review.isError, false)
     assert.equal(review.value.model, 'review-b-low')
     assert.equal(Object.hasOwn(review.value, 'nextRequiredStep'), false)
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy_wait omits the design pairing reminder for non-completed terminal runs', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-test-wait-noncomplete-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const agent = { id: 'sess-1', session: { id: 'sess-1', events: [] } }
+
+    // Path A: the record is already terminal, so final.json is read directly.
+    const failedDir = join(pureagyRoot, 'run-design-failed')
+    mkdirSync(failedDir, { recursive: true })
+    writeFileSync(join(failedDir, 'final.json'), JSON.stringify({ status: 'FAILED', error: 'runner crashed' }))
+    await store.reservePureagyRun({ runId: 'run-design-failed', runDir: failedDir, parentSessionId: 'sess-1', role: 'design', model: 'design-z-high' })
+    await store.updatePureagyRun('run-design-failed', { status: 'failed' })
+    const direct = createRoleDelegation(ctx, { pureagyRoot })
+    const failed = await direct.handlePureagyWait(agent, { runId: 'run-design-failed' })
+    assert.equal(failed.isError, false)
+    assert.equal(failed.value.terminal, true)
+    assert.equal(failed.value.status, 'failed')
+    assert.equal(failed.value.model, 'design-z-high')
+    assert.equal(Object.hasOwn(failed.value, 'nextRequiredStep'), false, 'a failed design run has no design to review')
+
+    // An aborted design run (startup failure / rollback) likewise asks for nothing.
+    const abortedDir = join(pureagyRoot, 'run-design-aborted')
+    mkdirSync(abortedDir, { recursive: true })
+    await store.reservePureagyRun({ runId: 'run-design-aborted', runDir: abortedDir, parentSessionId: 'sess-1', role: 'design', model: 'design-a-high' })
+    await store.updatePureagyRun('run-design-aborted', { status: 'aborted' })
+    const aborted = await direct.handlePureagyWait(agent, { runId: 'run-design-aborted' })
+    assert.equal(aborted.isError, false)
+    assert.equal(aborted.value.status, 'aborted')
+    assert.equal(Object.hasOwn(aborted.value, 'nextRequiredStep'), false, 'an aborted design run has no design to review')
+
+    // Path B: the wait probe surfaces a canceled design run.
+    let probeRunDir = null
+    const probeDelegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: () => {
+        writeFileSync(join(probeRunDir, 'final.json'), JSON.stringify({ status: 'CANCELED' }))
+        return { status: 0, stdout: '[pureagy] WAIT status=canceled', stderr: '' }
+      },
+    })
+    probeRunDir = join(pureagyRoot, 'run-design-canceled')
+    mkdirSync(probeRunDir, { recursive: true })
+    writeFileSync(join(probeRunDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 7, pgid: 7 }))
+    await store.reservePureagyRun({ runId: 'run-design-canceled', runDir: probeRunDir, parentSessionId: 'sess-1', role: 'design', model: 'design-w-high' })
+    await store.updatePureagyRun('run-design-canceled', { status: 'running' })
+    const canceled = await probeDelegation.handlePureagyWait(agent, { runId: 'run-design-canceled' })
+    assert.equal(canceled.isError, false)
+    assert.equal(canceled.value.status, 'canceled')
+    assert.equal(canceled.value.model, 'design-w-high')
+    assert.equal(Object.hasOwn(canceled.value, 'nextRequiredStep'), false, 'a canceled design run has no design to review')
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
   }

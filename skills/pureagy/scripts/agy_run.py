@@ -1923,6 +1923,8 @@ def _publish_artifacts(state: RunState, final: Dict[str, Any]) -> bool:
     except Exception as exc:
         # The pre-failure meta is not a result: downgrade the in-memory snapshot so a
         # re-entrant _finalize cannot report the success code it still carries.
+        detail = "%s: %s" % (type(exc).__name__, exc)
+        state.warnings.append(_truncate_error("meta.json publish failed: %s" % detail))
         meta["runner_exit_code"] = EXIT_ERROR
         meta["final_status"] = "ERROR"
         meta["structured_output_valid"] = False

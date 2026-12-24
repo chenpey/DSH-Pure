@@ -185,9 +185,12 @@ export function ContextAuditPanel({
             存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。
           </div>
         )}
-        {delegations.length === 0 ? (
+        {/* `delegations` is also empty after the 4 KiB trim, so the empty
+            placeholder must stay off when the Host flagged truncation. */}
+        {delegations.length === 0 && audit.delegationsTruncated !== true && (
           <div className="dsh-pure-audit-empty">暂无委派记录</div>
-        ) : (
+        )}
+        {delegations.length > 0 && (
           <div className="dsh-pure-table-wrap">
             <table className="dsh-pure-table">
               <thead>
@@ -203,7 +206,7 @@ export function ContextAuditPanel({
                   <tr key={item?.id ?? index}>
                     <td>{roleLabel(String(item?.role ?? ''))}</td>
                     <td>{item?.runner ?? '—'}</td>
-                    <td>{item?.model ?? '—'}</td>
+                    <td>{item?.model || '—'}</td>
                     <td>{item?.status ?? '—'}</td>
                   </tr>
                 ))}

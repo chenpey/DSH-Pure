@@ -764,6 +764,109 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
   assert.equal(after.data.delegations[0].id, 'child-review-1')
 })
 
+test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation with a later stage-matched completed review', async () => {
+  const auditFor = async (childRecords, pureagyRecords = []) => {
+    const services = new Map([
+      ['pureStateStore', {
+        listSubagentsByParent: async () => childRecords,
+        listPureagyRunsByParent: async () => pureagyRecords,
+      }],
+      ['sessions', { get: async () => ({ id: 'main-pair', events: [] }) }],
+    ])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    return createPureService(ctx).getAudit('main-pair')
+  }
+  const child = (childId, role, status, createdAt) => ({ childId, role, status, createdAt })
+  const run = (runId, role, status, createdAt) => ({ runId, role, status, createdAt })
+
+  // An aborted dispatch (failed/rolled-back start) produced no work to review.
+  const abortedOnly = await auditFor([child('c-aborted', 'dev', 'aborted', 100)])
+  assert.equal(abortedOnly.hasDevWithoutReview, false, 'aborted dev delegations never require a review')
+  assert.equal(abortedOnly.delegations.length, 1, 'aborted rows still appear in the delegation summary')
+  assert.equal(abortedOnly.delegations[0].status, 'aborted')
+
+  // A completed review closes the gap only when it is not older than the newest dev.
+  const earlyReview = await auditFor([
+    child('c-dev', 'dev', 'completed', 100),
+    child('c-review', 'review', 'completed', 50),
+  ])
+  assert.equal(earlyReview.hasDevWithoutReview, true, 'a review older than the newest dev delegation does not cover it')
+
+  const devReview = await auditFor([
+    child('c-dev', 'dev', 'completed', 100),
+    child('c-review', 'review', 'completed', 200),
+  ])
+  assert.equal(devReview.hasDevWithoutReview, false)
+
+  const sameTime = await auditFor([
+    child('c-dev', 'dev', 'completed', 100),
+    child('c-review', 'review', 'completed', 100),
+  ])
+  assert.equal(sameTime.hasDevWithoutReview, false, 'createdAt ties cover the delegation (>=)')
+
+  const failedReview = await auditFor([
+    child('c-dev', 'dev', 'completed', 100),
+    child('c-review', 'review', 'failed', 200),
+  ])
+  assert.equal(failedReview.hasDevWithoutReview, true, 'only a completed review covers a delegation')
+
+  // Stage pairing: `review` pairs with dev only, `designReview` with design only.
+  const designWithDevReview = await auditFor(
+    [child('c-review', 'review', 'completed', 200)],
+    [run('agy-design', 'design', 'completed', 100)],
+  )
+  assert.equal(designWithDevReview.hasDevWithoutReview, true, 'a dev-stage review does not cover a design delegation')
+
+  const designWithDesignReview = await auditFor(
+    [child('c-design-review', 'designReview', 'completed', 200)],
+    [run('agy-design', 'design', 'completed', 100)],
+  )
+  assert.equal(designWithDesignReview.hasDevWithoutReview, false)
+
+  const devWithDesignReview = await auditFor(
+    [child('c-dev', 'dev', 'completed', 100), child('c-design-review', 'designReview', 'completed', 200)],
+  )
+  assert.equal(devWithDesignReview.hasDevWithoutReview, true, 'a design-stage review does not cover a dev delegation')
+
+  // standaloneReview covers both dev and design.
+  const standaloneOverDev = await auditFor([
+    child('c-dev', 'dev', 'completed', 100),
+    child('c-standalone', 'standaloneReview', 'completed', 200),
+  ])
+  assert.equal(standaloneOverDev.hasDevWithoutReview, false, 'standaloneReview covers dev')
+  const standaloneOverDesign = await auditFor(
+    [child('c-standalone', 'standaloneReview', 'completed', 200)],
+    [run('agy-design', 'design', 'completed', 100)],
+  )
+  assert.equal(standaloneOverDesign.hasDevWithoutReview, false, 'standaloneReview covers design')
+
+  // The newest dev/design record decides; an aborted record never becomes the newest.
+  const newestWins = await auditFor(
+    [child('c-dev', 'dev', 'completed', 100), child('c-review', 'review', 'completed', 200)],
+    [run('agy-design-new', 'design', 'running', 300)],
+  )
+  assert.equal(newestWins.hasDevWithoutReview, true, 'a dev review older than the newest design delegation does not cover it')
+
+  const abortedNewest = await auditFor(
+    [child('c-dev', 'dev', 'completed', 100), child('c-review', 'review', 'completed', 200)],
+    [run('agy-design-aborted', 'design', 'aborted', 300)],
+  )
+  assert.equal(abortedNewest.hasDevWithoutReview, false, 'an aborted design run is ignored when picking the newest delegation')
+
+  // Undated records: a missing delegation createdAt counts as -Infinity and a
+  // missing review createdAt counts as 0, so an undated completed review covers it.
+  const undated = await auditFor([
+    { childId: 'c-dev-undated', role: 'dev', status: 'completed' },
+    { childId: 'c-review-undated', role: 'review', status: 'completed' },
+  ])
+  assert.equal(undated.hasDevWithoutReview, false)
+
+  // No dev/design record at all -> nothing to pair.
+  const reviewsOnly = await auditFor([child('c-review', 'review', 'completed', 10)])
+  assert.equal(reviewsOnly.hasDevWithoutReview, false, 'review-only sessions need no pairing')
+})
+
 test('pure-audit caps delegation rows at 12, sorts undated records last, and trims detail before aggregate stats', async () => {
   const auditFor = async ({ childRecords, pureagyRecords, mainEvents = [] }) => {
     const services = new Map([

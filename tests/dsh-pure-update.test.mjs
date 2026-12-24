@@ -113,6 +113,8 @@ test('a Windows pnpm.cmd launcher fails with an actionable error instead of a sp
     assert.equal(result.status, 1, result.stderr)
     assert.match(result.stderr, /pnpm\.cmd/u)
     assert.match(result.stderr, /pnpm\.cjs|pnpm\.mjs/u, 'the error must point at a runnable pnpm entry')
+    assert.match(result.stderr, /pnpm update @local\/dsh-pure/u, 'the error must offer the manual update command')
+    assert.match(result.stderr, /dsh-pure-sync --apply/u, 'the error must offer the follow-up sync command')
     assert.doesNotMatch(result.stderr, /不是 pnpm 入口/u, 'pnpm.cmd is pnpm, just not directly spawnable')
     assert.doesNotMatch(result.stderr, /ENOENT|EINVAL|spawnSync/u, 'pnpm.cmd must not be handed to spawnSync')
     assert.equal(existsSync(fixture.probe), false)

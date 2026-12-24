@@ -2419,7 +2419,9 @@ def test_finalize_reports_second_meta_failure_without_swallowing_it():
 def test_finalize_downgrades_meta_on_meta_publish_failure():
     with _module_tempdir() as (module, td):
         run_dir = td / "run"
-        state, dirfd = _finalize_fixture(module, td, run_dir, result=dict(REVIEW_SUCCESS_RESULT))
+        state, dirfd = _finalize_fixture(
+            module, td, run_dir, result=dict(REVIEW_SUCCESS_RESULT), warnings=["kept warning before publish"],
+        )
 
         def fail_publish_meta(publish_dirfd, meta):
             raise OSError(errno.EIO, "simulated meta publish failure")
@@ -2431,6 +2433,14 @@ def test_finalize_downgrades_meta_on_meta_publish_failure():
             assert "failed to write meta.json" in err_text, err_text
             assert "FINISHED" not in out_text and "[pureagy] result=" not in out_text, out_text
             _assert_fields(state.meta, runner_exit_code=module.EXIT_ERROR, final_status="ERROR", structured_output_valid=False)
+            assert "kept warning before publish" in state.warnings, state.warnings
+            meta_warnings = state.meta["warnings"]
+            for warnings in (state.warnings, meta_warnings):
+                assert any(
+                    "meta.json publish failed" in item and "OSError" in item
+                    and "simulated meta publish failure" in item
+                    for item in warnings
+                ), warnings
             # A re-entrant finalize must not report the pre-failure success code.
             rc_again, out_again, _ = _run_finalize(module, state)
             assert rc_again == module.EXIT_ERROR, (rc_again, out_again)

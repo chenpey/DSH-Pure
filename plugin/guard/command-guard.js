@@ -602,9 +602,10 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       }
       // `.env` detection below is never skipped, for any command. `isSensitivePath` is
       // only exempted for the identity files the key tools must name: the single value
-      // after `-i` on `ssh`/`scp` (plus its attached `-i<path>` form, which still gets the
-      // `.env` regex), and `ssh-add`/`ssh-keygen` as a whole. `-i` never exempts `.env` or
-      // other credentials (e.g. `scp -i key ~/.aws/credentials host:/tmp` is still denied).
+      // directly after `-i` on `ssh`/`scp` (tracked by index, so a second copy of the same
+      // path, or a `-i` after `--` / after the first operand, is not exempt), and
+      // `ssh-add`/`ssh-keygen` as a whole. `-i` never exempts `.env` or other credentials
+      // (e.g. `scp -i key ~/.aws/credentials host:/tmp` is still denied).
       // Residual gap: the remote command string in `ssh host "cat .env"` is opaque here and
       // is left to the OS sandbox.
       if (pack) {
@@ -612,25 +613,49 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
         const deny = target => `拒绝通过 \`${base}\` 访问敏感文件或凭据目录（\`${basename(target) || target}\`）。`
         const clean = stripRedirects(args)
         const isIdentityTool = base === 'ssh-add' || base === 'ssh-keygen'
-        const identityValues = new Set()
+        // Positions (never values) of the key file named by `-i`, so a duplicate path
+        // elsewhere in the command cannot ride along on the exemption.
+        const identityIndices = new Set()
         if (base === 'ssh' || base === 'scp') {
           for (let i = 0; i < clean.length; i++) {
-            if (clean[i] === '-i' && typeof clean[i + 1] === 'string' && !clean[i + 1].startsWith('-')) {
-              identityValues.add(clean[i + 1])
+            const tok = clean[i]
+            // `--` ends option parsing; the first operand starts the remote command / targets.
+            if (tok === '--' || !tok.startsWith('-')) break
+            if (tok === '-i') {
+              const val = clean[i + 1]
+              if (typeof val === 'string' && val && !val.startsWith('-')) {
+                identityIndices.add(i + 1)
+                i++
+              }
+              continue
             }
+            // An option may take a separate value (`-p 2222`, `-o X`): skip it so it is not
+            // mistaken for the first operand, which would hide a later `-i`.
+            if (typeof clean[i + 1] === 'string' && !clean[i + 1].startsWith('-')) i++
           }
         }
-        for (const rawArg of clean) {
+        // Windows separators must match the pack's `/` boundary.
+        const envFileHit = value => testRegex(pack.envFile.regex, String(value).replaceAll('\\', '/'))
+        for (let i = 0; i < clean.length; i++) {
+          const rawArg = clean[i]
           if (rawArg.startsWith('-')) {
-            const attached = (base === 'ssh' || base === 'scp') && rawArg.startsWith('-i') && rawArg.length > 2 ? rawArg.slice(2) : undefined
-            if (attached && testRegex(pack.envFile.regex, attached)) return deny(attached)
+            // Flag-attached paths: `-i.env`, `-i=.env`, `-ri.env`, `-iC:\app\.env`, `ssh-keygen -f.env`.
+            let attached
+            if (base === 'ssh' || base === 'scp') {
+              const match = /^-[A-Za-z]*i(.+)$/u.exec(rawArg)
+              if (match) attached = match[1]
+            } else if (base === 'ssh-keygen' && rawArg.startsWith('-f') && rawArg.length > 2) {
+              attached = rawArg.slice(2)
+            }
+            const value = attached?.replace(/^=/u, '')
+            if (value && envFileHit(value)) return deny(value)
             continue
           }
           if (rawArg.includes('://')) continue
           const candidate = rawArg.includes('=') ? rawArg.split('=').slice(1).join('=') : rawArg
           if (!candidate) continue
-          if (testRegex(pack.envFile.regex, candidate)) return deny(candidate)
-          if (isIdentityTool || identityValues.has(rawArg)) continue
+          if (envFileHit(candidate)) return deny(candidate)
+          if (isIdentityTool || identityIndices.has(i)) continue
           if (isSensitivePath(candidate, cwd, pack, { allowSafeCredentialPaths: allowSafe })) return deny(candidate)
         }
       }

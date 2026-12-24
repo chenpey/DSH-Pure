@@ -146,6 +146,9 @@ test('client bundle registers the Plugins settings card and the session audit se
   const subagentSession = 'pure-dev-1b2c3d4e'
   const assertSubagentHint = error => {
     assert.match(error.message, /子代理会话.*父会话/u)
+    // The Host is not verified to raise this code only on subagent sessions,
+    // so the hint must also cover a plain busy session.
+    assert.match(error.message, /会话正忙/u)
     assert.ok(!error.message.includes('session/agent-busy'), 'the raw transport code must be replaced')
     return true
   }
@@ -192,6 +195,70 @@ test('client bundle registers the Plugins settings card and the session audit se
   await assert.rejects(
     () => exports.createCommandRpcClient(subagentByCodeList, subagentSession).getAudit(),
     assertSubagentHint,
+  )
+  // `error.code` as a record (Object.values) and a bare `message` equal to the
+  // code, or carrying it as a space-separated prefix, map the same way.
+  const subagentByCodeRecord = {
+    remote: {
+      commands: {
+        async execute() {
+          return { ok: false, error: { code: { reason: 'session/agent-busy' }, message: 'cannot run' } }
+        },
+      },
+    },
+  }
+  await assert.rejects(
+    () => exports.createCommandRpcClient(subagentByCodeRecord, subagentSession).getAudit(),
+    assertSubagentHint,
+  )
+  for (const message of ['session/agent-busy', 'session/agent-busy busy']) {
+    const subagentByMessagePrefix = {
+      remote: {
+        commands: {
+          async execute() {
+            return { ok: false, error: { message } }
+          },
+        },
+      },
+    }
+    await assert.rejects(
+      () => exports.createCommandRpcClient(subagentByMessagePrefix, subagentSession).getAudit(),
+      assertSubagentHint,
+    )
+  }
+  // Only an exact code token / bounded message prefix counts: a code or message
+  // that merely contains the text must keep its original wording (no substring
+  // match leaking into the Chinese hint).
+  const assertRawError = expected => error => {
+    assert.match(error.message, expected)
+    assert.ok(!error.message.includes('子代理会话'), 'a non-matching error must not be rewritten to the hint')
+    return true
+  }
+  const codeSubstring = {
+    remote: {
+      commands: {
+        async execute() {
+          return { ok: false, error: { code: 'x/session/agent-busy', message: 'cannot run' } }
+        },
+      },
+    },
+  }
+  await assert.rejects(
+    () => exports.createCommandRpcClient(codeSubstring, subagentSession).getAudit(),
+    assertRawError(/cannot run/u),
+  )
+  const wrappedMessage = {
+    remote: {
+      commands: {
+        async execute() {
+          return { ok: false, error: { message: 'wrapped session/agent-busy text' } }
+        },
+      },
+    },
+  }
+  await assert.rejects(
+    () => exports.createCommandRpcClient(wrappedMessage, subagentSession).getAudit(),
+    assertRawError(/wrapped session\/agent-busy text/u),
   )
   // Unrelated command errors keep their original message.
   const unrelatedCode = {
@@ -407,10 +474,22 @@ test('audit panel renders delegation records and the missing independent review 
   assert.match(auditPanel, /className="dsh-pure-alert dsh-pure-alert--warn" role="status"/u)
   assert.match(auditPanel, /audit\.hasDevWithoutReview === true/u)
   assert.match(auditPanel, /audit\.delegationsTruncated === true/u)
-  // Rows show the shared role label, the runner, `model ?? '—'` and the status.
+  // A trimmed-to-empty `delegations` list must not show the empty placeholder:
+  // it only renders when nothing was truncated, otherwise just the truncation note.
+  assert.match(auditPanel, /delegations\.length === 0 && audit\.delegationsTruncated !== true && \(/u)
+  assert.ok(
+    !/delegations\.length === 0 \?/u.test(auditPanel),
+    'the empty placeholder must not be an unconditional ternary on an empty list',
+  )
+  assert.ok(
+    auditPanel.indexOf('暂无委派记录') > auditPanel.indexOf('delegations.length === 0 && audit.delegationsTruncated !== true'),
+    'the empty placeholder must sit under the non-truncated guard',
+  )
+  // Rows show the shared role label, the runner, `model || '—'` (null and empty
+  // string both fall back) and the status.
   assert.match(auditPanel, /<td>\{roleLabel\(String\(item\?\.role \?\? ''\)\)\}<\/td>/u)
   assert.match(auditPanel, /<td>\{item\?\.runner \?\? '—'\}<\/td>/u)
-  assert.match(auditPanel, /<td>\{item\?\.model \?\? '—'\}<\/td>/u)
+  assert.match(auditPanel, /<td>\{item\?\.model \|\| '—'\}<\/td>/u)
   assert.match(auditPanel, /<td>\{item\?\.status \?\? '—'\}<\/td>/u)
   assert.match(auditPanel, /const delegations: any\[\] = Array\.isArray\(audit\.delegations\) \? audit\.delegations : \[\]/u)
   assert.match(bundle, /暂无委派记录/u)
@@ -441,8 +520,9 @@ test('persona, base rules and puredev skill require an independent review before
   // through `npm run compose-rules`.
   const base = readFileSync(join(ROOT, 'rules', 'base.md'), 'utf8')
   const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
-  const floorRule = '改动前按需求难易与风险走正常分派/分流流程（跨模块、共享契约或高风险走加强档）；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查；未做独立审查须先获我授权，并在汇报中标注「自查（非独立）」与原因。'
+  const floorRule = '改动前按需求难易与风险走正常分派/分流流程（跨模块、共享契约或高风险走加强档）；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查。'
   assert.ok(base.includes(floorRule), 'rules/base.md must carry the review floor rule')
+  assert.ok(base.includes('「自查（非独立）」'), 'rules/base.md must keep the self-check marking rule')
   assert.ok(composed.includes(floorRule), 'rules/AGENTS.md must be regenerated with `npm run compose-rules`')
   assert.equal(composed, composeRulesText(), 'rules/AGENTS.md must match the composed rules')
   for (const toolName of ['delegate_review', 'delegate_dev', 'delegate_design']) {

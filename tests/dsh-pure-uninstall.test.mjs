@@ -319,14 +319,36 @@ test('applyUninstall reports a pnpm failure instead of swallowing it', () => {
 
 test('applyUninstall falls back to direct removal when the launcher is not pnpm', () => {
   const fixture = makeFixture()
+  const previous = process.env.npm_execpath
   try {
     const outcome = withoutNpmExecPath(() => applyUninstall(fixture.options))
     assert.equal(outcome.applied, true)
-    assert.match(outcome.notes.join('\n'), /pnpm was not the launcher/u)
+    const notes = outcome.notes.join('\n')
+    assert.match(notes, /pnpm was not the launcher/u)
+    assert.match(notes, /removed the dependency entry and node_modules copy directly/u)
+    assert.doesNotMatch(notes, /shell wrapper/u, 'the pnpm.cmd wording must not leak into the generic fallback')
     const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
     assert.deepEqual(Object.keys(manifest.dependencies), ['easydsh'])
     assert.equal(existsSync(join(fixture.nodeModules, '@local', 'dsh-pure')), false)
+
+    // npm/yarn hand over their own JS entry: still not pnpm, so the generic note stays.
+    const npmFixture = makeFixture()
+    try {
+      process.env.npm_execpath = join(npmFixture.root, 'npm-cli.js')
+      const npmOutcome = applyUninstall(npmFixture.options)
+      assert.equal(npmOutcome.applied, true)
+      const npmNotes = npmOutcome.notes.join('\n')
+      assert.match(npmNotes, /pnpm was not the launcher/u)
+      assert.doesNotMatch(npmNotes, /shell wrapper/u)
+      const npmManifest = JSON.parse(readFileSync(join(npmFixture.profileDir, 'package.json'), 'utf8'))
+      assert.deepEqual(Object.keys(npmManifest.dependencies), ['easydsh'])
+      assert.equal(existsSync(join(npmFixture.nodeModules, '@local', 'dsh-pure')), false)
+    } finally {
+      npmFixture.cleanup()
+    }
   } finally {
+    if (previous === undefined) delete process.env.npm_execpath
+    else process.env.npm_execpath = previous
     fixture.cleanup()
   }
 })
@@ -350,7 +372,10 @@ test('a Windows pnpm.cmd launcher is never spawned and falls back to direct remo
     const outcome = applyUninstall(fixture.options)
     assert.equal(outcome.applied, true)
     assert.equal(existsSync(probe), false, 'pnpm.cmd must never be spawned without a shell')
-    assert.match(outcome.notes.join('\n'), /pnpm was not the launcher/u)
+    const notes = outcome.notes.join('\n')
+    assert.match(notes, /pnpm\.cmd is a shell wrapper that cannot be spawned without a shell/u)
+    assert.match(notes, /removed the dependency entry and node_modules copy directly/u)
+    assert.doesNotMatch(notes, /pnpm was not the launcher/u, 'the note must name the pnpm.cmd wrapper reason, not the generic one')
     const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
     assert.deepEqual(Object.keys(manifest.dependencies), ['easydsh'])
     assert.equal(existsSync(join(fixture.nodeModules, ...dependencyKey.split('/'))), false)

@@ -45,6 +45,8 @@ export const OWNED_ROW_IDS = Object.freeze(['preset-dsh-pure', 'pure-client-host
 const OWNED_MODULE_PREFIX = `${PACKAGE_NAME}/`
 const UNINSTALL_WRITE_OPTIONS = { tempTag: 'dsh-pure-uninstall', preserveMode: true }
 const TEMP_RUN_ROOT = 'dsh-pure-pureagy'
+/** Windows `pnpm.cmd` shell wrapper: not spawnable without a shell, so never executed. */
+const PNPM_CMD_LAUNCHER_RE = /^pnpm\.cmd$/iu
 const TEMP_RUN_DIR_RE = /^pureagy-[A-Za-z0-9_]+$/u
 const TEMP_DETACHED_LOG_RE = /^pureagy-detached-[A-Za-z0-9_]+\.log$/u
 
@@ -320,7 +322,18 @@ function pnpmRemoveInvocation(keys) {
 
 function defaultRunPnpm(profileDir, keys) {
   const invocation = pnpmRemoveInvocation(keys)
-  if (invocation === null) return { ok: false, skipped: true }
+  if (invocation === null) {
+    // `pnpm.cmd` is pnpm, just not spawnable without a shell; say so instead of
+    // blaming a non-pnpm launcher.
+    const launcher = basename(process.env.npm_execpath ?? '')
+    return {
+      ok: false,
+      skipped: true,
+      reason: PNPM_CMD_LAUNCHER_RE.test(launcher)
+        ? 'pnpm.cmd is a shell wrapper that cannot be spawned without a shell'
+        : 'pnpm was not the launcher',
+    }
+  }
   const result = spawnSync(invocation.command, invocation.args, { cwd: profileDir, encoding: 'utf8' })
   if (result.error !== undefined) return { ok: false, output: result.error.message }
   return { ok: result.status === 0, output: `${result.stdout ?? ''}${result.stderr ?? ''}`.trim() }
@@ -440,7 +453,7 @@ export function applyUninstall(options = {}) {
         const reason = result.ok
           ? 'left residue'
           : result.skipped
-            ? 'pnpm was not the launcher'
+            ? result.reason ?? 'pnpm was not the launcher'
             : `failed: ${result.output || 'unknown error'}`
         notes.push(`pnpm remove ${reason}; removed the dependency entry and node_modules copy directly`)
         for (const path of skipped) notes.push(`left ${path} in place: not a removable copy of ${PACKAGE_NAME}`)
