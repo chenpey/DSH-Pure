@@ -9,6 +9,13 @@ import { MAX_PAYLOAD_BYTES, isPlainObject, readSessionEvents } from './shared.js
 
 export const AUDIT_TARGET_BYTES = 4096
 
+// shortcut: 12 delegation rows, raise only after the client panel asks for a
+// full list and the audit payload budget can absorb it.
+const AUDIT_DELEGATION_LIMIT = 12
+// Roles that must be paired with an independent review before delivery.
+const AUDIT_DEV_ROLES = Object.freeze(new Set(['dev', 'design']))
+const AUDIT_REVIEW_ROLES = Object.freeze(new Set(['review', 'designReview', 'standaloneReview']))
+
 /**
  * Compute tool call counts and latency totals from session events.
  * Supports DSH rc.5 `SessionEvent` (`{type, data, time}`, tool/result carries
@@ -369,6 +376,42 @@ export function createAuditAggregator(ctx, internals = {}) {
           canceled: pureagyRuns.filter(r => r.status === 'canceled').length,
         }
 
+        // Delegation rows: the authoritative "which runner/model did this session
+        // delegate to" record, merged from subagent and pureagy state records.
+        const delegationRecords = [
+          ...childRecords.map(rec => ({
+            id: rec.childId,
+            role: rec.role ?? 'unknown',
+            runner: rec.runner ?? 'dsh_subagent',
+            model: rec.model ?? null,
+            status: rec.status ?? 'unknown',
+            createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : null,
+          })),
+          ...pureagyRuns.map(rec => ({
+            id: rec.runId,
+            role: rec.role ?? 'unknown',
+            runner: rec.runner ?? 'pureagy',
+            model: rec.model ?? null,
+            status: rec.status ?? 'unknown',
+            createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : null,
+          })),
+        ]
+        // Newest first; records without createdAt sort last. `createdAt` is only
+        // used for ordering and is not shipped in the audit payload.
+        const delegations = [...delegationRecords]
+          .sort((a, b) => {
+            if (a.createdAt === null || b.createdAt === null) {
+              return a.createdAt === b.createdAt ? 0 : (a.createdAt === null ? 1 : -1)
+            }
+            return b.createdAt - a.createdAt
+          })
+          .slice(0, AUDIT_DELEGATION_LIMIT)
+          .map(({ id, role, runner, model, status }) => ({ id, role, runner, model, status }))
+
+        // Pairing check: any dev/design delegation without a completed review.
+        const hasDevWithoutReview = delegationRecords.some(rec => AUDIT_DEV_ROLES.has(rec.role))
+          && !delegationRecords.some(rec => AUDIT_REVIEW_ROLES.has(rec.role) && rec.status === 'completed')
+
         const audit = {
           sessionId,
           mainSessionMissing: !session,
@@ -381,10 +424,19 @@ export function createAuditAggregator(ctx, internals = {}) {
           mainTools,
           byRole: roleStats,
           pureagy: pureagySummary,
+          delegations,
+          hasDevWithoutReview,
         }
 
-        // Enforce compact payload (trim byTool breakdown if approaching 4 KiB target)
+        // Enforce compact payload. Detail is trimmed before aggregate stats: drop
+        // the delegation rows first (flagged for the panel), then the byTool
+        // breakdown, and only then fail on the hard cap.
         let bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
+        if (bytes > AUDIT_TARGET_BYTES && audit.delegations.length > 0) {
+          audit.delegations = []
+          audit.delegationsTruncated = true
+          bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
+        }
         if (bytes > AUDIT_TARGET_BYTES && Object.keys(audit.mainTools.byTool).length > 8) {
           const entries = Object.entries(audit.mainTools.byTool).slice(0, 8)
           audit.mainTools = { ...audit.mainTools, byTool: Object.fromEntries(entries), truncated: true }

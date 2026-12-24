@@ -600,16 +600,38 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       if ((base.startsWith('python') || base === 'node' || base === 'nodejs') && args.some(a => INLINE_ENV_LITERAL_RE.test(a) || (pack && testRegex(pack.sensitiveDir.regex, a)))) {
         return '拒绝在内联脚本中直接访问 `.env` 或敏感凭据目录。'
       }
-      const keyCmd = (base === 'ssh' || base === 'scp') && args.includes('-i') || base === 'ssh-add' || base === 'ssh-keygen'
-      if (!keyCmd && pack) {
+      // `.env` detection below is never skipped, for any command. `isSensitivePath` is
+      // only exempted for the identity files the key tools must name: the single value
+      // after `-i` on `ssh`/`scp` (plus its attached `-i<path>` form, which still gets the
+      // `.env` regex), and `ssh-add`/`ssh-keygen` as a whole. `-i` never exempts `.env` or
+      // other credentials (e.g. `scp -i key ~/.aws/credentials host:/tmp` is still denied).
+      // Residual gap: the remote command string in `ssh host "cat .env"` is opaque here and
+      // is left to the OS sandbox.
+      if (pack) {
         const allowSafe = CREDENTIAL_SAFE_READERS.has(base) && !/>/u.test(seg)
-        for (const rawArg of stripRedirects(args)) {
-          if (rawArg.startsWith('-') || rawArg.includes('://')) continue
+        const deny = target => `拒绝通过 \`${base}\` 访问敏感文件或凭据目录（\`${basename(target) || target}\`）。`
+        const clean = stripRedirects(args)
+        const isIdentityTool = base === 'ssh-add' || base === 'ssh-keygen'
+        const identityValues = new Set()
+        if (base === 'ssh' || base === 'scp') {
+          for (let i = 0; i < clean.length; i++) {
+            if (clean[i] === '-i' && typeof clean[i + 1] === 'string' && !clean[i + 1].startsWith('-')) {
+              identityValues.add(clean[i + 1])
+            }
+          }
+        }
+        for (const rawArg of clean) {
+          if (rawArg.startsWith('-')) {
+            const attached = (base === 'ssh' || base === 'scp') && rawArg.startsWith('-i') && rawArg.length > 2 ? rawArg.slice(2) : undefined
+            if (attached && testRegex(pack.envFile.regex, attached)) return deny(attached)
+            continue
+          }
+          if (rawArg.includes('://')) continue
           const candidate = rawArg.includes('=') ? rawArg.split('=').slice(1).join('=') : rawArg
           if (!candidate) continue
-          if (testRegex(pack.envFile.regex, candidate) || isSensitivePath(candidate, cwd, pack, { allowSafeCredentialPaths: allowSafe })) {
-            return `拒绝通过 \`${base}\` 访问敏感文件或凭据目录（\`${basename(candidate) || candidate}\`）。`
-          }
+          if (testRegex(pack.envFile.regex, candidate)) return deny(candidate)
+          if (isIdentityTool || identityValues.has(rawArg)) continue
+          if (isSensitivePath(candidate, cwd, pack, { allowSafeCredentialPaths: allowSafe })) return deny(candidate)
         }
       }
     }

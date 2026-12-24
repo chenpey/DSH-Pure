@@ -13,8 +13,13 @@ export { MANAGED_MARKER, STORAGE_DOMAIN, resolveDshHome, writeFileAtomic } from 
 
 /** `npm_execpath` basenames that are a pnpm JS entry (runnable through node). */
 export const PNPM_JS_ENTRY_RE = /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu
-/** `npm_execpath` basenames that are a native pnpm binary. */
-export const PNPM_BINARY_RE = /^pnpm(?:\.exe|\.cmd)?$/iu
+/**
+ * `npm_execpath` basenames that are a native pnpm executable, spawnable directly.
+ * Windows `pnpm.cmd` is deliberately excluded: it is a shell wrapper, so spawning
+ * it without `shell: true` fails (EINVAL on Node >= 22.19) and going through a
+ * shell would be an argument-injection surface. Callers handle `.cmd` themselves.
+ */
+export const PNPM_BINARY_RE = /^pnpm(?:\.exe)?$/iu
 
 /**
  * True when the module at `importMetaUrl` is the script node was started with.

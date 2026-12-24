@@ -9,7 +9,9 @@
  * (a persisted `runner:` value from an older schema then fails validation).
  * This script removes all of it in one run:
  *  1. dependency: `pnpm remove` (falls back to the manifest + `node_modules` when
- *     the launcher is not pnpm or pnpm fails), then the `dsh.profile.bundles` entry.
+ *     the launcher is not a directly spawnable pnpm entry — npm/yarn, or Windows
+ *     `pnpm.cmd`, a shell wrapper we refuse to spawn — or when pnpm fails), then
+ *     the `dsh.profile.bundles` entry.
  *  2. profile `cordis.patch.yml`: rows owned by this package (module name under
  *     `@local/dsh-pure`, or one of this package's row ids with no `name`);
  *     every other row, comment and blank line is kept byte for byte.
@@ -308,8 +310,10 @@ function pnpmRemoveInvocation(keys) {
   if (!npmExecPath) return null
   const name = basename(npmExecPath)
   if (PNPM_JS_ENTRY_RE.test(name)) return { command: process.execPath, args: [npmExecPath, 'remove', ...keys] }
-  // A native pnpm binary works directly; pnpm.cmd on Windows is not spawned
-  // through a shell (argument injection), so it falls back to direct removal.
+  // A native pnpm executable (.exe on Windows) runs directly. Windows `pnpm.cmd` is a
+  // shell wrapper: it cannot be spawned without a shell (EINVAL on Node >= 22.19) and
+  // going through one would be an argument-injection surface, so it is rejected here
+  // and the caller falls back to removing the manifest entry and node_modules copy.
   if (PNPM_BINARY_RE.test(name)) return { command: npmExecPath, args: ['remove', ...keys] }
   return null
 }

@@ -5,14 +5,14 @@ import { STORAGE_DOMAIN } from './lib/shared.js'
  * `ctx.storageDomain` (the schema-validated KV domain form over `ctx.storage`).
  *
  * Manages:
- *  1. Subagent role records (`childId` -> role, allowedTools, status)
+ *  1. Subagent role records (`childId` -> role, runner, model, allowedTools, status)
  *     - Write-back lifecycle: active -> aborted / completed / failed
  *     - Retention: valid subagent records (active, completed) live as
  *       long as their Session exists or is archived/auto-archived (archived
  *       sessions can be restored via unarchiveSession).
  *     - 7-day lazy GC ONLY cleans `aborted` records and records whose session
  *       is truly permanently deleted/unrecoverable (never a live handle).
- *  2. pureagy run records (`runId` -> runDir, parentSessionId, role, status)
+ *  2. pureagy run records (`runId` -> runDir, parentSessionId, role, runner, model, status)
  *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
  *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
  *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
@@ -302,6 +302,8 @@ export function createStateStore(ctx, options = {}) {
           childId: record.childId,
           parentSessionId: record.parentSessionId ?? null,
           role: record.role,
+          runner: record.runner ?? 'dsh_subagent',
+          model: record.model ?? null,
           status: 'active',
           allowedTools: [...(record.allowedTools ?? [])],
           createdAt: ts,
@@ -366,6 +368,8 @@ export function createStateStore(ctx, options = {}) {
           runDir: record.runDir,
           parentSessionId: record.parentSessionId ?? null,
           role: record.role,
+          runner: 'pureagy',
+          model: record.model ?? null,
           status: 'starting',
           createdAt: ts,
           updatedAt: ts,

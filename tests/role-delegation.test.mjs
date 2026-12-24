@@ -69,11 +69,16 @@ test('delegate_* uses delivery:"parent" and returns {childId,name,role,runner} i
   assert.equal(res.value.role, 'dev')
   assert.equal(res.value.runner, 'dsh_subagent')
   assert.equal(res.value.name, 'dev-x')
+  // Default dev profile inherits provider+model from the parent session.
+  assert.equal(res.value.model, 'inherit')
+  assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"dev")')
   assert.ok(res.value.childId.startsWith('pure-dev-'))
   assert.ok(store.activeHandles.has(res.value.childId))
 
   const rec = await store.getSubagent(res.value.childId)
   assert.equal(rec.status, 'active')
+  assert.equal(rec.runner, 'dsh_subagent', 'record must persist the runner for audit attribution')
+  assert.equal(rec.model, 'inherit', 'record must persist the model for audit attribution')
   assert.equal(Object.hasOwn(rec, 'published'), false, 'records carry no write-only published flag')
 
   // Settle completion asynchronously -> status becomes completed
@@ -403,6 +408,11 @@ test('dispatchDshSubagent passes signal/cwd/agentOptions and honors DSH rc.5 sta
     const parent = { id: 'parent-1', session: { id: 'parent-1', header: { cwd: workdir }, events: [] } }
     const res = await delegation.dispatchRole(parent, 'dev', { prompt: 'Implement X', cwd: 'packages/app' })
     assert.equal(res.isError, false)
+    assert.equal(res.value.model, 'deepseek-official/deepseek-flash')
+    assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"dev")')
+    const devRecord = await ctx.get('pureStateStore').getSubagent(res.value.childId)
+    assert.equal(devRecord.runner, 'dsh_subagent')
+    assert.equal(devRecord.model, 'deepseek-official/deepseek-flash')
     assert.ok(captured, 'startActivation must be called')
     assert.ok(captured.signal instanceof AbortSignal, 'DSH startActivation requires a signal')
     assert.equal(captured.delivery, 'parent')
@@ -464,7 +474,15 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   assert.ok(value.childId.startsWith('pure-dev-'))
   assert.equal(value.role, 'dev')
   assert.equal(value.runner, 'dsh_subagent')
+  assert.equal(value.model, 'inherit')
+  assert.equal(value.nextRequiredStep, 'delegate_review(stage:"dev")')
   assert.equal(Object.hasOwn(value, 'isError'), false)
+
+  // scout needs no pairing review, so it carries no nextRequiredStep.
+  const scoutValue = await registered.get('delegate_scout').execute({ prompt: 'Scan' }, { agent: parent, signal: new AbortController().signal })
+  assert.equal(scoutValue.role, 'scout')
+  assert.equal(scoutValue.model, 'inherit')
+  assert.equal(Object.hasOwn(scoutValue, 'nextRequiredStep'), false)
 
   // Internal tool errors are thrown so the Host materializes the error result.
   services.delete('subagents')
@@ -521,10 +539,16 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
   assert.equal(designReview.isError, false)
   assert.equal(designReview.value.role, 'designReview')
   assert.ok(designReview.value.childId.startsWith('pure-design-review-'))
+  // Review roles close the pairing loop, so they never ask for another review.
+  assert.equal(designReview.value.model, 'provider-a/model-A')
+  assert.equal(Object.hasOwn(designReview.value, 'nextRequiredStep'), false)
   assert.equal(activations[0].agentOptions.model, 'model-A')
   assert.equal(activations[0].agentOptions.provider, 'provider-a')
   assert.equal(activations[0].agentOptions.reasoningEffort, 'high')
-  assert.equal((await services.get('pureStateStore').getSubagent(designReview.value.childId)).role, 'designReview')
+  const designReviewRecord = await services.get('pureStateStore').getSubagent(designReview.value.childId)
+  assert.equal(designReviewRecord.role, 'designReview')
+  assert.equal(designReviewRecord.runner, 'dsh_subagent')
+  assert.equal(designReviewRecord.model, 'provider-a/model-A')
 
   const devReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review code', stage: 'dev' })
   assert.equal(devReview.isError, false)

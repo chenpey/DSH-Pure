@@ -331,6 +331,36 @@ test('applyUninstall falls back to direct removal when the launcher is not pnpm'
   }
 })
 
+test('a Windows pnpm.cmd launcher is never spawned and falls back to direct removal', () => {
+  const fixture = makeFixture()
+  const previous = process.env.npm_execpath
+  const probe = join(fixture.root, 'pnpm-cmd-probe.txt')
+  try {
+    // `pnpm.cmd` is a Windows shell wrapper: spawning it without a shell fails there
+    // (EINVAL on Node >= 22.19) and through a shell it would be an injection surface.
+    // This POSIX stand-in is executable on purpose, so an accidental spawn leaves the probe.
+    const fake = join(fixture.root, 'pnpm.cmd')
+    writeFileSync(fake, `#!/bin/sh\nprintf spawned > ${JSON.stringify(probe)}\nexit 0\n`)
+    chmodSync(fake, 0o755)
+    const manifestPath = join(fixture.profileDir, 'package.json')
+    const dependencyKey = Object.keys(JSON.parse(readFileSync(manifestPath, 'utf8')).dependencies)
+      .find(key => key !== 'easydsh')
+    process.env.npm_execpath = fake
+
+    const outcome = applyUninstall(fixture.options)
+    assert.equal(outcome.applied, true)
+    assert.equal(existsSync(probe), false, 'pnpm.cmd must never be spawned without a shell')
+    assert.match(outcome.notes.join('\n'), /pnpm was not the launcher/u)
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
+    assert.deepEqual(Object.keys(manifest.dependencies), ['easydsh'])
+    assert.equal(existsSync(join(fixture.nodeModules, ...dependencyKey.split('/'))), false)
+  } finally {
+    if (previous === undefined) delete process.env.npm_execpath
+    else process.env.npm_execpath = previous
+    fixture.cleanup()
+  }
+})
+
 test('applyUninstall ignores a directory that merely looks like a detached log', () => {
   const fixture = makeFixture()
   try {

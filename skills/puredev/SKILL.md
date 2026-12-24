@@ -37,4 +37,5 @@ metadata:
 - 仅主代理控流程；预算与停止条件禁靠改名/换号绕过。
 - 凡委派先核 [模型配置](references/environment.md#模型与运行配置)，未核实不假定 `inherit`。
 - 区分自查/独立审查/受阻；无委派能力按 [能力降级](references/workspace.md#能力降级与审查包) 暂停确认，不虚称闭环。
+- 外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`）；到顶退出 `3` 即停报用户。

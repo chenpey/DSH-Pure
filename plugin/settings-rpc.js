@@ -74,9 +74,11 @@ export function createSettingsRpcHandler(service) {
 }
 
 export function apply(ctx) {
-  // Root-scoped: only the config/model-catalog surface is needed. The preset's
-  // isolated `pureService` cannot be injected from here, and back then building
-  // a full PureService duplicated the model catalog + agy models cache.
+  // Root-scoped: only a `model-catalog` is built here, so this scope never pulls
+  // in `audit-aggregator` or the preset-isolated `pureStateStore` that a full
+  // `pureService` would require. The `agy models` cache lives inside each
+  // `createModelCatalog` instance, so this handler and the preset-scoped
+  // `pureService` do NOT share it (one `agy models` run per instance).
   const handler = createSettingsRpcHandler(createModelCatalog(ctx))
   // Inject both `connection` and `webServer`: `connection.rpc.handle()`
   // registers a physical route through the caller scope's WebServer service,

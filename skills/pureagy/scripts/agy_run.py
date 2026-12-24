@@ -1921,6 +1921,12 @@ def _publish_artifacts(state: RunState, final: Dict[str, Any]) -> bool:
     try:
         _publish_meta(state.dirfd, meta)
     except Exception as exc:
+        # The pre-failure meta is not a result: downgrade the in-memory snapshot so a
+        # re-entrant _finalize cannot report the success code it still carries.
+        meta["runner_exit_code"] = EXIT_ERROR
+        meta["final_status"] = "ERROR"
+        meta["structured_output_valid"] = False
+        meta["warnings"] = state.warnings
         _report_write_error("meta.json", exc)
         return False
     try:

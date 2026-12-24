@@ -134,6 +134,17 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   assert.equal(parsed.data.byRole.dev.toolCalls, 1)
   assert.equal(parsed.data.byRole.dev.toolDurationMs, 150)
   assert.equal(parsed.data.byRole.dev.inputTokens, 500)
+  // Delegation summary reports the delegated runner/model and the missing
+  // pairing review (the dev child has no completed review sibling). This record
+  // was reserved without a model, so it reports null rather than a guess.
+  assert.deepEqual(parsed.data.delegations, [{
+    id: 'child-dev-1',
+    role: 'dev',
+    runner: 'dsh_subagent',
+    model: null,
+    status: 'completed',
+  }])
+  assert.equal(parsed.data.hasDevWithoutReview, true)
 })
 
 test('pure-config save rejects null/malformed payloads and surfaces persisted=false without configEditor', async () => {
@@ -681,4 +692,153 @@ test('optional service lookup uses ctx.get and never touches uninjected Cordis p
   await store.reserveSubagent({ childId: 'c-proxy', parentSessionId: 'p', role: 'scout', allowedTools: ['read'] })
   assert.equal((await store.getSubagent('c-proxy')).status, 'active')
   assert.ok(Array.isArray(await store.listSubagentsByParent('p')))
+})
+
+test('pure-audit reports delegation rows newest-first and clears hasDevWithoutReview only after a completed review', async () => {
+  const registered = new Map()
+  const storage = createMemoryStorage()
+  const services = new Map([
+    ['storage', storage],
+    ['sessions', { get: async () => null }],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  let clock = 1_000_000
+  const store = createStateStore(ctx, { activeHandles: new Map(), now: () => clock })
+  services.set('pureStateStore', store)
+
+  await store.reserveSubagent({
+    childId: 'child-dev-1',
+    parentSessionId: 'main-del',
+    role: 'dev',
+    runner: 'dsh_subagent',
+    model: 'deepseek-official/deepseek-flash',
+    allowedTools: ['edit'],
+  })
+  await store.updateSubagentStatus('child-dev-1', 'completed')
+  clock += 1000
+  await store.reservePureagyRun({
+    runId: 'agy-design-1',
+    runDir: '/tmp/dsh-pure-audit-design',
+    parentSessionId: 'main-del',
+    role: 'design',
+    model: 'design-x-high',
+  })
+  await store.updatePureagyRun('agy-design-1', { status: 'running' })
+
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+  const runAudit = async () => JSON.parse(
+    (await registered.get('pure-audit').execute({ id: 'main-del', session: { id: 'main-del', events: [] } }, '')).text,
+  )
+
+  const before = await runAudit()
+  assert.equal(before.ok, true)
+  assert.deepEqual(before.data.delegations, [
+    { id: 'agy-design-1', role: 'design', runner: 'pureagy', model: 'design-x-high', status: 'running' },
+    { id: 'child-dev-1', role: 'dev', runner: 'dsh_subagent', model: 'deepseek-official/deepseek-flash', status: 'completed' },
+  ])
+  assert.equal(before.data.hasDevWithoutReview, true, 'dev/design without a completed review must be flagged')
+  // The pre-existing pureagy statistics are unchanged by the delegation summary.
+  assert.equal(before.data.pureagy.total, 1)
+  assert.equal(before.data.pureagy.running, 1)
+
+  // An in-flight review does not close the pairing gap...
+  clock += 1000
+  await store.reserveSubagent({
+    childId: 'child-review-1',
+    parentSessionId: 'main-del',
+    role: 'designReview',
+    runner: 'pureagy',
+    model: 'review-a-high',
+    allowedTools: ['read'],
+  })
+  const inFlight = await runAudit()
+  assert.equal(inFlight.data.hasDevWithoutReview, true, 'only a completed review closes the pairing gap')
+
+  // ...a completed one does.
+  await store.updateSubagentStatus('child-review-1', 'completed')
+  const after = await runAudit()
+  assert.equal(after.data.hasDevWithoutReview, false)
+  assert.equal(after.data.delegations[0].id, 'child-review-1')
+})
+
+test('pure-audit caps delegation rows at 12, sorts undated records last, and trims detail before aggregate stats', async () => {
+  const auditFor = async ({ childRecords, pureagyRecords, mainEvents = [] }) => {
+    const services = new Map([
+      ['pureStateStore', {
+        listSubagentsByParent: async () => childRecords,
+        listPureagyRunsByParent: async () => pureagyRecords,
+      }],
+      ['sessions', { get: async () => ({ id: 'main-cap', events: mainEvents }) }],
+    ])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    return createPureService(ctx).getAudit('main-cap')
+  }
+
+  // 16 dated runs + 1 undated record: the cap keeps the 12 newest, so the
+  // undated record (which sorts last) never displaces a dated one.
+  const datedRuns = Array.from({ length: 16 }, (_, i) => ({
+    runId: `agy-${i}`,
+    role: 'review',
+    runner: 'pureagy',
+    model: `review-${i}-high`,
+    status: 'completed',
+    createdAt: 5_000 + i * 10,
+  }))
+  const capped = await auditFor({
+    childRecords: [{ childId: 'child-undated', role: 'scout', status: 'active' }],
+    pureagyRecords: datedRuns,
+  })
+  assert.equal(capped.delegations.length, 12)
+  assert.equal(capped.delegations[0].id, 'agy-15', 'newest createdAt first')
+  assert.equal(capped.delegations[11].id, 'agy-4')
+  assert.equal(capped.delegations.some(row => row.id === 'child-undated'), false)
+  for (const row of capped.delegations) {
+    assert.deepEqual(Object.keys(row).sort(), ['id', 'model', 'role', 'runner', 'status'])
+  }
+  assert.equal(capped.hasDevWithoutReview, false, 'review-only sessions need no pairing')
+
+  // Undated records sort last and missing runner/model fall back by record type.
+  const sparse = await auditFor({
+    childRecords: [
+      { childId: 'child-undated', role: 'scout', status: 'active' },
+      { childId: 'child-dated', role: 'dev', status: 'completed', createdAt: 10 },
+    ],
+    pureagyRecords: [],
+  })
+  assert.deepEqual(sparse.delegations.map(row => row.id), ['child-dated', 'child-undated'])
+  assert.equal(sparse.delegations[0].runner, 'dsh_subagent')
+  assert.equal(sparse.delegations[0].model, null)
+  assert.equal(sparse.delegations[1].model, null)
+  assert.equal(sparse.hasDevWithoutReview, true)
+
+  // Oversized payload: the delegation rows are dropped first (and flagged), the
+  // aggregate byTool stats survive, and the payload still fits the 4 KiB target.
+  const padding = 'x'.repeat(100)
+  const mainEvents = Array.from({ length: 20 }, (_, i) => ({
+    type: 'tool/call',
+    id: `call-${i}`,
+    name: `tool_${i}_${padding}`,
+    timestamp: i,
+  }))
+  const trimmed = await auditFor({
+    childRecords: Array.from({ length: 6 }, (_, i) => ({
+      childId: `child-${i}`,
+      role: 'scout',
+      runner: 'dsh_subagent',
+      model: 'inherit',
+      status: 'completed',
+      createdAt: 1_000 + i,
+    })),
+    pureagyRecords: datedRuns.slice(0, 6),
+    mainEvents,
+  })
+  assert.equal(trimmed.delegations.length, 0, 'delegation rows are the first detail trimmed')
+  assert.equal(trimmed.delegationsTruncated, true)
+  assert.equal(Object.keys(trimmed.mainTools.byTool).length, 20, 'aggregate tool stats survive detail trimming')
+  assert.equal(trimmed.hasDevWithoutReview, false, 'the pairing flag is computed before trimming')
+  assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= AUDIT_TARGET_BYTES)
 })

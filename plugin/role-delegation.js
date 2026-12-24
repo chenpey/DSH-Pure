@@ -255,6 +255,20 @@ function resolveWorkspaceCwd(agent, rawCwd) {
 }
 
 /**
+ * Model descriptor for a role, recorded in `pureStateStore` and echoed in the
+ * delegation tool result so `pure-audit` can report which models a session
+ * actually delegated to (the only authoritative source for that report).
+ *  - `dsh_subagent`: `inherit` when both provider and model inherit, else
+ *    `provider/model`.
+ *  - `pureagy`: the model slug verbatim (its suffix carries the effort tier).
+ */
+function roleModelOf(roleCfg) {
+  if (roleCfg?.runner === 'pureagy') return roleCfg.model || ''
+  if (roleCfg?.provider === 'inherit' && roleCfg?.model === 'inherit') return 'inherit'
+  return `${roleCfg?.provider ?? ''}/${roleCfg?.model ?? ''}`
+}
+
+/**
  * Map DSH-Pure's discriminated role config onto the DSH 0.3.0-rc.5
  * `startActivation({ agentOptions })` contract. Inherit fields are omitted so
  * the Host merges them over the parent's current route.
@@ -642,6 +656,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const store = getStore()
     const allowedTools = [...ROLE_TOOL_ALLOWLISTS[role]]
     const roleSlug = roleSlugFor(role)
+    const model = roleModelOf(roleCfg)
     const childId = `pure-${roleSlug}-${randomUUID()}`
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
     const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
@@ -668,6 +683,8 @@ export function createRoleDelegation(ctx, internals = {}) {
         childId,
         parentSessionId,
         role,
+        runner: 'dsh_subagent',
+        model,
         allowedTools,
       })
     } catch (error) {
@@ -718,6 +735,8 @@ export function createRoleDelegation(ctx, internals = {}) {
           childId: effectiveChildId,
           parentSessionId,
           role,
+          runner: 'dsh_subagent',
+          model,
           allowedTools,
         })
         await store.updateSubagentStatus(childId, 'aborted')
@@ -768,6 +787,10 @@ export function createRoleDelegation(ctx, internals = {}) {
       name: agentName,
       role,
       runner: 'dsh_subagent',
+      model,
+      // Pairing reminder for the two roles that must be followed by an
+      // independent review; scout/research/review carry no such obligation.
+      ...(role === 'dev' ? { nextRequiredStep: 'delegate_review(stage:"dev")' } : {}),
     })
   }
 
@@ -800,6 +823,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const cwd = cwdResolution.cwd
 
     const timeoutDuration = formatGoTimeoutSeconds(roleCfg.totalTimeoutSec)
+    const model = roleModelOf(roleCfg) || null
     const runId = `agy-${mode}-${randomUUID()}`
 
     let canonicalRoot
@@ -823,6 +847,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         runDir: dirCheck.path,
         parentSessionId,
         role,
+        model,
       })
     } catch (error) {
       return makeToolError(
@@ -888,8 +913,10 @@ export function createRoleDelegation(ctx, internals = {}) {
       role,
       mode,
       runner: 'pureagy',
+      model,
       timeout: timeoutDuration,
       hardDeadlineSec: roleCfg.totalTimeoutSec + PUREAGY_GRACE_SEC,
+      ...(role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {}),
     })
   }
 
@@ -983,15 +1010,21 @@ export function createRoleDelegation(ctx, internals = {}) {
       record = await healStartingRun(record, signal)
     }
 
+    // Terminal payload shared by both final.json paths: report the model the run
+    // was dispatched with and, for a design run, the pairing review reminder.
+    const terminalPayload = (status, finalPath, finalJson) => ({
+      runId: record.runId,
+      status,
+      terminal: true,
+      model: record.model ?? null,
+      result: compactPureagyFinalJson(finalJson, finalPath),
+      ...(record.role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {}),
+    })
+
     if (TERMINAL_PUREAGY_STATUSES.has(record.status)) {
       const finalPath = join(record.runDir, 'final.json')
       const finalJson = readJsonSafe(finalPath)
-      return makeJsonToolResult({
-        runId: record.runId,
-        status: record.status,
-        terminal: true,
-        result: compactPureagyFinalJson(finalJson, finalPath),
-      })
+      return makeJsonToolResult(terminalPayload(record.status, finalPath, finalJson))
     }
 
     // Still within startup grace window and supervisor identity has not appeared yet:
@@ -1019,12 +1052,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (finalJson) {
       const nextStatus = mapFinalStatusToRunStatus(finalJson)
       await store.updatePureagyRun(record.runId, { status: nextStatus })
-      return makeJsonToolResult({
-        runId: record.runId,
-        status: nextStatus,
-        terminal: true,
-        result: compactPureagyFinalJson(finalJson, finalPath),
-      })
+      return makeJsonToolResult(terminalPayload(nextStatus, finalPath, finalJson))
     }
 
     const stdout = String(res.stdout ?? '').trim()
@@ -1043,7 +1071,12 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (res.error) {
       // AbortSignal / timeout / spawn failure of the local wait probe says nothing about
       // the detached runner; keep the current status and let the caller retry.
-      return makeToolError(`pureagy wait did not complete: ${res.error.message}`, 'PUREAGY_WAIT_ERROR')
+      // The detached run keeps going, so re-waiting the SAME runId is the only safe
+      // recovery: starting a new run would orphan this one and duplicate the work.
+      return makeToolError(
+        `pureagy wait did not complete: ${res.error.message} (the background run is still tracked; retry pureagy_wait with the same runId ${record.runId} — do not start a new run)`,
+        'PUREAGY_WAIT_ERROR',
+      )
     }
     if (res.status === 2) {
       // EXIT_USAGE: runner identity/args issue; do not permanently fail a possibly live run.

@@ -64,12 +64,17 @@ test('pureagy formats --timeout as Go duration ${sec}s and pre-reserves starting
     assert.equal(res.value.runner, 'pureagy')
     assert.equal(res.value.timeout, '1200s')
     assert.equal(res.value.hardDeadlineSec, 1230)
+    // Default design profile has no model slug configured.
+    assert.equal(res.value.model, null)
+    assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"design")')
     assert.ok(capturedCliArgs.includes('start'))
     assert.ok(capturedCliArgs.includes('1200s'))
 
     const rec = await store.getPureagyRun(res.value.runId)
     assert.equal(rec.status, 'running')
     assert.equal(rec.parentSessionId, 'sess-A')
+    assert.equal(rec.runner, 'pureagy', 'run record must persist the runner for audit attribution')
+    assert.equal(rec.model, null, 'run record must persist the model for audit attribution')
 
     // Cross-session ownership MUST be denied
     const otherAgent = { id: 'sess-B', session: { id: 'sess-B', events: [] } }
@@ -119,11 +124,16 @@ test('pureagy delegate_review stage routes designReview/review/standaloneReview 
     assert.equal(designReview.isError, false)
     assert.equal(designReview.value.role, 'designReview')
     assert.equal(designReview.value.runner, 'pureagy')
+    assert.equal(designReview.value.model, 'review-a-high')
+    // A review run closes the pairing loop, so it never asks for another review.
+    assert.equal(Object.hasOwn(designReview.value, 'nextRequiredStep'), false)
     assert.ok(designReview.value.runId.startsWith('agy-review-'))
     assert.equal(spawned[0][spawned[0].indexOf('--mode') + 1], 'review')
     assert.equal(spawned[0][spawned[0].indexOf('--model') + 1], 'review-a-high')
     const designRec = await services.get('pureStateStore').getPureagyRun(designReview.value.runId)
     assert.equal(designRec.role, 'designReview')
+    assert.equal(designRec.runner, 'pureagy')
+    assert.equal(designRec.model, 'review-a-high')
 
     const devReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review code', stage: 'dev' })
     assert.equal(devReview.isError, false)
@@ -368,6 +378,11 @@ test('pureagy wait probe error (abort/timeout) keeps running status', async () =
     const res = await delegation.handlePureagyWait(agent, { runId: 'run-running' })
     assert.equal(res.isError, true)
     assert.equal(res.error.info.code, 'PUREAGY_WAIT_ERROR')
+    // The detached run is still alive: the message must steer the caller back to
+    // the SAME runId instead of letting it start a duplicate run.
+    assert.ok(res.error.message.startsWith('pureagy wait did not complete: '), 'original message prefix must stay intact')
+    assert.match(res.error.message, /same runId run-running/)
+    assert.match(res.error.message, /do not start a new run/)
     assert.equal((await store.getPureagyRun('run-running')).status, 'running')
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
@@ -497,7 +512,75 @@ test('pureagy_wait strips duplicated response and exposes final_file for valid s
     assert.equal(Object.hasOwn(res.value.result, 'response'), false, 'duplicated response must be stripped')
     assert.deepEqual(res.value.result.structured_output, { verdict: 'approve', findings: [] })
     assert.equal(res.value.result.final_file, finalPath)
+    assert.equal(res.value.model, null, 'a run reserved without a model slug reports null')
+    assert.equal(Object.hasOwn(res.value, 'nextRequiredStep'), false, 'review runs never ask for another review')
     assert.ok(Buffer.byteLength(JSON.stringify(res.value), 'utf8') < 32768, 'wait payload must stay bounded')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy_wait reports the dispatched model and the design pairing reminder on both final.json paths', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-test-wait-model-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+
+    const finalPayload = JSON.stringify({
+      status: 'SUCCESS',
+      structured_output: { verdict: 'approve', findings: [] },
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+    })
+    // The wait probe itself completes a still-running design run on disk.
+    let liveRunDir = null
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: () => {
+        writeFileSync(join(liveRunDir, 'final.json'), finalPayload)
+        return { status: 0, stdout: '[pureagy] WAIT status=completed', stderr: '' }
+      },
+    })
+    const agent = { id: 'sess-1', session: { id: 'sess-1', events: [] } }
+
+    // Path A: the record is already terminal, so final.json is read directly.
+    const doneDir = join(pureagyRoot, 'run-design-done')
+    mkdirSync(doneDir, { recursive: true })
+    writeFileSync(join(doneDir, 'final.json'), finalPayload)
+    await store.reservePureagyRun({ runId: 'run-design-done', runDir: doneDir, parentSessionId: 'sess-1', role: 'design', model: 'design-x-high' })
+    await store.updatePureagyRun('run-design-done', { status: 'completed' })
+    const done = await delegation.handlePureagyWait(agent, { runId: 'run-design-done' })
+    assert.equal(done.isError, false)
+    assert.equal(done.value.terminal, true)
+    assert.equal(done.value.model, 'design-x-high')
+    assert.equal(done.value.nextRequiredStep, 'delegate_review(stage:"design")')
+
+    // Path B: the wait probe finishes the run and final.json appears afterwards.
+    liveRunDir = join(pureagyRoot, 'run-design-live')
+    mkdirSync(liveRunDir, { recursive: true })
+    writeFileSync(join(liveRunDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 42, pgid: 42 }))
+    await store.reservePureagyRun({ runId: 'run-design-live', runDir: liveRunDir, parentSessionId: 'sess-1', role: 'design', model: 'design-y-high' })
+    await store.updatePureagyRun('run-design-live', { status: 'running' })
+    const live = await delegation.handlePureagyWait(agent, { runId: 'run-design-live' })
+    assert.equal(live.isError, false)
+    assert.equal(live.value.status, 'completed')
+    assert.equal(live.value.model, 'design-y-high')
+    assert.equal(live.value.nextRequiredStep, 'delegate_review(stage:"design")')
+
+    // A review run reports its model but never asks for a further review.
+    const reviewDir = join(pureagyRoot, 'run-review-done')
+    mkdirSync(reviewDir, { recursive: true })
+    writeFileSync(join(reviewDir, 'final.json'), finalPayload)
+    await store.reservePureagyRun({ runId: 'run-review-done', runDir: reviewDir, parentSessionId: 'sess-1', role: 'review', model: 'review-b-low' })
+    await store.updatePureagyRun('run-review-done', { status: 'completed' })
+    const review = await delegation.handlePureagyWait(agent, { runId: 'run-review-done' })
+    assert.equal(review.isError, false)
+    assert.equal(review.value.model, 'review-b-low')
+    assert.equal(Object.hasOwn(review.value, 'nextRequiredStep'), false)
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
   }

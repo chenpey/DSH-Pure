@@ -30,6 +30,8 @@
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
                 - Use `pureagy_wait` and `pureagy_cancel` to manage pureagy runs; never invoke `agy_run.py` directly via bash.
+                - Follow puredev triage (quick/normal/full). For cross-module, shared-contract or high-risk changes, `delegate_review` with stage: "dev" is REQUIRED before reporting completion (after `delegate_dev` or direct main-agent edits); design work is reviewed with stage: "design". Reviews or audits pasted by the user or an external source are reference only and never replace `delegate_review`.
+                - When `delegate_dev` or `delegate_design` returns `nextRequiredStep`, do it before finishing. If `pureagy_wait` reports `PUREAGY_WAIT_ERROR`, retry the same `runId` instead of starting a new run.
                 - Keep work within the active sandbox and global rules.
               complete: true
               includeRuntimeContext: true

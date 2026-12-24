@@ -2416,6 +2416,30 @@ def test_finalize_reports_second_meta_failure_without_swallowing_it():
         _assert_no_temp_residue(run_dir)
 
 
+def test_finalize_downgrades_meta_on_meta_publish_failure():
+    with _module_tempdir() as (module, td):
+        run_dir = td / "run"
+        state, dirfd = _finalize_fixture(module, td, run_dir, result=dict(REVIEW_SUCCESS_RESULT))
+
+        def fail_publish_meta(publish_dirfd, meta):
+            raise OSError(errno.EIO, "simulated meta publish failure")
+
+        try:
+            with _patch(module, _publish_meta=fail_publish_meta):
+                rc, out_text, err_text = _run_finalize(module, state)
+            assert rc == module.EXIT_ERROR, (rc, out_text, err_text)
+            assert "failed to write meta.json" in err_text, err_text
+            assert "FINISHED" not in out_text and "[pureagy] result=" not in out_text, out_text
+            _assert_fields(state.meta, runner_exit_code=module.EXIT_ERROR, final_status="ERROR", structured_output_valid=False)
+            # A re-entrant finalize must not report the pre-failure success code.
+            rc_again, out_again, _ = _run_finalize(module, state)
+            assert rc_again == module.EXIT_ERROR, (rc_again, out_again)
+            _assert_fields(state.meta, runner_exit_code=module.EXIT_ERROR, final_status="ERROR", structured_output_valid=False)
+            assert not (run_dir / "final.json").exists()
+        finally:
+            os.close(dirfd)
+
+
 def test_internal_error_exits_1_and_marks_final_error():
     with _module_tempdir() as (module, td):
         run_dir = td / "run"

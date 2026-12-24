@@ -2,8 +2,9 @@
  * DSH-Pure zero-context-overhead audit view (`ContextAuditPanel.tsx`).
  *
  * Displays token usage, heuristic context breakdown (explicitly labeled as
- * estimation), tool call counts/latencies, per-role child session stats, and
- * pureagy run summary. Never fetches or renders raw prompts or tool outputs.
+ * estimation), tool call counts/latencies, per-role child session stats,
+ * delegation/review coverage, and pureagy run summary. Never fetches or
+ * renders raw prompts or tool outputs.
  */
 import React, { useState, useCallback } from 'react'
 import type { PureRpcClient } from './index.tsx'
@@ -54,6 +55,9 @@ export function ContextAuditPanel({
   const roles = Object.entries(audit.byRole ?? {}) as Array<[string, any]>
   const missingSessions = roles.filter(([, stats]) => (stats?.missingSessions ?? 0) > 0)
   const pure = audit.pureagy ?? {}
+  // Host may omit the list entirely, or trim it to an empty array while
+  // flagging `delegationsTruncated`.
+  const delegations: any[] = Array.isArray(audit.delegations) ? audit.delegations : []
 
   return (
     <div className="dsh-pure-audit">
@@ -171,6 +175,44 @@ export function ContextAuditPanel({
           <div className="dsh-pure-audit-empty">
             * 部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入。
           </div>
+        )}
+      </section>
+
+      <section className="dsh-pure-audit-section">
+        <div className="dsh-pure-audit-section-title">委派与审查</div>
+        {audit.hasDevWithoutReview === true && (
+          <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+            存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。
+          </div>
+        )}
+        {delegations.length === 0 ? (
+          <div className="dsh-pure-audit-empty">暂无委派记录</div>
+        ) : (
+          <div className="dsh-pure-table-wrap">
+            <table className="dsh-pure-table">
+              <thead>
+                <tr>
+                  <th>角色</th>
+                  <th>执行器</th>
+                  <th>模型</th>
+                  <th>状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {delegations.map((item, index) => (
+                  <tr key={item?.id ?? index}>
+                    <td>{roleLabel(String(item?.role ?? ''))}</td>
+                    <td>{item?.runner ?? '—'}</td>
+                    <td>{item?.model ?? '—'}</td>
+                    <td>{item?.status ?? '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {audit.delegationsTruncated === true && (
+          <div className="dsh-pure-audit-empty">（委派明细已截断以控制审计体积）</div>
         )}
       </section>
 

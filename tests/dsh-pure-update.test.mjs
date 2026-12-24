@@ -99,6 +99,28 @@ test('the post-update sync still runs when node_modules installs the package as 
   }
 })
 
+test('a Windows pnpm.cmd launcher fails with an actionable error instead of a spawn attempt', () => {
+  const fixture = makeProfile()
+  try {
+    // Windows hands pnpm over as `pnpm.cmd`, a shell wrapper Node cannot spawn without a shell.
+    const fakeCmd = join(fixture.root, 'pnpm.cmd')
+    writeFileSync(fakeCmd, '@echo off\r\n')
+    const result = spawnSync(process.execPath, [UPDATE], {
+      cwd: fixture.profileDir,
+      encoding: 'utf8',
+      env: { ...process.env, npm_execpath: fakeCmd, UPDATE_PROBE: fixture.probe },
+    })
+    assert.equal(result.status, 1, result.stderr)
+    assert.match(result.stderr, /pnpm\.cmd/u)
+    assert.match(result.stderr, /pnpm\.cjs|pnpm\.mjs/u, 'the error must point at a runnable pnpm entry')
+    assert.doesNotMatch(result.stderr, /不是 pnpm 入口/u, 'pnpm.cmd is pnpm, just not directly spawnable')
+    assert.doesNotMatch(result.stderr, /ENOENT|EINVAL|spawnSync/u, 'pnpm.cmd must not be handed to spawnSync')
+    assert.equal(existsSync(fixture.probe), false)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
 test('a failing post-update sync warns without failing the update', () => {
   const fixture = makeProfile({ syncExit: 3 })
   try {

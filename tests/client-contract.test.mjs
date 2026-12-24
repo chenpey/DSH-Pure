@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClientBundle } from '../scripts/build-client.mjs'
+import { composeRulesText } from '../scripts/compose-rules.mjs'
 import {
   numericRuleFor,
   isActiveNumericDraft,
@@ -138,6 +139,74 @@ test('client bundle registers the Plugins settings card and the session audit se
     remote: { commands: { async execute() { return { ok: false, error: { message: 'denied' } } } } },
   }
   await assert.rejects(() => exports.createCommandRpcClient(failing, 's').getAudit(), /denied/)
+
+  // Subagent sessions refuse commands on the Host (`session/agent-busy`). The
+  // client maps that single transport error to an actionable Chinese hint
+  // pointing at the parent session, instead of leaking the raw English error.
+  const subagentSession = 'pure-dev-1b2c3d4e'
+  const assertSubagentHint = error => {
+    assert.match(error.message, /子代理会话.*父会话/u)
+    assert.ok(!error.message.includes('session/agent-busy'), 'the raw transport code must be replaced')
+    return true
+  }
+  const subagentByCode = {
+    remote: {
+      commands: {
+        async execute() {
+          return {
+            ok: false,
+            error: {
+              code: 'session/agent-busy',
+              message: 'session/agent-busy: cannot execute command for a subagent session',
+            },
+          }
+        },
+      },
+    },
+  }
+  await assert.rejects(() => exports.createCommandRpcClient(subagentByCode, subagentSession).getAudit(), assertSubagentHint)
+  // Same mapping when only the message carries the code (no `error.code`).
+  const subagentByMessage = {
+    remote: {
+      commands: {
+        async execute() {
+          return { ok: false, error: { message: 'session/agent-busy: busy' } }
+        },
+      },
+    },
+  }
+  await assert.rejects(
+    () => exports.createCommandRpcClient(subagentByMessage, subagentSession).getAudit(),
+    assertSubagentHint,
+  )
+  // `error.code` may arrive as a list; the mapping must not depend on its shape.
+  const subagentByCodeList = {
+    remote: {
+      commands: {
+        async execute() {
+          return { ok: false, error: { code: ['session/agent-busy'], message: 'cannot run' } }
+        },
+      },
+    },
+  }
+  await assert.rejects(
+    () => exports.createCommandRpcClient(subagentByCodeList, subagentSession).getAudit(),
+    assertSubagentHint,
+  )
+  // Unrelated command errors keep their original message.
+  const unrelatedCode = {
+    remote: {
+      commands: {
+        async execute() {
+          return { ok: false, error: { code: 'session/not-found', message: 'session/not-found: gone' } }
+        },
+      },
+    },
+  }
+  await assert.rejects(
+    () => exports.createCommandRpcClient(unrelatedCode, 's').getAudit(),
+    /session\/not-found: gone/u,
+  )
 })
 
 test('client bundle is generated from the TSX single source and stays in sync', async () => {
@@ -320,6 +389,71 @@ test('the per-field invalid flag and the Save gate share one predicate', () => {
     'roles.design.totalTimeoutSec',
     'workflow.defaultDesignRounds',
   ])
+})
+
+test('audit panel renders delegation records and the missing independent review warning', () => {
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  const auditPanel = readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8')
+  const warning = '存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。'
+  for (const [name, text] of [['ContextAuditPanel.tsx', auditPanel], ['bundle.js', bundle]]) {
+    assert.ok(text.includes(warning), `${name} must carry the missing-review warning text`)
+    assert.ok(text.includes('hasDevWithoutReview'), `${name} must read audit.hasDevWithoutReview`)
+    assert.ok(text.includes('delegations'), `${name} must render audit.delegations`)
+    assert.ok(text.includes('delegationsTruncated'), `${name} must honour audit.delegationsTruncated`)
+    assert.ok(text.includes('暂无委派记录'), `${name} must render the empty-delegation placeholder`)
+    assert.ok(text.includes('委派明细已截断以控制审计体积'), `${name} must render the truncation note`)
+  }
+  // The warning reuses the existing warn alert chrome and is announced.
+  assert.match(auditPanel, /className="dsh-pure-alert dsh-pure-alert--warn" role="status"/u)
+  assert.match(auditPanel, /audit\.hasDevWithoutReview === true/u)
+  assert.match(auditPanel, /audit\.delegationsTruncated === true/u)
+  // Rows show the shared role label, the runner, `model ?? '—'` and the status.
+  assert.match(auditPanel, /<td>\{roleLabel\(String\(item\?\.role \?\? ''\)\)\}<\/td>/u)
+  assert.match(auditPanel, /<td>\{item\?\.runner \?\? '—'\}<\/td>/u)
+  assert.match(auditPanel, /<td>\{item\?\.model \?\? '—'\}<\/td>/u)
+  assert.match(auditPanel, /<td>\{item\?\.status \?\? '—'\}<\/td>/u)
+  assert.match(auditPanel, /const delegations: any\[\] = Array\.isArray\(audit\.delegations\) \? audit\.delegations : \[\]/u)
+  assert.match(bundle, /暂无委派记录/u)
+})
+
+test('persona, base rules and puredev skill require an independent review before delivery', () => {
+  const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  assert.match(yaml, /`delegate_review` with stage: "dev" is REQUIRED before reporting completion/u)
+  assert.match(yaml, /design work is reviewed with stage: "design"/u)
+  assert.match(yaml, /pasted by the user or an external source are reference only and never replace `delegate_review`/u)
+  assert.match(yaml, /`nextRequiredStep`/u)
+  assert.match(yaml, /`PUREAGY_WAIT_ERROR`, retry the same `runId` instead of starting a new run/u)
+  // The new bullets must keep the persona `prefix: |-` block indentation intact
+  // and must not close the block early (`complete: true` stays after them).
+  const lines = yaml.split('\n')
+  const prefixStart = lines.findIndex(line => line.trimEnd() === '              prefix: |-')
+  assert.ok(prefixStart >= 0, 'persona prefix block scalar must exist')
+  const prefixEnd = lines.findIndex((line, index) => index > prefixStart && line.trim() === 'complete: true')
+  assert.ok(prefixEnd > prefixStart, 'persona prefix block must stay closed by complete: true')
+  for (const line of lines.slice(prefixStart + 1, prefixEnd)) {
+    if (line.trim() === '') continue
+    assert.match(line, /^ {16}/u, `persona prefix line must stay inside the 16-space block: ${line}`)
+  }
+  const triageBullet = lines.find(line => line.startsWith('                - Follow puredev triage'))
+  assert.ok(triageBullet && triageBullet.includes('`delegate_review`'), 'the triage bullet must sit at top-level indent')
+
+  // The tool-agnostic floor rule lives in rules/base.md and reaches AGENTS.md
+  // through `npm run compose-rules`.
+  const base = readFileSync(join(ROOT, 'rules', 'base.md'), 'utf8')
+  const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
+  const floorRule = '改动前按需求难易与风险走正常分派/分流流程（跨模块、共享契约或高风险走加强档）；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查；未做独立审查须先获我授权，并在汇报中标注「自查（非独立）」与原因。'
+  assert.ok(base.includes(floorRule), 'rules/base.md must carry the review floor rule')
+  assert.ok(composed.includes(floorRule), 'rules/AGENTS.md must be regenerated with `npm run compose-rules`')
+  assert.equal(composed, composeRulesText(), 'rules/AGENTS.md must match the composed rules')
+  for (const toolName of ['delegate_review', 'delegate_dev', 'delegate_design']) {
+    assert.ok(!base.includes(toolName), `rules/base.md must stay tool-agnostic (found ${toolName})`)
+  }
+
+  const skill = readFileSync(join(ROOT, 'skills', 'puredev', 'SKILL.md'), 'utf8')
+  assert.ok(
+    skill.includes('外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。'),
+    'skills/puredev/SKILL.md must state that pasted reviews never replace delegate_review',
+  )
 })
 
 test('client service lookups and role labels are single-sourced helpers', () => {

@@ -196,11 +196,11 @@ flowchart TB
    - **不再把“storage 有记录或属于 live subagent tree”作为进入子会话检查的前置条件**。父会话离线、live tree 不可得或 storage 丢记录时，不能因此漏判；唯一豁免必须是上述已验证的 fork 元数据，不能靠 agent name、label 或角色记录猜测。若某版本 DSH 无法可靠提供 fork 证明，则一律按第 3 条 fail-closed（把子会话 fork 视为不支持）。
    - 仍不依赖延迟写入的父 catalog。
 3. **`state-store` 持久化与生命周期（DSH `storage` / `storage-domain`）**：
-   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `failed`（子代理结果 Promise 拒绝时写回）。记录只含 `childId/parentSessionId/role/status/allowedTools/createdAt/updatedAt`（v3.5 去掉 `budget/counts/tripReason` 与 `tripped` 状态；随后清理了只写不读的 `runner` / `published` 字段与 `markSubagentPublished` 写入）。
+   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `failed`（子代理结果 Promise 拒绝时写回）。记录含 `childId/parentSessionId/role/runner/model/status/allowedTools/createdAt/updatedAt`（v3.5 去掉 `budget/counts/tripReason` 与 `tripped` 状态；`published` 字段与 `markSubagentPublished` 写入已移除；`runner`/`model` 由委派预分配写入并被 `pure-audit` 的委派摘要与工具返回消费，缺省 `dsh_subagent` / `null`）。
    - **保留策略（不破坏正常冷恢复）**：只要对应的子 Session 仍存在且可恢复，其角色记录（`active` / `completed` / `failed`）**永久保留、不按 7 天删除**；归档与自动归档只是可逆隐藏，可通过 `unarchiveSession` 恢复，**不得清理角色记录**。7 天惰性 GC **仅清理** `aborted` 记录，以及**真实持久化删除、已不可恢复**的子 Session 记录（无在线 handle 的存活记录同样需 `isSessionPermanentlyDeleted` 证成，避免误删在线子代理的记录）。
    - **`storage` 不可用**：任何读写异常均按 fail-closed 处理，拒绝派发或恢复子会话。
 4. **委派工具的返回与 delivery 契约**：
-   - 五个 `delegate_*` 使用 `ctx.subagents.startActivation({..., delivery: "parent"})`，**立即返回纯 JSON** `{childId, name, role, runner}`，不等待 `result` Promise、不阻塞主会话；子代理完成结果由 DSH completion notice 异步投递。启动/校验失败直接返回工具错误。
+   - 五个 `delegate_*` 使用 `ctx.subagents.startActivation({..., delivery: "parent"})`，**立即返回纯 JSON** `{childId, name, role, runner, model}`，不等待 `result` Promise、不阻塞主会话；子代理完成结果由 DSH completion notice 异步投递。启动/校验失败直接返回工具错误。`dev` 返回附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`；`design`（pureagy）返回与 `pureagy_wait` 终态附带 `nextRequiredStep: 'delegate_review(stage:"design")'`；`pureagy_wait` 终态回传 `model`，`PUREAGY_WAIT_ERROR` 文案追加“重试同一 runId，勿重开新 run”提示。
    - 主控使用 `dsh-tool-subagent-control` 的 `send_message` / `list_agents` / `interrupt_agent` / `wait_agent` 进行干预；`pureagy` 委派工具按 §4.3 返回 `runId`，使用 `pureagy_wait` / `pureagy_cancel`。
 
 ### 4.2 运行时熔断预算（v3.5 已整体移除）
@@ -215,7 +215,7 @@ flowchart TB
 - **安全边界**：明确列为**受信任 Host Runner 路径**（不经过 DSH `dsh-bash-sandbox` 与 bash auto guard），安全防线由 Host 参数预检 + `agy_run.py` 环境白名单 + 临时只读 `settings.json` + `agy --sandbox` + deny 写/命令/URL + JSON Schema 校验组成；无原始模型代理、无 OAuth 复用。
 - **参数与持久映射契约**：
   - **`--timeout` 格式**：配置整数 `totalTimeoutSec`（如 `1200`）必须格式化为 Go-style duration 字符串 **`${totalTimeoutSec}s`**（如 `1200s`），并明确 runner 实际硬截止为 `timeout + grace`（默认 grace `30s`）。
-  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, status: "starting", createdAt }`；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
+  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, runner: "pureagy", model, status: "starting", createdAt }`；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
   - **`starting` 崩溃自愈**：`pureagy_wait` / `pureagy_cancel` 必须同时接受 `starting` 与 `running` 记录。首次访问 `starting` 时，通过 runDir 的 runner 锁/supervisor identity、`meta.json`、`final.json`（或 runner 自身的短 `wait` 探测）纠正状态：进程锁存活则更新为 `running`；已有终态产物则更新为对应终态；若超过宽限期仍无 live lock、无 runner identity、无终态产物，则更新为 `aborted` 并纳入 7 天 GC。宽限期应基于 runner 既有 `SUPERVISOR_START_TIMEOUT`（15 秒）加余量（如 60 秒），不要另造 PID 猜测；`starting` 上的 cancel 也必须幂等并只操作已锁定归属的 runDir。
   - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `pureagy_wait` / `pureagy_cancel` 幂等查询，之后清理。
   - **所有权与路径强校验**：`pureagy_wait(runId, timeoutSec=120)` 与 `pureagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
@@ -241,6 +241,9 @@ flowchart TB
   - 工具调用数、工具耗时、各角色耗时来自 `tool/call` / `tool/result` 与 `state-store` 的角色映射；跨子代理统计必须读取对应子 Session，不能只读主会话日志。
   - `contextBreakdown` 的 system/tools/message 与“静态基线/历史/工具输出”均属启发式估算，不是账单或精确归因；UI 必须标注估算口径。只输出计数、耗时和 token 汇总，不返回 prompt、模型输出或工具原文；目标 ≤4 KiB，并受统一 32 KiB 硬上限保护。
   - **冷子会话读取**：子会话统计以受限并发（当前 4）读取 `sessionQuery.observeSession()`；该调用返回带 `[Symbol.dispose]()` 的 `SessionObservation` 租约，聚合复制完成后必须在 `finally` 中释放（兼容 `dispose()`/`close()` 旧 shim），避免“刷新审计”泄漏观察句柄。
+  - **委派与审查摘要**：`pure-audit` 输出 `delegations`（最近 ≤12 条新→旧的 `{id, role, runner, model, status}`，合并子代理与 pureagy run 记录）与 `hasDevWithoutReview`（存在 `dev`/`design` 委派但没有 `status === "completed"` 的 `review`/`designReview`/`standaloneReview` 记录；按截断前全量记录计算）。超 `AUDIT_TARGET_BYTES`（4096）时先清空 `delegations` 并置 `delegationsTruncated: true`，再裁 `byTool`（>8），最后仍超 `MAX_PAYLOAD_BYTES`（32 KiB）才抛错。`ContextAuditPanel.tsx` 渲染「委派与审查」区，并在 `hasDevWithoutReview` 为真时给出醒目警告。
+  - **子代理会话限制（客户端兜底）**：DSH 的 commands Remote 拒绝在 `origin === "subagent"` 的子代理会话执行命令（`RemoteError('session/agent-busy')`），宿主侧聚合器直读 `sessions.get()`/`sessionQuery.observeSession()` 不受此限。客户端 `createCommandRpcClient.invoke()` 将该错误码（含仅 `message` 携带该码的形态）映射为中文提示“子代理会话不支持在此生成审计快照，请在父会话查看上下文审计。”，其它错误原文透传。
+- **审查门禁（常驻规则 + 人格 + 工具提示）**：`rules/base.md` 写入工具无关底线——跨模块、共享契约或高风险改动交付前必须有独立审查，外部/用户转贴的复核与审计只作参考、不能替代，未审须授权并标「自查（非独立）」；`cordis.patch.yml` 的 `persona.prefix` 给出工具级要求（`delegate_dev`/直接改后必须 `delegate_review(stage:"dev")`、设计用 `stage:"design"`、遵从 `nextRequiredStep`、`PUREAGY_WAIT_ERROR` 重试同一 `runId`）；工具返回与 `pure-audit` 委派摘要提供可核验的 `model`/角色记录。
 - **Web 客户端单源构建**：`client/index.tsx` 是 Web 客户端入口，与 `RoleModelSettings.tsx`、`ContextAuditPanel.tsx`、`role-meta.ts`、`ctx-helper.ts`、`numeric-drafts.js`、`styles.ts` 等兄弟模块一起由 `scripts/build-client.mjs` 用 esbuild 编译（React 外置）并包成 DSH `window.__ModuleLoader__.load({id, factory})` 工厂输出 `client/bundle.js`；`npm test` 校验产物与源同步（`--check`），禁止手工维护第二份实现。
 - **runner 判别校验 Config（`.volatile()`；先套 runner 默认值，再经共享的 `migrateLegacyRoleConfig` 迁移旧字段，最后由 `validateRoleConfig` 校验并补全 runner 对应字段，避免联合分支默认值串字段，也避免 Loader 在 `apply()` 前拒绝旧持久化配置）**：
   - `runner: "dsh_subagent"` → `{ runner, provider, model, reasoningEffort }`（参与 Host `subagentModelSelection` 白名单预检；`reasoningEffort` 可选 `inherit|none|minimal|low|medium|high|xhigh|max`，**默认 `high`**；`off` 已移除，旧值迁移为 `high`）；

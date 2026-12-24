@@ -13,6 +13,9 @@ import { basename, join } from 'node:path'
 import { homedir } from 'node:os'
 import { PNPM_BINARY_RE, PNPM_JS_ENTRY_RE, resolveDshHome } from './lib/cli-utils.mjs'
 
+/** Windows `pnpm.cmd` shell wrapper: not spawnable without a shell, so never executed. */
+const PNPM_CMD_LAUNCHER_RE = /^pnpm\.cmd$/iu
+
 const profileDir = process.cwd()
 const packageDir = join(profileDir, 'node_modules', '@local', 'dsh-pure')
 const packageFile = join(packageDir, 'package.json')
@@ -49,9 +52,16 @@ if (!npmExecPath) {
 let command = process.execPath
 let commandArgs = [npmExecPath, 'update', '@local/dsh-pure']
 if (!pnpmJsEntry) {
-  if (PNPM_BINARY_RE.test(basename(npmExecPath))) {
+  const launcher = basename(npmExecPath)
+  if (PNPM_BINARY_RE.test(launcher)) {
     command = npmExecPath
     commandArgs = ['update', '@local/dsh-pure']
+  } else if (PNPM_CMD_LAUNCHER_RE.test(launcher)) {
+    // Windows `pnpm.cmd` is a shell wrapper: spawning it without a shell fails
+    // (EINVAL on Node >= 22.19) and a shell would be an injection surface, so it is
+    // reported instead of attempted. Other non-pnpm launchers keep the generic error.
+    console.error(`dsh-pure-update: 检测到 Windows pnpm.cmd（${npmExecPath}）：它是 shell 包装脚本，不经 shell 无法直接启动；请通过 pnpm 的 JS 入口（pnpm.cjs / pnpm.mjs）或合适的 shell 运行 dsh-pure-update`)
+    process.exit(1)
   } else {
     console.error(`dsh-pure-update: npm_execpath 不是 pnpm 入口（${npmExecPath}）；请通过 pnpm 执行 dsh-pure-update`)
     process.exit(1)

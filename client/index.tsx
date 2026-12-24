@@ -76,6 +76,35 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
   }
 }
 
+// Client-side fallback only. DSH's Session Controller refuses to execute
+// commands on subagent sessions (`session.header.origin === 'subagent'`) and
+// rejects with `session/agent-busy`; the Host-side audit aggregator reads
+// sub-sessions directly and is not subject to that restriction. Map that one
+// transport code to an actionable hint so a user who opened a delegated
+// sub-session gets guidance instead of the raw English transport error.
+const SUBAGENT_BUSY_CODE = 'session/agent-busy'
+const SUBAGENT_BUSY_HINT = '子代理会话不支持在此生成审计快照，请在父会话查看上下文审计。'
+
+/**
+ * RemoteResult.error shape is not contractually fixed (Host may put the code in
+ * `code` as a string, list or record, and/or prefix it onto `message`), so
+ * detect the subagent refusal on both faces and fall back to the original
+ * message for every other error.
+ */
+function describeCommandError(error: any): string {
+  const rawMessage = typeof error?.message === 'string' ? error.message : ''
+  const rawCode = error?.code
+  const codeText = Array.isArray(rawCode)
+    ? rawCode.map(String).join(',')
+    : rawCode && typeof rawCode === 'object'
+      ? Object.values(rawCode).map(String).join(',')
+      : String(rawCode ?? '')
+  if (codeText.includes(SUBAGENT_BUSY_CODE) || rawMessage.includes(SUBAGENT_BUSY_CODE)) {
+    return SUBAGENT_BUSY_HINT
+  }
+  return rawMessage || 'DSH-Pure command failed'
+}
+
 /**
  * RPC over DSH's Commands Remote for the session-scoped audit view.
  * `ctx.remote.commands.execute` resolves a RemoteResult whose value is the
@@ -92,8 +121,7 @@ export function createCommandRpcClient(ctx: any, sessionId: string | undefined):
     }
     const result = await commands.execute(sessionId, line, [])
     if (!result || result.ok !== true) {
-      const message = result?.error?.message ?? 'DSH-Pure command failed'
-      throw new Error(message)
+      throw new Error(describeCommandError(result?.error))
     }
     const execution = result.value
     const text = execution?.result && typeof execution.result.text === 'string'
