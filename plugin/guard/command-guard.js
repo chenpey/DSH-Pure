@@ -82,16 +82,13 @@ const INLINE_ENV_LITERAL_RE = /(?<![\w.])\.env(?!\.(?:example|sample|template|di
 const STDIN_DEVNULL_RE = /(?<![<>&0-9])0?<\s*\/dev\/null(?=$|[\s;|&)<>])/u
 const ENV_REDIRECT_RE = /(?<![<>&0-9])0?<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
 const TIMEOUT_DURATION_RE = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhdSMHD]?$/u
-// Standalone options that consume the next token as their value; used only to walk the
-// leading option region of ssh/scp. Every other flag (boolean `-r`/`-v`, combined `-vi`,
-// attached `-p2222`/`-i<key>`) neither consumes a token nor earns an exemption.
-const SSH_VALUE_OPTS = new Set(['-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-P', '-p', '-Q', '-R', '-S', '-W', '-w'])
-const SCP_VALUE_OPTS = new Set(['-c', '-D', '-F', '-i', '-J', '-l', '-o', '-P', '-S', '-X'])
 // `ssh -i` names an identity key, and ssh keeps those directly under `.ssh`; a credential
 // container such as `~/.aws/credentials` is never an identity key.
 const IDENTITY_KEY_PATH_RE = /(?:^|\/)\.ssh\/[^/]+$/u
-// A token suffix that starts like a path is treated as an option-attached path value.
-const OPTION_PATH_START_RE = /^[~/.]/u
+// Shell separators, quotes and `=` split an argument token into independently checked
+// fragments, so a nested quote or separator cannot hide a path spelling from a regex that is
+// anchored to the end of the value (`IdentityFile=".env"`, `cat .env;id`, `-oX=~/.aws/x`).
+const ARG_FRAGMENT_SPLIT_RE = /[\s"';|&()<>=]+/u
 
 /**
  * True only when `value` normalizes (`~`, `..`, relative) to a file directly under `.ssh`
@@ -625,18 +622,16 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       if ((base.startsWith('python') || base === 'node' || base === 'nodejs') && args.some(a => INLINE_ENV_LITERAL_RE.test(a) || (pack && testRegex(pack.sensitiveDir.regex, a)))) {
         return '拒绝在内联脚本中直接访问 `.env` 或敏感凭据目录。'
       }
-      // Plan A: one verifiable invariant instead of re-implementing ssh/scp getopt.
-      //  1. `.env` is checked on every token of `clean`, in every spelling — the token, each
-      //     of its suffixes, the fragment after `=` and each whitespace-separated fragment —
-      //     for every command and every argument shape, and is never exempted.
+      // Plan A invariant — no ssh/scp option parsing anywhere:
+      //  1. `.env` is checked on every token of `clean` for every command, in every spelling
+      //     (the token itself, each fragment split on whitespace/quotes/shell separators/`=`,
+      //     and for an option token every suffix starting at a `.`), and is never exempted.
       //  2. `isSensitivePath` is exempted only for (a) `ssh-add`/`ssh-keygen` as a whole and
-      //     (b) the single token directly after a standalone `-i` in the leading option
-      //     region of `ssh`/`scp` (index-tracked, so a duplicate copy of the path or an `-i`
-      //     after `--`/after the first operand is not exempt), and only when that value still
-      //     resolves directly under `.ssh`. Everything else is fail-closed: combined short
-      //     flags (`-vi`), attached values (`-i<key>`, `-F<path>`, `-p2222`) and options behind
-      //     the first operand earn no exemption, and every path-shaped view of an option token
-      //     takes the full sensitive-path check.
+      //     (b) `clean[1]` of `ssh`/`scp` when `clean[0]` is exactly `-i` and that value is
+      //     non-empty, not a flag, and still resolves directly under `.ssh`. Every other
+      //     position (`-v -i`, `-p 2222 -i`, `scp -r dist -i`, `- -i`, `-ri -i`), attached
+      //     value (`-i<key>`, `-F<path>`) and combined flag (`-vi`) is fail-closed; an
+      //     identity key stays usable by putting `-i` first.
       // Residual gap: a remote command string is only scanned as one token, so a literal
       // `.env` spelling inside it (`ssh host "cat .env"`) is denied by the sweep, while a
       // computed or encoded remote path (`ssh host 'cat $(echo .e)nv'`) stays opaque here
@@ -646,67 +641,63 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
         const deny = target => `拒绝通过 \`${base}\` 访问敏感文件或凭据目录（\`${basename(target) || target}\`）。`
         const clean = stripRedirects(args)
         const isIdentityTool = base === 'ssh-add' || base === 'ssh-keygen'
-        // Positions (never values) of the key file named by a standalone `-i`, so a duplicate
-        // path elsewhere in the command cannot ride along on the exemption.
-        const identityIndices = new Set()
-        if (base === 'ssh' || base === 'scp') {
-          const valueOpts = base === 'ssh' ? SSH_VALUE_OPTS : SCP_VALUE_OPTS
-          // The leading option region ends at `--` or at the first operand, for both tools;
-          // an option past that point (e.g. `scp -r dist -i <key>`) is never exempt.
-          for (let i = 0; i < clean.length; i++) {
-            const tok = clean[i]
-            if (tok === '--' || !tok.startsWith('-')) break
-            if (!valueOpts.has(tok) || typeof clean[i + 1] !== 'string') continue
-            const val = clean[i + 1]
-            if (tok === '-i' && val && !val.startsWith('-')) identityIndices.add(i + 1)
-            i++
-          }
-        }
+        // The only identity-key exemption: `ssh`/`scp` whose *first* argument is a standalone
+        // `-i` followed by a non-flag value. No option table and no option parsing.
+        const identityIndex = (base === 'ssh' || base === 'scp')
+          && clean[0] === '-i'
+          && typeof clean[1] === 'string'
+          && clean[1].length > 0
+          && !clean[1].startsWith('-')
+          ? 1
+          : -1
         // Windows separators must match the pack's `/` boundary.
         const envFileHit = value => testRegex(pack.envFile.regex, String(value).replaceAll('\\', '/'))
-        const pathViews = token => {
-          const views = new Set()
-          for (const part of String(token).replaceAll('\\', '/').split(/\s+/u)) {
-            if (!part) continue
-            const eq = part.indexOf('=')
-            if (eq >= 0 && eq + 1 < part.length) views.add(part.slice(eq + 1))
-            for (let k = 0; k < part.length; k++) {
-              if (OPTION_PATH_START_RE.test(part[k])) views.add(part.slice(k))
+        // 1. `.env` sweep: never exempted, so it runs before any other consideration. The pack
+        //    regex is end-anchored, so a quote/separator inside a token (`IdentityFile=".env"`,
+        //    `cat .env;id`) hides the hit from the whole-token view; every fragment is tested
+        //    on its own and an option token is also probed at each suffix starting at a `.`
+        //    (`-vF.env`, `-oIdentityFile=.env`, `-iC:/app/.env`).
+        for (const token of clean) {
+          const normalized = token.replaceAll('\\', '/')
+          const isOption = normalized.startsWith('-')
+          for (const view of [normalized, ...normalized.split(ARG_FRAGMENT_SPLIT_RE)]) {
+            if (!view) continue
+            if (envFileHit(view)) return deny(view)
+            if (!isOption) continue
+            for (let k = view.indexOf('.'); k >= 0; k = view.indexOf('.', k + 1)) {
+              if (envFileHit(view.slice(k))) return deny(view.slice(k))
             }
           }
-          return views
-        }
-        // 1. `.env` sweep over every token, before any exemption is considered. Every suffix
-        //    of every whitespace-separated fragment is a candidate, which already covers the
-        //    `=` fragment and option-attached spellings (`-i.env`, `-i=.env`, `-vF.env`,
-        //    `-voIdentityFile=.env`, `ssh-keygen -qf.env`, `-iC:\app\.env`); splitting on
-        //    whitespace covers `-o"IdentityFile .env"` and `-o "IdentityFile .env"`.
-        for (const token of clean) {
-          const views = token.replaceAll('\\', '/').split(/\s+/u).filter(Boolean)
-          for (const part of [...views]) {
-            for (let k = 1; k < part.length; k++) views.push(part.slice(k))
-          }
-          const hit = views.find(view => envFileHit(view))
-          if (hit !== undefined) return deny(hit)
         }
         // 2. `isSensitivePath`, exempted only by the two cases above.
+        const sensitive = view => isSensitivePath(view, cwd, pack, { allowSafeCredentialPaths: allowSafe })
         for (let i = 0; i < clean.length; i++) {
           const rawArg = clean[i]
           if (rawArg.startsWith('-')) {
-            // Option tokens carry no exemption: `-oIdentityFile=~/.aws/credentials`,
-            // `-i~/.aws/credentials`, `-F~/.ssh/config` are denied, while flags without a
-            // path-shaped view (`-v`, `-r`, `-p`, `-luser`, `-o`) pass through.
-            for (const view of pathViews(rawArg)) {
-              if (isSensitivePath(view, cwd, pack, { allowSafeCredentialPaths: allowSafe })) return deny(view)
+            // Option tokens are never exempt. A view that itself starts with `-` is a flag,
+            // not a path (`-o` resolved against the cwd is noise), so the value-shaped views
+            // are the suffixes that do not start with `-`: `-F<path>`, `-i<key>`,
+            // `-oIdentityFile=<path>`, `-o` plus a quoted value, and — once the cwd is a
+            // credential directory — a bare relative name such as `-Fcredentials`.
+            const normalized = rawArg.replaceAll('\\', '/')
+            for (let k = 1; k < normalized.length; k++) {
+              const view = normalized.slice(k)
+              if (!view || view.startsWith('-')) continue
+              if (sensitive(view)) return deny(view)
             }
             continue
           }
           if (rawArg.includes('://')) continue
-          const candidate = rawArg.includes('=') ? rawArg.split('=').slice(1).join('=') : rawArg
-          if (!candidate) continue
           if (isIdentityTool) continue
-          if (identityIndices.has(i) && isIdentityKeyPath(candidate, cwd)) continue
-          if (isSensitivePath(candidate, cwd, pack, { allowSafeCredentialPaths: allowSafe })) return deny(candidate)
+          if (i === identityIndex && isIdentityKeyPath(rawArg, cwd)) continue
+          // A non-option token is checked whole *and* after `=`: keeping only the post-`=`
+          // part would drop the credential directory of `~/.ssh/key=1`.
+          if (sensitive(rawArg)) return deny(rawArg)
+          const eq = rawArg.indexOf('=')
+          if (eq >= 0) {
+            const tail = rawArg.slice(eq + 1)
+            if (tail && sensitive(tail)) return deny(tail)
+          }
         }
       }
     }

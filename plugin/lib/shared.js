@@ -56,7 +56,8 @@ export function isStrictlyInside(parent, child, { allowSame = false } = {}) {
  *    Default: only `ENOENT` climbs, other errors throw, root returns the path.
  *  - `readlinkFallback`: when `realpathSync` fails, follow the raw `readlink`
  *    target once per recursion step (guard semantics).
- *  - `maxDepth`: cap the `readlink` recursion depth.
+ *  - `maxDepth`: cap the `readlink` recursion depth; past it the result is `undefined`
+ *    (fail-closed, never the unverified raw target).
  */
 export function resolveRealWithTail(targetPath, options = {}) {
   const { ignoreStatErrors = false, readlinkFallback = false, maxDepth = Infinity } = options
@@ -86,8 +87,10 @@ export function resolveRealWithTail(targetPath, options = {}) {
       try {
         const targetPathRaw = readlinkSync(probe)
         const nextPath = resolve(dirname(probe), targetPathRaw)
+        // Fail closed: a chain past `maxDepth` (or a walk that hits the filesystem root)
+        // yields `undefined` rather than the unverified raw target.
         resolved = resolveRealAt(nextPath, depth + 1)
-        if (resolved === undefined) resolved = nextPath
+        if (resolved === undefined) return undefined
       } catch {
         return undefined
       }
