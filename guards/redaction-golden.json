@@ -1,0 +1,65 @@
+{
+  "version": "1",
+  "cases": [
+    {
+      "name": "github-token",
+      "input": "token=ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "local": true,
+      "web": true
+    },
+    {
+      "name": "private-key-header",
+      "input": "-----BEGIN PRIVATE KEY-----",
+      "local": true,
+      "web": true
+    },
+    {
+      "name": "aws-access-key",
+      "input": "key=AKIAABCDEFGHIJKLMNOP",
+      "local": true,
+      "web": true
+    },
+    {
+      "name": "uuid",
+      "input": "request 123e4567-e89b-12d3-a456-426614174000",
+      "local": false,
+      "web": false
+    },
+    {
+      "name": "commit-sha",
+      "input": "commit 0123456789abcdef0123456789abcdef01234567",
+      "local": false,
+      "web": false
+    },
+    {
+      "name": "long-url",
+      "input": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret",
+      "local": false,
+      "web": false
+    },
+    {
+      "name": "stack-trace",
+      "input": "    at Object.<anonymous> (/Users/example/project/src/app.js:42:13)",
+      "local": false,
+      "web": false
+    },
+    {
+      "name": "env-assignment",
+      "input": "API_KEY=notARealSecret123",
+      "local": true,
+      "web": false
+    },
+    {
+      "name": "contextual-high-entropy",
+      "input": "secret: 'aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW'",
+      "local": true,
+      "web": false
+    },
+    {
+      "name": "password-keyword",
+      "input": "password: 'aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW'",
+      "local": true,
+      "web": false
+    }
+  ]
+}

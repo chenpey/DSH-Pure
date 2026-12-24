@@ -1,0 +1,249 @@
+# DSH-Pure 全栈开发模式详细设计文档（v3.4 · 审阅修订版）
+
+> **核心定位**：将原 `DSH-Pi` 与 `easy_ai` 融合为单一项目 **`DSH-Pure`**（`@local/dsh-pure`），仅面向 DeepSeek Harness（`engines.dsh: "^0.3.0-rc.5"`），在 DSH 模式选择器中**仅暴露 1 个单纯模式 `dsh-pure`**。
+> 本版（v3.4）基于 v3.3 的接口级校准，修正第五轮审阅发现的剩余问题：Commands 结果日志副作用与输入协议、归档 Session 的角色记录生命周期、`easyagy` run 先预留后启动、`delegate_*` 的 delivery/返回语义、fork 后 `subagent/descriptor` 判定，以及 `agy_run.py` 直启护栏。
+> **审阅补丁**：已吸收 Gemini 对 v3.4 的实现细节建议（单一 descriptor 判定表、`easyagy` `starting` 自愈、`pure-audit` 数据源与 Phase 0 计数），不另升版本。
+
+- **运行底座**：`engines.dsh: "^0.3.0-rc.5"`（有上界紧耦合约束），Node `>=22.19.0`
+- **单一仓库 / 包名 / 唯一可见模式**：`DSH-Pure` / `@local/dsh-pure` / **`dsh-pure`**
+- **文档版本**：v3.4（审阅修订，2026-12-24）
+
+---
+
+## 1. 全景脑图
+
+```mermaid
+mindmap
+  root((DSH-Pure 审阅修订版 v3.4))
+    唯一模式与零绕过
+      DSH 内只暴露 1 个模式 dsh-pure
+      移除通用 subagent 工具防绕过
+      暴露 5 角色委派 + subagent-control + easyagy 控制
+      engines.dsh 锁定 ^0.3.0-rc.5
+    状态持久化与强隔离
+      DSH storage/storage-domain 持久化
+      预留 childId 落盘再 startActivation 失败回滚
+      agent/created 有 descriptor 默认走子会话检查 仅验证过的用户 fork root 豁免
+      有效子会话角色记录与会话共存 仅 GC 孤儿/aborted
+      归档/自动归档不清理角色记录 仅真实删除才 GC
+      用户 fork 根会话不因继承 descriptor 误判
+      Config 声明 .volatile() 原地更新不撤限制
+    冷恢复三层硬熔断
+      精确计数 maxModelSteps + maxToolCalls + 3次同错
+      有 handle 走共享 Map dispose
+      无 handle 走 exact live ancestor 或 trusted user interrupt
+      子 Agent pre-execute 见 tripped 全拒 + 恢复 fail-closed
+    原生 UI 与真实接口契约
+      共享核心服务 pure-service.js
+      会话侧栏 Slot + 合法命令 pure-config / pure-models / pure-audit
+      CommandResult.text 传版本化 JSON 信封 + 输入协议
+      命令结果会写入日志 限长/不轮询/优先 @Remote
+      三个命令 recordInput=false（结果日志仍限长/不轮询）
+      pure-audit 从 tokenMeter/tool events 聚合 不返回原文
+      可选升级路径 正式 @Remote 描述符装配
+    easyagy 精准契约与边界
+      明示为受信任 Host Runner 路径
+      --timeout 格式化为 Go duration 如 1200s + 30s grace
+      runId -> runDir 持久化至 storage + 归属与路径强校验
+      收口 easyagy SKILL.md + guard 拒绝模型经 bash 直接启动
+      runId/runDir 先预留 starting 再 start 成功 running/失败 aborted
+      starting 由 wait/cancel 对 runner 锁与终态产物自愈，超时转 aborted
+      终态 run 记录保留 7 天便于幂等 wait/cancel
+    单仓融合与安全迁移
+      同仓 guards/check_command.py 与脱敏规则
+      bundledSkillDir 零复制挂载内置 Skills
+      迁移器安全清理旧 ~/.agents/skills 遮蔽
+      保留备份 / 归属校验 / --check / --rollback
+```
+
+---
+
+## 2. v3.4 审阅修订清单（含 v3.3 接口校准）
+
+| 校准项 | 旧稿偏差 | v3.4 修订后契约 |
+|---|---|---|
+| **1. Commands Remote 与日志/输入契约** | `pure/config` 含 `/` 不合法；只返回文本；只对写操作 `recordInput:false`；未说明 `command/done` 也会持久化 `result.text`；未定义输入 JSON | 会话侧栏 Slot 使用合法命令名 `pure-config` / `pure-models` / `pure-audit`；输入 `rawInput` 与输出 `result.text` 都使用版本化 JSON 信封；三个命令都设 `recordInput:false`；不接受轮询、结果最小化并限长 32 KiB；读密集查询优先正式 `@Remote`；命令的 `command/run` / `command/done` 日志副作用显式接受 |
+| **2. 角色状态 TTL / 归档** | 7 天删除 `completed` 记录；把归档与删除并列，DSH 归档可通过 `unarchiveSession` 恢复 | 有效子会话的角色记录（含 `completed` / `tripped`）随 Session 存续与可恢复期保留；归档与自动归档不触发 GC；7 天惰性 GC 仅清理 `aborted`、未发布孤儿和真实持久化删除、不可恢复的 Session；写回时机为 active → aborted/completed/tripped |
+| **3. 主/子会话判定与 fork** | 依赖晚于 `agent/created` 的父 catalog，后改为只凭 `subagent/descriptor`，又因增加额外条件留下漏判边界 | 有 `subagent/descriptor` 即**默认按受管子会话** fail-closed 检查；唯一豁免是明确匹配到已验证的用户 fork 独立根会话元数据；不再把“角色记录/live tree”作为前置条件；无可靠 fork 信号则拒绝子会话 fork，仍不依赖父 catalog |
+| **4. easyagy Host Runner 契约** | 裸 `1200` 非法 duration；`start` 后才写 `runId → runDir`；缺所有权；SKILL 禁止只是软约束；`starting` 崩溃可能永久卡住 | `${totalTimeoutSec}s`（实际硬截止含 30s grace）；启动前写 `runId/runDir` 为 `starting`，成功 `running`、失败 `aborted`；`wait/cancel` 接受 `starting` 并通过 runner 锁/终态产物自愈，超时转 `aborted` 纳入 7 天 GC；终态记录保留 7 天；`wait/cancel` 校验归属与受控路径；`guard.js` 拒绝 bash 直接执行 `agy_run.py`；SKILL 收口到角色工具 |
+| **5. 三层熔断控制权与 handle 共享** | 未说明无 handle 时 `interrupt()` 的 authority 及 role-delegation 与 governor 如何共享 handle | 进程内共享 `activeHandles: Map<childId, SubagentActivation>`；有 handle 用 `dispose()`；无 handle 用 `ctx.subagents.interrupt()`，优先 exact live ancestor Agent，否则 Host trusted `user` operation；探针覆盖冷恢复 + 插件重启 + 触阈值 |
+| **6. `delegate_*` delivery / 返回语义** | 未定义立即返回还是等待子代理结果 | 五个角色工具统一 `startActivation(..., delivery:"parent")`，立即返回 `{childId,name,role,runner}`，不等待 `result` Promise；完成结果走 DSH completion notice，启动失败直接返回工具错误 |
+
+---
+
+## 3. 总体架构与单仓目录
+
+### 3.1 单仓模块目录结构
+
+```text
+DSH-Pure/
+├── cordis.patch.yml                # 仅声明唯一可见预设 dsh-pure + bundledSkillDir + 不暴露通用 subagent
+├── package.json                    # @local/dsh-pure，engines.dsh: "^0.3.0-rc.5"
+├── FULLSTACK_DESIGN.md             # 本文档
+├── plugin/                         # DSH Host Cordis 插件层
+│   ├── preset.js                   # 唯一预设 dsh-pure 注册入口
+│   ├── config.js                   # Cordis Config (.volatile() 判别联合 Schema) + configEditor 持久化
+│   ├── pure-service.js             # Host 共享核心服务（配置读写 / Host 模型目录 / agy models / 审计）
+│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长）
+│   ├── state-store.js              # 基于 DSH storage/storage-domain 的会话角色/预算/锁存 + easyagy run 映射库
+│   ├── role-delegation.js          # 5 角色委派工具（parent delivery 立即返回） + easyagy_wait/cancel + 共享 activeHandles + agent/created 裁剪
+│   ├── liveness-governor.js        # DSH 子代理运行时计数器 + 三层硬熔断
+│   ├── policy.js                   # 主模式工具白名单（严禁暴露通用 subagent）
+│   ├── guard.js                    # 同仓 check_command.py 自动护栏 + 预 spill 脱敏 + bash 直启 agy_run.py 拒绝
+│   └── preset-locale/dsh-pure/     # 唯一预设中英文文案
+├── client/                         # DSH Client Slot 原生 React 组件（会话侧栏，经 commands Remote 通信）
+│   ├── index.tsx                   # 注册会话侧栏 Slot
+│   ├── RoleModelSettings.tsx       # 5 角色模型与预算配置（分离 DSH 授权模型与 Antigravity CLI）
+│   └── ContextAuditPanel.tsx       # 零上下文开销审计视图（借鉴 pi-context-view）
+├── rules/                          # 原 easy_ai/agent-rules（DSH 专属单一规则源）
+│   ├── base.md                     # 安全与执行底线
+│   ├── profile-fullstack.md        # 工程风格（含 Ponytail 最小实现 + shortcut:）
+│   └── AGENTS.md                   # 自动合成产物（经安全迁移器同步至 ~/.dsh/AGENTS.md）
+├── guards/                         # 原 easy_ai/agent-hooks（随包内置）
+│   ├── check_command.py            # 命令与写入守卫 (policyProfile: "auto")
+│   ├── codebase_map.py             # 按需代码库导出地图
+│   ├── redaction-rules.json        # 唯一脱敏规则源
+│   └── redaction-golden.json       # 脱敏回归金样例
+├── skills/                         # 通过 dsh-skill-filesystem bundledSkillDir 零复制挂载
+│   ├── easydev/                    # 全栈工作流编排（架构契约门禁 + 审修软预算 + 调角色委派工具）
+│   ├── easyagy/                    # 未修改 agy 无头 CLI 只读执行器（agy_run.py + 收口后的 SKILL.md）
+│   └── easyresearch/               # 联网深度调研编排（调 delegate_research）
+├── scripts/                        # 安全迁移器 (dsh-pure-sync，含 check/backup/rollback/清理旧技能)、smoke
+└── tests/                          # Node + Python 统一回归测试
+```
+
+### 3.2 端到端架构与控制流图
+
+```mermaid
+flowchart TB
+    Dev["开发者"] --> ClientUI["DSH 会话侧栏 React UI (client/)"]
+    ClientUI <-->|"commands Remote (JSON-in-text)<br/>pure-config · pure-models · pure-audit"| Cmds["Session Commands (commands.js)<br/>三个命令 recordInput=false"]
+    Cmds <--> Svc["共享核心服务 (pure-service.js)<br/>configEditor.edit() / Host 模型目录 / agy models"]
+    Svc <--> HostCfg["DSH Profile Config (.volatile())<br/>+ Host subagentModelSelection 授权白名单"]
+
+    Dev --> Pure["DSH 唯一模式: dsh-pure<br/>无通用 subagent · 5 角色委派 + subagent-control + easyagy_wait/cancel"]
+
+    Pure -->|"单点局部改动"| Direct["主会话极简直出 (read/write/edit/bash)"]
+    Pure -->|"delegate_scout / dev / design / review / research"| RoleDel["角色委派层 (role-delegation.js)"]
+
+    RoleDel -->|"runner = dsh_subagent"| PreAlloc["1. 预留 childId + 预检 Host allowlist<br/>2. 写入 DSH storage (失败回滚 aborted)"]
+    PreAlloc --> StartAct["3. startActivation(childId, delivery:'parent')<br/>存入共享 activeHandles 并立即返回 childId/name<br/>completion notice 异步投递"]
+    StartAct --> Created["4. agent/created (串行 awaited，早于首步)<br/>有 descriptor 默认按子会话检查; 仅已验证用户 fork root 豁免<br/>受管子会话查 storage 施 tools.restrict<br/>(缺记录 / storage 故障 / tripped=true -> fail-closed)"]
+    Created --> Gov["三层硬熔断 (liveness-governor.js)<br/>计 maxModelSteps / maxToolCalls / 3次同错<br/>有 handle -> dispose(); 无 handle -> ancestor/user interrupt()<br/>+ tripped=true 锁存 + pre-execute 全拒"]
+
+    RoleDel -.->|"runner = easyagy (受信任 Host Runner)"| EasyAgy["先预留 runId/runDir 落盘 starting<br/>再 agy_run.py start --timeout ${sec}s<br/>成功 running / 失败 aborted<br/>easyagy_wait(45s) / easyagy_cancel (强校验归属)"]
+
+    Storage[("DSH storage / storage-domain<br/>角色记录与子会话共存 · 归档不 GC<br/>仅 GC aborted/孤儿/真实删除会话")] <--> PreAlloc
+    Storage <--> Created
+    Storage <--> Gov
+    Storage <--> EasyAgy
+```
+
+---
+
+## 4. 核心机制实施规格
+
+### 4.1 角色委派、`subagent/descriptor` 判定与 `state-store` 契约
+
+1. **零绕过工具面**：主会话不挂载通用 `dsh-tool-subagent`，仅暴露 5 个角色委派工具（`delegate_scout`、`delegate_design`、`delegate_dev`、`delegate_review`、`delegate_research`）、`@deepseek-ai/dsh-tool-subagent-control` 与 `easyagy_wait` / `easyagy_cancel`。
+
+| 角色委派工具 | 允许 Runner | 子代理 `tools.restrict` 硬裁剪白名单 | 说明 |
+|---|---|---|---|
+| `delegate_scout` | `dsh_subagent` | `read` `glob` `grep` | 纯本地只读侦察，极速低价模型 |
+| `delegate_design` | `easyagy` / `dsh_subagent` | `read` `read_image` `glob` `grep` `skill` | 架构契约设计与评审 |
+| `delegate_dev` | 仅 `dsh_subagent` | `read` `read_image` `write` `edit` `glob` `grep` `bash` `skill` | 可写编码与测试，`enableChecker: true` |
+| `delegate_review` | `easyagy` / `dsh_subagent` | `read` `read_image` `glob` `grep` `skill` | 独立代码终审 |
+| `delegate_research` | `dsh_subagent` | `read` `read_image` `glob` `grep` `skill` `web_search` `web_fetch` | 只读联网调研，无写、无 bash |
+
+2. **`agent/created` 主/子会话判定**：
+   - DSH 在 `agents.create()` setup 阶段先持久化子会话自身的 **`subagent/descriptor`** 事件，随后再串行 `await` 触发 `agent/created`（冷恢复时该事件仍在会话日志中）。
+   - **单一真理表**：
+     1. 无 `subagent/descriptor` → 主会话，放行；
+     2. 有 `subagent/descriptor`，且**明确匹配到已验证的 DSH 用户 fork 独立根会话元数据** → 作为独立根会话放行；
+     3. 有 `subagent/descriptor`，其余所有情况 → **默认按受管子会话处理**，强制检查 `storage(childId)`；缺记录、`storage` 故障或 `status === "tripped"` 一律 fail-closed，有效记录则立即施加 `tools.restrict` 并恢复计数。
+   - **不再把“storage 有记录或属于 live subagent tree”作为进入子会话检查的前置条件**。父会话离线、live tree 不可得或 storage 丢记录时，不能因此漏判；唯一豁免必须是上述已验证的 fork 元数据，不能靠 agent name、label 或角色记录猜测。若某版本 DSH 无法可靠提供 fork 证明，则一律按第 3 条 fail-closed（把子会话 fork 视为不支持）。
+   - 仍不依赖延迟写入的父 catalog。
+3. **`state-store` 持久化与生命周期（DSH `storage` / `storage-domain`）**：
+   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `tripped`（熔断触发立即锁存写回）。
+   - **保留策略（不破坏正常冷恢复）**：只要对应的子 Session 仍存在且可恢复，其角色记录（含 `completed` 与 `tripped`）**永久保留、不按 7 天删除**；归档与自动归档只是可逆隐藏，可通过 `unarchiveSession` 恢复，**不得清理角色记录**。7 天惰性 GC **仅清理** `aborted`、未发布孤儿记录，以及**真实持久化删除、已不可恢复**的子 Session 记录。
+   - **`storage` 不可用**：任何读写异常均按 fail-closed 处理，拒绝派发或恢复子会话。
+4. **委派工具的返回与 delivery 契约**：
+   - 五个 `delegate_*` 使用 `ctx.subagents.startActivation({..., delivery: "parent"})`，**立即返回纯 JSON** `{childId, name, role, runner}`，不等待 `result` Promise、不阻塞主会话；子代理完成结果由 DSH completion notice 异步投递。启动/校验失败直接返回工具错误。
+   - 主控使用 `dsh-tool-subagent-control` 的 `send_message` / `list_agents` / `interrupt_agent` / `wait_agent` 进行干预；`easyagy` 委派工具按 §4.3 返回 `runId`，使用 `easyagy_wait` / `easyagy_cancel`。
+
+### 4.2 三层联动硬熔断与控制权规范
+
+1. **计数与签名**：按 `childId` 统计 **`modelStep`** 与 **`toolCall`**；连续同错签名 = `hash(toolName + exitOrErrCode + normalizedFirst120Chars)`，连续 3 次触发。
+2. **进程内共享 handle 与 authority 规范**：
+   - `role-delegation.js` 与 `liveness-governor.js` 共享内存 `activeHandles: Map<childId, SubagentActivation>`（会话结束或重启自动清空，不持久化）。
+   - 触发熔断时执行三层动作：
+     1. 写入 `storage` 持久锁存 `status: "tripped"`；
+     2. 若 `activeHandles.has(childId)` 则调用 `handle.dispose()`；若冷恢复/重启后无 handle，则由 Host 调用 `ctx.subagents.interrupt(childId)`（authority 优先传入 **exact live ancestor Agent**，若父 Agent 不可达则以 Host **trusted `user` operation** 执行）；
+     3. 子 Agent 作用域 `tools/pre-execute` 守卫同步见 `tripped` 全拒绝，且后续冷恢复 `agent/created` 见 `tripped` 直接 fail-closed 失败。
+3. **热更新与并行预算**：角色与预算 Config 全量声明 `.volatile()` 原地更新不撤限制；运行时熔断与 `AGENTS.md §1` 为并行互补防线；`workflow.defaultReviewRounds: 2` / `defaultDesignRounds: 2` 为 `easydev` 可覆盖工作流软预算。
+
+### 4.3 `easyagy` 受信任 Host 执行与接口契约
+
+- **安全边界**：明确列为**受信任 Host Runner 路径**（不经过 DSH `dsh-bash-sandbox` 与 bash auto guard），安全防线由 Host 参数预检 + `agy_run.py` 环境白名单 + 临时只读 `settings.json` + `agy --sandbox` + deny 写/命令/URL + JSON Schema 校验组成；无原始模型代理、无 OAuth 复用。
+- **参数与持久映射契约**：
+  - **`--timeout` 格式**：配置整数 `totalTimeoutSec`（如 `1200`）必须格式化为 Go-style duration 字符串 **`${totalTimeoutSec}s`**（如 `1200s`），并明确 runner 实际硬截止为 `timeout + grace`（默认 grace `30s`）。
+  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, status: "starting", createdAt }`；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
+  - **`starting` 崩溃自愈**：`easyagy_wait` / `easyagy_cancel` 必须同时接受 `starting` 与 `running` 记录。首次访问 `starting` 时，通过 runDir 的 runner 锁/supervisor identity、`meta.json`、`final.json`（或 runner 自身的短 `wait` 探测）纠正状态：进程锁存活则更新为 `running`；已有终态产物则更新为对应终态；若超过宽限期仍无 live lock、无 runner identity、无终态产物，则更新为 `aborted` 并纳入 7 天 GC。宽限期应基于 runner 既有 `SUPERVISOR_START_TIMEOUT`（15 秒）加余量（如 60 秒），不要另造 PID 猜测；`starting` 上的 cancel 也必须幂等并只操作已锁定归属的 runDir。
+  - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `easyagy_wait` / `easyagy_cancel` 幂等查询，之后清理。
+  - **所有权与路径强校验**：`easyagy_wait(runId, timeoutSec=45)` 与 `easyagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
+  - **收口 `skills/easyagy/SKILL.md` 与运行护栏**：明确在 `DSH-Pure` 中设计/审查必须通过 `delegate_design`/`delegate_review` + `easyagy_wait`/`easyagy_cancel` 调用。除了技能文本约束，`plugin/guard.js` 的 bash `tools/pre-execute` 还要拒绝模型命令中直接执行包内 `agy_run.py`（含等价绝对路径/脚本名）的调用，使该收口成为 DSH-Pure 内的可执行护栏；Host 角色工具直接启动 runner 的路径不受此 bash guard 影响。
+
+### 4.4 判别联合 Config Schema 与 UI 通信协议
+
+- **通信协议（会话侧栏 Commands Remote）**：
+  - `plugin/pure-service.js` 承载全部核心逻辑，与 Host 角色工具复用同一实现。
+  - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**。
+  - **输入协议**：`commands.execute(agent, line, ...)` 的 `line` 使用 `/pure-config <JSON>` 形式；`rawInput` 必须是版本化 JSON 信封。`pure-config` 支持 `{"schemaVersion":1,"op":"get"}` 与 `{"schemaVersion":1,"op":"save","config":{...}}`；`pure-models` / `pure-audit` 的 `op` 可省略（默认分别为 `list` / `audit`）。解析失败返回结构化错误，不修改配置。
+  - **输出协议**：`CommandResult.text` 固定输出 `{"schemaVersion":1,"ok":true,"data":...}`（失败为 `{"schemaVersion":1,"ok":false,"error":"..."}`）；UI 必须校验 `schemaVersion` 并解析 JSON。
+  - **Commands 日志副作用与限流**：DSH 每次执行都会追加 `command/run` 与 `command/done`，且 `command/done` 会原样持久化 `result.text`；`recordInput:false` 只避免把 `rawInput` 写入 `command/run`，**不能避免结果写入会话日志**。因此三个命令都设 `recordInput:false`（尤其 `pure-config` 的输入可能含完整配置）；返回值必须是最小必要数据、不得包含密钥/凭据，并设硬上限（建议 32 KiB，超出时分页或返回明确错误）。侧栏只在用户打开或显式刷新时调用，禁止轮询渲染；读密集的配置/模型/审计查询优先使用正式 `@Remote`，只有无法装配时才使用 commands。
+  - UI 默认作为**会话侧栏 Slot**（天然具备精确 `Agent` 上下文）；若 Phase 0 确认 `@local/dsh-pure` 可接入 DSH 正式 `@Remote` 描述符装配，则可无缝升级为全局设置页 RPC。
+- **`pure-audit` 数据源与聚合口径**：
+  - **不要从 `turn/end` 取用量**：DSH 的 `turn/end` 只有 `{turn, reason}`；token 用量在 `assistant/message.usage`。应复用 DSH 的 `ctx.tokenMeter`：`tokenUsage`（uncached input/output/cache）、`contextBreakdown`（system/tools/message 的启发式组成）、`deriveTurnTokenUsage(events)`（按 turn 的精确/可用汇总）。[DSH token-meter](</Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-token-meter/README.md#L49-L55>) 不重新实现 tokenizer 或用 `turn/end` 猜用量。
+  - 工具调用数、工具耗时、各角色耗时来自 `tool/call` / `tool/result` 与 `state-store` 的角色映射；跨子代理统计必须读取对应子 Session，不能只读主会话日志。
+  - `contextBreakdown` 的 system/tools/message 与“静态基线/历史/工具输出”均属启发式估算，不是账单或精确归因；UI 必须标注估算口径。只输出计数、耗时和 token 汇总，不返回 prompt、模型输出或工具原文；目标 ≤4 KiB，并受统一 32 KiB 硬上限保护。
+- **判别联合 Config（`.volatile()`）**：
+  - `runner: "dsh_subagent"` → `{ runner, provider, model, reasoningEffort }`（参与 Host `subagentModelSelection` 白名单预检）；
+  - `runner: "easyagy"` → `{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不参与 Host allowlist 预检）；
+  - 5 角色（`scout` / `design` / `dev` / `review` / `research`）独立配置，`dev` 仅允许 `runner: "dsh_subagent"`。
+
+---
+
+## 5. Phase 0 实机探针与分阶段实施计划
+
+### Phase 0：冻结基线 + 4 项实机探针（半天）
+1. **冻结工作区基线**：提交/整理当前 `DSH-Pi` 未提交修改与删除。
+2. **探针 1（`subagent/descriptor` 判定 + `agent/created` 强裁剪 + `storage`）**：验证“无 descriptor 放行、descriptor 默认进入子会话检查、仅已验证用户 fork root 豁免”的单一真理表，并验证 storage 丢失/父会话离线时仍 fail-closed；实测**用户从子会话 fork 出的独立根会话**是否继承 descriptor，并确认可可靠识别的 fork 信号（若无则明确拒绝子会话 fork）；验证 `tools.restrict` 早于首步读取工具面；验证 `.volatile()` 编辑不撤限制；验证归档/取消归档不会触发角色记录 GC。
+3. **探针 2（冷恢复 + 插件重启后的三层硬熔断）**：实测 **“子代理运行中冷恢复一次 + 插件重启一次（无 handle）+ 触发阈值”**，验证 `ctx.subagents.interrupt()`（ancestor/user authority）+ `pre-execute` 拒止 + 二次恢复 `agent/created` fail-closed 全链路。
+4. **探针 3（Commands Remote JSON-in-text / 正式 `@Remote` 可行性）**：验证会话侧栏 Slot 调用 `pure-config` / `pure-models` / `pure-audit`、输入 JSON 信封与 `configEditor.edit()`；确认 `command/run`、`command/done`（含 `result.text`）被写入会话日志的副作用，并验证不轮询、结果上限与最小化策略；验证 `pure-audit` 从 `tokenMeter`/tool events/子 Session 聚合且不返回原文、目标 ≤4 KiB；确认是否具备正式 `@Remote` 装配条件。
+5. **探针 4（`easyagy` Host Runner 与重启恢复）**：验证 `${totalTimeoutSec}s` 参数、**启动前写入 `starting` 的 `runId → runDir`** 后调用 `start`、归属与受控路径校验、重启后的 `wait(45s)`/`cancel` 及 `--timeout` 进程清理；验证 `starting` 崩溃后由 wait/cancel 根据 runner 锁与 `meta.json`/`final.json` 自愈为 running/终态/aborted，以及终态记录 7 天保留与清理。
+
+### Phase 1：单仓融合、旧技能清理与安全迁移器（1–2 天）
+1. 更名 `@local/dsh-pure`，`engines.dsh` 锁定 `^0.3.0-rc.5`；迁入 `easy_ai` 的 `rules/`、`guards/`、`skills/{easydev,easyagy,easyresearch}`（更新 `easyagy/SKILL.md` 收口调用路径，舍弃 `bench/` 与多宿主脚本）。
+2. `dsh-skill-filesystem` 配置 `bundledSkillDir` 挂载包内 `skills/`；`plugin/guard.js` 默认加载同仓 `guards/check_command.py` 与 `guards/redaction-rules.json`。
+3. 实现 `scripts/dsh-pure-sync.mjs`（保留归属校验、冲突阻断、备份、`--check`、`--rollback`）：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理旧 `~/.agents/skills/{easydev,easyagy,easyresearch}` 受管副本。
+4. 在 `plugin/guard.js` 的 bash pre-execute 增加 DSH-Pure 专属规则：拒绝模型直接经 `bash` 执行包内 `agy_run.py`（含等价绝对路径/脚本名）；Host 角色工具直启 runner 不受影响，并补充回归测试。
+
+### Phase 2：角色委派、三层硬熔断与会话侧栏 UI（2–3 天）
+1. 实现 `plugin/config.js`、`plugin/pure-service.js`、`plugin/commands.js` 与 `plugin/state-store.js`。
+2. 实现 `plugin/role-delegation.js`（5 角色委派 + `easyagy_wait/cancel` + 移除通用 `subagent` + `subagent/descriptor` 判定 + `tools.restrict` + fail-closed + `delivery:"parent"` 立即返回契约）。
+3. 挂载 `dsh-tool-subagent-control` 并实现 `plugin/liveness-governor.js`（三层硬熔断）。
+4. 实现 `client/`（会话侧栏 React 配置页 + 零上下文开销审计视图）；`pure-audit` 按 §4.4 复用 `ctx.tokenMeter`/tool events/子 Session 聚合，不导出原文。
+
+### Phase 3：工作流对齐、门禁验证与旧仓退役（1–2 天）
+1. 升级 `skills/easydev/` 与 `skills/easyresearch/` 对接 5 角色委派、`easyagy_wait/cancel` 与默认 `2` 轮审修软预算。
+2. 跑通全量测试：`npm test`（零通用 `subagent`、主会话不误杀、用户 fork 根会话不误杀、descriptor-bearing 缺记录/父离线 fail-closed、归档/取消归档不清角色记录、子会话冷恢复 fail-closed、重启后无 handle 三层熔断、`delegate_*` parent delivery 立即返回、`easyagy` 先预留后启动/`starting` 自愈与归属校验、bash 直启 `agy_run.py` 拒绝、`pure-audit` 数据源/4 KiB 限长/日志副作用单测）+ `npm run smoke` + Python `pytest` + 3 个真实全栈任务回归。
+3. 卸载旧 `@local/dsh-pi`、启用 `@local/dsh-pure`，归档退役原 `easy_ai` 仓库（保留回滚窗口）。
+
+---
+
+## 6. 架构止损线与已知风险
+
+- **止损线（Phase 0 决定）**：若 Phase 0 任一核心探针（`subagent/descriptor` 判定、`agent/created` 强裁剪、冷恢复/重启三层熔断）需要侵入式宿主补丁或表现不稳定，立即切回 **备选 A（2–3 个最小内部预设）**，绝不上线脆弱的运行时状态机。
+- **CUA 只读穿透**：高敏任务需手动关闭 `ui-cua` 或切独立 profile。
+- **Commands 日志副作用**：会话侧栏经 commands 调用会向 Session 日志写入 `command/run` / `command/done`（`command/done` 含 `result.text`）；已通过不轮询、最小化/限长结果与优先 `@Remote` 缓解，但这是 commands 方案必须显式接受的代价。
+- **刻意省略项**：不做 `agy` OpenAI 兼容代理；不另起独立 `ui/server.mjs` 本地 Web 服务；不复制内置 Skills 到 `~/.agents/skills/`；不迁入 `bench/`；不支持 OpenCode / Antigravity 宿主分发。

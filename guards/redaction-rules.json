@@ -1,0 +1,103 @@
+{
+  "contextualPatterns": [
+    {
+      "flags": "i",
+      "name": "contextual-high-entropy",
+      "regex": "\\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\\b\\s*[:=]\\s*(?:[\\\"']([A-Za-z0-9+/=_-]{24,})[\\\"']|([A-Za-z0-9+/=_-]{24,}))"
+    },
+    {
+      "flags": "m",
+      "name": "env-secret-assignment",
+      "regex": "^(?:export\\s+)?(?:[A-Z][A-Z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*\\s*=\\s*.+$"
+    }
+  ],
+  "credentialDirNames": [
+    ".aws",
+    ".docker",
+    ".git-credentials",
+    ".gnupg",
+    ".kube",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".ssh"
+  ],
+  "envFile": {
+    "flags": "i",
+    "regex": "(?:^|/)\\.env(?:\\.(?!example$|sample$|template$|dist$)[A-Za-z0-9_.-]+)?$"
+  },
+  "fixedPrefixPatterns": [
+    {
+      "flags": "",
+      "name": "Private Key",
+      "regex": "-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"
+    },
+    {
+      "flags": "",
+      "name": "AWS Access Key",
+      "regex": "\\bAKIA[0-9A-Z]{16}\\b"
+    },
+    {
+      "flags": "",
+      "name": "GitHub Token",
+      "regex": "\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "GitHub Fine-grained PAT",
+      "regex": "\\bgithub_pat_[A-Za-z0-9_]{20,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "Stripe Key",
+      "regex": "\\bsk_(?:live|test)_[A-Za-z0-9]{20,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "API Secret Key",
+      "regex": "\\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "Slack Token",
+      "regex": "\\bxox[bp]-[A-Za-z0-9-]{10,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "Google API Key",
+      "regex": "\\bAIza[0-9A-Za-z_-]{35}\\b"
+    },
+    {
+      "flags": "",
+      "name": "数据库连接串",
+      "regex": "\\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|redis|amqp|mssql)://[^\\s:/@\\\"']+:[^\\s@/\\\"']+@[^\\s\\\"']+"
+    },
+    {
+      "flags": "",
+      "name": "JWT",
+      "regex": "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\b"
+    },
+    {
+      "flags": "i",
+      "name": "Bearer Token",
+      "regex": "\\bBearer\\s+[A-Za-z0-9._~+/=-]{20,}"
+    }
+  ],
+  "safeCredentialPaths": {
+    ".aws": [
+      "config"
+    ],
+    ".ssh": [
+      "*.pub",
+      "config",
+      "known_hosts",
+      "known_hosts.old"
+    ]
+  },
+  "sensitiveDir": {
+    "flags": "i",
+    "regex": "(?<![\\w.-])(?:(?:~[^/\\s\\\"']*|\\$\\{?HOME\\}?|/Users/[^/\\s\\\"']+|/home/[^/\\s\\\"']+)/\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))/)"
+  },
+  "source": "easy_ai/agent-hooks/check_command.py",
+  "version": "1"
+}
