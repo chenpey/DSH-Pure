@@ -558,7 +558,7 @@ export function createPureService(ctx, internals = {}) {
         dshDefaultRoute: dshAuth.defaultRoute ?? null,
         dshCatalogSource: dshCatalog.source,
         dshCatalog: dshCatalog.models,
-        easyagyCli: {
+        pureagyCli: {
           available: Boolean(agy.available),
           models: [...(agy.models ?? [])],
           error: agy.error ?? null,
@@ -706,14 +706,14 @@ export function createPureService(ctx, internals = {}) {
           roleStats[role] = bucket
         }
 
-        const easyagyRuns = store && sessionId ? await store.listEasyagyRunsByParent(sessionId) : []
-        const easyagySummary = {
-          total: easyagyRuns.length,
-          starting: easyagyRuns.filter(r => r.status === 'starting').length,
-          running: easyagyRuns.filter(r => r.status === 'running').length,
-          completed: easyagyRuns.filter(r => r.status === 'completed').length,
-          failed: easyagyRuns.filter(r => r.status === 'failed' || r.status === 'timed_out' || r.status === 'aborted').length,
-          canceled: easyagyRuns.filter(r => r.status === 'canceled').length,
+        const pureagyRuns = store && sessionId ? await store.listPureagyRunsByParent(sessionId) : []
+        const pureagySummary = {
+          total: pureagyRuns.length,
+          starting: pureagyRuns.filter(r => r.status === 'starting').length,
+          running: pureagyRuns.filter(r => r.status === 'running').length,
+          completed: pureagyRuns.filter(r => r.status === 'completed').length,
+          failed: pureagyRuns.filter(r => r.status === 'failed' || r.status === 'timed_out' || r.status === 'aborted').length,
+          canceled: pureagyRuns.filter(r => r.status === 'canceled').length,
         }
 
         const audit = {
@@ -727,7 +727,7 @@ export function createPureService(ctx, internals = {}) {
           turnTotals: mainTokens.turnTotals,
           mainTools,
           byRole: roleStats,
-          easyagy: easyagySummary,
+          pureagy: pureagySummary,
         }
 
         // Enforce compact payload (trim byTool breakdown if approaching 4 KiB target)

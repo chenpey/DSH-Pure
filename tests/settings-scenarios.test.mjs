@@ -1,7 +1,7 @@
 /**
  * Regression contract for the three-scenario settings redesign:
  *  - 7 config profiles (adds standaloneReview), no `budgets` anywhere
- *  - easyagy roles are pinned to reasoningEffort "inherit"
+ *  - pureagy roles are pinned to reasoningEffort "inherit"
  *  - delegate_review routes design/dev/standalone to distinct profiles
  *  - subagent records carry no circuit-breaker fields
  *  - settings UI groups three scenarios and drops the budget section
@@ -36,32 +36,32 @@ function createMemoryStorage() {
   }
 }
 
-test('three scenario profiles: standaloneReview exists, budgets are gone, easyagy effort is inherit', () => {
+test('three scenario profiles: standaloneReview exists, budgets are gone, pureagy effort is inherit', () => {
   const defaults = normalizePureConfig({})
   assert.deepEqual(
     Object.keys(defaults.roles).sort(),
     ['design', 'designReview', 'dev', 'research', 'review', 'scout', 'standaloneReview'],
   )
   assert.deepEqual({ ...defaults.roles.standaloneReview }, {
-    runner: 'easyagy',
+    runner: 'pureagy',
     model: '',
     reasoningEffort: 'inherit',
     totalTimeoutSec: 1200,
   })
   for (const role of ['design', 'designReview', 'review', 'standaloneReview']) {
-    assert.equal(defaults.roles[role].reasoningEffort, 'inherit', `${role} must pin easyagy effort to inherit`)
+    assert.equal(defaults.roles[role].reasoningEffort, 'inherit', `${role} must pin pureagy effort to inherit`)
   }
   assert.equal(Object.hasOwn(defaults, 'budgets'), false)
   assert.equal(defaults.workflow.defaultDesignRounds, 2)
   assert.equal(defaults.workflow.defaultReviewRounds, 2)
 })
 
-test('easyagy rejects non-inherit effort; dsh_subagent keeps the effort selector; budgets rejected on write', () => {
+test('pureagy rejects non-inherit effort; dsh_subagent keeps the effort selector; budgets rejected on write', () => {
   assert.throws(
-    () => validateRoleConfig('design', { runner: 'easyagy', model: 'x', reasoningEffort: 'high' }),
+    () => validateRoleConfig('design', { runner: 'pureagy', model: 'x', reasoningEffort: 'high' }),
     /inherit/u,
   )
-  assert.equal(validateRoleConfig('design', { runner: 'easyagy', model: 'x' }).reasoningEffort, 'inherit')
+  assert.equal(validateRoleConfig('design', { runner: 'pureagy', model: 'x' }).reasoningEffort, 'inherit')
   assert.equal(
     validateRoleConfig('dev', { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'high' }).reasoningEffort,
     'high',
@@ -69,13 +69,13 @@ test('easyagy rejects non-inherit effort; dsh_subagent keeps the effort selector
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/u)
 })
 
-test('legacy config migration strips budgets and normalizes easyagy roles; writes stay strict', async () => {
+test('legacy config migration strips budgets and normalizes pureagy roles; writes stay strict', async () => {
   const onlyBudgets = migrateLegacyConfig({ budgets: { dev: { maxModelSteps: 5 } } })
   assert.equal(Object.hasOwn(onlyBudgets, 'budgets'), false)
 
   const legacy = {
     roles: {
-      design: { runner: 'easyagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
+      design: { runner: 'pureagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
     },
     budgets: { design: { maxModelSteps: 9 } },
     workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2 },
@@ -127,21 +127,21 @@ test('subagent records carry no circuit-breaker fields', async () => {
   assert.equal((await store.getSubagent('child-1')).status, 'completed')
 })
 
-test('settings page groups three scenarios, drops the budget section, and pins easyagy effort', () => {
+test('settings page groups three scenarios, drops the budget section, and pins pureagy effort', () => {
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   assert.ok(!settings.includes('熔断预算'), 'budget section must be gone')
   assert.ok(!/saved\.budgets|config\?\.budgets/u.test(settings), 'client must not read config.budgets')
   assert.match(settings, /key: 'standaloneReview', label: '独立审查'/u)
   assert.match(settings, /key: 'designReview', label: '设计审查'/u)
   assert.match(settings, /key: 'review', label: '开发审查'/u)
-  const easyagyBranch = settings.slice(
-    settings.indexOf("if (nextRunner === 'easyagy') {"),
-    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'easyagy') {")),
+  const pureagyBranch = settings.slice(
+    settings.indexOf("if (nextRunner === 'pureagy') {"),
+    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'pureagy') {")),
   )
-  assert.ok(easyagyBranch.includes("reasoningEffort: 'inherit'"), 'switching to easyagy must pin inherit')
+  assert.ok(pureagyBranch.includes("reasoningEffort: 'inherit'"), 'switching to pureagy must pin inherit')
   assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
   assert.deepEqual(numericRuleFor('roles.standaloneReview.totalTimeoutSec'), { min: 30, max: 7200 })
-  assert.equal(isActiveNumericDraft('roles.standaloneReview.totalTimeoutSec', { roles: { standaloneReview: { runner: 'easyagy' } } }), true)
+  assert.equal(isActiveNumericDraft('roles.standaloneReview.totalTimeoutSec', { roles: { standaloneReview: { runner: 'pureagy' } } }), true)
 })
 
 test('preset metadata, patch and README no longer advertise the removed circuit breaker', () => {

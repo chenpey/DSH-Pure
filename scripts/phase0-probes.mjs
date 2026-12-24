@@ -16,7 +16,7 @@
  *    and `.volatile()` + archive/unarchive behaviour.
  *  - Probe 3 command lifecycle logging + tokenMeter/child-session aggregation
  *    through a real session.
- *  - Probe 4 easyagy Host Runner start/wait/cancel/self-heal against the
+ *  - Probe 4 pureagy Host Runner start/wait/cancel/self-heal against the
  *    installed `agy` CLI and real process locks.
  *
  * Exit codes: 0 all probes passed; 1 a live check failed; 2 live DSH not
@@ -59,7 +59,7 @@ export const PROBES = Object.freeze([
   },
   {
     id: 'probe-4',
-    title: 'easyagy Host Runner pre-reserve starting + self-healing + ownership',
+    title: 'pureagy Host Runner pre-reserve starting + self-healing + ownership',
     checks: [
       '--timeout formatted as ${totalTimeoutSec}s (hard cutoff +30s grace)',
       'runId -> runDir persisted as starting before agy_run.py start',

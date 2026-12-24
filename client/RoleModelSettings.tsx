@@ -13,10 +13,10 @@
  *
  * Runner constraints stay enforced here and on the Host:
  *  - `dev` / `scout` / `research`: `dsh_subagent` only.
- *  - `design` / `designReview` / `review` / `standaloneReview`: `easyagy` or
+ *  - `design` / `designReview` / `review` / `standaloneReview`: `pureagy` or
  *    `dsh_subagent`.
- *  - easyagy couples model and reasoning effort: the agy model slug carries its
- *    tier suffix, so easyagy roles are pinned to `reasoningEffort: inherit` and
+ *  - pureagy couples model and reasoning effort: the agy model slug carries its
+ *    tier suffix, so pureagy roles are pinned to `reasoningEffort: inherit` and
  *    only `dsh_subagent` roles expose the effort selector.
  *  - `delegate_review` selects `designReview` (stage "design"), `review`
  *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
@@ -35,17 +35,17 @@ interface RoleMeta {
   label: string
   desc: string
   core: boolean
-  easyagy: boolean
+  pureagy: boolean
 }
 
 const ROLE_META: readonly RoleMeta[] = [
-  { key: 'design', label: '设计', desc: '架构与方案设计', core: true, easyagy: true },
-  { key: 'designReview', label: '设计审查', desc: '评审设计文档与契约', core: true, easyagy: true },
-  { key: 'dev', label: '开发', desc: '编码实现与测试', core: true, easyagy: false },
-  { key: 'review', label: '开发审查', desc: '审查实现与代码终审', core: true, easyagy: true },
-  { key: 'standaloneReview', label: '独立审查', desc: '不绑定设计/开发的独立审查任务', core: true, easyagy: true },
-  { key: 'scout', label: '侦察', desc: '本地只读快速侦察', core: false, easyagy: false },
-  { key: 'research', label: '调研', desc: '只读联网深度调研', core: false, easyagy: false },
+  { key: 'design', label: '设计', desc: '架构与方案设计', core: true, pureagy: true },
+  { key: 'designReview', label: '设计审查', desc: '评审设计文档与契约', core: true, pureagy: true },
+  { key: 'dev', label: '开发', desc: '编码实现与测试', core: true, pureagy: false },
+  { key: 'review', label: '开发审查', desc: '审查实现与代码终审', core: true, pureagy: true },
+  { key: 'standaloneReview', label: '独立审查', desc: '不绑定设计/开发的独立审查任务', core: true, pureagy: true },
+  { key: 'scout', label: '侦察', desc: '本地只读快速侦察', core: false, pureagy: false },
+  { key: 'research', label: '调研', desc: '只读联网深度调研', core: false, pureagy: false },
 ]
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
 
@@ -66,7 +66,7 @@ const SCENARIOS: readonly ScenarioMeta[] = [
   { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查任务（delegate_review 不带 stage）', roles: [roleMeta('standaloneReview')] },
 ]
 const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const EASYAGY_EFFORT = 'inherit'
+const PUREAGY_EFFORT = 'inherit'
 
 interface DshModelOption {
   model: string
@@ -180,8 +180,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   }, [loadConfig, loadModels])
 
   const updateRoleField = (role: string, patch: Record<string, unknown>) => {
-    if (patch.runner !== undefined && patch.runner !== 'easyagy') {
-      // Drop the now-hidden timeout draft when leaving easyagy; otherwise an
+    if (patch.runner !== undefined && patch.runner !== 'pureagy') {
+      // Drop the now-hidden timeout draft when leaving pureagy; otherwise an
       // empty/invalid value would keep Save disabled with no visible field.
       setNumericDrafts(prev => {
         const key = `roles.${role}.totalTimeoutSec`
@@ -197,13 +197,13 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       const current = prev.roles[role]
       const nextRunner = (patch.runner ?? current.runner) as string
       let nextRole: Record<string, unknown>
-      if (nextRunner === 'easyagy') {
-        // easyagy model and reasoning effort travel together (slug suffix).
+      if (nextRunner === 'pureagy') {
+        // pureagy model and reasoning effort travel together (slug suffix).
         nextRole = {
-          runner: 'easyagy',
-          model: patch.model !== undefined ? patch.model : (current.runner === 'easyagy' ? current.model : ''),
+          runner: 'pureagy',
+          model: patch.model !== undefined ? patch.model : (current.runner === 'pureagy' ? current.model : ''),
           reasoningEffort: 'inherit',
-          totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === 'easyagy' ? current.totalTimeoutSec : 1200),
+          totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === 'pureagy' ? current.totalTimeoutSec : 1200),
         }
       } else {
         // Switching a role onto DSH subagents starts from the default effort
@@ -282,8 +282,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const dshCatalog = Array.isArray(models?.dshCatalog) ? models.dshCatalog : []
   const dshAuthorizedSource = models?.dshAuthorizedSource ?? 'unknown'
   const dshSelectionEnabled: boolean | null = typeof models?.dshSelectionEnabled === 'boolean' ? models.dshSelectionEnabled : null
-  const agyModels = Array.isArray(models?.easyagyCli?.models) ? models.easyagyCli.models : []
-  const agyError = models?.easyagyCli?.error ?? null
+  const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : []
+  const agyError = models?.pureagyCli?.error ?? null
   // DSH subagent model options mirror the official Plugins → 子智能体 page:
   // the live Host model catalog supplies provider/model display names, while
   // `subagentModelSelection` decides which exact routes are authorized.
@@ -353,7 +353,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         </article>
       )
     }
-    const allowEasyagy = meta.easyagy
+    const allowPureagy = meta.pureagy
     const isDshInherit = rc.provider === 'inherit' && rc.model === 'inherit'
     const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ''), String(rc.model ?? ''))
     const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey)
@@ -376,7 +376,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
         <div className="dsh-pure-runner-line">
           <span className="dsh-pure-label" id={`dsh-pure-runner-${meta.key}`}>执行器</span>
-          {allowEasyagy ? (
+          {allowPureagy ? (
             <div className="dsh-pure-segmented" role="group" aria-labelledby={`dsh-pure-runner-${meta.key}`}>
               <button
                 type="button"
@@ -389,10 +389,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
               <button
                 type="button"
                 className="dsh-pure-seg"
-                aria-pressed={rc.runner === 'easyagy'}
-                onClick={() => updateRoleField(meta.key, { runner: 'easyagy' })}
+                aria-pressed={rc.runner === 'pureagy'}
+                onClick={() => updateRoleField(meta.key, { runner: 'pureagy' })}
               >
-                EasyAGY
+                PureAGY
               </button>
             </div>
           ) : (
@@ -460,7 +460,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         ) : (
           <>
             <label className="dsh-pure-field">
-              <span className="dsh-pure-label">EasyAGY 模型</span>
+              <span className="dsh-pure-label">PureAGY 模型</span>
               <input
                 className="dsh-pure-input"
                 type="text"
@@ -481,7 +481,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
             <div className="dsh-pure-runner-line">
               <span className="dsh-pure-label">推理深度</span>
               <div>
-                <span className="dsh-pure-static-tag">{EASYAGY_EFFORT}</span>
+                <span className="dsh-pure-static-tag">{PUREAGY_EFFORT}</span>
                 <span className="dsh-pure-static-note">随模型名后缀（如 -high）</span>
               </div>
             </div>
@@ -546,12 +546,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       )}
       {modelsError && (config || !error) && (
         <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          模型目录加载失败：{modelsError}。EasyAGY 模型名仍可在卡片中手动填写。
+          模型目录加载失败：{modelsError}。PureAGY 模型名仍可在卡片中手动填写。
         </div>
       )}
       {agyError && (
         <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          Antigravity CLI（<code>agy models</code>）不可用：{agyError}。EasyAGY 角色的模型名可手动填写。
+          Antigravity CLI（<code>agy models</code>）不可用：{agyError}。PureAGY 角色的模型名可手动填写。
         </div>
       )}
       {models && dshSelectionEnabled === false && (
@@ -607,7 +607,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <article className="dsh-pure-workflow">
             <div className="dsh-pure-workflow-copy">
               <div className="dsh-pure-section-title">工作流软预算</div>
-              <p className="dsh-pure-section-hint">easydev 的默认审查轮次上限，可由任务或用户显式覆盖。</p>
+              <p className="dsh-pure-section-hint">puredev 的默认审查轮次上限，可由任务或用户显式覆盖。</p>
             </div>
             <div className="dsh-pure-workflow-fields">
               <label className="dsh-pure-field">
@@ -644,7 +644,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <div className="dsh-pure-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
           <p className="dsh-pure-footnote">
-            Runner 说明：EasyAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 easyagy_wait / easyagy_cancel 管理；EasyAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+            Runner 说明：PureAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 pureagy_wait / pureagy_cancel 管理；PureAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
           </p>
         </>
       )}

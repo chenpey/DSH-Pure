@@ -1,11 +1,11 @@
 /**
  * DSH-Pure role delegation, `subagent/descriptor` truth-table enforcement,
- * and trusted Host `easyagy` runner orchestration.
+ * and trusted Host `pureagy` runner orchestration.
  *
  * Implements v3.5 §4.1 and §4.3 (v3.5: review stage routing incl. standaloneReview, no liveness circuit breaker):
  *  - Zero generic `subagent` tool: exposes ONLY the 5 role tools
  *    (`delegate_scout`, `delegate_design`, `delegate_dev`, `delegate_review`,
- *    `delegate_research`) plus `easyagy_wait` and `easyagy_cancel`.
+ *    `delegate_research`) plus `pureagy_wait` and `pureagy_cancel`.
  *  - `delegate_*` calls `ctx.subagents.startActivation(..., delivery: "parent")`
  *    and IMMEDIATELY returns `{ childId, name, role, runner }` without awaiting
  *    the child's `result` Promise.
@@ -16,10 +16,10 @@
  *      3. Has `subagent/descriptor`, all other cases -> managed subagent:
  *         MUST validate against `state-store`, apply `tools.restrict`, and
  *         fail-closed on missing record, storage error, or `status === "aborted"`.
- *  - `easyagy` Host Runner:
+ *  - `pureagy` Host Runner:
  *      - Formats `--timeout` as `${totalTimeoutSec}s` (hard cutoff = timeout + 30s grace).
  *      - Pre-reserves `runId` / `runDir` with `status: "starting"` BEFORE `start`.
- *      - `easyagy_wait` / `easyagy_cancel` enforce ownership & controlled temp root,
+ *      - `pureagy_wait` / `pureagy_cancel` enforce ownership & controlled temp root,
  *        and self-heal `starting` runs via runner lock / supervisor identity / artifacts.
  */
 import { spawn } from 'node:child_process'
@@ -28,8 +28,8 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { CONFIG_ROLES, EASYAGY_ELIGIBLE_ROLES, REVIEW_STAGE_ROLES, ROLES } from './config.js'
-import { TERMINAL_EASYAGY_STATUSES } from './state-store.js'
+import { CONFIG_ROLES, PUREAGY_ELIGIBLE_ROLES, REVIEW_STAGE_ROLES, ROLES } from './config.js'
+import { TERMINAL_PUREAGY_STATUSES } from './state-store.js'
 import { getService } from './ctx-service.js'
 
 export const name = 'dsh-pure-role-delegation'
@@ -93,15 +93,15 @@ export const ROLE_TOOL_NAMES = Object.freeze({
 
 // Based on agy_run.py SUPERVISOR_START_TIMEOUT (15s) + 45s safety margin = 60s.
 export const STARTING_GRACE_MS = 60_000
-export const EASYAGY_DEFAULT_WAIT_SEC = 120
-export const EASYAGY_GRACE_SEC = 30
+export const PUREAGY_DEFAULT_WAIT_SEC = 120
+export const PUREAGY_GRACE_SEC = 30
 const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
 
-const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/easyagy/scripts/agy_run.py', import.meta.url))
-const SUPERVISOR_IDENTITY_FILE = '.easyagy-supervisor.json'
+const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/pureagy/scripts/agy_run.py', import.meta.url))
+const SUPERVISOR_IDENTITY_FILE = '.pureagy-supervisor.json'
 
-function defaultEasyagyRoot() {
-  return join(tmpdir(), 'dsh-pure-easyagy')
+function defaultPureagyRoot() {
+  return join(tmpdir(), 'dsh-pure-pureagy')
 }
 
 function getSessionEvents(agent) {
@@ -246,16 +246,16 @@ function ensureControlledRoot(controlledRoot) {
     }
   }
   if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new Error('easyagy root must be a real directory (not a symlink)')
+    throw new Error('pureagy root must be a real directory (not a symlink)')
   }
   if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
-    throw new Error('easyagy root is not owned by the current user')
+    throw new Error('pureagy root is not owned by the current user')
   }
   if ((st.mode & 0o077) !== 0) {
     // Tighten group/other permissions on an existing root before using it.
     chmodSync(controlledRoot, 0o700)
     st = lstatSync(controlledRoot)
-    if ((st.mode & 0o077) !== 0) throw new Error('easyagy root permissions must be 0700')
+    if ((st.mode & 0o077) !== 0) throw new Error('pureagy root permissions must be 0700')
   }
   return realpathSync(controlledRoot)
 }
@@ -275,7 +275,7 @@ export function validateControlledRunDir(runDir, controlledRoot) {
   try {
     rootResolved = resolveRealWithTail(controlledRoot)
   } catch {
-    return { ok: false, reason: 'Controlled easyagy root cannot be resolved' }
+    return { ok: false, reason: 'Controlled pureagy root cannot be resolved' }
   }
 
   const normalizedTarget = resolve(runDir)
@@ -302,7 +302,7 @@ export function validateControlledRunDir(runDir, controlledRoot) {
   }
 
   if (!isStrictlyInside(rootResolved, targetResolved)) {
-    return { ok: false, reason: 'runDir escapes controlled easyagy root' }
+    return { ok: false, reason: 'runDir escapes controlled pureagy root' }
   }
 
   return { ok: true, path: targetResolved }
@@ -330,7 +330,7 @@ function readJsonSafe(filePath) {
 export function mapFinalStatusToRunStatus(finalJson) {
   const status = String(finalJson?.status ?? '').toUpperCase()
   if (status === 'SUCCESS') {
-    const agy = finalJson?.easyagy
+    const agy = finalJson?.pureagy
     const valid = agy && typeof agy === 'object'
       && agy.structured_output_valid === true
       && agy.runner_exit_code === 0
@@ -359,7 +359,7 @@ function makeJsonToolResult(payload) {
 
 /**
  * Validate an optional workspace-relative `cwd` against the active session
- * workspace. Shared by the easyagy Host Runner and dsh_subagent delegation so
+ * workspace. Shared by the pureagy Host Runner and dsh_subagent delegation so
  * the tool schema and both runners agree on the same boundary.
  */
 function resolveWorkspaceCwd(agent, rawCwd) {
@@ -395,54 +395,54 @@ function buildDshAgentOptions(roleCfg) {
   }
 }
 
-// Cap the model-facing easyagy wait payload well below the compaction pruner's
+// Cap the model-facing pureagy wait payload well below the compaction pruner's
 // 8192-char threshold (cordis.patch.yml tool-result-pruner.thresholdChars)
 // while keeping the JSON intact. 6 KiB of UTF-8 bytes is at most 6144 chars,
 // leaving headroom for the surrounding tool-result envelope. The full artifact
 // remains on disk at `final_file` under the controlled run directory.
-const EASYAGY_WAIT_RESULT_MAX_BYTES = 6 * 1024
-const EASYAGY_WAIT_RESPONSE_MAX_CHARS = 4 * 1024
+const PUREAGY_WAIT_RESULT_MAX_BYTES = 6 * 1024
+const PUREAGY_WAIT_RESPONSE_MAX_CHARS = 4 * 1024
 // Scalar-only summary used when even the compacted result is too large. Any
-// other easyagy field (init.tools, warnings, ...) can be arbitrarily large.
-const EASYAGY_WAIT_EASY_SUMMARY_KEYS = Object.freeze([
+// other pureagy field (init.tools, warnings, ...) can be arbitrarily large.
+const PUREAGY_WAIT_SUMMARY_KEYS = Object.freeze([
   'mode', 'model', 'effort', 'state', 'final_status', 'runner_exit_code',
   'timed_out', 'canceled', 'structured_output_valid', 'duration_seconds',
   'run_dir', 'final_file',
 ])
-const EASYAGY_WAIT_SCALAR_MAX_CHARS = 256
+const PUREAGY_WAIT_SCALAR_MAX_CHARS = 256
 
-function boundScalar(value, maxChars = EASYAGY_WAIT_SCALAR_MAX_CHARS) {
+function boundScalar(value, maxChars = PUREAGY_WAIT_SCALAR_MAX_CHARS) {
   if (typeof value === 'string') return value.length > maxChars ? value.slice(0, maxChars) : value
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'boolean') return value
   return undefined
 }
 
-function compactEasyagySummary(easy) {
-  if (!easy || typeof easy !== 'object' || Array.isArray(easy)) return undefined
+function compactPureagySummary(pure) {
+  if (!pure || typeof pure !== 'object' || Array.isArray(pure)) return undefined
   const summary = {}
-  for (const key of EASYAGY_WAIT_EASY_SUMMARY_KEYS) {
-    if (!Object.hasOwn(easy, key)) continue
-    const value = boundScalar(easy[key])
+  for (const key of PUREAGY_WAIT_SUMMARY_KEYS) {
+    if (!Object.hasOwn(pure, key)) continue
+    const value = boundScalar(pure[key])
     if (value !== undefined) summary[key] = value
   }
   return summary
 }
 
 /**
- * Strip redundant payload from `final.json` for `easyagy_wait`:
+ * Strip redundant payload from `final.json` for `pureagy_wait`:
  *  - when structured_output is valid, omit the duplicated `response` text;
  *  - otherwise keep a bounded response excerpt for debugging;
  *  - always expose `final_file` so the main agent can read the intact file;
  *  - if the value still exceeds the cap, return a metadata-only projection
  *    instead of a truncated/corrupt JSON fragment.
  */
-export function compactEasyagyFinalJson(finalJson, finalPath = null) {
+export function compactPureagyFinalJson(finalJson, finalPath = null) {
   if (!finalJson || typeof finalJson !== 'object' || Array.isArray(finalJson)) return finalJson
-  const easy = finalJson.easyagy && typeof finalJson.easyagy === 'object' && !Array.isArray(finalJson.easyagy)
-    ? finalJson.easyagy
+  const pure = finalJson.pureagy && typeof finalJson.pureagy === 'object' && !Array.isArray(finalJson.pureagy)
+    ? finalJson.pureagy
     : null
-  const structuredValid = easy?.structured_output_valid === true && finalJson.structured_output !== undefined
+  const structuredValid = pure?.structured_output_valid === true && finalJson.structured_output !== undefined
   const result = {}
   if (Object.hasOwn(finalJson, 'status')) result.status = finalJson.status
   if (Object.hasOwn(finalJson, 'conversation_id')) result.conversation_id = finalJson.conversation_id
@@ -451,15 +451,15 @@ export function compactEasyagyFinalJson(finalJson, finalPath = null) {
     result.structured_output = finalJson.structured_output
   } else if (Object.hasOwn(finalJson, 'response')) {
     const response = finalJson.response
-    if (typeof response === 'string' && response.length > EASYAGY_WAIT_RESPONSE_MAX_CHARS) {
-      result.response = response.slice(0, EASYAGY_WAIT_RESPONSE_MAX_CHARS)
+    if (typeof response === 'string' && response.length > PUREAGY_WAIT_RESPONSE_MAX_CHARS) {
+      result.response = response.slice(0, PUREAGY_WAIT_RESPONSE_MAX_CHARS)
       result.responseTruncated = true
       result.responseBytes = Buffer.byteLength(response, 'utf8')
     } else {
       result.response = response
     }
   }
-  if (easy) result.easyagy = easy
+  if (pure) result.pureagy = pure
   if (finalPath) result.final_file = finalPath
   if (!structuredValid) {
     // Preserve any other small top-level fields except the already-handled response.
@@ -469,10 +469,10 @@ export function compactEasyagyFinalJson(finalJson, finalPath = null) {
     }
   }
   const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8')
-  if (bytes > EASYAGY_WAIT_RESULT_MAX_BYTES) {
+  if (bytes > PUREAGY_WAIT_RESULT_MAX_BYTES) {
     const boundedConversationId = boundScalar(finalJson.conversation_id)
     const boundedError = boundScalar(finalJson.error)
-    const easySummary = compactEasyagySummary(easy)
+    const pureSummary = compactPureagySummary(pure)
     const fallback = {
       status: boundScalar(finalJson.status),
       ...(boundedConversationId !== undefined ? { conversation_id: boundedConversationId } : {}),
@@ -481,19 +481,19 @@ export function compactEasyagyFinalJson(finalJson, finalPath = null) {
       structured_output_bytes: Object.hasOwn(finalJson, 'structured_output')
         ? Buffer.byteLength(JSON.stringify(finalJson.structured_output ?? null), 'utf8')
         : 0,
-      ...(easySummary && Object.keys(easySummary).length > 0 ? { easyagy: easySummary } : {}),
+      ...(pureSummary && Object.keys(pureSummary).length > 0 ? { pureagy: pureSummary } : {}),
       ...(finalPath ? { final_file: finalPath } : {}),
       result_truncated: true,
       result_bytes: bytes,
     }
-    if (Buffer.byteLength(JSON.stringify(fallback), 'utf8') <= EASYAGY_WAIT_RESULT_MAX_BYTES) return fallback
+    if (Buffer.byteLength(JSON.stringify(fallback), 'utf8') <= PUREAGY_WAIT_RESULT_MAX_BYTES) return fallback
     // Pathological strings (status/error/path) must not defeat the hard cap.
     const minimal = {
       status: boundScalar(finalJson.status, 64),
       result_truncated: true,
       result_bytes: bytes,
     }
-    if (Buffer.byteLength(JSON.stringify(minimal), 'utf8') <= EASYAGY_WAIT_RESULT_MAX_BYTES) return minimal
+    if (Buffer.byteLength(JSON.stringify(minimal), 'utf8') <= PUREAGY_WAIT_RESULT_MAX_BYTES) return minimal
     return { result_truncated: true, result_bytes: bytes }
   }
   return result
@@ -611,7 +611,7 @@ function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60_000, s
 
 export function createRoleDelegation(ctx, internals = {}) {
   let handles = internals.activeHandles ?? null
-  const easyagyRoot = internals.easyagyRoot ?? defaultEasyagyRoot()
+  const pureagyRoot = internals.pureagyRoot ?? defaultPureagyRoot()
   const agyRunnerPath = internals.agyRunnerPath ?? BUNDLED_AGY_RUNNER
   const pythonBin = internals.pythonBin ?? process.env.DSH_PURE_PYTHON_PATH ?? 'python3'
   const spawnRunner = internals.spawnRunner ?? defaultSpawnRunner
@@ -905,25 +905,25 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   /**
-   * Dispatch a trusted Host `easyagy` run (`design` or `review` only).
+   * Dispatch a trusted Host `pureagy` run (`design` or `review` only).
    */
-  const dispatchEasyagy = async (agent, role, roleCfg, args, signal = null) => {
+  const dispatchPureagy = async (agent, role, roleCfg, args, signal = null) => {
     // Fail closed instead of silently treating an unknown role as "review".
-    if (!EASYAGY_ELIGIBLE_ROLES.includes(role)) {
-      return makeToolError(`easyagy runner only supports design/review roles, got ${String(role)}`, 'INVALID_ROLE')
+    if (!PUREAGY_ELIGIBLE_ROLES.includes(role)) {
+      return makeToolError(`pureagy runner only supports design/review roles, got ${String(role)}`, 'INVALID_ROLE')
     }
-    if (roleCfg?.runner !== 'easyagy') {
-      return makeToolError(`${roleToolLabel(role)} is not configured for the easyagy runner`, 'INVALID_RUNNER')
+    if (roleCfg?.runner !== 'pureagy') {
+      return makeToolError(`${roleToolLabel(role)} is not configured for the pureagy runner`, 'INVALID_RUNNER')
     }
     const mode = role === 'design' ? 'design' : 'review'
     const brief = typeof args?.prompt === 'string' ? args.prompt : (typeof args?.brief === 'string' ? args.brief : '')
     if (!brief.trim()) {
-      return makeToolError(`${roleToolLabel(role)} (easyagy) requires a non-empty prompt/brief`, 'INVALID_ARGS')
+      return makeToolError(`${roleToolLabel(role)} (pureagy) requires a non-empty prompt/brief`, 'INVALID_ARGS')
     }
 
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
     if (!parentSessionId || typeof parentSessionId !== 'string') {
-      return makeToolError('Cannot dispatch easyagy run without a valid parentSessionId', 'MISSING_PARENT_SESSION')
+      return makeToolError('Cannot dispatch pureagy run without a valid parentSessionId', 'MISSING_PARENT_SESSION')
     }
 
     const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
@@ -937,7 +937,7 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     let canonicalRoot
     try {
-      canonicalRoot = ensureControlledRoot(easyagyRoot)
+      canonicalRoot = ensureControlledRoot(pureagyRoot)
     } catch (error) {
       return makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_RUN_DIR')
     }
@@ -951,7 +951,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     // 1. Pre-reserve runId -> runDir as `starting` in DSH storage BEFORE writing brief or invoking `start`
     const store = getStore()
     try {
-      await store.reserveEasyagyRun({
+      await store.reservePureagyRun({
         runId,
         runDir: dirCheck.path,
         parentSessionId,
@@ -960,7 +960,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       })
     } catch (error) {
       return makeToolError(
-        `Failed to reserve easyagy run in storage: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to reserve pureagy run in storage: ${error instanceof Error ? error.message : String(error)}`,
         'STORAGE_ERROR',
       )
     }
@@ -970,9 +970,9 @@ export function createRoleDelegation(ctx, internals = {}) {
       writeFileSync(briefFile, brief, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
     } catch (error) {
       try { rmSync(briefFile, { force: true }) } catch {}
-      try { await store.updateEasyagyRun(runId, { status: 'aborted' }) } catch {}
+      try { await store.updatePureagyRun(runId, { status: 'aborted' }) } catch {}
       return makeToolError(
-        `Failed to write easyagy brief file: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to write pureagy brief file: ${error instanceof Error ? error.message : String(error)}`,
         'BRIEF_WRITE_FAILED',
       )
     }
@@ -984,10 +984,10 @@ export function createRoleDelegation(ctx, internals = {}) {
       '--brief-file', briefFile,
       '--cwd', cwd,
       '--timeout', timeoutDuration,
-      '--grace', `${EASYAGY_GRACE_SEC}s`,
+      '--grace', `${PUREAGY_GRACE_SEC}s`,
       '--run-dir', dirCheck.path,
     ]
-    // easyagy model and reasoning effort travel together: the model slug carries
+    // pureagy model and reasoning effort travel together: the model slug carries
     // its tier suffix (`-high`, ...), so `--effort` is never forwarded.
     if (roleCfg.model) cliArgs.push('--model', roleCfg.model)
 
@@ -1004,15 +1004,15 @@ export function createRoleDelegation(ctx, internals = {}) {
       // with no supervisor/final artifacts. Timeouts, aborts, or existing artifacts stay
       // `starting` so wait/cancel self-healing can detect and stop any detached live runner.
       if (!res.error && res.status !== 0 && !hasArtifacts) {
-        try { await store.updateEasyagyRun(runId, { status: 'aborted' }) } catch {}
+        try { await store.updatePureagyRun(runId, { status: 'aborted' }) } catch {}
       }
       const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit code ${res.status}`).trim()
-      return makeToolError(`easyagy start failed: ${detail}`, 'EASYAGY_START_FAILED')
+      return makeToolError(`pureagy start failed: ${detail}`, 'PUREAGY_START_FAILED')
     }
 
     // 3. Mark running and immediately return runId
     try {
-      await store.updateEasyagyRun(runId, { status: 'running' })
+      await store.updatePureagyRun(runId, { status: 'running' })
     } catch { /* record remains starting and will self-heal on wait/cancel */ }
 
     store.runLazyGc().catch(() => {})
@@ -1021,14 +1021,14 @@ export function createRoleDelegation(ctx, internals = {}) {
       runId,
       role,
       mode,
-      runner: 'easyagy',
+      runner: 'pureagy',
       timeout: timeoutDuration,
-      hardDeadlineSec: roleCfg.totalTimeoutSec + EASYAGY_GRACE_SEC,
+      hardDeadlineSec: roleCfg.totalTimeoutSec + PUREAGY_GRACE_SEC,
     })
   }
 
   /**
-   * Self-heal a `starting` easyagy run by checking final.json, supervisor
+   * Self-heal a `starting` pureagy run by checking final.json, supervisor
    * identity + lock via a short runner wait probe, or grace-window expiry.
    */
   const healStartingRun = async (record, signal = null) => {
@@ -1037,7 +1037,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const finalJson = readJsonSafe(finalPath)
     if (finalJson) {
       const status = mapFinalStatusToRunStatus(finalJson)
-      return store.updateEasyagyRun(record.runId, { status })
+      return store.updatePureagyRun(record.runId, { status })
     }
 
     const identityPath = join(record.runDir, SUPERVISOR_IDENTITY_FILE)
@@ -1052,63 +1052,63 @@ export function createRoleDelegation(ctx, internals = {}) {
       )
       const postFinal = readJsonSafe(finalPath)
       if (postFinal) {
-        return store.updateEasyagyRun(record.runId, { status: mapFinalStatusToRunStatus(postFinal) })
+        return store.updatePureagyRun(record.runId, { status: mapFinalStatusToRunStatus(postFinal) })
       }
       if (!probe.error && probe.status === 0 && String(probe.stdout ?? '').includes('WAIT status=running')) {
-        return store.updateEasyagyRun(record.runId, { status: 'running' })
+        return store.updatePureagyRun(record.runId, { status: 'running' })
       }
       if (!probe.error && probe.status === 2) {
         // EXIT_USAGE: supervisor identity exists but is not readable/valid yet (or corrupt).
         // Keep `starting` inside the grace window; only expire to `aborted` afterwards.
         if (now() - (record.createdAt ?? 0) >= startingGraceMs) {
-          return store.updateEasyagyRun(record.runId, { status: 'aborted' })
+          return store.updatePureagyRun(record.runId, { status: 'aborted' })
         }
         return record
       }
       if (!probe.error && probe.status !== 0) {
-        return store.updateEasyagyRun(record.runId, { status: 'failed' })
+        return store.updatePureagyRun(record.runId, { status: 'failed' })
       }
     }
 
     const age = now() - (record.createdAt ?? 0)
     if (age >= startingGraceMs) {
-      return store.updateEasyagyRun(record.runId, { status: 'aborted' })
+      return store.updatePureagyRun(record.runId, { status: 'aborted' })
     }
     return record
   }
 
-  const verifyEasyagyOwnership = async (agent, runId) => {
+  const verifyPureagyOwnership = async (agent, runId) => {
     if (typeof runId !== 'string' || runId.trim().length === 0) {
       return { ok: false, error: makeToolError('runId must be a non-empty string', 'INVALID_ARGS') }
     }
     const store = getStore()
     let record
     try {
-      record = await store.getEasyagyRun(runId.trim())
+      record = await store.getPureagyRun(runId.trim())
     } catch (error) {
       return { ok: false, error: makeToolError(`Storage unavailable: ${error instanceof Error ? error.message : String(error)}`, 'STORAGE_ERROR') }
     }
     if (!record) {
-      return { ok: false, error: makeToolError(`Unknown easyagy runId: ${runId}`, 'RUN_NOT_FOUND') }
+      return { ok: false, error: makeToolError(`Unknown pureagy runId: ${runId}`, 'RUN_NOT_FOUND') }
     }
     const currentParentId = agent?.session?.id ?? agent?.id ?? null
     if (!record.parentSessionId || !currentParentId || currentParentId !== record.parentSessionId) {
-      return { ok: false, error: makeToolError(`easyagy runId ${runId} does not belong to the current session`, 'OWNERSHIP_DENIED') }
+      return { ok: false, error: makeToolError(`pureagy runId ${runId} does not belong to the current session`, 'OWNERSHIP_DENIED') }
     }
     try {
-      ensureControlledRoot(easyagyRoot)
+      ensureControlledRoot(pureagyRoot)
     } catch (error) {
       return { ok: false, error: makeToolError(`Controlled root check failed: ${error instanceof Error ? error.message : String(error)}`, 'PATH_DENIED') }
     }
-    const dirCheck = validateControlledRunDir(record.runDir, easyagyRoot)
+    const dirCheck = validateControlledRunDir(record.runDir, pureagyRoot)
     if (!dirCheck.ok) {
       return { ok: false, error: makeToolError(`Controlled path check failed: ${dirCheck.reason}`, 'PATH_DENIED') }
     }
     return { ok: true, record }
   }
 
-  const handleEasyagyWait = async (agent, args, signal = null) => {
-    const owned = await verifyEasyagyOwnership(agent, args?.runId)
+  const handlePureagyWait = async (agent, args, signal = null) => {
+    const owned = await verifyPureagyOwnership(agent, args?.runId)
     if (!owned.ok) return owned.error
     let record = owned.record
     const store = getStore()
@@ -1117,14 +1117,14 @@ export function createRoleDelegation(ctx, internals = {}) {
       record = await healStartingRun(record, signal)
     }
 
-    if (TERMINAL_EASYAGY_STATUSES.has(record.status)) {
+    if (TERMINAL_PUREAGY_STATUSES.has(record.status)) {
       const finalPath = join(record.runDir, 'final.json')
       const finalJson = readJsonSafe(finalPath)
       return makeJsonToolResult({
         runId: record.runId,
         status: record.status,
         terminal: true,
-        result: compactEasyagyFinalJson(finalJson, finalPath),
+        result: compactPureagyFinalJson(finalJson, finalPath),
       })
     }
 
@@ -1140,7 +1140,7 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     const timeoutSec = Number.isInteger(args?.timeoutSec) && args.timeoutSec >= 1 && args.timeoutSec <= 300
       ? args.timeoutSec
-      : EASYAGY_DEFAULT_WAIT_SEC
+      : PUREAGY_DEFAULT_WAIT_SEC
     const res = await spawnRunner(
       pythonBin,
       agyRunnerPath,
@@ -1152,19 +1152,19 @@ export function createRoleDelegation(ctx, internals = {}) {
     const finalJson = readJsonSafe(finalPath)
     if (finalJson) {
       const nextStatus = mapFinalStatusToRunStatus(finalJson)
-      await store.updateEasyagyRun(record.runId, { status: nextStatus })
+      await store.updatePureagyRun(record.runId, { status: nextStatus })
       return makeJsonToolResult({
         runId: record.runId,
         status: nextStatus,
         terminal: true,
-        result: compactEasyagyFinalJson(finalJson, finalPath),
+        result: compactPureagyFinalJson(finalJson, finalPath),
       })
     }
 
     const stdout = String(res.stdout ?? '').trim()
     if (!res.error && res.status === 0 && stdout.includes('WAIT status=running')) {
       if (record.status === 'starting') {
-        await store.updateEasyagyRun(record.runId, { status: 'running' })
+        await store.updatePureagyRun(record.runId, { status: 'running' })
       }
       return makeJsonToolResult({
         runId: record.runId,
@@ -1177,22 +1177,22 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (res.error) {
       // AbortSignal / timeout / spawn failure of the local wait probe says nothing about
       // the detached runner; keep the current status and let the caller retry.
-      return makeToolError(`easyagy wait did not complete: ${res.error.message}`, 'EASYAGY_WAIT_ERROR')
+      return makeToolError(`pureagy wait did not complete: ${res.error.message}`, 'PUREAGY_WAIT_ERROR')
     }
     if (res.status === 2) {
       // EXIT_USAGE: runner identity/args issue; do not permanently fail a possibly live run.
       if (record.status === 'starting') {
         return makeJsonToolResult({ runId: record.runId, status: 'starting', terminal: false })
       }
-      return makeToolError(`easyagy wait rejected by runner: ${(res.stderr || stdout || 'EXIT_USAGE').trim()}`, 'EASYAGY_WAIT_FAILED')
+      return makeToolError(`pureagy wait rejected by runner: ${(res.stderr || stdout || 'EXIT_USAGE').trim()}`, 'PUREAGY_WAIT_FAILED')
     }
 
-    await store.updateEasyagyRun(record.runId, { status: 'failed' })
-    return makeToolError(`easyagy wait reported runner failure: ${(res.stderr || stdout || 'no final.json').trim()}`, 'EASYAGY_WAIT_FAILED')
+    await store.updatePureagyRun(record.runId, { status: 'failed' })
+    return makeToolError(`pureagy wait reported runner failure: ${(res.stderr || stdout || 'no final.json').trim()}`, 'PUREAGY_WAIT_FAILED')
   }
 
-  const handleEasyagyCancel = async (agent, args, signal = null) => {
-    const owned = await verifyEasyagyOwnership(agent, args?.runId)
+  const handlePureagyCancel = async (agent, args, signal = null) => {
+    const owned = await verifyPureagyOwnership(agent, args?.runId)
     if (!owned.ok) return owned.error
     let record = owned.record
     const store = getStore()
@@ -1201,7 +1201,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       record = await healStartingRun(record, signal)
     }
 
-    if (TERMINAL_EASYAGY_STATUSES.has(record.status)) {
+    if (TERMINAL_PUREAGY_STATUSES.has(record.status)) {
       const hasIdentity = existsSync(join(record.runDir, SUPERVISOR_IDENTITY_FILE))
       // An `aborted` record with a live supervisor identity may still have an orphaned
       // detached runner; fall through to the runner cancel path instead of pretending success.
@@ -1217,7 +1217,7 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     // If still in `starting` without supervisor identity yet, mark aborted idempotently
     if (record.status === 'starting' && !existsSync(join(record.runDir, SUPERVISOR_IDENTITY_FILE))) {
-      await store.updateEasyagyRun(record.runId, { status: 'aborted' })
+      await store.updatePureagyRun(record.runId, { status: 'aborted' })
       return makeJsonToolResult({
         runId: record.runId,
         status: 'aborted',
@@ -1235,7 +1235,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const finalJson = readJsonSafe(join(record.runDir, 'final.json'))
     if (finalJson) {
       const nextStatus = mapFinalStatusToRunStatus(finalJson)
-      await store.updateEasyagyRun(record.runId, { status: nextStatus })
+      await store.updatePureagyRun(record.runId, { status: nextStatus })
       return makeJsonToolResult({
         runId: record.runId,
         status: nextStatus,
@@ -1246,10 +1246,10 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     if (res.error || res.status !== 0) {
       const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit code ${res.status}`).trim()
-      return makeToolError(`easyagy cancel failed: ${detail}`, 'EASYAGY_CANCEL_FAILED')
+      return makeToolError(`pureagy cancel failed: ${detail}`, 'PUREAGY_CANCEL_FAILED')
     }
 
-    await store.updateEasyagyRun(record.runId, { status: 'canceled' })
+    await store.updatePureagyRun(record.runId, { status: 'canceled' })
     return makeJsonToolResult({
       runId: record.runId,
       status: 'canceled',
@@ -1263,8 +1263,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
     const effectiveRole = resolved.role
     const roleCfg = getConfig().getRole(effectiveRole)
-    if (roleCfg.runner === 'easyagy') {
-      return dispatchEasyagy(agent, effectiveRole, roleCfg, args, signal)
+    if (roleCfg.runner === 'pureagy') {
+      return dispatchPureagy(agent, effectiveRole, roleCfg, args, signal)
     }
     return dispatchDshSubagent(agent, effectiveRole, roleCfg, args, signal)
   }
@@ -1273,8 +1273,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     get activeHandles() { return getHandles() },
     onAgentCreated,
     dispatchRole,
-    handleEasyagyWait,
-    handleEasyagyCancel,
+    handlePureagyWait,
+    handlePureagyCancel,
     healStartingRun,
   }
 }
@@ -1287,7 +1287,7 @@ export function apply(ctx) {
   // Register `agent/created` listener (serial awaited before step 1)
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
 
-  // Register the 5 role delegation tools + easyagy_wait / easyagy_cancel
+  // Register the 5 role delegation tools + pureagy_wait / pureagy_cancel
   if (tools && typeof tools.register === 'function') {
     for (const role of ROLES) {
       const toolName = ROLE_TOOL_NAMES[role]
@@ -1299,9 +1299,9 @@ export function apply(ctx) {
           description: 'Optional friendly agent name: 1-32 lower-case letters, digits or hyphens, starting with a letter; "lead" is reserved.',
         },
       }
-      // cwd is honored by the easyagy Host Runner (and forwarded to DSH
+      // cwd is honored by the pureagy Host Runner (and forwarded to DSH
       // startActivation for dsh_subagent) only for the two roles that may run
-      // through easyagy. Declaring it here makes it model-visible and keeps
+      // through pureagy. Declaring it here makes it model-visible and keeps
       // strict Host argument validators from rejecting calls that carry it.
       if (role === 'design' || role === 'review') {
         properties.cwd = {
@@ -1337,8 +1337,8 @@ export function apply(ctx) {
     }
 
     disposers.push(tools.register({
-      name: 'easyagy_wait',
-      description: 'Wait up to timeoutSec (default 120s) for a Host-managed easyagy run by runId.',
+      name: 'pureagy_wait',
+      description: 'Wait up to timeoutSec (default 120s) for a Host-managed pureagy run by runId.',
       parameters: {
         type: 'object',
         required: ['runId'],
@@ -1352,13 +1352,13 @@ export function apply(ctx) {
         render: renderPureToolOutput,
       },
       execute: async (args, execCtx) => canonicalToolValue(
-        await delegation.handleEasyagyWait(execCtx?.agent, args, execCtx?.signal ?? null),
+        await delegation.handlePureagyWait(execCtx?.agent, args, execCtx?.signal ?? null),
       ),
     }))
 
     disposers.push(tools.register({
-      name: 'easyagy_cancel',
-      description: 'Cancel a Host-managed easyagy run by runId (idempotent).',
+      name: 'pureagy_cancel',
+      description: 'Cancel a Host-managed pureagy run by runId (idempotent).',
       parameters: {
         type: 'object',
         required: ['runId'],
@@ -1371,7 +1371,7 @@ export function apply(ctx) {
         render: renderPureToolOutput,
       },
       execute: async (args, execCtx) => canonicalToolValue(
-        await delegation.handleEasyagyCancel(execCtx?.agent, args, execCtx?.signal ?? null),
+        await delegation.handlePureagyCancel(execCtx?.agent, args, execCtx?.signal ?? null),
       ),
     }))
   }

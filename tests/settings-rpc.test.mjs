@@ -27,7 +27,7 @@ function fakeService() {
     },
     async listModels() {
       calls.push('listModels')
-      return { dshAuthorizedSource: 'allowlist', dshAuthorized: [], easyagyCli: { available: false, models: [], error: null } }
+      return { dshAuthorizedSource: 'allowlist', dshAuthorized: [], pureagyCli: { available: false, models: [], error: null } }
     },
   }
 }
@@ -43,8 +43,8 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
 
   const got = await handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
-  assert.equal(got.value.roles.designReview.runner, 'easyagy')
-  assert.equal(got.value.roles.review.runner, 'easyagy')
+  assert.equal(got.value.roles.designReview.runner, 'pureagy')
+  assert.equal(got.value.roles.review.runner, 'pureagy')
 
   const next = {
     ...got.value,
@@ -60,16 +60,16 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
   assert.equal(saved.value.persisted, true)
   assert.notEqual(saved.value.roles.designReview.model, saved.value.roles.review.model)
   assert.equal(Object.hasOwn(saved.value, 'budgets'), false)
-  assert.equal(saved.value.roles.standaloneReview.runner, 'easyagy')
+  assert.equal(saved.value.roles.standaloneReview.runner, 'pureagy')
   assert.equal(saved.value.roles.standaloneReview.reasoningEffort, 'inherit')
 
-  // Retired `budgets` payloads and non-inherit easyagy effort are rejected on write.
+  // Retired `budgets` payloads and non-inherit pureagy effort are rejected on write.
   const { persisted: _persisted, ...current } = saved.value
   const withBudgets = await handler('config/save', { config: { ...current, budgets: {} } }, new AbortController().signal, ownerPeer)
   assert.equal(withBudgets.ok, false)
   assert.match(withBudgets.error.message, /unknown top-level field "budgets"/u)
   const badEffort = await handler('config/save', {
-    config: { ...current, roles: { ...current.roles, design: { runner: 'easyagy', model: 'm', reasoningEffort: 'high', totalTimeoutSec: 1200 } } },
+    config: { ...current, roles: { ...current.roles, design: { runner: 'pureagy', model: 'm', reasoningEffort: 'high', totalTimeoutSec: 1200 } } },
   }, new AbortController().signal, ownerPeer)
   assert.equal(badEffort.ok, false)
   assert.match(badEffort.error.message, /reasoningEffort must be "inherit"/u)
@@ -144,5 +144,5 @@ test('settings RPC plugin registers the authenticated channel on connection.rpc.
   assert.equal(SETTINGS_RPC_CHANNEL, '/dsh-pure')
   const got = await registered[0].handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
-  assert.equal(got.value.roles.designReview.runner, 'easyagy')
+  assert.equal(got.value.roles.designReview.runner, 'pureagy')
 })

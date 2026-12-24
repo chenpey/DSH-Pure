@@ -26,7 +26,7 @@ export const inject = ['tools']
 
 const PACK_FILE = fileURLToPath(new URL('../guards/redaction-rules.json', import.meta.url))
 const HASH_FILE = fileURLToPath(new URL('../guards/redaction-rules.sha256', import.meta.url))
-const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/easyagy/scripts/agy_run.py', import.meta.url))
+const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/pureagy/scripts/agy_run.py', import.meta.url))
 
 const PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'grep', 'glob'])
 const WRITE_TOOLS = new Set(['write', 'edit'])
@@ -42,11 +42,11 @@ const MAX_CMD_DEPTH = 4
 // --- DSH-Pure direct agy_run.py bash block ---
 const DIRECT_AGY_RUNNER_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run\.py(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
 const DIRECT_AGY_MODULE_RE = /(?:^|[\s"'`;&|(])(?:-[A-Za-z]*m\s*|--module(?:=|\s*))['"]?agy_run(?:$|\.|[\s"'`;&|)<>=])/iu
-const DIRECT_AGY_GLOB_RE = /(?:^|[\s"'`;&|(\\/<>=])(?:skills\/easyagy\/scripts\/[^\s"'`;&|)]*\.py|agy_run[*?\[\]][^\s"'`;&|)]*\.py|agy_run\.p[*?\[\]][^\s"'`;&|)]*|agy_[*?\[\]][^\s"'`;&|)]*\.py|agy[*?\[\]][^\s"'`;&|)]*\.py|a[*?\[\]]y_run[^\s"'`;&|)]*\.py|agy_r[*?\[\]]n\.py)(?:$|[\s"'`;&|)<>=])/iu
+const DIRECT_AGY_GLOB_RE = /(?:^|[\s"'`;&|(\\/<>=])(?:skills\/pureagy\/scripts\/[^\s"'`;&|)]*\.py|agy_run[*?\[\]][^\s"'`;&|)]*\.py|agy_run\.p[*?\[\]][^\s"'`;&|)]*|agy_[*?\[\]][^\s"'`;&|)]*\.py|agy[*?\[\]][^\s"'`;&|)]*\.py|a[*?\[\]]y_run[^\s"'`;&|)]*\.py|agy_r[*?\[\]]n\.py)(?:$|[\s"'`;&|)<>=])/iu
 const READONLY_INSPECT_RE = /^\s*(?:git\s+(?:diff|log|show|grep|blame|status|ls-files)\b|(?:grep|rg|cat|ls|stat|head|tail|wc|file)\b)/u
 const PYTHON_INTERPRETER_RE = /(?:^|[\s;&|(])(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*(?:[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\s|$)/iu
 const AGY_RUNNER_MODULE_TOKEN_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
-const EASYAGY_SCRIPTS_PATH_RE = /skills[\\/]+easyagy[\\/]+scripts/iu
+const PUREAGY_SCRIPTS_PATH_RE = /skills[\\/]+pureagy[\\/]+scripts/iu
 const PYTHON_GLOB_SCRIPT_RE = /(?:^|[\s;&|(])python(?:\d+(?:\.\d+)*)?\s+[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
 const SCRIPT_GLOB_RE = /(?:^|[\s;&|(])(?:\.\/)?[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
 const SHELL_EXECUTION_RE = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|source|eval|exec)\b/iu
@@ -110,7 +110,7 @@ export function isDirectAgyRunnerBashCommand(command, bundledRunnerPath = BUNDLE
     if (bundledRunnerPath && view.includes(bundledRunnerPath)) return true
     const hasPython = PYTHON_INTERPRETER_RE.test(view)
     const mentionsRunnerModule = AGY_RUNNER_MODULE_TOKEN_RE.test(view)
-    const mentionsScriptsDir = EASYAGY_SCRIPTS_PATH_RE.test(view)
+    const mentionsScriptsDir = PUREAGY_SCRIPTS_PATH_RE.test(view)
     if (hasPython && mentionsRunnerModule) return true
     if (mentionsScriptsDir && (hasPython || PYTHON_GLOB_SCRIPT_RE.test(view) || SCRIPT_GLOB_RE.test(view) || SHELL_EXECUTION_RE.test(view))) {
       return true
@@ -1101,7 +1101,7 @@ export function apply(ctx, config = {}, internals = {}) {
       if (isDirectAgyRunnerBashCommand(cmd)) {
         return {
           kind: 'deny',
-          reason: 'DSH-Pure 护栏拒绝经 bash 直接执行 agy_run.py。请改用角色委派工具 delegate_design / delegate_review 与 easyagy_wait / easyagy_cancel。',
+          reason: 'DSH-Pure 护栏拒绝经 bash 直接执行 agy_run.py。请改用角色委派工具 delegate_design / delegate_review 与 pureagy_wait / pureagy_cancel。',
         }
       }
     }

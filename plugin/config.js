@@ -1,7 +1,7 @@
 /**
  * DSH-Pure configuration schema and volatile runtime config service.
  *
- * Roles are validated per runner (`dsh_subagent` vs `easyagy`): the Cordis
+ * Roles are validated per runner (`dsh_subagent` vs `pureagy`): the Cordis
  * schema applies the runner default and then runs the same `validateRoleConfig`
  * used at load time. `.volatile()` metadata lets in-place config edits never
  * dispose/re-mount the preset or drop active tool restrictions.
@@ -18,7 +18,7 @@ export const inject = []
 // (designReview for `stage: "design"`, standaloneReview for a standalone review).
 export const ROLES = Object.freeze(['scout', 'design', 'dev', 'review', 'research'])
 export const CONFIG_ROLES = Object.freeze(['scout', 'design', 'designReview', 'dev', 'review', 'standaloneReview', 'research'])
-export const EASYAGY_ELIGIBLE_ROLES = Object.freeze(['design', 'designReview', 'review', 'standaloneReview'])
+export const PUREAGY_ELIGIBLE_ROLES = Object.freeze(['design', 'designReview', 'review', 'standaloneReview'])
 // `delegate_review` stage -> configured model profile. Omitting the stage is a
 // standalone review; `dev` stays the development/code review profile.
 export const REVIEW_STAGE_ROLES = Object.freeze({ design: 'designReview', dev: 'review', standalone: 'standaloneReview' })
@@ -29,12 +29,12 @@ export const EFFORTS = Object.freeze(['inherit', 'none', 'minimal', 'low', 'medi
 export const LEGACY_EFFORTS = Object.freeze(['off'])
 const SCHEMA_EFFORTS = Object.freeze([...EFFORTS, ...LEGACY_EFFORTS])
 export const DEFAULT_ROLE_EFFORT = 'high'
-// easyagy couples model and reasoning effort: the agy model slug carries its
+// pureagy couples model and reasoning effort: the agy model slug carries its
 // tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
-export const EASYAGY_EFFORT = 'inherit'
+export const PUREAGY_EFFORT = 'inherit'
 const ROLE_FIELDS = Object.freeze({
   dsh_subagent: Object.freeze(['runner', 'provider', 'model', 'reasoningEffort']),
-  easyagy: Object.freeze(['runner', 'model', 'reasoningEffort', 'totalTimeoutSec']),
+  pureagy: Object.freeze(['runner', 'model', 'reasoningEffort', 'totalTimeoutSec']),
 })
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow'])
@@ -50,11 +50,11 @@ function assertOnlyKeys(obj, allowed, label) {
 
 export const ROLE_ALLOWED_RUNNERS = Object.freeze({
   scout: Object.freeze(['dsh_subagent']),
-  design: Object.freeze(['easyagy', 'dsh_subagent']),
-  designReview: Object.freeze(['easyagy', 'dsh_subagent']),
+  design: Object.freeze(['pureagy', 'dsh_subagent']),
+  designReview: Object.freeze(['pureagy', 'dsh_subagent']),
   dev: Object.freeze(['dsh_subagent']),
-  review: Object.freeze(['easyagy', 'dsh_subagent']),
-  standaloneReview: Object.freeze(['easyagy', 'dsh_subagent']),
+  review: Object.freeze(['pureagy', 'dsh_subagent']),
+  standaloneReview: Object.freeze(['pureagy', 'dsh_subagent']),
   research: Object.freeze(['dsh_subagent']),
 })
 
@@ -67,15 +67,15 @@ export const DEFAULT_CONFIG = Object.freeze({
       reasoningEffort: DEFAULT_ROLE_EFFORT,
     }),
     design: Object.freeze({
-      runner: 'easyagy',
+      runner: 'pureagy',
       model: '',
-      reasoningEffort: EASYAGY_EFFORT,
+      reasoningEffort: PUREAGY_EFFORT,
       totalTimeoutSec: 1200,
     }),
     designReview: Object.freeze({
-      runner: 'easyagy',
+      runner: 'pureagy',
       model: '',
-      reasoningEffort: EASYAGY_EFFORT,
+      reasoningEffort: PUREAGY_EFFORT,
       totalTimeoutSec: 1200,
     }),
     dev: Object.freeze({
@@ -85,15 +85,15 @@ export const DEFAULT_CONFIG = Object.freeze({
       reasoningEffort: DEFAULT_ROLE_EFFORT,
     }),
     review: Object.freeze({
-      runner: 'easyagy',
+      runner: 'pureagy',
       model: '',
-      reasoningEffort: EASYAGY_EFFORT,
+      reasoningEffort: PUREAGY_EFFORT,
       totalTimeoutSec: 1200,
     }),
     standaloneReview: Object.freeze({
-      runner: 'easyagy',
+      runner: 'pureagy',
       model: '',
-      reasoningEffort: EASYAGY_EFFORT,
+      reasoningEffort: PUREAGY_EFFORT,
       totalTimeoutSec: 1200,
     }),
     research: Object.freeze({
@@ -157,11 +157,11 @@ export function validateRoleConfig(role, raw) {
     const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `roles.${role}.reasoningEffort`, EFFORTS)
     return Object.freeze({ runner, provider, model, reasoningEffort })
   }
-  // runner === 'easyagy': MUST NOT carry DSH provider field
+  // runner === 'pureagy': MUST NOT carry DSH provider field
   if (Object.hasOwn(merged, 'provider') && merged.provider !== undefined) {
-    throw new TypeError(`dsh-pure config roles.${role} with runner "easyagy" must not specify DSH provider`)
+    throw new TypeError(`dsh-pure config roles.${role} with runner "pureagy" must not specify DSH provider`)
   }
-  assertOnlyKeys(merged, ROLE_FIELDS.easyagy, `roles.${role}`)
+  assertOnlyKeys(merged, ROLE_FIELDS.pureagy, `roles.${role}`)
   const model = validateSafeString(merged.model ?? '', `roles.${role}.model`, { allowEmpty: true })
   if (model.startsWith('-')) {
     throw new TypeError(`dsh-pure config roles.${role}.model must not start with "-"`)
@@ -169,11 +169,11 @@ export function validateRoleConfig(role, raw) {
   if (model && !SAFE_MODEL_RE.test(model)) {
     throw new TypeError(`dsh-pure config roles.${role}.model must not contain whitespace or control characters`)
   }
-  const rawEffort = merged.reasoningEffort ?? EASYAGY_EFFORT
-  if (rawEffort !== EASYAGY_EFFORT) {
-    throw new TypeError(`dsh-pure config roles.${role}.reasoningEffort must be "${EASYAGY_EFFORT}" for the easyagy runner`)
+  const rawEffort = merged.reasoningEffort ?? PUREAGY_EFFORT
+  if (rawEffort !== PUREAGY_EFFORT) {
+    throw new TypeError(`dsh-pure config roles.${role}.reasoningEffort must be "${PUREAGY_EFFORT}" for the pureagy runner`)
   }
-  const reasoningEffort = EASYAGY_EFFORT
+  const reasoningEffort = PUREAGY_EFFORT
   const totalTimeoutSec = merged.totalTimeoutSec ?? 1200
   if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
     throw new TypeError(`dsh-pure config roles.${role}.totalTimeoutSec must be an integer in 30..7200`)
@@ -226,22 +226,22 @@ export function normalizePureConfig(raw = {}) {
 
 /**
  * Migrate one legacy persisted role config so upgrades do not fail startup:
- *  - legacy DSH `provider` field on easyagy roles -> dropped
- *  - easyagy reasoning effort is pinned to "inherit" (model slug carries the tier)
+ *  - legacy DSH `provider` field on pureagy roles -> dropped
+ *  - pureagy reasoning effort is pinned to "inherit" (model slug carries the tier)
  * Shared by load-time `migrateLegacyConfig()` and the Cordis Config schema
  * transform, which runs before `apply()` can normalize anything.
  */
 export function migrateLegacyRoleConfig(rc, role) {
   if (!isPlainObject(rc)) return rc
   const runner = rc.runner ?? DEFAULT_CONFIG.roles[role]?.runner
-  if (runner !== 'easyagy') {
+  if (runner !== 'pureagy') {
     // Retired `off` effort on DSH roles falls back to the role default effort.
     if (rc.reasoningEffort === 'off') return { ...rc, reasoningEffort: DEFAULT_ROLE_EFFORT }
     return rc
   }
   const next = { ...rc }
   if (Object.hasOwn(next, 'provider')) delete next.provider
-  next.reasoningEffort = EASYAGY_EFFORT
+  next.reasoningEffort = PUREAGY_EFFORT
   return next
 }
 
@@ -284,10 +284,10 @@ export function buildCordisConfigSchema(Schema) {
   }), { ...DEFAULT_CONFIG.roles[role] })
   const roleSchema = role => {
     const allowed = ROLE_ALLOWED_RUNNERS[role]
-    if (!allowed.includes('easyagy')) return dshRoleSchema(role)
+    if (!allowed.includes('pureagy')) return dshRoleSchema(role)
     // A discriminated union of full branch objects merged defaults from the
     // wrong branch when only a leaf field (e.g. `model`) was supplied:
-    // `{runner:"easyagy", provider:"inherit", ...}` (invalid for easyagy).
+    // `{runner:"pureagy", provider:"inherit", ...}` (invalid for pureagy).
     // Validate the flat role after the runner default, then let the same
     // validator fill runner-appropriate defaults and reject unknown/mixed keys.
     const base = Schema.object({

@@ -3,7 +3,7 @@
  *
  * Displays token usage, heuristic context breakdown (explicitly labeled as
  * estimation), tool call counts/latencies, per-role child session stats, and
- * easyagy run summary. Never fetches or renders raw prompts or tool outputs.
+ * pureagy run summary. Never fetches or renders raw prompts or tool outputs.
  */
 import React, { useState, useCallback } from 'react'
 import type { PureRpcClient } from './index.tsx'
@@ -63,7 +63,7 @@ export function ContextAuditPanel({
 
   const roles = Object.entries(audit.byRole ?? {}) as Array<[string, any]>
   const missingSessions = roles.filter(([, stats]) => (stats?.missingSessions ?? 0) > 0)
-  const easy = audit.easyagy ?? {}
+  const pure = audit.pureagy ?? {}
 
   return (
     <div className="dsh-pure-audit">
@@ -185,27 +185,27 @@ export function ContextAuditPanel({
       </section>
 
       <section className="dsh-pure-audit-section">
-        <div className="dsh-pure-audit-section-title">EasyAGY 运行统计</div>
+        <div className="dsh-pure-audit-section-title">PureAGY 运行统计</div>
         <div className="dsh-pure-audit-grid">
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">总计</div>
-            <div className="dsh-pure-stat-value">{numberText(easy.total ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(pure.total ?? 0)}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">运行中</div>
-            <div className="dsh-pure-stat-value">{numberText((easy.starting ?? 0) + (easy.running ?? 0))}</div>
+            <div className="dsh-pure-stat-value">{numberText((pure.starting ?? 0) + (pure.running ?? 0))}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">完成</div>
-            <div className="dsh-pure-stat-value">{numberText(easy.completed ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(pure.completed ?? 0)}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">取消</div>
-            <div className="dsh-pure-stat-value">{numberText(easy.canceled ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(pure.canceled ?? 0)}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">失败</div>
-            <div className="dsh-pure-stat-value">{numberText(easy.failed ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(pure.failed ?? 0)}</div>
           </div>
         </div>
       </section>

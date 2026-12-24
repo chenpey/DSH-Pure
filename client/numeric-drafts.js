@@ -29,19 +29,19 @@ export function isValidNumericText(raw, rule) {
   return Number.isFinite(value) && Number.isInteger(value) && value >= rule.min && value <= rule.max
 }
 
-const EASYAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u
+const PUREAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u
 
 /**
- * A timeout draft is only visible/editable while that role uses the easyagy
+ * A timeout draft is only visible/editable while that role uses the pureagy
  * runner. Ignore drafts hidden by a runner switch so they cannot lock Save.
  * @param {string} key
  * @param {any} config
  * @returns {boolean}
  */
 export function isActiveNumericDraft(key, config) {
-  const match = EASYAGY_TIMEOUT_KEY_RE.exec(key)
+  const match = PUREAGY_TIMEOUT_KEY_RE.exec(key)
   if (!match) return true
-  return config?.roles?.[match[1]]?.runner === 'easyagy'
+  return config?.roles?.[match[1]]?.runner === 'pureagy'
 }
 
 /**

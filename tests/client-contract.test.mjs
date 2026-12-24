@@ -163,7 +163,7 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
 
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   assert.ok(!settings.includes('Number(e.target.value)'), 'TSX source must not write 0/NaN on clear')
-  assert.match(settings, /if \(patch\.runner !== undefined && patch\.runner !== 'easyagy'\)/u)
+  assert.match(settings, /if \(patch\.runner !== undefined && patch\.runner !== 'pureagy'\)/u)
   assert.match(settings, /key: 'design', label: '设计'/u)
   assert.match(settings, /key: 'designReview', label: '设计审查'/u)
   assert.match(settings, /key: 'dev', label: '开发'/u)
@@ -187,7 +187,7 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(bundle, /与父 Agent 相同（inherit，继承主代理）/u)
 
   // Three core scenarios grouped as 设计 / 开发 / 独立审查; the circuit-breaker
-  // budget section is gone and easyagy effort is pinned to inherit.
+  // budget section is gone and pureagy effort is pinned to inherit.
   assert.match(settings, /title: '设计', hint: '设计模型 \+ 对应的设计审查模型'/u)
   assert.match(settings, /title: '开发', hint: '开发模型 \+ 对应的开发审查模型'/u)
   assert.match(settings, /title: '独立审查'/u)
@@ -208,12 +208,12 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
     /DSH_EFFORTS\.includes\(rawEffort\) \? rawEffort : 'high'/u,
     'an unrecognized effort must fall back to high',
   )
-  // The easyagy branch itself (not some unrelated default) must pin inherit.
-  const easyagyBranch = settings.slice(
-    settings.indexOf("if (nextRunner === 'easyagy') {"),
-    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'easyagy') {")),
+  // The pureagy branch itself (not some unrelated default) must pin inherit.
+  const pureagyBranch = settings.slice(
+    settings.indexOf("if (nextRunner === 'pureagy') {"),
+    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'pureagy') {")),
   )
-  assert.ok(easyagyBranch.includes("reasoningEffort: 'inherit'"), 'switching a role to easyagy must pin reasoningEffort to inherit')
+  assert.ok(pureagyBranch.includes("reasoningEffort: 'inherit'"), 'switching a role to pureagy must pin reasoningEffort to inherit')
   assert.ok(!bundle.includes('熔断预算'), 'generated bundle must not contain the budget section')
   assert.ok(bundle.includes('独立审查'), 'generated bundle must carry the standalone review profile')
 
@@ -232,12 +232,12 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
 
-test('hidden non-easyagy timeout drafts no longer lock Save', () => {
+test('hidden non-pureagy timeout drafts no longer lock Save', () => {
   const config = {
     roles: {
-      design: { runner: 'easyagy', totalTimeoutSec: 1200 },
-      designReview: { runner: 'easyagy', totalTimeoutSec: 1200 },
-      standaloneReview: { runner: 'easyagy', totalTimeoutSec: 1200 },
+      design: { runner: 'pureagy', totalTimeoutSec: 1200 },
+      designReview: { runner: 'pureagy', totalTimeoutSec: 1200 },
+      standaloneReview: { runner: 'pureagy', totalTimeoutSec: 1200 },
       review: { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit' },
     },
   }
@@ -255,7 +255,7 @@ test('hidden non-easyagy timeout drafts no longer lock Save', () => {
     listInvalidNumericDrafts(drafts, config),
     ['roles.design.totalTimeoutSec', 'roles.designReview.totalTimeoutSec', 'roles.standaloneReview.totalTimeoutSec'],
   )
-  // Switching roles away from easyagy hides their timeout drafts.
+  // Switching roles away from pureagy hides their timeout drafts.
   const switched = {
     roles: {
       ...config.roles,

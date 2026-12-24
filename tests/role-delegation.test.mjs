@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { createStateStore, SEVEN_DAYS_MS } from '../plugin/state-store.js'
 import {
   apply as applyRoleDelegation,
-  compactEasyagyFinalJson,
+  compactPureagyFinalJson,
   createRoleDelegation,
   isVerifiedUserForkRoot,
   ROLE_TOOL_ALLOWLISTS,
@@ -561,7 +561,7 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
   assert.equal(roleCalls.length, callsBefore, 'invalid stage must fail before reading any role config')
 })
 
-test('dispatchEasyagy rejects non design/review roles instead of silently falling back to review', async () => {
+test('dispatchPureagy rejects non design/review roles instead of silently falling back to review', async () => {
   const services = new Map()
   const ctx = {
     get: key => services.get(key),
@@ -572,7 +572,7 @@ test('dispatchEasyagy rejects non design/review roles instead of silently fallin
   }
   services.set('storage', createMemoryStorage())
   services.set('pureConfig', {
-    getRole: () => ({ runner: 'easyagy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
+    getRole: () => ({ runner: 'pureagy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
   })
   services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
   services.set('pureService', createPureService(ctx))
@@ -583,7 +583,7 @@ test('dispatchEasyagy rejects non design/review roles instead of silently fallin
   assert.equal(res.error.info.code, 'INVALID_ROLE')
 })
 
-test('compactEasyagyFinalJson strips duplicated response, bounds large text, and keeps JSON valid', () => {
+test('compactPureagyFinalJson strips duplicated response, bounds large text, and keeps JSON valid', () => {
   const maxBytes = 6 * 1024
   const prunerThresholdChars = 8192
   const assertUnderCap = value => {
@@ -591,22 +591,22 @@ test('compactEasyagyFinalJson strips duplicated response, bounds large text, and
     assert.ok(JSON.stringify(value).length < prunerThresholdChars)
   }
   const hugeText = 'R'.repeat(100_000)
-  const valid = compactEasyagyFinalJson({
+  const valid = compactPureagyFinalJson({
     status: 'SUCCESS',
     response: hugeText,
     structured_output: { verdict: 'approve', findings: [] },
-    easyagy: { structured_output_valid: true, runner_exit_code: 0 },
+    pureagy: { structured_output_valid: true, runner_exit_code: 0 },
   }, '/tmp/run/final.json')
   assert.equal(Object.hasOwn(valid, 'response'), false)
   assert.deepEqual(valid.structured_output, { verdict: 'approve', findings: [] })
   assert.equal(valid.final_file, '/tmp/run/final.json')
   assertUnderCap(valid)
 
-  const invalid = compactEasyagyFinalJson({
+  const invalid = compactPureagyFinalJson({
     status: 'ERROR',
     response: hugeText,
     error: 'bad output',
-    easyagy: { structured_output_valid: false, runner_exit_code: 3 },
+    pureagy: { structured_output_valid: false, runner_exit_code: 3 },
   }, '/tmp/run/final.json')
   assert.equal(invalid.responseTruncated, true)
   assert.equal(invalid.response.length, 4 * 1024)
@@ -615,32 +615,32 @@ test('compactEasyagyFinalJson strips duplicated response, bounds large text, and
 
   // structured_output between the new 6 KiB cap and the old 32 KiB cap must
   // fall back to a valid metadata-only JSON object (not be pruned mid-string).
-  const mediumStructured = compactEasyagyFinalJson({
+  const mediumStructured = compactPureagyFinalJson({
     status: 'SUCCESS',
     structured_output: { blob: 'x'.repeat(10_000) },
-    easyagy: { structured_output_valid: true, runner_exit_code: 0 },
+    pureagy: { structured_output_valid: true, runner_exit_code: 0 },
   }, '/tmp/run/final.json')
   assert.equal(mediumStructured.structured_output_omitted, true)
   assert.equal(Object.hasOwn(mediumStructured, 'structured_output'), false)
   assert.equal(mediumStructured.result_truncated, true)
   assertUnderCap(mediumStructured)
 
-  const oversizedStructured = compactEasyagyFinalJson({
+  const oversizedStructured = compactPureagyFinalJson({
     status: 'SUCCESS',
     structured_output: { blob: 'x'.repeat(50_000) },
-    easyagy: { structured_output_valid: true, runner_exit_code: 0 },
+    pureagy: { structured_output_valid: true, runner_exit_code: 0 },
   }, '/tmp/run/final.json')
   assert.equal(oversizedStructured.structured_output_omitted, true)
   assert.equal(oversizedStructured.final_file, '/tmp/run/final.json')
   assert.doesNotThrow(() => JSON.stringify(oversizedStructured))
   assertUnderCap(oversizedStructured)
 
-  // Oversized easyagy metadata (warnings/init.tools) must be reduced to a
+  // Oversized pureagy metadata (warnings/init.tools) must be reduced to a
   // fixed scalar whitelist in the fallback result.
-  const hugeMeta = compactEasyagyFinalJson({
+  const hugeMeta = compactPureagyFinalJson({
     status: 'SUCCESS',
     structured_output: { blob: 'x'.repeat(10_000) },
-    easyagy: {
+    pureagy: {
       structured_output_valid: true,
       runner_exit_code: 0,
       mode: 'run',
@@ -651,20 +651,20 @@ test('compactEasyagyFinalJson strips duplicated response, bounds large text, and
     },
   }, '/tmp/run/final.json')
   assert.equal(hugeMeta.result_truncated, true)
-  assert.equal(Object.hasOwn(hugeMeta.easyagy, 'init'), false)
-  assert.equal(Object.hasOwn(hugeMeta.easyagy, 'warnings'), false)
-  assert.equal(hugeMeta.easyagy.structured_output_valid, true)
-  assert.equal(hugeMeta.easyagy.runner_exit_code, 0)
-  assert.equal(hugeMeta.easyagy.run_dir.length, 256)
+  assert.equal(Object.hasOwn(hugeMeta.pureagy, 'init'), false)
+  assert.equal(Object.hasOwn(hugeMeta.pureagy, 'warnings'), false)
+  assert.equal(hugeMeta.pureagy.structured_output_valid, true)
+  assert.equal(hugeMeta.pureagy.runner_exit_code, 0)
+  assert.equal(hugeMeta.pureagy.run_dir.length, 256)
   assertUnderCap(hugeMeta)
 
   // Pathological top-level error strings cannot defeat the hard cap either.
-  const hugeError = compactEasyagyFinalJson({
+  const hugeError = compactPureagyFinalJson({
     status: 'ERROR',
     error: 'E'.repeat(50_000),
     conversation_id: 'C'.repeat(50_000),
     structured_output: { blob: 'x'.repeat(10_000) },
-    easyagy: { structured_output_valid: true, runner_exit_code: 0 },
+    pureagy: { structured_output_valid: true, runner_exit_code: 0 },
   }, '/tmp/run/final.json')
   assertUnderCap(hugeError)
   assert.doesNotThrow(() => JSON.stringify(hugeError))
@@ -711,9 +711,9 @@ test('state-store opens the real DSH rc.5 storageDomain contract (dsh_pure / per
   assert.ok(records.has('subagent-child-dsh-domain'))
   assert.equal((await store.getSubagent('child-dsh-domain')).role, 'scout')
 
-  await store.reserveEasyagyRun({ runId: 'run-domain-1', runDir: '/tmp/run', parentSessionId: 'p1', role: 'design', mode: 'design' })
-  assert.ok(records.has('easyagy-run-domain-1'), 'easyagy keys must also satisfy DSH path-safe key validation')
-  assert.equal((await store.getEasyagyRun('run-domain-1')).status, 'starting')
+  await store.reservePureagyRun({ runId: 'run-domain-1', runDir: '/tmp/run', parentSessionId: 'p1', role: 'design', mode: 'design' })
+  assert.ok(records.has('pureagy-run-domain-1'), 'pureagy keys must also satisfy DSH path-safe key validation')
+  assert.equal((await store.getPureagyRun('run-domain-1')).status, 'starting')
 
   await store.close()
   assert.equal(closed, true)

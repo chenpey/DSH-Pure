@@ -6,8 +6,8 @@
  *  1. Take over `~/.dsh/AGENTS.md` (including legacy symlinks pointing to
  *     `~/.config/agent-rules/AGENTS.md` or `easy_ai`), writing the composed
  *     `rules/AGENTS.md` with ownership marker.
- *  2. Safely clean up legacy shadowed skill copies in
- *     `~/.agents/skills/{easydev,easyagy,easyresearch}` so DSH-Pure's zero-copy
+ *  2. Safely clean up shadowed skill copies in
+ *     `~/.agents/skills/{puredev,pureagy,easyresearch}` so DSH-Pure's zero-copy
  *     `bundledSkillDir` skills are not shadowed.
  *  3. Enforce strict ownership checks, conflict blocking on unmanaged user edits,
  *     unique timestamped backups with incremental manifests, path-bounded
@@ -33,7 +33,7 @@ import { fileURLToPath } from 'node:url'
 import { composeRulesText } from './compose-rules.mjs'
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-export const LEGACY_SKILLS = Object.freeze(['easydev', 'easyagy', 'easyresearch'])
+export const SHADOWED_SKILLS = Object.freeze(['puredev', 'pureagy', 'easyresearch'])
 const MANAGED_MARKER = '<!-- dsh-pure:managed'
 const KNOWN_LEGACY_LINK_RE = /(?:^|[\\/])(?:\.config[\\/]agent-rules|easy_ai|DSH-Pure)(?:$|[\\/])/u
 
@@ -145,7 +145,7 @@ function hasStrictSkillFrontmatter(text, skillName) {
   return nameRe.test(fm[1])
 }
 
-function inspectLegacySkillDir(skillDir, skillName) {
+function inspectShadowedSkillDir(skillDir, skillName) {
   let lst
   try {
     lst = lstatSync(skillDir)
@@ -204,9 +204,9 @@ export function planSync({ home = homedir(), repoRoot = REPO_ROOT } = {}) {
     })
   }
 
-  for (const skill of LEGACY_SKILLS) {
+  for (const skill of SHADOWED_SKILLS) {
     const dir = join(skillsRoot, skill)
-    const info = inspectLegacySkillDir(dir, skill)
+    const info = inspectShadowedSkillDir(dir, skill)
     if (!info.exists) continue
     if (!info.managed) {
       conflicts.push({
@@ -215,7 +215,7 @@ export function planSync({ home = homedir(), repoRoot = REPO_ROOT } = {}) {
       })
     } else {
       actions.push({
-        type: 'remove_legacy_skill',
+        type: 'remove_shadowed_skill',
         skill,
         target: dir,
         previousKind: info.kind,
@@ -290,7 +290,7 @@ export function applySync(options = {}) {
         flushManifest()
       }
       writeFileSync(action.target, plan.desiredAgents, 'utf8')
-    } else if (action.type === 'remove_legacy_skill') {
+    } else if (action.type === 'remove_shadowed_skill') {
       if (action.previousKind === 'symlink') {
         manifest.entries.push({
           type: 'symlink',
@@ -322,7 +322,7 @@ function isAllowedRollbackTarget(targetPath, home) {
   const agentsTarget = resolve(home, '.dsh', 'AGENTS.md')
   if (resolved === agentsTarget) return true
   const skillsRoot = resolve(home, '.agents', 'skills')
-  return LEGACY_SKILLS.some(skill => resolved === join(skillsRoot, skill))
+  return SHADOWED_SKILLS.some(skill => resolved === join(skillsRoot, skill))
 }
 
 export function rollbackSync({ home = homedir(), backupId = null } = {}) {

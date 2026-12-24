@@ -41,14 +41,14 @@ test('cordis.patch.yml exposes only 1 visible preset dsh-pure, mounts bundledSki
   assert.ok(!/^\s*-\s+subagent\s*$/mu.test(yaml), 'policy allowlist must not include generic subagent')
 })
 
-test('discriminated union config enforces runner rules and separates DSH provider from easyagy', () => {
+test('discriminated union config enforces runner rules and separates DSH provider from pureagy', () => {
   const defaults = normalizePureConfig({})
   assert.equal(defaults.roles.dev.runner, 'dsh_subagent')
-  assert.equal(defaults.roles.design.runner, 'easyagy')
-  assert.equal(defaults.roles.review.runner, 'easyagy')
-  assert.equal(defaults.roles.designReview.runner, 'easyagy')
-  assert.equal(defaults.roles.standaloneReview.runner, 'easyagy')
-  // easyagy couples model and effort: the slug suffix carries the tier.
+  assert.equal(defaults.roles.design.runner, 'pureagy')
+  assert.equal(defaults.roles.review.runner, 'pureagy')
+  assert.equal(defaults.roles.designReview.runner, 'pureagy')
+  assert.equal(defaults.roles.standaloneReview.runner, 'pureagy')
+  // pureagy couples model and effort: the slug suffix carries the tier.
   assert.equal(defaults.roles.design.reasoningEffort, 'inherit')
   assert.equal(defaults.roles.designReview.reasoningEffort, 'inherit')
   assert.equal(defaults.roles.review.reasoningEffort, 'inherit')
@@ -64,32 +64,32 @@ test('discriminated union config enforces runner rules and separates DSH provide
   const flexible = normalizePureConfig({ roles: { designReview: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'review-model', reasoningEffort: 'high' } } })
   assert.equal(flexible.roles.designReview.runner, 'dsh_subagent')
   assert.equal(flexible.roles.designReview.model, 'review-model')
-  assert.throws(() => validateRoleConfig('designReview', { runner: 'easyagy', provider: 'x' }), /must not specify DSH provider/)
-  assert.throws(() => validateRoleConfig('dev', { runner: 'easyagy', model: 'x', reasoningEffort: 'inherit' }), /not allowed/)
+  assert.throws(() => validateRoleConfig('designReview', { runner: 'pureagy', provider: 'x' }), /must not specify DSH provider/)
+  assert.throws(() => validateRoleConfig('dev', { runner: 'pureagy', model: 'x', reasoningEffort: 'inherit' }), /not allowed/)
   assert.equal(defaults.workflow.defaultReviewRounds, 2)
   assert.equal(defaults.workflow.defaultDesignRounds, 2)
 
-  // dev, scout, research MUST NOT allow easyagy
+  // dev, scout, research MUST NOT allow pureagy
   for (const role of ['dev', 'scout', 'research']) {
     assert.throws(
-      () => validateRoleConfig(role, { runner: 'easyagy', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
+      () => validateRoleConfig(role, { runner: 'pureagy', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
       /not allowed/,
     )
   }
 
-  // easyagy MUST NOT accept DSH provider field
+  // pureagy MUST NOT accept DSH provider field
   assert.throws(
-    () => validateRoleConfig('design', { runner: 'easyagy', provider: 'deepseek', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
+    () => validateRoleConfig('design', { runner: 'pureagy', provider: 'deepseek', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
     /must not specify DSH provider/,
   )
 
-  // easyagy pins reasoning effort to "inherit" (model slug carries the tier)
+  // pureagy pins reasoning effort to "inherit" (model slug carries the tier)
   assert.throws(
-    () => validateRoleConfig('design', { runner: 'easyagy', model: 'gemini-pro', reasoningEffort: 'high' }),
+    () => validateRoleConfig('design', { runner: 'pureagy', model: 'gemini-pro', reasoningEffort: 'high' }),
     /reasoningEffort must be "inherit"/,
   )
-  assert.equal(validateRoleConfig('design', { runner: 'easyagy', model: 'gemini-pro' }).reasoningEffort, 'inherit')
-  assert.equal(validateRoleConfig('standaloneReview', { runner: 'easyagy', model: 'gemini-pro-high' }).model, 'gemini-pro-high')
+  assert.equal(validateRoleConfig('design', { runner: 'pureagy', model: 'gemini-pro' }).reasoningEffort, 'inherit')
+  assert.equal(validateRoleConfig('standaloneReview', { runner: 'pureagy', model: 'gemini-pro-high' }).model, 'gemini-pro-high')
 
   // dsh_subagent MUST NOT accept totalTimeoutSec
   assert.throws(
@@ -151,12 +151,12 @@ test('config rejects unknown fields, unknown roles, and typo keys instead of sil
   assert.equal(services.get('pureConfig').getRole('dev').reasoningEffort, 'high')
   assert.throws(() => validateRoleConfig('dev', { runner: 'dsh_subagent', model: 'm', reasoningEffort: 'high', provider: 'p', totalTimeoutSec: 10 }), /must not specify totalTimeoutSec/)
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/)
-  assert.throws(() => validateRoleConfig('design', { runner: 'easyagy', model: 'bad model', reasoningEffort: 'inherit' }), /whitespace or control/)
-  assert.throws(() => validateRoleConfig('design', { runner: 'easyagy', model: 'ok', reasoningEffort: 'off' }), /reasoningEffort must be "inherit"/)
-  assert.equal(validateRoleConfig('design', { runner: 'easyagy', model: 'ok', reasoningEffort: 'inherit' }).reasoningEffort, 'inherit')
+  assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'bad model', reasoningEffort: 'inherit' }), /whitespace or control/)
+  assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'ok', reasoningEffort: 'off' }), /reasoningEffort must be "inherit"/)
+  assert.equal(validateRoleConfig('design', { runner: 'pureagy', model: 'ok', reasoningEffort: 'inherit' }).reasoningEffort, 'inherit')
 })
 
-test('migrateLegacyConfig strips budgets and normalizes easyagy roles on load; writes stay strict', async () => {
+test('migrateLegacyConfig strips budgets and normalizes pureagy roles on load; writes stay strict', async () => {
   // A retired budgets-only config (no roles) must still migrate cleanly.
   const budgetsOnly = migrateLegacyConfig({ budgets: { dev: { maxModelSteps: 50 } } })
   assert.equal(Object.hasOwn(budgetsOnly, 'budgets'), false)
@@ -165,8 +165,8 @@ test('migrateLegacyConfig strips budgets and normalizes easyagy roles on load; w
     ...DEFAULT_CONFIG,
     roles: {
       ...DEFAULT_CONFIG.roles,
-      design: { runner: 'easyagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
-      review: { runner: 'easyagy', model: 'gemini-4-neon-high', reasoningEffort: 'off', totalTimeoutSec: 1200 },
+      design: { runner: 'pureagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
+      review: { runner: 'pureagy', model: 'gemini-4-neon-high', reasoningEffort: 'off', totalTimeoutSec: 1200 },
     },
     budgets: { design: { maxModelSteps: 9 }, review: { maxToolCalls: 1 } },
   }
@@ -185,12 +185,12 @@ test('migrateLegacyConfig strips budgets and normalizes easyagy roles on load; w
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
   assert.equal(svc.getRole('review').reasoningEffort, 'inherit')
   assert.equal(svc.getRole('design').model, 'gemini-helium-high')
-  assert.equal(svc.getRole('standaloneReview').runner, 'easyagy')
+  assert.equal(svc.getRole('standaloneReview').runner, 'pureagy')
   assert.equal(svc.getBudget, undefined)
   // Writes are strict: retired fields are rejected instead of silently migrated.
   await assert.rejects(() => svc.update({ ...svc.get(), budgets: {} }), /unknown top-level field "budgets"/)
   await assert.rejects(
-    () => svc.update({ ...svc.get(), roles: { ...svc.get().roles, design: { runner: 'easyagy', model: 'x', reasoningEffort: 'high', totalTimeoutSec: 1200 } } }),
+    () => svc.update({ ...svc.get(), roles: { ...svc.get().roles, design: { runner: 'pureagy', model: 'x', reasoningEffort: 'high', totalTimeoutSec: 1200 } } }),
     /reasoningEffort must be "inherit"/,
   )
 })
@@ -250,15 +250,15 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
     const roleNode = schema._fields.roles._fields[role]
     assert.ok(roleNode._default && typeof roleNode._default.runner === 'string', `role ${role} needs a default object`)
   }
-  // A partial easyagy-eligible role must resolve to the runner-correct shape
-  // (no provider default leaking from the easyagy|dsh_subagent union).
+  // A partial pureagy-eligible role must resolve to the runner-correct shape
+  // (no provider default leaking from the pureagy|dsh_subagent union).
   const designNode = schema._fields.roles._fields.design
   assert.equal(typeof designNode._transform, 'function')
-  const easy = designNode._transform({ runner: 'easyagy', model: 'x' })
-  assert.equal(easy.runner, 'easyagy')
-  assert.equal(Object.hasOwn(easy, 'provider'), false)
-  assert.equal(easy.model, 'x')
-  assert.equal(easy.totalTimeoutSec, 1200)
+  const pure = designNode._transform({ runner: 'pureagy', model: 'x' })
+  assert.equal(pure.runner, 'pureagy')
+  assert.equal(Object.hasOwn(pure, 'provider'), false)
+  assert.equal(pure.model, 'x')
+  assert.equal(pure.totalTimeoutSec, 1200)
   const dsh = designNode._transform({ runner: 'dsh_subagent' })
   assert.equal(dsh.provider, 'inherit')
   assert.equal(dsh.model, 'inherit')
@@ -266,28 +266,28 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
   assert.equal(Object.hasOwn(dsh, 'totalTimeoutSec'), false)
   // Retired `off` effort on a DSH role is normalized to the default effort.
   assert.equal(designNode._transform({ runner: 'dsh_subagent', reasoningEffort: 'off' }).reasoningEffort, 'high')
-  // A legacy partial easyagy role without `runner` falls back to the role's
+  // A legacy partial pureagy role without `runner` falls back to the role's
   // default runner and is normalized to the pinned effort.
   const legacyNoRunner = designNode._transform({ provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal' })
-  assert.equal(legacyNoRunner.runner, 'easyagy')
+  assert.equal(legacyNoRunner.runner, 'pureagy')
   assert.equal(Object.hasOwn(legacyNoRunner, 'provider'), false)
   assert.equal(legacyNoRunner.reasoningEffort, 'inherit')
-  // Legacy easyagy role fields must be migrated before validateRoleConfig:
+  // Legacy pureagy role fields must be migrated before validateRoleConfig:
   // the Loader resolves Config before apply() can call migrateLegacyConfig().
   const legacy = designNode._transform({
-    runner: 'easyagy',
+    runner: 'pureagy',
     provider: 'legacy-provider',
     model: 'gemini-helium-high',
     reasoningEffort: 'minimal',
     totalTimeoutSec: 1200,
   })
-  assert.equal(legacy.runner, 'easyagy')
+  assert.equal(legacy.runner, 'pureagy')
   assert.equal(Object.hasOwn(legacy, 'provider'), false)
   assert.equal(legacy.model, 'gemini-helium-high')
   assert.equal(legacy.reasoningEffort, 'inherit')
   assert.equal(legacy.totalTimeoutSec, 1200)
   assert.equal(
-    migrateLegacyRoleConfig({ runner: 'easyagy', provider: 'old', reasoningEffort: 'off', model: 'm-low' }, 'design').reasoningEffort,
+    migrateLegacyRoleConfig({ runner: 'pureagy', provider: 'old', reasoningEffort: 'off', model: 'm-low' }, 'design').reasoningEffort,
     'inherit',
   )
   // A partial legacy role without `runner` falls back to the role default runner.
@@ -332,7 +332,7 @@ test('pureConfig reads a Cordis root-volatile config ref and reacts to loader/vo
     budgets: { design: { maxModelSteps: 9 } },
     roles: {
       ...DEFAULT_CONFIG.roles,
-      design: { runner: 'easyagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
+      design: { runner: 'pureagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
     },
   }
   assert.equal(typeof onVolatile, 'function')

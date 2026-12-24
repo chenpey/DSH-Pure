@@ -42,17 +42,17 @@ test('bundled redaction-rules.json passes sha256 verification and all golden red
 
 test('bash pre-execute guardrail rejects direct agy_run.py invocations including bypass variants', async () => {
   const blockedCommands = [
-    'python3 skills/easyagy/scripts/agy_run.py --mode review --brief "hi"',
-    'python3 "/Users/chenpey/workspace/DSH-Pure/skills/easyagy/scripts/agy_run.py" start --run-dir /tmp/r',
+    'python3 skills/pureagy/scripts/agy_run.py --mode review --brief "hi"',
+    'python3 "/Users/chenpey/workspace/DSH-Pure/skills/pureagy/scripts/agy_run.py" start --run-dir /tmp/r',
     './agy_run.py --help',
     'python3 agy\\_run.py --mode design',
-    'cd /tmp && python3 /opt/easyagy/scripts/agy_run.py wait --run-dir /tmp/x',
+    'cd /tmp && python3 /opt/pureagy/scripts/agy_run.py wait --run-dir /tmp/x',
     'python3 agy_run.py</dev/null',
     'F=agy_run.py; python3 "$F"',
     'python3 agy""_run.py --mode review',
     "python3 agy''_run.py --mode design",
     'python3 -m agy_run --help',
-    'python3 skills/easyagy/scripts/agy_*.py --mode review',
+    'python3 skills/pureagy/scripts/agy_*.py --mode review',
     'python3 agy_run*.py --mode review',
     'python3 agy_run.p? --help',
   ]
@@ -63,7 +63,7 @@ test('bash pre-execute guardrail rejects direct agy_run.py invocations including
   const allowedCommands = [
     'git status',
     'python3 -m pytest tests/',
-    'ls -la skills/easyagy',
+    'ls -la skills/pureagy',
     'cat agy_run_notes.py',
     'ls agy_run_backup.py',
   ]
@@ -119,18 +119,18 @@ test('bash guardrail blocks new bypass variants and exempts simple read-only ins
     'python3 -um agy_run --help',
     'python3 -Bm agy_run --help',
     'python3 agy_\\\nrun.py --mode review',
-    'python3 skills/easyagy/scripts/agy*.py --mode review',
-    'python3 skills/easyagy/scripts/*.py --mode review',
+    'python3 skills/pureagy/scripts/agy*.py --mode review',
+    'python3 skills/pureagy/scripts/*.py --mode review',
     'python3 ./agy_r?n.py --help',
-    'git diff -- skills/easyagy/scripts/agy_run.py | sh',
+    'git diff -- skills/pureagy/scripts/agy_run.py | sh',
   ]
   for (const cmd of blocked) {
     assert.equal(isDirectAgyRunnerBashCommand(cmd), true, `should block: ${JSON.stringify(cmd)}`)
   }
   const allowed = [
-    'git diff -- skills/easyagy/scripts/agy_run.py',
-    'git log -p skills/easyagy/scripts/agy_run.py',
-    'grep -n timeout skills/easyagy/scripts/agy_run.py',
+    'git diff -- skills/pureagy/scripts/agy_run.py',
+    'git log -p skills/pureagy/scripts/agy_run.py',
+    'grep -n timeout skills/pureagy/scripts/agy_run.py',
     'cat agy_run_notes.py',
     'ls agy_run_backup.py',
   ]
@@ -155,12 +155,12 @@ test('loadRulePack accepts uppercase sha256 hex digest', () => {
 
 test('bash guardrail blocks cwd + glob and module-import agy_run bypasses', () => {
   const blocked = [
-    'cd skills/easyagy/scripts && python3 *.py start --mode review',
-    'cd skills/easyagy/scripts && python3 a*.py --mode design',
-    'PYTHONPATH=skills/easyagy/scripts python3 -c "import agy_run; print(1)"',
+    'cd skills/pureagy/scripts && python3 *.py start --mode review',
+    'cd skills/pureagy/scripts && python3 a*.py --mode design',
+    'PYTHONPATH=skills/pureagy/scripts python3 -c "import agy_run; print(1)"',
     'python3 -c "import agy_run"',
     '/usr/bin/python3 -c "import agy_run"',
-    'cd skills/easyagy/scripts && ./a*.py --mode review',
+    'cd skills/pureagy/scripts && ./a*.py --mode review',
   ]
   for (const cmd of blocked) {
     assert.equal(isDirectAgyRunnerBashCommand(cmd), true, `should block: ${JSON.stringify(cmd)}`)
@@ -168,7 +168,7 @@ test('bash guardrail blocks cwd + glob and module-import agy_run bypasses', () =
   const allowed = [
     'python3 -m pytest tests/*.py',
     'python3 -m pytest tests/',
-    'ls -la skills/easyagy/scripts',
+    'ls -la skills/pureagy/scripts',
   ]
   for (const cmd of allowed) {
     assert.equal(isDirectAgyRunnerBashCommand(cmd), false, `should allow: ${JSON.stringify(cmd)}`)

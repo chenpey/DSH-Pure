@@ -59,7 +59,7 @@ test('commands register legal names, set recordInput=false on all three, and enf
   const mdlParsed = JSON.parse(mdlRes.text)
   assert.equal(mdlParsed.ok, true)
   assert.equal(mdlParsed.data.dshAuthorized[0].model, 'deepseek-flash')
-  assert.deepEqual(mdlParsed.data.easyagyCli.models, ['gemini-helium-high'])
+  assert.deepEqual(mdlParsed.data.pureagyCli.models, ['gemini-helium-high'])
 })
 
 test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristic breakdown, omits raw text, and stays <=4 KiB', async () => {
@@ -493,20 +493,20 @@ test('pure-models caches agy models for 30s and deduplicates concurrent refreshe
   releaseFirst()
   const [r1, r2] = await Promise.all([p1, p2])
   assert.equal(calls, 1, 'concurrent listModels calls must share one agy models process')
-  assert.deepEqual(r1.easyagyCli.models, ['agy-1'])
-  assert.deepEqual(r2.easyagyCli.models, ['agy-1'])
+  assert.deepEqual(r1.pureagyCli.models, ['agy-1'])
+  assert.deepEqual(r2.pureagyCli.models, ['agy-1'])
 
   // Within the TTL, no new subprocess.
   clock += 10_000
   const r3 = await svc.listModels()
   assert.equal(calls, 1)
-  assert.deepEqual(r3.easyagyCli.models, ['agy-1'])
+  assert.deepEqual(r3.pureagyCli.models, ['agy-1'])
 
   // After the TTL, refresh once.
   clock += 25_000
   const r4 = await svc.listModels()
   assert.equal(calls, 2)
-  assert.deepEqual(r4.easyagyCli.models, ['agy-2'])
+  assert.deepEqual(r4.pureagyCli.models, ['agy-2'])
 })
 
 test('pure-models retries after an unavailable agy result instead of caching the failure', async () => {
@@ -526,14 +526,14 @@ test('pure-models retries after an unavailable agy result instead of caching the
   })
 
   const failed = await svc.listModels()
-  assert.equal(failed.easyagyCli.available, false)
+  assert.equal(failed.pureagyCli.available, false)
   const refreshed = await svc.listModels()
   assert.equal(calls, 2, 'an unavailable result must not be cached for the TTL')
-  assert.equal(refreshed.easyagyCli.available, true)
-  assert.deepEqual(refreshed.easyagyCli.models, ['agy-ready'])
+  assert.equal(refreshed.pureagyCli.available, true)
+  assert.deepEqual(refreshed.pureagyCli.models, ['agy-ready'])
   const cached = await svc.listModels()
   assert.equal(calls, 2, 'a successful result is cached for the TTL')
-  assert.deepEqual(cached.easyagyCli.models, ['agy-ready'])
+  assert.deepEqual(cached.pureagyCli.models, ['agy-ready'])
 })
 
 test('pure-audit reads DSH SessionEvent shapes, sessionProjections usage, and cold sessions via sessionQuery', async () => {

@@ -1,0 +1,235 @@
+# 更新日志
+
+版本变更记录。最近一次更新见 [README](README.md)。
+
+## 2.51.0 更新说明（2026-12-23）
+
+命令守卫接入最小宿主能力画像，按宿主事实精准跳过已由执行器保证的字面 `</dev/null` 要求；pureagy 无 job 工具的 detached `wait` 轮询窗口收口为单一常量，原生 job 等待预算保持独立口径，并校准 pureagy/puredev 在 DSH-Pi 下的协作口径。按中版本升级：PureDev 2.50.0→2.51.0、Pureagy 0.11.0→0.12.0；EasyResearch 未变。
+
+- **宿主能力画像**（`agent-hooks/check_command.py`、`test_check_command.py`、`agent-hooks/README.md`）：顶层可选对象 `hostCapabilities`（仅宿主静态配置，禁止模型工具参数注入；缺失/非对象/非布尔 `true` 一律按 false）。`stdinDevnull: true` 时在 `_EvalContext` 记录能力位并令 `evaluate_command(check_stdin=False)`，只跳过字面 `</dev/null` 的 `stdin.missing`（含嵌套 `bash -c`）；`stdin.pipe_truncated`、`interactive.blocked`/`interactive.top`、`network.timeout`、凭据/secret/不可逆业务确认与 D0 全部保留。请求结束恢复能力位，复用的上下文不泄漏；旧版 checker 忽略未知字段。
+- **Pureagy 0.12.0**（`pureagy/scripts/agy_run.py`、`pureagy/tests/test_pureagy.py`、`pureagy/SKILL.md`、`pureagy/README.md`）：无 job 工具的 detached `wait` 轮询窗口收口为 `DEFAULT_WAIT_TIMEOUT = "45s"`——`wait --timeout` 缺省值（原 30s）与 `start` 输出的 `poll:` 提示共用该常量，低于 DSH-Pi 前台默认 60 秒超时；宿主更短时调低 `--timeout` 或提高 bash `timeoutMs`。原生 job 工具的 `job_output(wait=true, timeout_ms=120000)` 保持独立：它是一次可由结算/steer 提前结束的阻塞等待预算，不受 bash 前台 60 秒限制，不套用 45s。明确区分原生 DSH 后台工具与 DSH-Pi 固定工具模式（无 `job_*`，走 `start` + `wait`）；新增默认窗口常量与 `start` 提示回归。
+- **PureDev 2.51.0**（`puredev/references/environment.md`、`puredev/SKILL.md`）：DSH-Pi 固定预设映射写死：`developer → dsh-pi-worker`、`reviewer`/`designer → dsh-pi-reviewer`、联网调研轨 `→ dsh-pi-researcher`；原生 DSH 仍按宿主可写/只读约定选预设。
+- **验证**：`bash scripts/check.sh` 全项通过（pytest **1253 项**）。
+- **版本串**：PureDev 2.51.0 与 Pureagy 0.12.0 同步各自 `SKILL.md`、README 与根 `README.md`。
+## 2.50.0 更新说明（2026-12-23）
+
+补齐命令守卫的灾难级破坏硬拒绝、对外副作用确认与凭据/环境变量精确化；按中版本升级：PureDev 2.49.0→2.50.0（Pureagy 运行时未变，不升版；EasyResearch 未变）。
+
+- **D0 破坏性硬拒绝**（`agent-hooks/check_command.py`、`test_check_command.py`、`agent-hooks/README.md`）：新增不可豁免 `deny` 规则 `destructive.disk_write`（`dd of=/dev/<非安全汇>`、`mkfs*`/`newfs_*`/`wipefs`/`blkdiscard`、`diskutil` 破坏子命令，含重定向/大小写/软链/`apfs` 等边界）、`destructive.rm_root`（递归删除 `/`、家目录及祖先、`cwd` 及祖先与 `/*`、`~/*`、`**/*`、`~/*/..` 等 glob/规范化边界；`cwd/*` 保留原判定）、`destructive.root_permissions`（`chmod/chown/chgrp -R` 含 `--rec` 前缀与 `--reference/--from` 解析；不确定的 `~`/`$HOME` 走独立 `force_ask destructive.root_permissions_uncertain`）。D0 在 stdin 检查前判定并立即返回，不带 `fixed_command`。
+- **D2 对外操作确认**：新增 `network.pipe_to_shell`（`curl`/`wget` 管道/命令组/嵌套组/多语句/多段交给 shell/eval/su/source）与 `git.push_force`（`--force`/`-f`/`--force-with-lease*`/`+refspec`/`--repo` 取值；普通 push 仍 `git.push`）。
+- **P3 凭据与环境过滤精确化**：凭据读取仅对原始命令词直接属于只读白名单且无未批准写重定向、全部候选为无害文件（`.ssh/config`、`known_hosts(.old)`、精确 `*.pub`、`.aws/config` 或单语句 `ls`）时放行，保留花括号/`realpath`/探测上限/隐藏 HOME 等 fail-closed；`env`/`printenv` 仅对严格单变量锚定 `grep`/`egrep` 过滤放行（拒 `-0`/`--null`/`-S`/`--split-string`、动态 flag、包装器、写 stdout 重定向与敏感变量名）。建议本机 `allow.json` 移除 `credential.*` 让精确规则生效。
+- **Pureagy 测试健壮性**（`pureagy/tests/test_pureagy.py`）：`_spawn` 子进程 exec 前将 `SIGINT`/`SIGTERM`/`SIGHUP` 复位为 `SIG_DFL`，避免后台非交互 shell 继承 `SIG_IGN` 导致取消用例超时；生产 runner 未改，不升版。
+- **验证**：`bash scripts/check.sh` 全项通过（pytest **1250 项**）。
+- **版本串**：PureDev 2.50.0 同步 `puredev/SKILL.md`、根 `README.md` 与本段。
+
+## 2.49.0 更新说明（2026-12-23）
+
+完成 `easy_ai` 与 `DSH-Pi` 解耦：收回命令守卫豁免策略到 `check_command.py`、将 DSH 守卫桥接插件与 DSH-Pi 角色规则基线迁回 `DSH-Pi`（0.8.0）、将各技能中的 DSH-Pi 方言改写为通用能力降级，并修复 2 处守卫边界绕过。按中版本升级：PureDev 2.48.0→2.49.0、Pureagy 0.10.0→0.11.0、EasyResearch 1.4.0→1.5.0。
+
+- **命令守卫与最小契约**（`agent-hooks/check_command.py`、`test_check_command.py`、`agent-hooks/README.md`）：新增顶层可选 stdin `exemptRules`（仅宿主静态配置，与 `allow.json` 合并并走同一套受保护规则与延迟审计）；修复 `$DSH_NODE_EXECUTABLE` 归类绕过并收紧为结构性信任：仅当整条命令（含所有嵌套层）没有其他可能改写该变量的文本（字面/引号反斜杠拆分赋值、`printf -v`/`export`/`read`/`declare` 动态变量名、`env "$A$B=..."` 以及 `bash -c`/命令组/子 shell/命令与进程替换继承的外层污点）且命令词前无变量展开时才按 `node` 检查，否则 `force_ask wrapper.dynamic_command`；修复 `edits[].lines` 非 `list[str]` 时漏检，改为 fail-closed `hook.invalid_payload`。
+- **迁出 DSH-Pi 专有内容与退役清理**（`scripts/sync-manifest.json`、`scripts/install.py`、`scripts/test_install.py`、`scripts/check_repo.py`、`scripts/check.sh`）：移除 `dsh-plugins/easyai-command-guard/`（迁入 `DSH-Pi/plugins/easyai-command-guard/`）、`agent-rules/dsh-pi/`（由 `DSH-Pi` 0.8.0 内置两档基线）与 `puredev/references/dsh-pi.md`；`install.py` 新增按历史 SHA-256 精确匹配的旧文件退役清理（走 backup/`--rollback` 管道，保护用户手改文件；仅 `--rules`/`--all` 或默认 rules 组件的 `--apply` 触发，`--skills` 不触发，`--check` 只报 DIFF 不删除；删除前在锁内二次校验哈希，不匹配时用 `link(2)` 排他放回原路径、不覆盖并发重建的文件/软链，并记录 skipped 使自动/手动回滚不恢复未实际变更的目标）。
+- **通用能力降级与文档精简**：`puredev`、`easyresearch`、`pureagy` 去除 DSH-Pi 专有绑定改为按能力特征降级；全仓 README 精简并梳理顺序。迁移提示：应先将 `DSH-Pi` 升至 `0.8.0` 并重启，再运行 `install.py --all --apply`（否则旧版 DSH-Pi 会静默丢失已挂载的角色规则）；曾从本仓本地 link 安装 `dsh-plugins/easyai-command-guard` 的 DSH profile 需先移除旧依赖并改为安装 `DSH-Pi/plugins/easyai-command-guard`。
+- **版本串**：PureDev 2.49.0、Pureagy 0.11.0、EasyResearch 1.5.0 同步各自 `SKILL.md`、根 `README.md`、`pureagy/README.md` 与本段。
+
+## 2.48.0 更新说明（2026-12-23）
+
+修正 pureagy 对 `agy models` 模型名的假设：`agy 1.6.2` 的模型清单直接给出带档位后缀的 slug（如 `gemini-helium-high`），此前 runner 与 PureDev 配置校验都会把这类合法名字拒绝；按中版本升级：PureDev 2.47.0→2.48.0（配置校验接受带档位后缀的 pureagy slug），Pureagy 0.9.0→0.10.0（runner 原样透传，`--effort` 须与后缀同档）。规则总账与各棘轮上限不变。
+
+- **pureagy runner**（`pureagy/scripts/agy_run.py`）：移除对带档位后缀 `--model` 的拒绝，原样接受 `agy models` 列出的 slug（如 `gemini-helium-high`）；`--effort` 可省略，若与模型名后缀冲突则 exit 2 且不创建 run_dir。更新 `--help`、`pureagy/SKILL.md` 与 `pureagy/README.md` 调用口径。
+- **PureDev 配置校验**（`scripts/models.py`）：`pureagy/<slug>` 允许带档位后缀；仍拒绝空白/控制字符、以 `-` 开头的 slug 及 `developer` 使用 `pureagy/`。同步 `puredev/README.md` 示例与 `puredev/references/{pureagy,environment,roles}.md` 路由说明。
+- **测试**（`pureagy/tests/test_pureagy.py`、`puredev/tests/test_models_config.py`）：原「拒绝档位后缀」用例翻转为接受 `gemini-helium-high` 等 `agy models` slug；补 `--model ...-high --effort high` 同档通过、与 `--effort low` 冲突在产物前 exit 2、带后缀 slug 的 PureDev 配置通过校验等回归。
+- **验证**：`bash scripts/check.sh` 全项通过（pytest **1211 项** + node --test **14 项**）。
+- **版本串**：2.48.0 同步 `puredev/SKILL.md`、根 `README.md` 与本段；Pureagy 0.10.0 同步 `pureagy/SKILL.md`、`pureagy/README.md`、根 `README.md`。
+
+## 2.47.0 更新说明（2026-12-22）
+
+命令守卫降噪收敛：保留安全的 `git.commit` 默认免弹与远端跟踪分支 DWIM，撤销启发式 shell 变量追踪，并为 DSH 桥接补跨规则豁免防护与审计对齐；按中版本升级：PureDev 2.46.0→2.47.0（新增 `exemptRules` 配置/审计行为；Pureagy 0.9.0 另行独立计版，见下）。规则总账与各棘轮上限不变。
+
+- **DSH 守卫桥接**（`dsh-plugins/easyai-command-guard/`）：新增 `exemptRules`（默认 `["git.commit"]`）与脱敏审计；`check_command.py` 的 JSON 输出新增 `force_ask_rules`（去重保序，含嵌套片段），桥接只有在全部未豁免 `force_ask` 规则都命中 `exemptRules` 且无受保护规则时才 `next()`；仅在 `next()` 返回 allow 后写审计，脱敏对齐 Python `_audit_exempt`（引号/pathlike/SECRET_PATTERNS）。
+- **命令守卫**（`agent-hooks/check_command.py`、`test_check_command.py`）：保留远端跟踪分支 DWIM（唯一匹配，拒 glob/已跟踪/工作区同名路径）；撤销同一命令内 mktemp 变量免确认与静态命令变量解析（多轮审计显示启发式 shell 变量追踪无法可靠覆盖 printf -v/eval/数组/nameref/条件赋值/builtin/trap/hash/算术等改写通道），回到对变量展开的 fail-closed 确认。`Decision` 增加 `force_ask_rules` 字段（默认空，序列化进 JSON）；修复 `case … esac` 后语句漏检（`esac` 被误当分支模式吞掉后续命令）。
+- **Pureagy 0.9.0**（独立计版，`pureagy/scripts/agy_run.py`、`pureagy/SKILL.md`、`pureagy/README.md`）：`--timeout` 默认 15m→30m（design/review 同，仍可显式指定更大值）；补充超时说明与轮询口径：宿主有主动进度通知就等通知，没有时每 2 分钟轮询一次（原 30–60 秒）；调用方把 elapsed/last_step/quiet 转述给用户，有新 step 继续等，连续 STALL 且无新事件才问用户取消/续跑。新增默认值回归测试（CLI 默认、`--print-timeout` 与 `meta.timeout` 均为 30m）。
+- **验证**：`bash scripts/check.sh` 全项通过（pytest **1207 项** + node --test **14 项**）。
+- **版本串**：2.47.0 同步 `puredev/SKILL.md`、根 `README.md` 与本段。
+
+## 2.46.0 更新说明（2026-12-22）
+
+新增 DSH-Pi 分层规则片段与安装部署；按中版本升级：PureDev 2.45.1→2.46.0（Pureagy 运行时未变，不升版）。规则总账不含新片段，既有上限不变。
+
+- **DSH-Pi 规则片段**（`agent-rules/dsh-pi/core.md`、`engineering.md`、`scripts/sync-manifest.json`、`scripts/test_install.py`）：`core.md` 为全角色安全红线，`engineering.md` 为可写角色工程红线；安装器作为共享文件复制到 `~/.config/agent-rules/dsh-pi/`，不改 Desktop profile、不默认启用。`rules.json` 部署为 `~/.dsh/dsh-pi-rules.json`：DSH-Pi ≥ 0.4.0 的 persona 在显式 `extraRulesFiles` 未配置时自动读取，按 mode 给 orchestrator/worker 挂 core+engineering、reviewer/researcher 只挂 `core.md`（批 B 探针确认 profile 不能深改嵌套 preset 行，故改走通用顶层文件）。
+- **验证**：定向 `pytest scripts/test_install.py -k 'all_install_and_check or manifest'` 31 项通过；交付前跑全量门禁。需 DSH-Pi ≥ 0.4.0 的 `extraRulesFiles`/顶层规则文件能力，未推送/未更新线上插件前不生效。
+- **Pureagy 0.8.0**（独立计版，`pureagy/scripts/agy_run.py`、`pureagy/SKILL.md`、`pureagy/README.md`）：新增无 `job_*` 宿主可用的 `start`/`wait`/`cancel` 进程托管。`start` 复用原 runner 的 run-dir 排他 flock 与信号处理，detach 后同步交接身份与 pid；`wait` 以锁判活并给 RUNNING/STALL/FINISHED；`cancel` 仅对持有锁且 PID 匹配进程组发 SIGTERM 并等单终态。新增 3 项回归（成功轮询/超时运行/取消单终态、启动失败同步返回与缺身份报错）；`SKILL_MAX_BYTES.pureagy` 调至 `6500 B`。Linux bwrap detached 存活未实测，文档明确降级口径。
+- **可选 DSH 守卫桥接**（独立 `@local/easyai-command-guard@0.1.0`，`dsh-plugins/easyai-command-guard/`）：Host-only bundle，通过 `tools/pre-execute` 拦截 `bash`/`write`/`edit` 并调用 `check_command.py`；`force_ask` 映射原生 `ask`，`deny`/`fix` 附 `fixed_command` 时降级为带修复命令的拒绝（DSH 不允许改写已记录参数），超时/取消/非法输出/启动失败均显式处理。默认 `command: ''` 不注册监听、零工具增量；不塞进 DSH-Pi 核心。11 项 Node 回归通过（真实 checker 的 ask/fix/密钥写入/Hashline、非法输出、超时、输出超限、abort）。真实 Desktop 插件安装/弹窗渲染未在会话内验证，需 Plugins → Add plugin 本地目录安装。
+- **版本串**：PureDev 2.46.0 同步 `puredev/SKILL.md`、根 `README.md` 与本段；Pureagy 0.8.0 同步 `pureagy/SKILL.md`、`pureagy/README.md` 与根 `README.md`。
+
+## 2.45.1 更新说明（2026-12-22）
+
+修复共享命令守卫对 DSH-Pi Hashline 编辑载荷的密钥漏扫；按小版本升级：PureDev 2.45.0→2.45.1（Pureagy 运行时未变，不升版）。规则文档未变，预算不扩容。
+
+- **写入扫描**（`agent-hooks/check_command.py`、`agent-hooks/test_check_command.py`）：`edits[].lines`（`list[str]`）纳入写入文本提取，覆盖 `at`/`from..to`/`after`/`before` 四种 Hashline 编辑；新增密钥拒写与普通编辑/删除放行回归。`agent-hooks/README.md` 补充载荷说明。
+- **验证**：定向 `pytest agent-hooks/test_check_command.py -k 'hashline or write_edit_tools_scan'` 6 项通过；交付前跑全量门禁。
+- **版本串**：2.45.1 同步 `puredev/SKILL.md`、根 `README.md` 与本段。
+- **EasyResearch 1.4.0**（独立计版，`easyresearch/SKILL.md`、README）：补 DSH-Pi 只读联网口径：主会话无 web 工具时跳过直搜、所有联网与核查轨显式 `agent_preset: "dsh-pi-researcher"`，子代理只回压缩证据由主代理综合落盘；`scripts/check_repo.py` 将该技能文本上限调至 `5500 B`，PureDev 规则账不变。
+
+## 2.45.0 更新说明（2026-12-22）
+
+补齐 PureDev 在 DSH-Pi 模式下的派发与交接契约；按中版本升级：PureDev 2.44.1→2.45.0（Pureagy 运行时未变，不升版）。新增冷页 `references/dsh-pi.md`，规则总账上限由 `45000 B` 调至 `47000 B`，其余场景上限不变。
+
+- **DSH-Pi 方言**（`puredev/references/dsh-pi.md`、`environment.md`、`full.md`、`puredev/README.md`）：无 `list_subagent_models` 且 `subagent` 支持 `dsh-pi-*` 预设时，开发显式派 `dsh-pi-worker`，审查与非 pureagy 设计派只读 `dsh-pi-reviewer`，pureagy 角色仍走原驱动；按 `models.json` 直传路由字段，回执只核受理，实际模型取子会话记录或标未知，拒绝/报错零重试停派。交接首段要求子代理先读 `role-*.md`，reviewer 缺 bash 时由主代理落盘完整 diff 并传可读路径；designer 只交正文、主代理原样落盘，转实现切回 worker。
+- **版本串**：2.45.0 同步 `puredev/SKILL.md`、根 `README.md`、`puredev/README.md` 与 `puredev/CHANGELOG.md`；`scripts/check_repo.py` 登记冷页并更新总账上限。
+
+## 2.44.1 更新说明（2026-12-22）
+
+修复命令守卫 `--host` 可选值缺少 `pi` 导致 Pi 扩展调用被 fail-closed 阻断的问题；按小版本升级：PureDev 2.44.0→2.44.1（Pureagy 运行时未变，不升版）。规则正文未变，规则总账与各棘轮上限均不扩容。
+
+- **守卫修复**（`agent-hooks/check_command.py`、`agent-hooks/README.md`）：`--host` choices 补 `pi`（该值仍不参与分流），Pi 侧 `~/.pi/agent/extensions/enforce-noninteractive.ts` 的 `--host pi` 调用恢复可用；README 同步取值列表与 Pi 调用方说明，新增 `test_pi_host_accepts_command_payload` 回归测试。
+- **验证**：`bash scripts/check.sh` 全项通过（§10 pytest **1197 项**）。
+- **版本串**：2.44.1 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段。
+
+## 2.44.0 更新说明（2026-12-20）
+
+完成规则文档语义去重与门禁减负，补齐三宿主安装诊断、命令守卫跨平台边界与账本安全，并按仓库口径同步恢复关键流程约束；按中版本升级（新增守卫/安装能力与规则契约补正）：PureDev `2.43.0→2.44.0`，Pureagy 维持 `0.7.2`。规则总账上限收紧至 `45000 B`、`normal 并发` `20500 B`、`full 并发` `30500 B`、`reviewer (full)` `7000 B`，`SKILL.md` 维持 `3800 B`。
+
+- **规则文档去重与契约校准**（`puredev/SKILL.md`、`puredev/references/*.md`）：压缩重复规则并保留安全、授权、验证与恢复边界；恢复委派交接`范围/授权`、候选对比触发条件、现有测试难证时的真实入口验证、待验证风险四要素、任务相关基线范围及 `scratch/产物目录`。
+- **命令护栏与代码地图**（`agent-hooks/check_command.py`、`codebase_map.py`、README）：`top` 按 Linux/macOS 平台严格解析短长选项、带值参数和 `-w/--width` 可选参数，限制迭代次数并对未知选项与其他平台 fail-closed；`codebase_map` 过滤点目录并支持大写扩展名；补平台、绕过与大小写回归测试。
+- **安装、账本与门禁**（`scripts/install.py`、`check.sh`、`check_repo.py`、`puredev/scripts/ledger.py`）：拒绝技能树末级软链/目录，新增跨宿主模型回退诊断与冲突汇总；账本以 `O_NOFOLLOW`/`O_NONBLOCK` 原子拒绝软链、FIFO 等非普通文件并公开 `extend` 上限 `100`；Node 跳过汇总与 bench 对齐，并纳入 Pureagy README 版本一致性检查。
+- **验证**：`bash scripts/check.sh` 全项通过（§10 pytest **1196 项**）。
+- **版本串**：2.44.0 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段。
+
+## 2.43.0 更新说明（2026-12-19）
+
+优化 `full` 施工阶段审查收敛机制与复审防漂移，在不降低交付质量（严防修复引入新缺陷）的前提下避免开发-审查多轮拉锯；按中版本升级（施工复审口径、条件放行与 `r/5` 触顶处置有行为变化）：PureDev 2.42.0→2.43.0（Pureagy 运行时未变，不升版）。规则总账上限维持 50000 B、`SKILL.md` 维持 3800 B、各场景闭包与冷页棘轮均不扩容。
+
+- **施工审查收敛与防回归**（`puredev/references/full.md`、`review.md`、`role-review.md`、`role-dev.md`、`pureagy.md`）：
+  - **消除冗余中间复审**：必关项全修且无争议时直走新实例「终审两阶段」（兼复审），仅存争议待原审降级/排除或高风险分阶段修复时使用原审中间复审，常规路径保留盲审防回归同时直省 1 轮。
+  - **复审防漂移（`r≥2`）**：本次修复 diff 及受其影响的调用路径全口径阻断新缺陷/回归（P0–P2 均必关）；上轮已审且本轮未改代码仅可新报漏网 P0/P1 与验收缺口，禁新开阻断 P2（改记 `[建议]`/P3），并同步 `pureagy` 复审/终审 brief 口径。
+  - **P2 失败路径门槛与严控条件放行**：确定 P2 须给具体失败路径（无失败路径的防御性加固/偏好归 `[建议]`/P3）；条件放行严格限定于无 P0/P1、不触高风险/契约/数据/并发的单点无逻辑分叉确定性补丁，主代理逐行核 diff 且实测通过即交付（越界或动及逻辑分支即取消放行转终审）。
+  - **送审前自检与 `r/5` 触顶分级**：开发送审前自检未改调用方、`0/负/limit±1` 边界、错误分支、新增导出测试与文档校准并成组送审；`r/5` 耗尽若无 P0/P1/高风险/未验回归、仅剩局部 P2 或范围争议，优先浓缩选项交用户拍板，不默认整轮 `extend`。
+- **CI 兼容修复**（`scripts/models.py`、`pureagy/tests/test_pureagy.py`、`puredev/tests/test_models_config.py`）：`parse_json_text` 显式限制 JSON 嵌套深度（Python 3.12 的 C 解码器不再抛 `RecursionError`），并补边界与字符串内括号回归；缩小非 UTF-8 run-dir 测试的 `abspath` 伪造范围，避免 Python 3.12 `Path.resolve` 受影响。
+- **验证**：`bash scripts/check.sh` 全项通过（§10 pytest **1191 项**）。
+- **版本串**：2.43.0 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段。
+
+## 2.42.0 更新说明（2026-12-19）
+
+优化 `full` 设计阶段收敛机制，在不降低设计质量的前提下避免设计-审查多轮拉锯；按中版本升级（设计闸、复审口径与触顶处置有行为变化）：PureDev 2.41.0→2.42.0（Pureagy 运行时未变，不升版）。规则总账上限维持 50000 B、`SKILL.md` 维持 3800 B、各场景闭包与冷页棘轮均不扩容。
+
+- **设计收敛与施工闸**（`puredev/references/design.md`、`role-design.md`、`full.md`、`pureagy.md`）：
+  - **施工闸阻断分级**：仅确认 P0/P1、验收缺口及牵动契约/持久数据/安全并发的高代价 P2（按 P1 处置）阻断施工闸；其余局部设计期 P2 写入 `design.md`「施工期必办项」带入开发交接并在 `r/5` 施工审查核销。
+  - **增量复审（`d≥2`）**：送审附 `v(N-1)→vN` 修订摘要与上轮必关项，只核销旧必关项及本次修订回归，未改章节仅可新报漏网 P0/P1、禁新开 P2（同步至 `pureagy` 复审 brief 口径）。
+  - **条件放行**：剩余必关项为确定无歧义补丁时，审查者可给核验条件并标「条件放行」，按条件补写冻结经主代理核对即开闸，免 `v(N+1)` 重审。
+  - **粒度控制与 `v1` 自检**：`design.md` 只锁高代价边界、禁写内部实现与伪代码（缺内部实现细节不作为 P1/P2），`v1` 送审前自检未改调用方、最坏失败恢复、边界/并发与验收可测性。
+  - **`d/3` 触顶裁决**：`d/3` 耗尽默认不建议同口径 `extend`，优先将剩余分歧浓缩为选项交用户拍板后冻结开闸（必要时仅补 1 轮最终确认）。
+- **验证**：`bash scripts/check.sh` 全项通过。
+- **版本串**：2.42.0 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段。
+
+## 2.41.0 更新说明（2026-12-19）
+
+基于配套全局规则与 `full` 并发提速对规则文档做精简，并放宽并发策略；按中版本升级（并发编排与规则契约有行为变化）：PureDev 2.40.2→2.41.0（Pureagy 运行时未变，不升版）。规则总账上限收紧至 50000 B（原 55200 B）、`SKILL.md` 体量上限收紧至 3800 B（原 4000 B）、`normal 并发` 22000 B、`full 并发` 32500 B（原 41200 B，将 `review.md` 归位至 `reviewer` 子代理）。
+
+- **规则瘦身与并发放宽**（`puredev/SKILL.md`、`puredev/references/`、`scripts/check_repo.py`）：移除无全局规则兜底 `standalone.md` 及相关引用（默认配套安装全局 `AGENTS.md`）；`parallel.md` 移除 `S5` 高风险串行限制并将 `W`/`R`/`Rev` 并发上限统一放开至 6 片（受总活跃上限 ≤6 仲裁）；`full.md` 将 `review.md` 归位至 `reviewer` 子代理并去重 `triage`/`engineering`/`workspace`/`environment`/`design` 跨文件重复规则；同步收紧体量与场景闭包棘轮。
+- **测试**（`scripts/test_install.py`）：运行时文件集契约改以 `references/triage.md` 校验。
+- **验证**：`bash scripts/check.sh` 全项通过（§10 pytest **1190 项**）。
+- **版本串**：2.41.0 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段。
+
+## 2.40.2 更新说明（2026-12-19）
+
+修复命令守卫安全边界并收敛重复测试；按小版本升级：PureDev 2.40.1→2.40.2（Pureagy 运行时未变，不升版）。规则正文未变，规则总账上限维持 55200 B、`SKILL.md` 体量上限 4000 B 与各场景闭包棘轮均不扩容。
+
+- **守卫修复**（`agent-hooks/check_command.py`）：`.env` 系列文件与行内字面量匹配改为大小写不敏感；网络命令超时参数要求为正的有限数值（`ping -c` 仅接受正整数），拒绝 0、负数、`nan` 与非数字；补充 `docker rmi -f/--force`、`pulumi destroy`、`aws s3 rm --recursive`、`git worktree` 全局选项前置与 `git commit` 选项解析边界。
+- **基准、测试与文档**（`bench/`、`scripts/test_install.py`、`pureagy/tests/`、`puredev/README.md`、`puredev/references/pureagy.md`）：基准隐藏检查改用临时空 `pytest.ini`；参数化合并守卫、安装、pureagy 与 bench 测试矩阵；修正 Antigravity hook 配置说明（移除已不存在的 `--host`）与 pureagy 模型档位后缀（补 `-none`）。
+- **验证**：`bash scripts/check.sh` 全项通过（§10 pytest **1190 项**）。
+- **版本串**：2.40.2 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段。
+
+## 2.40.1 更新说明（2026-12-19）
+
+对门禁、守卫、pureagy、账本与测试做一轮行为保持的瘦身重构与文档收口；按小版本升级：PureDev 2.40.0→2.40.1，Pureagy 0.7.1→0.7.2。规则正文未变，规则总账上限维持 55200 B（实测 54914 B）、`SKILL.md` 体量上限 4000 B 与各场景闭包棘轮均不扩容。
+
+- **门禁收敛**（`scripts/check.sh`、`scripts/check_repo.py`）：原内联 shell/Python 静态检查迁入 `scripts/check_repo.py` 单一脚本，保留技能体量与版本一致性、全仓 Markdown 链接与锚点、README bash 块、模型内联示例、Python 3.9 静态检查、清单与许可、红线与预算棘轮等全部检查；`check.sh` 保留行尾空白、`-I -S` 导入、`AGENTS.md` 合成 diff、测试套件登记与 `pytest` 调度。测试文件登记收口为单源校验。
+- **守卫与 pureagy 瘦身**（`agent-hooks/check_command.py`、`pureagy/scripts/agy_run.py`、`pureagy/assets/common-prompt.md`）：合并命令扫描、转义解码与审计脱敏辅助函数并保持判定行为；pureagy 抽出共享提示词片段 `assets/common-prompt.md` 供 design/review 模板注入，统一 `--model`/`--resume-conversation` 参数校验与 warning 分类统计，退出码与输出契约不变。
+- **账本、测试与文档**（`puredev/scripts/ledger.py`、`scripts/install.py`、`bench/run_bench.py` 及各测试）：`extend` 事件 `note` 改为确定性排序 JSON；压缩重复样板并将守卫/pureagy 用例参数化为矩阵；`puredev/CHANGELOG.md` 历史条目归档为里程碑表，`pureagy/README.md` 去除陈旧变更段。
+- **验证**：`bash scripts/check.sh` 全项通过（§10 pytest **1207 项**）。
+- **版本串**：2.40.1 同步 `puredev/SKILL.md` 的 `metadata.version`、根 `README.md` 技能表与本段；Pureagy 0.7.2 同步 `pureagy/SKILL.md`、`pureagy/README.md` 与根 `README.md`。
+
+## 2.40.0 更新说明（2026-12-19）
+
+落地审计后续批次 A/B/C（P3 收口、门禁增强与测试债、6 文件瘦身重构），并合并上一轮未发版的深度审计修复；按中版本升级（新增门禁/工具能力与规则补正，无破坏性公共契约变更）：PureDev 2.39.0→2.40.0，Pureagy 0.7.0→0.7.1（小版本，输出有界化与文档口径修正），EasyResearch 1.3.0→1.3.1（小版本，文档明示无离线行为验收）。规则总账上限维持 55200 B（实测 54914 B），各场景闭包与 SKILL 体量棘轮不扩容。
+
+- **审计后续 A 批（P3 收口）**：`bench/run_bench.py` 区分断言失败与执行失败并记录 `check_error`，新增默认关闭的 `--fail-on-infra`；`agent-hooks/codebase_map.py` 统一 git/walk 深度上限、先过滤共享优先再按 10k 候选安全上限截断并补 Kotlin/Swift/C#/PHP 声明；`pureagy/scripts/agy_run.py` 对展示字段截断（含 START model 与 schema 警告）、非 JSON 与重复事件警告按类前 3 条 + 汇总，`events.ndjson` 原文与退出码/结构化规则不变；`pureagy/SKILL.md`/README 参数以 `--help` 为准且 README 不入安装树；`easyresearch/README.md` 明示当前无离线行为验收；`puredev` 规程补正整仓检查单源、探针路径/规模自报（含用例数）、demo 规模/清理/转正分流。
+- **审计后续 B 批（门禁与测试债）**：`scripts/check.sh` §4 改用 `git ls-files` 全仓 Markdown（排除任务夹具），支持引用式/折叠式/快捷式链接、多行定义、平衡括号 URL、脚注排除、`file://` 本地路径校验与单次读缓存；§10 默认 profile 复用 §7b 校验过的合成字节，§7b 精确断言保留；迁移 `pureagy`/`agent-hooks`/`puredev` 测试中的私有直测与常量 tripwire 至公开入口/行为边界，保留故障注入类并注明原因。
+- **审计后续 C 批（瘦身重构，full 设计闸）**：设计审查 `d=3/3`、施工初审四片与整包终审 `r=2/5` 零必关项；6 文件 4 写片净减 510 行（生产 −172、测试 −338），`check_command.py` 删死函数、仅 6 处允许站点抽重定向剥离、ANSI-C 严格路径保持 `\U00110000` ValueError/`\U99999999` OverflowError、git 三选项表六段互斥重建、`eval_nested` 8 站点薄闭包；`test_pureagy.py` 独立 34+4 键表与 `_run_finalize` 11 站点；`bench/test_bench.py` 抽测试助手但保留 14 次参考解 CLI；`scripts/install.py` 合并 `file`/`managed_file` 等价分支且 `validate_action` 不动，`test_install.py` 六站点复用 `backup_dirs` 并防假绿；高风险/负收益候选均拒绝。
+- **深度审计修复（2026-12-19）**：安装器状态/清单严格校验、技能树 containment、回滚前置、参数互斥与中途失败自动回滚；命令守卫补齐 eval/busybox/fish/find-exec 递归、工具分类 fail-closed、凭据花括号/软链 realpath、timeout 三态、git branch 强删与 6s 预算/请求级缓存；pureagy 增加非有限数/孤代理保行净化、run-dir flock、result 后收尾上界、`--resume-conversation`、fake settings 契约与模型后缀校验；bench 对称计量、passed 基线/`--baseline`/共同任务交集与薄 check 加固；ledger issue 归一/严格 schema、gate/design 计数规程与 standalone 映射校准；check.sh 收口静默放行、§4/§7b/§11 单源与 py39 静态门禁。规则总账维持 55200 B 不扩容，实测 54946 B。
+- **守卫等价形态**（`agent-hooks/check_command.py`）：补齐 shell 控制关键字/`case` 标签/函数定义头、所有命令的 `.env` 输入重定向、`doas`/`su`/`stdbuf`/`setsid` 包装及取值选项、相对凭据目录、`python -m ...ledger extend` 识别；git 提交扫描失败改成明确 `git.commit_scan_failed` deny；deny 提前返回也保留管道 `</dev/null` 提示；heredoc 同名正文不再误导修复位置；豁免审计日志对疑似凭据/高熵值掩码；临时根不再信任任意 `TMPDIR`。
+- **守卫判断边界续修**（`agent-hooks/check_command.py`）：`case` 模式标签支持粘连关键字、转义、进程替换、extglob、前导 `(`、后续分支与跨行 extglob 模式，复合体 stdin 继承覆盖体内命令且只认 closer 首段；`sudo`/`env`/`xargs` 短选项簇、`env -S` 专用静态 argv 解析（含注释/`\c` 终止与 ANSI-C 解码）、`env -`/`--` 与选项值解析、未知 Python 长选项识别补齐；语句切分不再把注释内分隔符或单词 `[...]` 当分隔符并保留 `[[ ]]` 条件体；审计日志改为引号感知分词并对命中高熵的路径整值脱敏（含 `cwd`），相对凭据目录与内联代码裸 `.ssh` 触发确认；新增 `wrapper.env_split_unparsed` 受保护 force_ask，管道未解析 env -S 仍保留 `</dev/null` 提示。
+- **安装、账本与 CI**（`scripts/install.py`、`puredev/scripts/ledger.py`、`.github/workflows/checks.yml`、`scripts/check.sh`）：`__pycache__` 只按目录组件剪枝；apply/rollback 失败干净报错并保留备份，manifest 原子写/结构校验、staging 后改名；新目录权限不随 umask 放宽；apply/rollback 使用稳定文件锁；ledger 拒重复键/越界计数并禁止 extend 下调上限，`--verbose` 统一输出 `{ledger, remaining}`（init/bump/extend 原裸账本形状变更）；models/skill_version/install-state 的深嵌套或不可哈希输入干净拒绝；CI 最小权限并固定 action SHA 与 PyYAML/pytest 版本；门禁恢复 `python -I -S` 无第三方依赖信号。
+- **pureagy、bench 与文档**：stdout 进度统一转义不可信控制字符，review 展示补齐 schema 字段；研究验收裁剪 URL 尾随强调/闭括号、按围栏长度闭合、非 UTF-8 报告走标准 FAIL 块；safe-path prompt 明示 `.`/空串；同步 tests README、模型负例、脑图四问与 CHANGELOG 说明。
+- **验证入口**：2.39.0 条目曾列出的 `bash scripts/smoke-install.sh`、`bash puredev/tests/cases/version-gate/run.sh`、`bash puredev/tests/cases/models-config/run.sh` 已随测试迁移删除；当前统一由 `bash scripts/check.sh` 取代，安装契约由 `scripts/test_install.py` 承接，版本/模型用例由 `puredev/tests/test_skill_version.py`、`puredev/tests/test_models_config.py` 承接。
+- **三宿主与 L1–L9 瘦身**：支持 DSH / Antigravity / OpenCode 三宿主规则入口、技能链接与角色代理；PureDev 工作区丢弃与 commit 一律确认，补齐审计修复；完成 L1–L9 瘦身（L9 依三宿主决定保留多宿主分支）：删除 bench/research、sync-agent-rules.sh、ruff.toml，models.py 只留 schema/validator，frontmatter、版本与预算门禁收敛到单一实现。规则总账上限仍为 55200 B（实测 55143 B，删除 notes 条款、压缩 environment 段抵消新增宿主路由），不升版。
+
+## 2.39.0 更新说明（2026-12-18）
+
+给高风险「深」审补上受控黑盒探针与领域失败检查点；按中版本升级（新增审查流程能力）：PureDev 2.38.0→2.39.0。规则总账上限维持 55200 B（实测 55199 B），不新增脚本或常驻上下文，quick/normal 路径不变。
+
+- **深审探针**（`references/review.md` §3）：审查者只提探针，写入者隔离执行并回传命令、退出码与输出；限 1 个临时文件、≤4 用例、≤12 断言、≤150 行，仅经公开入口/API，不 import 既有 tests。只把可由需求/不变量推出的失败判缺陷，规格未定义记「待验证风险」；禁改软断言，确认修复后转正式回归测试。`audit` 无写入者仍只静态追踪。
+- **失败检查点**（`references/review.md` §3）：高风险深审增补解析边界（空/截断/编码/长度±1）、数值（溢出/舍入/0/负）、鉴权（对象归属/租户/密钥入日志）、并发（重复提交/超卖/ABA）四类；测试有效性同时核对删除/跳过/放宽的断言与新增导出是否被测。
+- **预算与校验**：不升 `MAX_TOTAL`；为容纳新规则对 `references/review.md` 等量压缩（删去 §4 反例示例、收紧重复措辞及示例）。规则总账 55138→55199 B，full 闭包 41014→41075 B，normal/quick 与常驻规则不变。版本串同步到 PureDev 2.39.0。
+- **验证**：`bash scripts/check.sh`（§11 pytest 401 项）、`bash scripts/smoke-install.sh`、`bash puredev/tests/cases/version-gate/run.sh`、`bash puredev/tests/cases/models-config/run.sh` 全通过。
+
+## 2.38.0 更新说明（2026-12-18）
+
+仅支持 DSH 的规则与技能压缩：去掉其它宿主适配与构建期分支，按全局规则去重、拆分角色与低频审查专档，并精简 pureagy 入口；保留 pureagy 作为 DSH 内的可选只读 Gemini 设计/审查工具。
+
+- **单宿主安装**（`scripts/sync-manifest.json`、`scripts/install.py`）：清单升 v2，删除 `hosts`/`links` 与 `--hosts`；固定安装 `~/.dsh/AGENTS.md` 软链与共享 `~/.agents/skills`。删除 Pi/Antigravity/Codex 规则与适配器，`agent-hooks/check_command.py` 收敛为无宿主参数的通用守卫（移除 Pi 自动回写与 Antigravity sleep 规则）。
+- **去重复述**（`puredev/SKILL.md`、`references/roles.md`）：`quick` 核心只保留技能增量与 `AGENTS.md` 指针；新增 `references/standalone.md` 兜底；按 `role-dev.md`、`role-review.md`、`role-design.md` 拆分角色，子代理只读本角色文件；`triage.md` 的尝试预算指向 §1。
+- **DSH 环境**（`environment.md`、`workspace.md`、`easyresearch/SKILL.md`、`pureagy/SKILL.md`）：删除 Pi/Antigravity/Codex 说明；DSH 派发用 `subagent` 新上下文，`subagent_fork` 只算隔离受限；EasyResearch 内联 DSH 工具并删除 `references/host-adaptation.md`。
+- **按需专档**（`review.md` 拆分 `audit.md`、`untrusted-code.md`）：常规审查不加载全仓审计、瘦身审计与不可信代码隔离细则；普通审查页 6553→5404 B。
+- **pureagy 入口减法**（`pureagy/SKILL.md`）：删参数表、退出码表与底层隔离机制，只保留调用姿势、不可覆盖红线与终态判定；8015→5094 B。
+- **门禁与预算**（`scripts/check.sh`、脑图）：`PUREDEV_MAX_SIZE` 5350→4000 B；总量上限维持 55200 B（拆分/兜底后实测 55138 B）；normal 并发 31400→24500 B、full 并发 49400→41200 B，新增角色文件与冷页单页棘轮；Pureagy SKILL 上限 5300 B；移除多宿主 frontmatter 与 EasyResearch references 预算，改为去重、单宿主与专档红线检查。
+- **测试**：`scripts/test_install.py` 重写为单宿主安装契约；`smoke-install.sh` 去掉宿主软链；`check_command` host 模式测试与 Pi TS 测试移除；bench 同步校验去掉宿主探测。
+- **验证**：`bash scripts/check.sh` 全项通过（§11 pytest **401 项**）；`bash scripts/smoke-install.sh` 通过；`pureagy/tests/test_pureagy.py` 97 项通过。
+- **版本串**：2.38.0 同步 `puredev/SKILL.md`、`puredev/README.md`、脑图 alt/标题与眉标、根 `README.md` 与本段；Pureagy 0.7.0 与 EasyResearch 1.3.0 同步各自 SKILL/README 与根 README。
+
+## 2.37.0 更新说明（2026-12-18）
+
+修正 pureagy 只读桥接的模型族/档位写法：`model` 只写模型族，不再携带 `-high` 等档位后缀；档位只由 `reasoning_effort`（pureagy runner 的 `--effort`）负责，并在 PureDev 配置校验与 pureagy runner 两层拒绝旧的后缀写法。按中版本升级：PureDev 2.36.0→2.37.0，Pureagy 0.5.2→0.6.0。
+
+- **配置校验**（`scripts/models.py`）：`pureagy/` 的 `model` 若以 `-low/-medium/-high/-xhigh/-max` 结尾即报配置错误，提示模型族与 `reasoning_effort` 分开写；宿主完整 ID 不受影响，`role_overrides` 走同一校验。
+- **pureagy runner**（`pureagy/scripts/agy_run.py`）：`--model` 同样拒绝带档位后缀的组合 slug（即使未传 `--effort`），在创建 run_dir 前 exit 2；正确调用是 `--model gemini-4-neon --effort high`，`--effort` 继续独立透传。
+- **文档校准**（`puredev/references/pureagy.md`、`environment.md`、`puredev/README.md`、脑图、`pureagy/SKILL.md`、`pureagy/README.md`）：示例改为 `pureagy/gemini-4-neon` + `reasoning_effort: high`；说明 `agy models` 的 `族-档` 是组合显示，在线核对取模型族，不得把档位后缀写进 `model`。
+- **门禁与预算**（`scripts/check.sh`、脑图）：`MAX_TOTAL` 54900→55200 B（实测 55035）；`full 并发` 49300→49400 B（实测 49318）；`COLD_PAGE_CAP` 1500→1700 B（pureagy.md 1641）；`normal 并发` 31357、`roles.md` 5265 不变；脑图总账文案同步 55200。
+- **测试**：`pureagy/tests/test_pureagy.py` 新增 `test_cli_rejects_effort_suffixed_model_names`（95→96）：红测旧 runner 返回 0，修后 high-only、high、xhigh、max 均 exit 2 且无 run_dir，族名 + effort 成功并原样传入；`puredev/tests/cases/models-config/run.sh` 正例改用 `pureagy/gemini-4-neon`，新增后缀拒绝用例（红测 2 项「应被拒绝却通过」，修后通过）。
+- **验证**：`bash scripts/check.sh` 全项通过（`§11` pytest **419 项**）；`bash scripts/smoke-install.sh` 通过。
+- **版本串**：2.37.0 同步 `puredev/SKILL.md` 的 `metadata.version`、`puredev/README.md` 的「当前版本」与脑图 alt、根 `README.md` 技能表、`puredev/assets/puredev-mindmap.svg` 的 `<title>` 与 `PUREDEV` 眉标，以及本段；Pureagy 0.6.0 同步 `pureagy/SKILL.md`、`pureagy/README.md` 与根 `README.md`。
+
+## 2.36.0 更新说明（2026-12-18）
+
+给 PureDev 只读角色加一层薄桥接：`models.json` 里 `model` 写 `pureagy/<agy slug>` 的 `reviewer`/`designer` 改由 pureagy 的 `agy_run.py` 只读驱动（沿用 pureagy 现成 runner 与安全边界）；`developer` 的 `pureagy/` 在配置校验期直接拒绝。执行细则不复制进 PureDev，单独放冷路径 `references/pureagy.md`；pureagy skill 本身与 schema 未改。
+
+- **路由与校验**（`scripts/models.py`、`agent-hooks/pi/apply-model.ts`）：`pureagy/<agy slug>` 仍按完整 ID 校验；`validate_role` / `validate_role_partial` 按角色拒绝 `developer` 的 `pureagy/`（含 `role_overrides`）；Pi 适配器对 developer 的 `pureagy/` 给出明确提示并保留原模型。
+- **冷路径桥接**（`puredev/references/pureagy.md`，新增并登记 `COLD_PAGES`）：只接 reviewer/designer（`review`/`design` 模式）；effort `off`→`none`、`minimal`→`low`（报告注明）、`inherit` 不传；runner 先找 `../pureagy/scripts/agy_run.py` 再找 `~/.agents/skills/pureagy/scripts/agy_run.py`，找不到报受阻；执行/权限/成功判据/退出码/STALL 指回 pureagy SKILL；design 全字段模板落盘、review 字段映射；pureagy 无状态（无 `--resume`），终审二阶段改为新起一次 review 并披露「独立续审实例」；同 cwd 串行；涉密或禁止外发查询的仓库不得配置。
+- **最小入口与链接**（`references/environment.md`、`roles.md`、`design.md`、`review.md`、`parallel.md`、`workspace.md`、`full.md`、`README.md`）：environment.md 只加字段说明与一句路由；能力判据改为看 pureagy runner；其余链接到冷页。
+- **门禁与预算**（`scripts/check.sh`）：`normal 并发` 30700→31400 B、`full 并发` 48300→49300 B、`子代理 roles.md` 5150→5300 B、`MAX_TOTAL` 52300→54900 B（`SKILL.md` 5299 B 仍 ≤5350）；pureagy 冷页 1482 B 未扩容 `COLD_PAGE_CAP`；脑图总账上限与卡片同步。
+- **测试**（`puredev/tests/cases/models-config/run.sh`）：新增 reviewer/designer 接受 `pureagy/`、developer 的配置与 `role_overrides` 拒绝、用户配置含 developer `pureagy/` 时暂停分派等用例。
+- **审计修正**：明确 `--model` 只收去掉 `pureagy/` 前缀后的 slug；pureagy 角色跳过 subagent doctor 且宿主在线模型列表只约束宿主子代理模型；`category: "simplification"` 的 findings 映射为 `[建议]` 并汇总 `精简：约可净减 N 行`；design 缺节按重试口径处置；slug 拒绝空白、`-` 开头与 NUL；`validate_role*` 的 `role_name` 加默认值保持外部调用兼容；`review.md` 的二阶段细节只留 pureagy.md 单源，撤回 `COLD_PAGE_CAP` 扩容。
+- **验证**：`bash scripts/check.sh` 全项通过（`§11` pytest **419 项**）；`bash scripts/smoke-install.sh`、`bash puredev/tests/cases/version-gate/run.sh`、`bash puredev/tests/cases/models-config/run.sh` 通过。
+- **版本串**：2.36.0 同步 `SKILL.md` 的 `metadata.version`、`puredev/README.md` 的「当前版本」与脑图 alt、根 `README.md` 技能表、`puredev/assets/puredev-mindmap.svg` 的 `<title>` 与 `PUREDEV` 眉标，以及本段。
+
+## 2.35.0 更新说明（2026-12-16）
+
+让 Pi 宿主对 stdin `</dev/null` 写法错误（首段缺封闭、管道尾段误贴）直接回写完整修复命令；审计后补齐嵌套命令与边界安全，避免内层片段被当成整条命令。新增自动回写能力，按中版本从 2.34.0 升至 2.35.0。
+
+- **Pi 自动修正 stdin 写法**（`agent-hooks/check_command.py`）：`stdin.pipe_truncated` 携带整条 `fixed_command`，`reason` 给完整改写命令（保留 `; echo ...` 等后续语句）；Pi 按修好的命令重算，只有除写法修正外无其它判定才返回 `fix` 直接执行，命中 `git.push` 等 `force_ask` 时不自动改写。首段缺 stdin 且尾段误贴时，`_close_head_stage` 先用同一套安全删除去尾段再补首段，一次收敛为 `cmd </dev/null | ...`；混合修正的 `fix` 文案统一为「已自动修正 stdin 写法」。
+- **嵌套与边界审计修复**（同上）：所有递归 `evaluate_command`（heredoc、`$()`、反引号、`<()`/`>()`、子 shell、`sh -c`）显式 `report_fix=False`，内层 `stdin.pipe_truncated` 不再携带可被顶层回写的 `fixed_command`。管道检测先剥注释，带注释或反引号的语句不做字符串改写；`STDIN_DEVNULL_RE` 尾部收紧为 `(?=$|[\s;|&)<>])`，不误伤 `</dev/null.bak`；`_drop_late_stage_redirect` 只删被判为 stdin 过滤命令的尾段，保留非过滤段的显式重定向；引号内同形文本与掩码命中数不一致时退回 deny。
+- **豁免审计去重与放行口径**（同上）：`evaluate_command` 用 `pending_audits` 收集 `confirm_exempt`，`evaluate_payload` 只在最终 `decision is None`（含返回 `fix` 之前）统一落盘一次；最终被 deny / force_ask 阻断的命令，即使中间某条语句命中了豁免也不记审计。写工具路径不变。
+- **测试**（`agent-hooks/test_check_command.py`）：`agent-hooks/test_check_command.py` 352 项通过；新增嵌套五形态、注释/反引号边界、`/dev/null.bak`、多段过滤/非过滤、missing+tail 一次修复、混合修正文案、Pi 审计去重与阻断时不写审计的用例。
+- **版本串**：2.35.0 同步 `SKILL.md` 的 `metadata.version`、`puredev/README.md` 的「当前版本」与脑图 alt、根 `README.md` 技能表、`puredev/assets/puredev-mindmap.svg` 的 `<title>` 与 `PUREDEV` 眉标，以及本段。规则正文未变，规则总账与场景闭包棘轮不变。
+- **验证**：`bash scripts/check.sh` 全项通过（`§11` pytest **419 项**）；`bash scripts/smoke-install.sh` 通过。
+
+## 历史版本归档（0.1.0 – 2.34.0）
+
+完整逐版本变更记录见 `git log`；以下为各阶段核心演进里程碑：
+
+| 版本区间 | 核心演进 |
+| --- | --- |
+| `2.30.0 – 2.34.0` | 引入 `pureagy` 只读设计/审查技能、`easyresearch` 并行调研技能与 `scripts/models.py` 跨供应商模型配置；拆分 `puredev/references/` 冷热按需加载并建立场景闭包字节棘轮。 |
+| `2.20.0 – 2.29.0` | 建立三宿主（DSH / Antigravity / OpenCode）统一安装器 `scripts/install.py` 与 `sync-manifest.json`；补齐 `agent-hooks/check_command.py` 静态命令守卫与 `codebase_map.py`。 |
+| `2.0.0 – 2.19.0` | 确立 `quick / normal / full / gate` 分流模型、并行子代理角色切片（`developer` / `reviewer` / `designer`）、账本预算脚本 `ledger.py` 与离线行为基准 `bench/`。 |
+| `0.1.0 – 1.x` | 初始 `AGENTS.md` 常驻规则、单文件 `puredev/SKILL.md` 工作流与基础自动化门禁 `scripts/check.sh`。 |

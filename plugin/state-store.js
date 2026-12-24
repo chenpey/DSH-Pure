@@ -11,7 +11,7 @@ import { getService } from './ctx-service.js'
  *       sessions can be restored via unarchiveSession).
  *     - 7-day lazy GC ONLY cleans `aborted` records and records whose session
  *       is truly permanently deleted/unrecoverable (never a live handle).
- *  2. easyagy run records (`runId` -> runDir, parentSessionId, role, mode, status)
+ *  2. pureagy run records (`runId` -> runDir, parentSessionId, role, mode, status)
  *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
  *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
  *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
@@ -34,9 +34,9 @@ export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 // DSH per-record storage keys must be path-safe (/^[a-zA-Z0-9_-]+$/);
 // no colon (or other separator outside that set) may appear in the prefix.
 const SUBAGENT_PREFIX = 'subagent-'
-const EASYAGY_PREFIX = 'easyagy-'
+const PUREAGY_PREFIX = 'pureagy-'
 
-export const TERMINAL_EASYAGY_STATUSES = Object.freeze(new Set([
+export const TERMINAL_PUREAGY_STATUSES = Object.freeze(new Set([
   'completed', 'failed', 'canceled', 'timed_out', 'aborted',
 ]))
 
@@ -69,7 +69,7 @@ const STORAGE_DOMAIN_SPEC = Object.freeze({
 
 /**
  * Adapt a DSH `Domain` handle to the small async KV surface used internally.
- * A single `records` table keeps the record key space (`subagent-` / `easyagy-`)
+ * A single `records` table keeps the record key space (`subagent-` / `pureagy-`)
  * and lets the backend use per-record storage for sparse, long-lived records.
  */
 function createDshDomainAdapter(domain) {
@@ -358,17 +358,17 @@ export function createStateStore(ctx, options = {}) {
       return records.filter(rec => rec && (!parentSessionId || rec.parentSessionId === parentSessionId))
     },
 
-    // --- easyagy Run Records ---
+    // --- pureagy Run Records ---
 
-    async reserveEasyagyRun(record) {
+    async reservePureagyRun(record) {
       if (!record?.runId || !record?.runDir) {
-        throw new TypeError('reserveEasyagyRun requires runId and runDir')
+        throw new TypeError('reservePureagyRun requires runId and runDir')
       }
-      const key = `${EASYAGY_PREFIX}${record.runId}`
+      const key = `${PUREAGY_PREFIX}${record.runId}`
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
         if (existing) {
-          throw new Error(`dsh-pure state-store: easyagy run already exists for ${record.runId}; refusing to overwrite`)
+          throw new Error(`dsh-pure state-store: pureagy run already exists for ${record.runId}; refusing to overwrite`)
         }
         const ts = now()
         const payload = {
@@ -386,19 +386,19 @@ export function createStateStore(ctx, options = {}) {
       })
     },
 
-    async getEasyagyRun(runId) {
+    async getPureagyRun(runId) {
       if (typeof runId !== 'string' || runId.length === 0) return undefined
-      return readJson(`${EASYAGY_PREFIX}${runId}`)
+      return readJson(`${PUREAGY_PREFIX}${runId}`)
     },
 
-    async updateEasyagyRun(runId, patch) {
-      const key = `${EASYAGY_PREFIX}${runId}`
+    async updatePureagyRun(runId, patch) {
+      const key = `${PUREAGY_PREFIX}${runId}`
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
-        if (!existing) throw new Error(`easyagy run record not found: ${runId}`)
+        if (!existing) throw new Error(`pureagy run record not found: ${runId}`)
         const ts = now()
         const nextStatus = patch.status ?? existing.status
-        const endedAt = TERMINAL_EASYAGY_STATUSES.has(nextStatus)
+        const endedAt = TERMINAL_PUREAGY_STATUSES.has(nextStatus)
           ? (patch.endedAt ?? existing.endedAt ?? ts)
           : existing.endedAt
         const next = {
@@ -412,8 +412,8 @@ export function createStateStore(ctx, options = {}) {
       })
     },
 
-    async listEasyagyRunsByParent(parentSessionId) {
-      const keys = await listKeys(EASYAGY_PREFIX)
+    async listPureagyRunsByParent(parentSessionId) {
+      const keys = await listKeys(PUREAGY_PREFIX)
       // shortcut: see listSubagentsByParent — real DSH domain reads are in-memory;
       // legacy shims fetch concurrently.
       const records = await Promise.all(keys.map(key => readJson(key)))
@@ -424,9 +424,9 @@ export function createStateStore(ctx, options = {}) {
 
     async runLazyGc({ force = false } = {}) {
       const ts = now()
-      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, easyagyRemoved: 0 }
+      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, pureagyRemoved: 0 }
       let subagentsRemoved = 0
-      let easyagyRemoved = 0
+      let pureagyRemoved = 0
 
       // 1. Subagent records: NEVER delete active/completed records for live or
       // archived sessions. Only delete `aborted` records, or records whose session
@@ -457,19 +457,19 @@ export function createStateStore(ctx, options = {}) {
         }
       }
 
-      // 2. easyagy runs: NEVER delete `running` (or unhealed `starting`).
+      // 2. pureagy runs: NEVER delete `running` (or unhealed `starting`).
       // Delete terminal / `aborted` records after 7 days.
-      const agyKeys = await listKeys(EASYAGY_PREFIX)
+      const agyKeys = await listKeys(PUREAGY_PREFIX)
       for (const key of agyKeys) {
         try {
           await withKeyLock(key, async () => {
             const rec = await readJson(key)
             if (!rec) return
-            if (!TERMINAL_EASYAGY_STATUSES.has(rec.status)) return
+            if (!TERMINAL_PUREAGY_STATUSES.has(rec.status)) return
             const refTime = rec.endedAt ?? rec.updatedAt ?? rec.createdAt ?? 0
             if (ts - refTime >= SEVEN_DAYS_MS) {
               await deleteKey(key)
-              easyagyRemoved++
+              pureagyRemoved++
             }
           })
         } catch (error) {
@@ -478,7 +478,7 @@ export function createStateStore(ctx, options = {}) {
       }
 
       lastGcAt = ts
-      return { subagentsRemoved, easyagyRemoved }
+      return { subagentsRemoved, pureagyRemoved }
     },
 
     /** Release the opened DSH domain (if any). Idempotent. */

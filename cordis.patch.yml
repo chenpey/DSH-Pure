@@ -1,7 +1,7 @@
 # DSH-Pure bundle patch (v3.5):
 # Exposes ONLY ONE visible preset (`dsh-pure`).
 # Generic `@deepseek-ai/dsh-tool-subagent` is deliberately NOT mounted to prevent
-# role-bypass. Five role-delegation tools + subagent-control + easyagy_wait/cancel
+# role-bypass. Five role-delegation tools + subagent-control + pureagy_wait/cancel
 # are mounted instead, with bundled skills mounted zero-copy via `bundledSkillDir`.
 - insert:
     - id: preset-dsh-pure
@@ -9,7 +9,7 @@
       config:
         id: dsh-pure
         name: DSH-Pure
-        description: 全栈单模式：5 角色委派、内置规则护栏与 Skills、可信 easyagy 执行器与配置/审计面板。
+        description: 全栈单模式：5 角色委派、内置规则护栏与 Skills、可信 pureagy 执行器与配置/审计面板。
         order: 4.5
         plugins:
           - id: agent-instructions
@@ -24,12 +24,12 @@
                 - For local, single-module low-risk edits, work directly with official fs/fs-search/bash tools.
                 - Generic `subagent` is intentionally absent. Use the five role delegation tools instead:
                   - `delegate_scout`: read-only local reconnaissance (read, glob, grep).
-                  - `delegate_design`: read-only architecture/design proposals (supports easyagy or dsh_subagent); use `delegate_review` with stage:"design" for design review.
+                  - `delegate_design`: read-only architecture/design proposals (supports pureagy or dsh_subagent); use `delegate_review` with stage:"design" for design review.
                   - `delegate_dev`: write-capable implementation & testing (dsh_subagent only).
-                  - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports easyagy or dsh_subagent).
+                  - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports pureagy or dsh_subagent).
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
-                - Use `easyagy_wait` and `easyagy_cancel` to manage easyagy runs; never invoke `agy_run.py` directly via bash.
+                - Use `pureagy_wait` and `pureagy_cancel` to manage pureagy runs; never invoke `agy_run.py` directly via bash.
                 - Keep work within the active sandbox and global rules.
               complete: true
               includeRuntimeContext: true
@@ -136,8 +136,8 @@
                 - delegate_dev
                 - delegate_review
                 - delegate_research
-                - easyagy_wait
-                - easyagy_cancel
+                - pureagy_wait
+                - pureagy_cancel
                 - send_message
                 - list_agents
                 - interrupt_agent

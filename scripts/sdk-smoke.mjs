@@ -87,7 +87,7 @@ try {
     '      design:',
     '        model: ""',
     '      review:',
-    '        runner: easyagy',
+    '        runner: pureagy',
     '        provider: legacy-provider',
     '        model: gemini-helium-high',
     '        reasoningEffort: minimal',
@@ -212,7 +212,7 @@ try {
   const tools = new Set(Array.isArray(surface.tools) ? surface.tools : [])
   for (const required of [
     'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-    'easyagy_wait', 'easyagy_cancel',
+    'pureagy_wait', 'pureagy_cancel',
   ]) {
     if (!tools.has(required)) throw new Error(`live tool surface missing required tool: ${required}`)
   }
@@ -255,10 +255,10 @@ try {
   if (!cmdProbe.configSave || cmdProbe.configSave.kind !== 'success' || cmdProbe.configSave.ok !== true || cmdProbe.configSave.persisted !== true) {
     throw new Error(`live pure-config save did not persist through ConfigEditor: ${JSON.stringify(cmdProbe.configSave)}`)
   }
-  if (!cmdProbe.configProbe || cmdProbe.configProbe.reviewRunner !== 'easyagy'
+  if (!cmdProbe.configProbe || cmdProbe.configProbe.reviewRunner !== 'pureagy'
     || cmdProbe.configProbe.reviewEffort !== 'inherit' || cmdProbe.configProbe.reviewHasProvider !== false
     || cmdProbe.configProbe.hasBudgets !== false) {
-    throw new Error(`legacy easyagy role/budgets were not migrated before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
+    throw new Error(`legacy pureagy role/budgets were not migrated before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
   }
   if (cmdProbe.maxDoneBytes > 32768) throw new Error(`command/done result exceeded 32 KiB: ${cmdProbe.maxDoneBytes}`)
   const auditBytes = cmdProbe.commands?.['pure-audit']?.dataBytes
