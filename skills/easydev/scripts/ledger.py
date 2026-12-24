@@ -2,8 +2,8 @@
 """EasyDev 任务账本：原子递增 d/r/尝试计数并校验上限（Python 3.9+）。
 
 账本 `ledger.json` 落在任务目录，由本脚本独占写入；主代理只调命令推进阶段，
-不再靠提示词记忆预算。默认上限为审查预算 d/3、r/5 与同根因尝试 3 次；经用户
-授权可用 `extend --d-max/--r-max/--attempt-max` 严格上调并沿用原账本。
+不再靠提示词记忆预算。默认软预算为 d/2、r/2 与同根因尝试 3 次（可通过
+`init --d-max/--r-max` 或经用户授权用 `extend --d-max/--r-max/--attempt-max` 调整）。
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import tempfile
 from datetime import datetime, timezone
 from typing import Dict
 
-CAPS: Dict[str, int] = {"d": 3, "r": 5, "attempt": 3}
+CAPS: Dict[str, int] = {"d": 2, "r": 2, "attempt": 3}
 MAX_EXTEND_CAP = 100
 LEDGER = "ledger.json"
 
@@ -54,7 +54,21 @@ def _reject_duplicate_keys(pairs: list) -> dict:
 @contextlib.contextmanager
 def _locked(directory: str):
     lock_path = os.path.join(directory, ".ledger.lock")
-    with open(lock_path, "a") as lock:
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            sys.exit(f"Error: {lock_path} 不能是符号链接")
+        sys.exit(f"Error: 无法打开锁文件 {lock_path}：{exc}")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            sys.exit(f"Error: {lock_path} 必须是普通文件")
+    except Exception:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r+", encoding="utf-8") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             yield
@@ -219,6 +233,8 @@ def main() -> int:
     init_cmd.add_argument("--task", default="", help="任务摘要")
     init_cmd.add_argument("--d", type=int, default=0, help="继承的已用设计审查轮次（如 normal 转 full）")
     init_cmd.add_argument("--r", type=int, default=0, help="继承的已用施工审核轮次（如 normal 转 full）")
+    init_cmd.add_argument("--d-max", type=int, default=None, help="覆盖默认设计审查软预算（默认 2）")
+    init_cmd.add_argument("--r-max", type=int, default=None, help="覆盖默认代码审核软预算（默认 2）")
     init_cmd.add_argument("--attempt",
         action="append", default=[], metavar="ISSUE=USED", help="继承的已用尝试次数，可重复（如 normal 转 full）",
     )
@@ -243,10 +259,16 @@ def main() -> int:
         sys.exit(f"Error: 任务目录不存在：{args.dir}")
 
     if args.cmd == "init":
+        caps = dict(CAPS)
+        for kind, override in (("d", args.d_max), ("r", args.r_max)):
+            if override is not None:
+                if not 1 <= override <= MAX_EXTEND_CAP:
+                    sys.exit(f"Error: --{kind}-max 须在 1..{MAX_EXTEND_CAP} 之间（收到 {override}）")
+                caps[kind] = override
         counters = {"d": args.d, "r": args.r}
         for kind, used in counters.items():
-            if not 0 <= used <= CAPS[kind]:
-                sys.exit(f"Error: --{kind} 须在 0..{CAPS[kind]} 之间（收到 {used}）")
+            if not 0 <= used <= caps[kind]:
+                sys.exit(f"Error: --{kind} 须在 0..{caps[kind]} 之间（收到 {used}）")
         attempts = {}
         for item in args.attempt:
             if item.count("=") != 1:
@@ -258,8 +280,8 @@ def main() -> int:
             if not re.fullmatch(r"[0-9]+", raw):
                 sys.exit(f"Error: --attempt 次数须为整数（收到 {item!r}）")
             used = int(raw)
-            if not 0 <= used <= CAPS["attempt"]:
-                sys.exit(f"Error: --attempt 次数须在 0..{CAPS['attempt']} 之间（收到 {item!r}）")
+            if not 0 <= used <= caps["attempt"]:
+                sys.exit(f"Error: --attempt 次数须在 0..{caps['attempt']} 之间（收到 {item!r}）")
             if any(_canon_issue(existing) == _canon_issue(issue) for existing in attempts):
                 sys.exit(f"Error: --attempt 问题号重复（忽略大小写与空白）：{issue}")
             attempts[issue] = used
@@ -269,7 +291,7 @@ def main() -> int:
                 sys.exit(f"Error: {path} 已存在，拒绝覆盖")
             ts = now()
             data = {
-                "version": 1, "task": args.task, "created_at": ts, "updated_at": ts, "caps": dict(CAPS),
+                "version": 1, "task": args.task, "created_at": ts, "updated_at": ts, "caps": caps,
                 "counters": counters, "attempts": attempts, "events": [],
             }
             if any(counters.values()) or attempts:

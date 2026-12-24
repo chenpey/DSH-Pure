@@ -2,7 +2,7 @@
 name: easydev
 description: >-
   跨模块或公共契约变更、高风险边界（鉴权/支付与敏感数据/并发与迁移/密码学/CI与IaC/供应链/生产日志）、独立代码审查与审计、系统设计与计划、复杂根因排障或并发分片时启用（cross-module, high-risk, review, design, debug）。日常局部低风险编码直接遵配套全局 AGENTS.md，无需启动本技能（显式点名亦启用）。
-license: Apache-2.0
+license: LicenseRef-MITNC-1.0
 metadata:
   version: "2.51.0"
 ---
@@ -22,7 +22,7 @@ metadata:
 | quick | 局部低风险、无第二视角信号：实施、验证、自查 |
 | normal | 影响有界、具第二视角信号：独立定向审，至多 1 次局部 P2 复审 |
 | [full](references/full.md) | 高风险、重大外部契约/持久数据影响、关键不明或要闭环：门控设计、并发、独立审、有限修 |
-| gate | 外部冻结设计：先审无分歧再开发自验，跳 `r/5` 交外部终审（[gate](references/gate.md#gate-模式)） |
+| gate | 外部冻结设计：先审无分歧再开发自验，跳 `r/2` 交外部终审（[gate](references/gate.md#gate-模式)） |
 
 ## quick 执行核心
 

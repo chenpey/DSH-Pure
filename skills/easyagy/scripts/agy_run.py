@@ -61,7 +61,7 @@ RESULT_KILL_WAIT_SECONDS = 1.0
 RESULT_REAP_WAIT_SECONDS = 0.5
 RESULT_READER_JOIN_SECONDS = 0.5
 # Unified poll window for detached progress checks (wait default, start hint, and the
-# skill's job_output timeout_ms all use this cadence). Kept below DSH-Pi's 60 s
+# skill's job_output timeout_ms all use this cadence). Kept below DSH's 60 s
 # foreground bash default so `wait` returns RUNNING before the host kills it.
 DEFAULT_WAIT_TIMEOUT = "45s"
 
@@ -2318,6 +2318,21 @@ def _start_detached(argv: List[str]) -> int:
         time.sleep(0.02)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    try:
+        os.unlink(log_path)
     except OSError:
         pass
     print("easyagy: detached runner did not complete startup handshake in %ss; signaled pid=%d" % (int(SUPERVISOR_START_TIMEOUT), proc.pid), file=sys.stderr)

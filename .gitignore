@@ -158,5 +158,12 @@ vite.config.ts.timestamp-*
 # macOS
 .DS_Store
 
-# DSH-Pi development-only artifacts (the tools themselves never consult this file).
+# Development-only artifacts (the tools themselves never consult this file).
 .test/
+
+# Python caches
+__pycache__/
+*.py[cod]
+
+# Local test HOME created by guards/test_check_command.py
+agent-hooks-test-home/

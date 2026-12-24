@@ -40,8 +40,33 @@ const CHUNK_SIZE = 32768
 const CHUNK_OVERLAP = 4096
 
 // Matches direct invocations of agy_run.py (basename, relative/absolute path,
-// quoted/escaped path, python -m / python3 ... agy_run.py, or bundled runner path).
-const DIRECT_AGY_RUNNER_RE = /(?:^|[\s"'`;&|(\\/])agy_run\.py(?:$|[\s"'`;&|)])/iu
+// redirects, variable assignments, quoted/escaped path, python -m/-um/-magy_run, or globs).
+const DIRECT_AGY_RUNNER_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run\.py(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
+const DIRECT_AGY_MODULE_RE = /(?:^|[\s"'`;&|(])(?:-[A-Za-z]*m\s*|--module(?:=|\s*))['"]?agy_run(?:$|\.|[\s"'`;&|)<>=])/iu
+const DIRECT_AGY_GLOB_RE = /(?:^|[\s"'`;&|(\\/<>=])(?:skills\/easyagy\/scripts\/[^\s"'`;&|)]*\.py|agy_run[*?\[\]][^\s"'`;&|)]*\.py|agy_run\.p[*?\[\]][^\s"'`;&|)]*|agy_[*?\[\]][^\s"'`;&|)]*\.py|agy[*?\[\]][^\s"'`;&|)]*\.py|a[*?\[\]]y_run[^\s"'`;&|)]*\.py|agy_r[*?\[\]]n\.py)(?:$|[\s"'`;&|)<>=])/iu
+const READONLY_INSPECT_RE = /^\s*(?:git\s+(?:diff|log|show|grep|blame|status|ls-files)\b|(?:grep|rg|cat|ls|stat|head|tail|wc|file)\b)/u
+// Interpreter invocation, including env/assignment prefixes and absolute paths.
+const PYTHON_INTERPRETER_RE = /(?:^|[\s;&|(])(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*(?:[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\s|$)/iu
+// The runner module name without the `.py` suffix (e.g. `python3 -c "import agy_run"`).
+const AGY_RUNNER_MODULE_TOKEN_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
+const EASYAGY_SCRIPTS_PATH_RE = /skills[\\/]+easyagy[\\/]+scripts/iu
+// `python3 *.py`, `python3 a*.py` — a wildcard script passed directly to Python.
+const PYTHON_GLOB_SCRIPT_RE = /(?:^|[\s;&|(])python(?:\d+(?:\.\d+)*)?\s+[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
+// Any wildcard Python script path, e.g. `./a*.py` or `*.py` after `cd`.
+const SCRIPT_GLOB_RE = /(?:^|[\s;&|(])(?:\.\/)?[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
+// Shells or direct execution combined with an easyagy scripts path.
+const SHELL_EXECUTION_RE = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|source|eval|exec)\b/iu
+
+/**
+ * Conservative exemption for simple read-only inspection commands that merely *mention*
+ * the runner path (e.g. `git diff -- skills/easyagy/scripts/agy_run.py`). Any shell
+ * composition/execution features keep the command blocked.
+ */
+function isSimpleReadOnlyInspection(command) {
+  if (/[$`|;&><\n]/u.test(command)) return false
+  if (/(?:^|\s)(?:-c|--exec|-exec|-e|--output|--ext-diff|--textconv)(?:\s|=|$)/u.test(command)) return false
+  return READONLY_INSPECT_RE.test(command)
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -62,16 +87,35 @@ function validatePathString(value, label) {
  * Returns true if a bash command attempts to directly invoke `agy_run.py`.
  * Only blocks bash tool calls; Host role tools spawn `agy_run.py` directly
  * outside `bash` and are unaffected.
+ * Note: static pattern check covers common direct/redirect/quoted/glob/-m forms;
+ * arbitrary indirect execution via external scripts cannot be statically decided.
  */
 export function isDirectAgyRunnerBashCommand(command, bundledRunnerPath = BUNDLED_AGY_RUNNER) {
   if (typeof command !== 'string' || command.trim().length === 0) return false
-  // Collapse simple backslash escapes like `agy\_run.py` or `agy_run\.py`
-  const unescaped = command.replace(/\\(.)/gu, '$1')
-  if (DIRECT_AGY_RUNNER_RE.test(command) || DIRECT_AGY_RUNNER_RE.test(unescaped)) {
-    return true
-  }
-  if (bundledRunnerPath && (command.includes(bundledRunnerPath) || unescaped.includes(bundledRunnerPath))) {
-    return true
+  // Join bash line continuations first (e.g. `agy_\<newline>run.py`).
+  const joined = command.replace(/\\\r?\n/gu, '')
+  if (isSimpleReadOnlyInspection(joined)) return false
+  // Collapse simple backslash escapes and intra-word quotes (e.g. agy""_run.py, agy\_run.py)
+  const unescaped = joined.replace(/\\(.)/gu, '$1')
+  const quoteCollapsed = unescaped.replace(/["']/gu, '')
+  for (const view of [joined, unescaped, quoteCollapsed]) {
+    if (DIRECT_AGY_RUNNER_RE.test(view) || DIRECT_AGY_MODULE_RE.test(view) || DIRECT_AGY_GLOB_RE.test(view)) {
+      return true
+    }
+    if (bundledRunnerPath && view.includes(bundledRunnerPath)) {
+      return true
+    }
+    const hasPython = PYTHON_INTERPRETER_RE.test(view)
+    const mentionsRunnerModule = AGY_RUNNER_MODULE_TOKEN_RE.test(view)
+    const mentionsScriptsDir = EASYAGY_SCRIPTS_PATH_RE.test(view)
+    // `PYTHONPATH=skills/easyagy/scripts python3 -c "import agy_run"` and
+    // `python3 -c "import agy_run"` bypass a `.py`/`-m`-only pattern.
+    if (hasPython && mentionsRunnerModule) return true
+    // `cd skills/easyagy/scripts && python3 *.py start` and any interpreter /
+    // shell / wildcard-script execution that reaches the easyagy scripts dir.
+    if (mentionsScriptsDir && (hasPython || PYTHON_GLOB_SCRIPT_RE.test(view) || SCRIPT_GLOB_RE.test(view) || SHELL_EXECUTION_RE.test(view))) {
+      return true
+    }
   }
   return false
 }
@@ -112,8 +156,8 @@ function compileRule(pattern) {
 
 export function loadRulePack({ packFile = PACK_FILE, hashFile = HASH_FILE } = {}) {
   const raw = readFileSync(packFile)
-  const hashLine = readFileSync(hashFile, 'utf8').trim().split(/\s+/u)[0]
-  if (!/^[0-9a-f]{64}$/iu.test(hashLine)) throw new Error('dsh-pure redaction pack hash file is invalid')
+  const hashLine = readFileSync(hashFile, 'utf8').trim().split(/\s+/u)[0].toLowerCase()
+  if (!/^[0-9a-f]{64}$/u.test(hashLine)) throw new Error('dsh-pure redaction pack hash file is invalid')
   const digest = createHash('sha256').update(raw).digest('hex')
   if (digest !== hashLine) throw new Error('dsh-pure redaction pack hash mismatch')
   const data = JSON.parse(raw.toString('utf8'))
@@ -228,10 +272,11 @@ export function isSensitivePath(rawPath, cwd = process.cwd(), pack = loadRulePac
 export function buildCheckerPayload(exec) {
   const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
   let input = args
-  if (exec?.name === 'edit') {
+  if (exec?.name === 'edit' && typeof args.new_string === 'string') {
     input = {
+      ...args,
       file_path: args.file_path,
-      content: typeof args.new_string === 'string' ? args.new_string : '',
+      content: args.new_string,
     }
   }
   const payload = {
@@ -617,6 +662,10 @@ function parseCheckerResult(stdout) {
   }
 }
 
+// shortcut: each guarded bash/write/edit call currently cold-starts Python
+// (probeChecker at plugin load; runChecker per call). This is bounded by
+// timeoutMs/maxOutputBytes and keeps the checker zero-state; if profiling shows
+// edit-heavy latency, evolve this to a persistent JSON-RPC worker.
 function runChecker(cfg, payload, signal) {
   return new Promise(resolvePromise => {
     let settled = false
@@ -785,17 +834,25 @@ export function apply(ctx, config = {}, internals = {}) {
 
   if (!cfg.enableChecker) return
 
+  const registerCheckerFailClosed = reason => {
+    logger?.warn?.(`dsh-pure auto guard fail-closed: ${reason}`)
+    ctx.on('tools/pre-execute', async (exec, next) => {
+      if (!CHECKER_TOOLS.has(exec?.name)) return next()
+      return { kind: 'deny', reason: `dsh-pure auto guard unavailable (fail-closed): ${reason}` }
+    })
+  }
+
   let checkerPath
   let active
   const attempts = []
   try {
     checkerPath = checkerPathOf(cfg)
   } catch (error) {
-    logger?.warn?.(`dsh-pure auto guard disabled: cannot resolve checker path: ${error instanceof Error ? error.message : String(error)}`)
+    registerCheckerFailClosed(`cannot resolve checker path: ${error instanceof Error ? error.message : String(error)}`)
     return
   }
   if (!existsSync(checkerPath)) {
-    logger?.warn?.(`dsh-pure auto guard disabled: checker not found at ${checkerPath}`)
+    registerCheckerFailClosed(`checker not found at ${checkerPath}`)
     return
   }
   for (const pythonPath of pythonCandidates(cfg, { env: process.env })) {
@@ -808,12 +865,12 @@ export function apply(ctx, config = {}, internals = {}) {
     attempts.push(`${pythonPath}: ${result.reason}`)
   }
   if (active === undefined) {
-    logger?.warn?.(`dsh-pure auto guard disabled: no usable Python/checker with automatic profile (${attempts.join('; ') || 'none'})`)
+    registerCheckerFailClosed(`no usable Python/checker with automatic profile (${attempts.join('; ') || 'none'})`)
     return
   }
 
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec?.toolStep === undefined || !CHECKER_TOOLS.has(exec?.name)) return next()
+    if (!CHECKER_TOOLS.has(exec?.name)) return next()
     const result = await runChecker(active, buildCheckerPayload(exec), exec.signal)
     if (result.kind === 'allow') return mapAutoVerdict(result.verdict, next)
     if (result.kind === 'cancel') return { kind: 'cancel' }

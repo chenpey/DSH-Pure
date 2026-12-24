@@ -1,9 +1,11 @@
+import { getService } from './ctx-service.js'
 /**
- * DSH-Pure persistent state store backed by DSH `storage` / `storage-domain`.
+ * DSH-Pure persistent state store backed by DSH 0.3.0-rc.5
+ * `ctx.storageDomain` (the schema-validated KV domain form over `ctx.storage`).
  *
  * Manages:
  *  1. Subagent role records (`childId` -> role, allowedTools, budget, counts, status)
- *     - Write-back lifecycle: active -> aborted / completed / tripped
+ *     - Write-back lifecycle: active -> aborted / completed / failed / tripped
  *     - Retention: valid subagent records (active, completed, tripped) live as
  *       long as their Session exists or is archived/auto-archived (archived
  *       sessions can be restored via unarchiveSession).
@@ -13,16 +15,20 @@
  *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
  *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
  *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
- *  3. Shared in-process `activeHandles: Map<childId, SubagentActivation>`
- *     shared between `role-delegation.js` and `liveness-governor.js`.
+ *  3. Per-instance in-process `activeHandles: Map<childId, SubagentActivation>`
+ *     shared between `role-delegation.js` and `liveness-governor.js` through
+ *     the `pureStateStore` service (never a module-level singleton).
  *
  * Fail-closed: any storage read/write error propagates so callers refuse to
  * dispatch or resume unverified subagents.
  */
 export const name = 'dsh-pure-state-store'
-export const inject = { optional: ['storage', 'sessions'] }
+// Cordis inject is a service-key array; optional probes use ctx.get().
+export const inject = ['storage']
 
-export const STORAGE_DOMAIN = 'dsh-pure'
+// DSH storage `UNIT_NAME_RE` is /^[a-z][a-z0-9_]*$/ — the domain name must use
+// underscores rather than the package-style hyphen.
+export const STORAGE_DOMAIN = 'dsh_pure'
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 
 const SUBAGENT_PREFIX = 'subagent:'
@@ -33,70 +39,193 @@ export const TERMINAL_EASYAGY_STATUSES = Object.freeze(new Set([
 ]))
 
 /**
- * Shared in-process map of live SubagentActivation handles.
- * Cleared automatically on process restart or session teardown; never persisted.
+ * Duck-typed DSH `DomainSpec` for `ctx.storageDomain.open()`.
+ *
+ * `@deepseek-ai/dsh-storage-domain` validates records through `valueSchema.parse`
+ * at the durable read boundary and exposes a `KvTable` with synchronous reads
+ * and durable `put`/`delete`. We deliberately avoid importing host packages so
+ * the plugin remains loadable in zero-dependency unit tests; a plain object with
+ * a `parse` method satisfies the runtime contract.
  */
-export const activeHandles = new Map()
+const RECORD_VALUE_SCHEMA = Object.freeze({
+  parse(value) {
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+      throw new TypeError('dsh-pure storage record must be a plain object')
+    }
+    return value
+  },
+})
+
+const STORAGE_DOMAIN_SPEC = Object.freeze({
+  name: STORAGE_DOMAIN,
+  version: 1,
+  layout: 'per-record',
+  tables: Object.freeze({
+    records: Object.freeze({ valueSchema: RECORD_VALUE_SCHEMA }),
+  }),
+})
 
 /**
- * Resolve a DSH storage domain handle. Fails closed if unavailable.
+ * Adapt a DSH `Domain` handle to the small async KV surface used internally.
+ * A single `records` table keeps the record key space (`subagent:` / `easyagy:`)
+ * and lets the backend use per-record storage for sparse, long-lived records.
  */
-function resolveDomain(ctx, explicitDomain) {
+function createDshDomainAdapter(domain) {
+  const table = domain.table('records')
+  return {
+    __dshDomain: domain,
+    get(key) {
+      return table.get(key)
+    },
+    async set(key, value) {
+      await table.put(key, value)
+      return value
+    },
+    async delete(key) {
+      return table.delete(key)
+    },
+    async keys(prefix = '') {
+      return [...table.keys()].filter(key => typeof key === 'string' && key.startsWith(prefix))
+    },
+    async list(prefix = '') {
+      return [...table.entries()]
+        .filter(([key]) => typeof key === 'string' && key.startsWith(prefix))
+        .map(([key, value]) => ({ key, value }))
+    },
+  }
+}
+
+/**
+ * Resolve a KV domain handle. Supports:
+ *   1. Explicitly injected domain (tests / embedders).
+ *   2. Real DSH rc.5 `ctx.storageDomain.open(DomainSpec)` (or `ctx.storage.domain.open`).
+ *   3. Legacy direct `storage.domain(name)` / `storage.get/set` shims used by
+ *      older integrations and unit-test memory fakes.
+ * Fails closed if no usable storage form is available.
+ */
+async function resolveDomain(ctx, explicitDomain) {
   if (explicitDomain) return explicitDomain
-  const storage = ctx.get?.('storage') ?? ctx.storage
-  if (!storage) {
-    throw new Error('dsh-pure state-store: DSH storage service is unavailable (fail-closed)')
+
+  const storage = getService(ctx, 'storage')
+  let domainMember
+  if (storage) {
+    try {
+      domainMember = storage.domain
+    } catch {
+      // The domain form may not be mounted; give the dedicated service a chance.
+      domainMember = undefined
+    }
   }
-  if (typeof storage.domain === 'function') {
-    return storage.domain(STORAGE_DOMAIN)
+  if (typeof domainMember === 'function') {
+    const legacy = domainMember.call(storage, STORAGE_DOMAIN)
+    if (legacy) return legacy
   }
-  if (typeof storage.get === 'function' && typeof storage.set === 'function') {
+  if (storage && typeof storage.get === 'function' && typeof storage.set === 'function') {
     return storage
   }
-  throw new Error('dsh-pure state-store: DSH storage service does not implement get/set (fail-closed)')
+
+  let facility = getService(ctx, 'storageDomain')
+  if (!facility && domainMember && typeof domainMember.open === 'function') {
+    facility = domainMember
+  }
+  if (facility && typeof facility.open === 'function') {
+    const domain = await facility.open(STORAGE_DOMAIN_SPEC)
+    return createDshDomainAdapter(domain)
+  }
+  throw new Error('dsh-pure state-store: DSH storageDomain/storage is unavailable (fail-closed)')
 }
 
 /**
  * Determine whether a session is permanently deleted (unrecoverable).
  * Archived or auto-archived sessions MUST return false (they are recoverable
- * via `unarchiveSession`). If no session probe is available, returns false
- * (fail-safe: never delete role records when deletion cannot be proven).
+ * via `unarchiveSession`). If no authoritative probe is available, returns
+ * false (fail-safe: never delete role records when deletion cannot be proven).
  */
 async function isSessionPermanentlyDeleted(ctx, sessionId) {
-  const sessions = ctx.get?.('sessions') ?? ctx.sessions
-  if (!sessions) return false
+  const workspace = getService(ctx, 'workspaceRegistry')
   try {
-    if (typeof sessions.isDeleted === 'function') {
-      return Boolean(await sessions.isDeleted(sessionId))
-    }
-    if (typeof sessions.getMeta === 'function') {
-      const meta = await sessions.getMeta(sessionId)
-      if (meta === null || meta === undefined) return true
-      // Archived / auto-archived sessions are still recoverable -> NOT deleted.
-      if (meta.archived === true || meta.status === 'archived') return false
-      if (meta.deleted === true || meta.status === 'deleted') return true
+    if (Array.isArray(workspace?.archivedSessionIds) && workspace.archivedSessionIds.includes(sessionId)) {
       return false
     }
-    if (typeof sessions.exists === 'function') {
-      return !(await sessions.exists(sessionId))
+  } catch { /* uncertain -> never GC */ }
+
+  const sessions = getService(ctx, 'sessions')
+  if (sessions) {
+    if (typeof sessions.get === 'function') {
+      try {
+        if (await sessions.get(sessionId)) return false
+      } catch { /* fall through to explicit deletion probes */ }
     }
-  } catch {
-    // Uncertain -> never GC
-    return false
+    try {
+      if (typeof sessions.isDeleted === 'function') {
+        return Boolean(await sessions.isDeleted(sessionId))
+      }
+    } catch {
+      return false
+    }
+    if (typeof sessions.getMeta === 'function') {
+      try {
+        const meta = await sessions.getMeta(sessionId)
+        // Missing meta is NOT proof of permanent deletion: cold/unloaded or archived
+        // sessions may legitimately return null/undefined. Only explicit delete evidence counts.
+        if (meta === null || meta === undefined) return false
+        if (meta.archived === true || meta.status === 'archived') return false
+        if (meta.deleted === true || meta.status === 'deleted') return true
+        return false
+      } catch {
+        return false
+      }
+    }
+  }
+
+  // DSH rc.5 persistence is authoritative for cold sessions: a stored snapshot
+  // means recoverable; absence after the live-session miss means deleted.
+  const persistence = getService(ctx, 'sessionPersistence')
+  if (persistence && typeof persistence.stat === 'function') {
+    try {
+      const snapshot = await persistence.stat(sessionId)
+      // DSH 0.3.0-rc.5 `stat()` returns undefined for an absent session; shims
+      // may return null instead. Both mean "no stored snapshot"; a thrown
+      // error still fails safe (never GC).
+      return snapshot === undefined || snapshot === null
+    } catch {
+      return false
+    }
   }
   return false
 }
 
 export function createStateStore(ctx, options = {}) {
   const now = options.now ?? (() => Date.now())
-  const handles = options.activeHandles ?? activeHandles
+  const handles = options.activeHandles ?? new Map()
   const gcIntervalMs = options.gcIntervalMs ?? (60 * 60 * 1000)
   let lastGcAt = 0
 
-  const getDomain = () => resolveDomain(ctx, options.domain)
+  let domainPromise = null
+  let openedDshDomain = null
+  let closePromise = null
+  const getDomain = async () => {
+    if (options.domain) return options.domain
+    // Do not race a close() drain: DSH rejects opening a domain name that is
+    // still open or closing (`already-open`).
+    if (closePromise) await closePromise
+    if (!domainPromise) {
+      const pending = resolveDomain(ctx).then(domain => {
+        openedDshDomain = domain.__dshDomain ?? null
+        return domain
+      })
+      domainPromise = pending
+      // One transient open() failure (startup race / I/O) must not poison
+      // every later state read until the process restarts.
+      pending.catch(() => {
+        if (domainPromise === pending) domainPromise = null
+      })
+    }
+    return domainPromise
+  }
 
   const readJson = async key => {
-    const domain = getDomain()
+    const domain = await getDomain()
     const raw = await domain.get(key)
     if (raw === undefined || raw === null) return undefined
     if (typeof raw === 'string') return JSON.parse(raw)
@@ -105,13 +234,13 @@ export function createStateStore(ctx, options = {}) {
   }
 
   const writeJson = async (key, value) => {
-    const domain = getDomain()
+    const domain = await getDomain()
     await domain.set(key, value)
     return value
   }
 
   const deleteKey = async key => {
-    const domain = getDomain()
+    const domain = await getDomain()
     if (typeof domain.delete === 'function') {
       await domain.delete(key)
     } else if (typeof domain.remove === 'function') {
@@ -121,8 +250,9 @@ export function createStateStore(ctx, options = {}) {
     }
   }
 
+  let warnedNoEnumeration = false
   const listKeys = async prefix => {
-    const domain = getDomain()
+    const domain = await getDomain()
     if (typeof domain.keys === 'function') {
       const keys = await domain.keys(prefix)
       return [...keys].filter(k => typeof k === 'string' && k.startsWith(prefix))
@@ -131,11 +261,28 @@ export function createStateStore(ctx, options = {}) {
       const items = await domain.list(prefix)
       return [...items].map(item => (typeof item === 'string' ? item : item?.key)).filter(k => typeof k === 'string' && k.startsWith(prefix))
     }
+    if (!warnedNoEnumeration) {
+      warnedNoEnumeration = true
+      ctx.logger?.warn?.('dsh-pure state-store: storage domain does not support keys()/list(); record enumeration (GC/audit) is unavailable')
+    }
     return []
+  }
+
+  const keyLocks = new Map()
+  const withKeyLock = (key, fn) => {
+    const prev = keyLocks.get(key) ?? Promise.resolve()
+    const run = prev.then(fn, fn)
+    const release = () => {
+      if (keyLocks.get(key) === cleanup) keyLocks.delete(key)
+    }
+    const cleanup = run.then(release, release)
+    keyLocks.set(key, cleanup)
+    return run
   }
 
   const store = {
     activeHandles: handles,
+    STORAGE_DOMAIN,
 
     // --- Subagent Role Records ---
 
@@ -143,31 +290,38 @@ export function createStateStore(ctx, options = {}) {
       if (!record?.childId || typeof record.childId !== 'string') {
         throw new TypeError('reserveSubagent requires a non-empty childId')
       }
-      const ts = now()
-      const payload = {
-        childId: record.childId,
-        parentSessionId: record.parentSessionId ?? null,
-        role: record.role,
-        runner: record.runner ?? 'dsh_subagent',
-        status: 'active',
-        published: false,
-        allowedTools: [...(record.allowedTools ?? [])],
-        budget: {
-          maxModelSteps: record.budget?.maxModelSteps ?? 20,
-          maxToolCalls: record.budget?.maxToolCalls ?? 40,
-          maxConsecutiveErrors: record.budget?.maxConsecutiveErrors ?? 3,
-        },
-        counts: {
-          modelSteps: 0,
-          toolCalls: 0,
-          consecutiveErrors: 0,
-          lastErrorSig: null,
-        },
-        tripReason: null,
-        createdAt: ts,
-        updatedAt: ts,
-      }
-      return writeJson(`${SUBAGENT_PREFIX}${record.childId}`, payload)
+      const key = `${SUBAGENT_PREFIX}${record.childId}`
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        if (existing) {
+          throw new Error(`dsh-pure state-store: subagent record already exists for ${record.childId} (status=${String(existing.status)}); refusing to overwrite`)
+        }
+        const ts = now()
+        const payload = {
+          childId: record.childId,
+          parentSessionId: record.parentSessionId ?? null,
+          role: record.role,
+          runner: record.runner ?? 'dsh_subagent',
+          status: 'active',
+          published: false,
+          allowedTools: [...(record.allowedTools ?? [])],
+          budget: {
+            maxModelSteps: record.budget?.maxModelSteps ?? 20,
+            maxToolCalls: record.budget?.maxToolCalls ?? 40,
+            maxConsecutiveErrors: record.budget?.maxConsecutiveErrors ?? 3,
+          },
+          counts: {
+            modelSteps: 0,
+            toolCalls: 0,
+            consecutiveErrors: 0,
+            lastErrorSig: null,
+          },
+          tripReason: null,
+          createdAt: ts,
+          updatedAt: ts,
+        }
+        return writeJson(key, payload)
+      })
     },
 
     async getSubagent(childId) {
@@ -175,49 +329,70 @@ export function createStateStore(ctx, options = {}) {
       return readJson(`${SUBAGENT_PREFIX}${childId}`)
     },
 
+    async mutateSubagent(childId, mutator) {
+      if (typeof childId !== 'string' || childId.length === 0) {
+        throw new TypeError('mutateSubagent requires a non-empty childId')
+      }
+      const key = `${SUBAGENT_PREFIX}${childId}`
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        const outcome = await mutator(existing)
+        if (!outcome || outcome.write !== true) {
+          return outcome?.result
+        }
+        const candidate = outcome.record
+        const isLatched = existing?.status === 'tripped'
+        const finalRecord = {
+          ...candidate,
+          status: isLatched ? 'tripped' : candidate.status,
+          tripReason: isLatched ? existing.tripReason : (candidate.tripReason ?? existing?.tripReason ?? null),
+          updatedAt: now(),
+        }
+        await writeJson(key, finalRecord)
+        return outcome.result !== undefined ? outcome.result : finalRecord
+      })
+    },
+
     async markSubagentPublished(childId) {
-      const existing = await this.getSubagent(childId)
-      if (!existing) throw new Error(`subagent record not found: ${childId}`)
-      const next = { ...existing, published: true, updatedAt: now() }
-      return writeJson(`${SUBAGENT_PREFIX}${childId}`, next)
+      return this.mutateSubagent(childId, existing => {
+        if (!existing) throw new Error(`subagent record not found: ${childId}`)
+        return { write: true, record: { ...existing, published: true } }
+      })
     },
 
     async updateSubagentStatus(childId, status, extra = {}) {
-      const existing = await this.getSubagent(childId)
-      if (!existing) throw new Error(`subagent record not found: ${childId}`)
-      // Once tripped, status must remain latched as 'tripped' (fail-closed)
-      const finalStatus = existing.status === 'tripped' ? 'tripped' : status
-      const next = {
-        ...existing,
-        ...extra,
-        status: finalStatus,
-        tripReason: existing.status === 'tripped' ? existing.tripReason : (extra.tripReason ?? existing.tripReason),
-        updatedAt: now(),
-      }
-      return writeJson(`${SUBAGENT_PREFIX}${childId}`, next)
+      return this.mutateSubagent(childId, existing => {
+        if (!existing) throw new Error(`subagent record not found: ${childId}`)
+        const finalStatus = existing.status === 'tripped' ? 'tripped' : status
+        const next = {
+          ...existing,
+          ...extra,
+          status: finalStatus,
+          tripReason: existing.status === 'tripped' ? existing.tripReason : (extra.tripReason ?? existing.tripReason),
+        }
+        return { write: true, record: next }
+      })
     },
 
     async updateSubagentCounts(childId, counts) {
-      const existing = await this.getSubagent(childId)
-      if (!existing) throw new Error(`subagent record not found: ${childId}`)
-      const next = {
-        ...existing,
-        counts: { ...existing.counts, ...counts },
-        updatedAt: now(),
-      }
-      return writeJson(`${SUBAGENT_PREFIX}${childId}`, next)
+      return this.mutateSubagent(childId, existing => {
+        if (!existing) throw new Error(`subagent record not found: ${childId}`)
+        return {
+          write: true,
+          record: {
+            ...existing,
+            counts: { ...existing.counts, ...counts },
+          },
+        }
+      })
     },
 
     async listSubagentsByParent(parentSessionId) {
       const keys = await listKeys(SUBAGENT_PREFIX)
-      const results = []
-      for (const key of keys) {
-        const rec = await readJson(key)
-        if (rec && (!parentSessionId || rec.parentSessionId === parentSessionId)) {
-          results.push(rec)
-        }
-      }
-      return results
+      // shortcut: DSH's real domain table enumerates from memory; legacy shims
+      // may still read per key, so fetch concurrently to avoid O(N) serial I/O.
+      const records = await Promise.all(keys.map(key => readJson(key)))
+      return records.filter(rec => rec && (!parentSessionId || rec.parentSessionId === parentSessionId))
     },
 
     // --- easyagy Run Records ---
@@ -226,19 +401,26 @@ export function createStateStore(ctx, options = {}) {
       if (!record?.runId || !record?.runDir) {
         throw new TypeError('reserveEasyagyRun requires runId and runDir')
       }
-      const ts = now()
-      const payload = {
-        runId: record.runId,
-        runDir: record.runDir,
-        parentSessionId: record.parentSessionId ?? null,
-        role: record.role,
-        mode: record.mode,
-        status: 'starting',
-        createdAt: ts,
-        updatedAt: ts,
-        endedAt: null,
-      }
-      return writeJson(`${EASYAGY_PREFIX}${record.runId}`, payload)
+      const key = `${EASYAGY_PREFIX}${record.runId}`
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        if (existing) {
+          throw new Error(`dsh-pure state-store: easyagy run already exists for ${record.runId}; refusing to overwrite`)
+        }
+        const ts = now()
+        const payload = {
+          runId: record.runId,
+          runDir: record.runDir,
+          parentSessionId: record.parentSessionId ?? null,
+          role: record.role,
+          mode: record.mode,
+          status: 'starting',
+          createdAt: ts,
+          updatedAt: ts,
+          endedAt: null,
+        }
+        return writeJson(key, payload)
+      })
     },
 
     async getEasyagyRun(runId) {
@@ -247,33 +429,32 @@ export function createStateStore(ctx, options = {}) {
     },
 
     async updateEasyagyRun(runId, patch) {
-      const existing = await this.getEasyagyRun(runId)
-      if (!existing) throw new Error(`easyagy run record not found: ${runId}`)
-      const ts = now()
-      const nextStatus = patch.status ?? existing.status
-      const endedAt = TERMINAL_EASYAGY_STATUSES.has(nextStatus)
-        ? (patch.endedAt ?? existing.endedAt ?? ts)
-        : existing.endedAt
-      const next = {
-        ...existing,
-        ...patch,
-        status: nextStatus,
-        updatedAt: ts,
-        endedAt,
-      }
-      return writeJson(`${EASYAGY_PREFIX}${runId}`, next)
+      const key = `${EASYAGY_PREFIX}${runId}`
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        if (!existing) throw new Error(`easyagy run record not found: ${runId}`)
+        const ts = now()
+        const nextStatus = patch.status ?? existing.status
+        const endedAt = TERMINAL_EASYAGY_STATUSES.has(nextStatus)
+          ? (patch.endedAt ?? existing.endedAt ?? ts)
+          : existing.endedAt
+        const next = {
+          ...existing,
+          ...patch,
+          status: nextStatus,
+          updatedAt: ts,
+          endedAt,
+        }
+        return writeJson(key, next)
+      })
     },
 
     async listEasyagyRunsByParent(parentSessionId) {
       const keys = await listKeys(EASYAGY_PREFIX)
-      const results = []
-      for (const key of keys) {
-        const rec = await readJson(key)
-        if (rec && (!parentSessionId || rec.parentSessionId === parentSessionId)) {
-          results.push(rec)
-        }
-      }
-      return results
+      // shortcut: see listSubagentsByParent — real DSH domain reads are in-memory;
+      // legacy shims fetch concurrently.
+      const records = await Promise.all(keys.map(key => readJson(key)))
+      return records.filter(rec => rec && (!parentSessionId || rec.parentSessionId === parentSessionId))
     },
 
     // --- Lazy 7-day GC ---
@@ -281,26 +462,35 @@ export function createStateStore(ctx, options = {}) {
     async runLazyGc({ force = false } = {}) {
       const ts = now()
       if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, easyagyRemoved: 0 }
-      lastGcAt = ts
       let subagentsRemoved = 0
       let easyagyRemoved = 0
 
       // 1. Subagent records: NEVER delete active/completed/tripped for live or archived sessions.
       // Only delete `aborted`, unpublished orphans, or truly permanently deleted sessions after 7 days.
+      // Each decision+delete runs under the per-key lock and re-reads the record (no TOCTOU).
       const subKeys = await listKeys(SUBAGENT_PREFIX)
       for (const key of subKeys) {
-        const rec = await readJson(key)
-        if (!rec) continue
-        const age = ts - (rec.updatedAt ?? rec.createdAt ?? 0)
-        if (age < SEVEN_DAYS_MS) continue
-        const isAborted = rec.status === 'aborted'
-        const isUnpublishedOrphan = rec.published === false && rec.status === 'active'
-        const isDeleted = !isAborted && !isUnpublishedOrphan
-          ? await isSessionPermanentlyDeleted(ctx, rec.childId)
-          : false
-        if (isAborted || isUnpublishedOrphan || isDeleted) {
-          await deleteKey(key)
-          subagentsRemoved++
+        try {
+          await withKeyLock(key, async () => {
+            const rec = await readJson(key)
+            if (!rec) return
+            const age = ts - (rec.updatedAt ?? rec.createdAt ?? 0)
+            if (age < SEVEN_DAYS_MS) return
+            const isAborted = rec.status === 'aborted'
+            const hasObservedActivity = handles.has(rec.childId)
+              || (rec.counts?.modelSteps ?? 0) > 0
+              || (rec.counts?.toolCalls ?? 0) > 0
+            const isUnpublishedOrphan = rec.published === false && rec.status === 'active' && !hasObservedActivity
+            const isDeleted = !isAborted && !isUnpublishedOrphan
+              ? await isSessionPermanentlyDeleted(ctx, rec.childId)
+              : false
+            if (isAborted || isUnpublishedOrphan || isDeleted) {
+              await deleteKey(key)
+              subagentsRemoved++
+            }
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-pure state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
 
@@ -308,17 +498,43 @@ export function createStateStore(ctx, options = {}) {
       // Delete terminal / `aborted` records after 7 days.
       const agyKeys = await listKeys(EASYAGY_PREFIX)
       for (const key of agyKeys) {
-        const rec = await readJson(key)
-        if (!rec) continue
-        if (!TERMINAL_EASYAGY_STATUSES.has(rec.status)) continue
-        const refTime = rec.endedAt ?? rec.updatedAt ?? rec.createdAt ?? 0
-        if (ts - refTime >= SEVEN_DAYS_MS) {
-          await deleteKey(key)
-          easyagyRemoved++
+        try {
+          await withKeyLock(key, async () => {
+            const rec = await readJson(key)
+            if (!rec) return
+            if (!TERMINAL_EASYAGY_STATUSES.has(rec.status)) return
+            const refTime = rec.endedAt ?? rec.updatedAt ?? rec.createdAt ?? 0
+            if (ts - refTime >= SEVEN_DAYS_MS) {
+              await deleteKey(key)
+              easyagyRemoved++
+            }
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-pure state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
 
+      lastGcAt = ts
       return { subagentsRemoved, easyagyRemoved }
+    },
+
+    /** Release the opened DSH domain (if any). Idempotent. */
+    async close() {
+      if (closePromise) return closePromise
+      closePromise = (async () => {
+        const pending = domainPromise
+        domainPromise = null
+        if (pending) {
+          // Let an in-flight open settle so its handle is tracked and closed
+          // here. Dropping it would leak the domain name as `already-open` on
+          // the next open().
+          try { await pending } catch { /* open failed: nothing to close */ }
+        }
+        const domain = openedDshDomain
+        openedDshDomain = null
+        if (domain && typeof domain.close === 'function') await domain.close()
+      })().finally(() => { closePromise = null })
+      return closePromise
     },
   }
 
@@ -333,6 +549,7 @@ export function apply(ctx) {
     ctx.pureStateStore = store
   }
   ctx.effect?.(() => () => {
-    activeHandles.clear()
+    store.activeHandles.clear()
+    void Promise.resolve(store.close()).catch(() => {})
   })
 }

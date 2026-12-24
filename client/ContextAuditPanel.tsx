@@ -53,11 +53,17 @@ export function ContextAuditPanel({
         </button>
       </div>
 
+      {audit.mainSessionMissing && (
+        <div role="status" style={{ color: '#b45309', fontSize: 11 }}>
+          主会话不可读或尚未加载：Token 与主会话工具统计不可用（仅显示已记录的子代理统计）。
+        </div>
+      )}
+
       {audit.tokenUsage && (
         <section>
           <strong>Token 用量</strong>
           <div>
-            Input: {audit.tokenUsage.inputTokens} | Cached: {audit.tokenUsage.cachedInputTokens} | Output: {audit.tokenUsage.outputTokens}
+            Input: {audit.tokenUsage.inputTokens} | CacheRead: {audit.tokenUsage.cachedInputTokens} | CacheWrite: {audit.tokenUsage.cacheWriteTokens ?? 0} | Output: {audit.tokenUsage.outputTokens}
           </div>
           <div>Turns: {audit.turnsCount}</div>
         </section>
@@ -93,29 +99,38 @@ export function ContextAuditPanel({
                 <th align="left">角色</th>
                 <th align="right">次数</th>
                 <th align="right">步数</th>
-                <th align="right">工具</th>
+                <th align="right">工具(错)</th>
+                <th align="right">工具/墙钟ms</th>
+                <th align="right">Token(in/out)</th>
                 <th align="right">熔断</th>
               </tr>
             </thead>
             <tbody>
               {Object.entries(audit.byRole).map(([role, stats]: [string, any]) => (
                 <tr key={role}>
-                  <td>{role}</td>
+                  <td>{role}{stats.missingSessions > 0 ? ` *` : ''}</td>
                   <td align="right">{stats.runs}</td>
                   <td align="right">{stats.modelSteps}</td>
-                  <td align="right">{stats.toolCalls}</td>
+                  <td align="right">{stats.toolCalls}({stats.toolErrors ?? 0})</td>
+                  <td align="right">{stats.toolDurationMs ?? 0}/{stats.wallDurationMs ?? 0}</td>
+                  <td align="right">{stats.inputTokens ?? 0}/{stats.outputTokens ?? 0}</td>
                   <td align="right">{stats.tripped}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
+        {Object.values(audit.byRole ?? {}).some((s: any) => (s?.missingSessions ?? 0) > 0) && (
+          <div style={{ fontSize: 11, opacity: 0.7 }}>
+            * 部分子会话当前不可读，对应 Token 与工具耗时未计入。
+          </div>
+        )}
       </section>
 
       <section>
         <strong>easyagy 运行统计</strong>
         <div>
-          Total: {audit.easyagy?.total ?? 0} | Running: {audit.easyagy?.running ?? 0} | Completed: {audit.easyagy?.completed ?? 0} | Failed: {audit.easyagy?.failed ?? 0}
+          Total: {audit.easyagy?.total ?? 0} | Starting: {audit.easyagy?.starting ?? 0} | Running: {audit.easyagy?.running ?? 0} | Completed: {audit.easyagy?.completed ?? 0} | Canceled: {audit.easyagy?.canceled ?? 0} | Failed: {audit.easyagy?.failed ?? 0}
         </div>
       </section>
     </div>

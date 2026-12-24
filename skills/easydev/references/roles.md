@@ -12,4 +12,4 @@
 
 - `dsh_subagent` 角色由 `@deepseek-ai/dsh-tool-subagent-control`（`send_message` / `list_agents` / `interrupt_agent` / `wait_agent`）监督，并受 `liveness-governor.js` 三层硬熔断保护。
 - `easyagy` 角色（仅 `design` / `review`）由受信任 Host Runner 启动，使用 `easyagy_wait` / `easyagy_cancel` 管理，禁止经 `bash` 直启 `agy_run.py`。
-- 角色模型与预算在 DSH-Pure 会话侧栏（`pure-config`）中实时热更新，默认设计/审查软预算均为 `2` 轮（`workflow.defaultDesignRounds: 2` / `workflow.defaultReviewRounds: 2`）。
+- 角色模型与预算在 DSH-Pure 会话侧栏（`pure-config`）中实时热更新，默认设计/审查软预算均为 `2` 轮（`workflow.defaultDesignRounds: 2` / `workflow.defaultReviewRounds: 2`）；主代理通过 `pure-config get` 读取后传给 `ledger.py init --d-max/--r-max` 生效。

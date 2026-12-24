@@ -88,6 +88,8 @@ export function apply(ctx, config) {
   const cfg = normalizeConfig(config)
   const { presetId } = cfg
   const allow = [...cfg.allow]
+  // cua_run_code is a host-level CUA tool: excluded from tools.restrict({allow}) but
+  // intentionally permitted in deny/pre-execute fallbacks (consistent with the design allowlist).
   const restrictAllow = allow.filter(name => name !== CUA_HOST_TOOL)
   if (restrictAllow.length === 0) {
     throw new TypeError('dsh-pure policy allow must name at least one restrictable tool')
@@ -147,6 +149,28 @@ export function apply(ctx, config) {
     }
   }
 
+  const installPreExecuteFallback = (agent, entry) => {
+    if (typeof agent.ctx?.on !== 'function') return false
+    // `cua_run_code` is a host-level CUA tool that is permitted in the main allowlist
+    // (see FULLSTACK_DESIGN.md §6: CUA read-through is closed by disabling ui-cua or a
+    // separate profile). It is intentionally allowed here to match the deny path.
+    const allowedSet = new Set(allow)
+    const disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {
+      const toolName = exec?.name
+      if (typeof toolName !== 'string' || FORBIDDEN_TOOLS.has(toolName) || !allowedSet.has(toolName)) {
+        return {
+          kind: 'deny',
+          reason: `dsh-pure policy (${presetId}) fail-closed fallback denied tool "${String(toolName)}"`,
+        }
+      }
+      return next()
+    })
+    entry.dispose = typeof disposer === 'function' ? disposer : null
+    entry.kind = 'pre-execute-fallback'
+    entry.installed = true
+    return true
+  }
+
   const installFallback = (agent, entry, allowError, inheritedDeny = []) => {
     let lastError = allowError
     try {
@@ -163,7 +187,8 @@ export function apply(ctx, config) {
       }
       const nonOwn = [...new Set([
         ...inheritedDeny,
-        ...visible.filter(name => name !== 'run_code' && name !== CUA_HOST_TOOL && !allow.includes(name)),
+        ...FORBIDDEN_TOOLS,
+        ...visible.filter(name => name !== CUA_HOST_TOOL && !allow.includes(name)),
       ])]
       if (nonOwn.length > 0) {
         try {
@@ -179,7 +204,12 @@ export function apply(ctx, config) {
     } catch (error) {
       lastError = error
     }
-    ctx.logger?.warn?.(`dsh-pure policy (${presetId}) could not restrict tools for ${agent.id}: ${messageOf(lastError)}`)
+    ctx.logger?.warn?.(`dsh-pure policy (${presetId}) could not restrict tools for ${agent.id}, installing pre-execute fail-closed guard: ${messageOf(lastError)}`)
+    if (!installPreExecuteFallback(agent, entry)) {
+      const reason = `dsh-pure policy (${presetId}) could not restrict tools or install pre-execute fail-closed guard for ${agent.id}: ${messageOf(lastError)}`
+      ctx.logger?.warn?.(reason)
+      throw new Error(reason)
+    }
   }
 
   const makeEntry = agent => ({
@@ -203,26 +233,41 @@ export function apply(ctx, config) {
     }
   }
 
-  const install = agent => {
+  const install = (agent, inheritedDeny = []) => {
     if (installing.has(agent) || entries.has(agent)) return
     installing.add(agent)
     const entry = makeEntry(agent)
     entries.set(agent, entry)
     live.add(entry)
     try {
-      buildEntry(agent, entry)
+      buildEntry(agent, entry, inheritedDeny)
       if (!entry.installed) {
         drop(entry)
         return
       }
       registerScopeCleanup(agent)
+    } catch (error) {
+      drop(entry)
+      throw error
     } finally {
       installing.delete(agent)
     }
   }
 
+  const refreshIfNeeded = (agent, entry) => {
+    if (entry.kind !== 'subset' && entry.kind !== 'deny') return
+    const prevDeny = [...entry.deny]
+    drop(entry)
+    install(agent, prevDeny)
+  }
+
+  let pendingSync = false
   const sync = () => {
-    if (disposed || globalSyncing > 0) return
+    if (disposed) return
+    if (globalSyncing > 0) {
+      pendingSync = true
+      return
+    }
     runGlobal(() => {
       for (const entry of [...live]) {
         if (entry.ref.deref() === undefined) drop(entry)
@@ -238,7 +283,12 @@ export function apply(ctx, config) {
             if (entries.has(agent)) disposeFor(agent)
             continue
           }
-          if (!entries.has(agent)) install(agent)
+          const existing = entries.get(agent)
+          if (!existing) {
+            install(agent)
+          } else {
+            refreshIfNeeded(agent, existing)
+          }
         } catch (error) {
           ctx.logger?.warn?.(`dsh-pure policy (${presetId}): sync failed for agent ${agent?.id}: ${messageOf(error)}`)
         }
@@ -250,6 +300,10 @@ export function apply(ctx, config) {
         }
       }
     }, error => reportFailure('sync', error))
+    if (pendingSync) {
+      pendingSync = false
+      sync()
+    }
   }
 
   ctx.effect?.(() => () => {

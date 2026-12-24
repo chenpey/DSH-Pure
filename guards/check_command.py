@@ -5052,7 +5052,7 @@ def _extract_command(payload: dict) -> Optional[str]:
 
 
 def redaction_rule_pack() -> dict:
-    """静态结果脱敏规则包；版本/哈希与金样例由 DSH-Pi Node 侧共同校验。"""
+    """静态结果脱敏规则包；版本/哈希与金样例由 DSH-Pure Node 侧共同校验。"""
     fixed_prefix = []
     for label, pattern in SECRET_PATTERNS:
         if label == "高熵令牌":
@@ -5082,7 +5082,7 @@ def redaction_rule_pack() -> dict:
     )
     return {
         "version": REDACTION_PACK_VERSION,
-        "source": "easy_ai/agent-hooks/check_command.py",
+        "source": "guards/check_command.py",
         "fixedPrefixPatterns": fixed_prefix,
         "contextualPatterns": contextual,
         "envFile": {"regex": ENV_FILE_RE.pattern, "flags": "i"},

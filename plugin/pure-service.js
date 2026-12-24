@@ -6,19 +6,25 @@
  * `@Remote` descriptors when supported by the DSH host.
  *
  * Audit design (§4.4):
- *  - Reuses `ctx.tokenMeter` (`tokenUsage`, `contextBreakdown`,
- *    `deriveTurnTokenUsage(events)`); NEVER reads token counts from `turn/end`.
+ *  - Reads DSH rc.5 `ctx.sessionProjections` (`tokenUsage`, `contextBreakdown`)
+ *    and falls back to legacy `ctx.tokenMeter` shims; NEVER reads token counts
+ *    from `turn/end`.
  *  - Aggregates tool call counts, tool latencies, and per-role latencies from
  *    `tool/call` & `tool/result` events across main + child sessions.
  *  - Explicitly marks `contextBreakdown` as heuristic estimation.
  *  - Returns ONLY counts, latencies, and token summaries — NEVER prompts,
  *    model outputs, tool outputs, or credentials.
  */
-import { spawnSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { normalizePureConfig } from './config.js'
+import { getService } from './ctx-service.js'
+
+const execFileAsync = promisify(execFile)
 
 export const name = 'dsh-pure-service'
-export const inject = { optional: ['pureConfig', 'pureStateStore', 'tokenMeter', 'sessions', 'subagents', 'modelCatalog'] }
+// All collaborators are optional and resolved through ctx.get() at call time.
+export const inject = []
 
 export const AUDIT_TARGET_BYTES = 4096
 export const AUDIT_HARD_MAX_BYTES = 32768
@@ -36,23 +42,16 @@ function parseAgyModelsOutput(stdout) {
   return models
 }
 
-function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
+async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
   try {
-    const res = spawnSync(agyBin, ['models'], {
+    const { stdout } = await execFileAsync(agyBin, ['models'], {
       encoding: 'utf8',
       timeout: timeoutMs,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      maxBuffer: 256 * 1024,
     })
-    if (res.error || res.status !== 0) {
-      return {
-        available: false,
-        models: [],
-        error: res.error ? res.error.message : `agy models exited with code ${res.status}`,
-      }
-    }
     return {
       available: true,
-      models: parseAgyModelsOutput(res.stdout),
+      models: parseAgyModelsOutput(stdout),
       error: null,
     }
   } catch (error) {
@@ -65,7 +64,9 @@ function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
 }
 
 /**
- * Compute tool call counts and latency totals from session events (`tool/call`, `tool/result`).
+ * Compute tool call counts and latency totals from session events.
+ * Supports DSH rc.5 `SessionEvent` (`{type, data, time}`, tool/result carries
+ * `data.message.toolCallId/isError`) as well as legacy flat test/event shapes.
  * Never extracts tool arguments or tool outputs.
  */
 function aggregateToolEvents(events) {
@@ -77,28 +78,35 @@ function aggregateToolEvents(events) {
 
   for (const ev of events ?? []) {
     if (!ev || typeof ev !== 'object') continue
+    const data = ev.data && typeof ev.data === 'object' && !Array.isArray(ev.data) ? ev.data : ev
     const type = ev.type
+    const timestamp = typeof ev.time === 'number'
+      ? ev.time
+      : (typeof data.timestamp === 'number' ? data.timestamp : null)
     if (type === 'tool/call') {
-      const id = ev.callId ?? ev.id
-      const toolName = typeof ev.name === 'string' ? ev.name : 'unknown'
-      const ts = typeof ev.timestamp === 'number' ? ev.timestamp : null
+      const id = data.callId ?? data.id ?? ev.callId ?? ev.id
+      const toolName = typeof data.name === 'string' ? data.name : 'unknown'
       totalCalls++
       const bucket = byTool.get(toolName) ?? { calls: 0, errors: 0, totalMs: 0 }
       bucket.calls++
       byTool.set(toolName, bucket)
-      if (id !== undefined && ts !== null) startTimes.set(id, { toolName, ts })
+      if (id !== undefined && timestamp !== null) startTimes.set(id, { toolName, ts: timestamp })
     } else if (type === 'tool/result') {
-      const id = ev.callId ?? ev.id
+      const message = data.message && typeof data.message === 'object' ? data.message : null
+      const id = data.callId ?? data.id ?? ev.callId ?? ev.id ?? message?.toolCallId
       const started = id !== undefined ? startTimes.get(id) : undefined
-      const toolName = typeof ev.name === 'string' ? ev.name : (started?.toolName ?? 'unknown')
+      const toolName = typeof data.name === 'string' ? data.name : (started?.toolName ?? 'unknown')
       const bucket = byTool.get(toolName) ?? { calls: 0, errors: 0, totalMs: 0 }
-      if (ev.isError === true) {
+      const isError = data.isError === true || ev.isError === true || message?.isError === true
+      if (isError) {
         totalErrors++
         bucket.errors++
       }
-      let durationMs = typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) ? ev.durationMs : null
-      if (durationMs === null && started && typeof ev.timestamp === 'number') {
-        durationMs = Math.max(0, ev.timestamp - started.ts)
+      let durationMs = typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)
+        ? data.durationMs
+        : (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) ? ev.durationMs : null)
+      if (durationMs === null && started && timestamp !== null) {
+        durationMs = Math.max(0, timestamp - started.ts)
       }
       if (durationMs !== null) {
         totalDurationMs += durationMs
@@ -121,15 +129,62 @@ function aggregateToolEvents(events) {
   }
 }
 
-function readEventsOfSession(session) {
+async function readEventsOfSession(session) {
   if (!session) return []
   if (typeof session.getEvents === 'function') return session.getEvents() ?? []
   if (Array.isArray(session.events)) return session.events
+  // DSH 0.3.0-rc.5 Session: snapshotEvents() is sync; readEvents() is async.
+  if (typeof session.snapshotEvents === 'function') return session.snapshotEvents() ?? []
+  if (typeof session.readEvents === 'function') {
+    try { return (await session.readEvents()) ?? [] } catch { return [] }
+  }
   return []
 }
 
-function extractTokenUsage(tokenMeter, session, events) {
-  if (!tokenMeter) {
+// shortcut: 4 concurrent cold child-session reads, raise only after a measured
+// large-fanout refresh shows this is the bottleneck.
+const CHILD_AUDIT_CONCURRENCY = 4
+
+async function mapWithConcurrency(items, limit, worker) {
+  const results = new Array(items.length)
+  let next = 0
+  const run = async () => {
+    for (;;) {
+      const index = next++
+      if (index >= items.length) return
+      results[index] = await worker(items[index], index)
+    }
+  }
+  const settled = await Promise.allSettled(
+    Array.from({ length: Math.min(limit, items.length) }, () => run()),
+  )
+  const failed = settled.find(entry => entry.status === 'rejected')
+  if (failed) throw failed.reason
+  return results
+}
+
+/**
+ * DSH rc.5 `sessionQuery.observeSession()` returns a disposable
+ * `SessionObservation` lease. Release it after the audit has copied the data
+ * it needs; tolerate both Symbol.dispose (the real contract) and legacy
+ * dispose()/close() shims.
+ */
+function releaseAuditObservation(observation) {
+  try {
+    if (typeof observation?.[Symbol.dispose] === 'function') observation[Symbol.dispose]()
+    else if (typeof observation?.dispose === 'function') observation.dispose()
+    else if (typeof observation?.close === 'function') observation.close()
+  } catch { /* releasing a read lease is best-effort */ }
+}
+
+function safeNumber(value) {
+  const n = Number(value ?? 0)
+  return Number.isFinite(n) ? n : 0
+}
+
+/** Extract token usage/context breakdown from DSH projections or legacy tokenMeter shims. */
+function extractTokenUsage(tokenMeter, session, events, ctx = null) {
+  if (!session) {
     return {
       source: 'unavailable',
       tokenUsage: null,
@@ -138,92 +193,220 @@ function extractTokenUsage(tokenMeter, session, events) {
       turnTotals: null,
     }
   }
-  const tokenUsage = typeof tokenMeter.tokenUsage === 'function'
-    ? tokenMeter.tokenUsage(session)
-    : (tokenMeter.tokenUsage ?? null)
-  const rawBreakdown = typeof tokenMeter.contextBreakdown === 'function'
-    ? tokenMeter.contextBreakdown(session)
-    : (tokenMeter.contextBreakdown ?? null)
-  const derivedTurns = typeof tokenMeter.deriveTurnTokenUsage === 'function'
-    ? (tokenMeter.deriveTurnTokenUsage(events) ?? [])
-    : []
 
-  const safeUsage = tokenUsage && typeof tokenUsage === 'object'
+  let tokenUsageRaw = null
+  let breakdownRaw = null
+  let source = 'unavailable'
+
+  // DSH 0.3.0-rc.5: token usage and context breakdown are registered session
+  // projections; `ctx.tokenMeter` exposes measurement methods, not these two
+  // wire values, so read the projection snapshot when available.
+  const projections = ctx ? getService(ctx, 'sessionProjections') : undefined
+  if (projections && typeof projections.getProjections === 'function') {
+    try {
+      // `getProjections` accepts a Session or ReadonlySessionData. A
+      // sessionQuery observation carries its own immutable projection snapshot
+      // (and `data` as the ReadonlySessionData fallback).
+      let snapshot = null
+      if (session.projections && typeof session.projections === 'object'
+        && session.projections.values && typeof session.projections.values === 'object') {
+        snapshot = session.projections
+      } else {
+        const subject = typeof session.readonlyView === 'function'
+          ? session
+          : (session.data && typeof session.data === 'object' ? session.data : null)
+        if (subject) snapshot = projections.getProjections(subject, ['tokenUsage', 'contextBreakdown'])
+      }
+      if (snapshot?.values?.tokenUsage && typeof snapshot.values.tokenUsage === 'object') {
+        tokenUsageRaw = snapshot.values.tokenUsage
+        source = 'ctx.sessionProjections'
+      }
+      if (snapshot?.values?.contextBreakdown && typeof snapshot.values.contextBreakdown === 'object') {
+        breakdownRaw = snapshot.values.contextBreakdown
+      }
+    } catch { /* fall through to legacy shims */ }
+  }
+
+  // Legacy/embedded tokenMeter contract used by earlier specs and unit tests.
+  if (!tokenUsageRaw && tokenMeter) {
+    if (typeof tokenMeter.tokenUsage === 'function') {
+      try { tokenUsageRaw = tokenMeter.tokenUsage(session) } catch { tokenUsageRaw = null }
+    } else if (tokenMeter.tokenUsage && typeof tokenMeter.tokenUsage === 'object') {
+      tokenUsageRaw = tokenMeter.tokenUsage
+    }
+    if (tokenUsageRaw) source = 'ctx.tokenMeter'
+  }
+  if (!breakdownRaw && tokenMeter) {
+    if (typeof tokenMeter.contextBreakdown === 'function') {
+      try { breakdownRaw = tokenMeter.contextBreakdown(session) } catch { breakdownRaw = null }
+    } else if (tokenMeter.contextBreakdown && typeof tokenMeter.contextBreakdown === 'object') {
+      breakdownRaw = tokenMeter.contextBreakdown
+    }
+  }
+
+  let derivedTurns = []
+  if (tokenMeter && typeof tokenMeter.deriveTurnTokenUsage === 'function') {
+    try { derivedTurns = tokenMeter.deriveTurnTokenUsage(events) ?? [] } catch { derivedTurns = [] }
+  }
+
+  const safeUsage = tokenUsageRaw && typeof tokenUsageRaw === 'object'
     ? {
-        inputTokens: Number(tokenUsage.inputTokens ?? tokenUsage.uncachedInputTokens ?? 0),
-        cachedInputTokens: Number(tokenUsage.cachedInputTokens ?? tokenUsage.cacheReadTokens ?? 0),
-        cacheWriteTokens: Number(tokenUsage.cacheWriteTokens ?? 0),
-        outputTokens: Number(tokenUsage.outputTokens ?? 0),
+        inputTokens: safeNumber(tokenUsageRaw.inputTokens ?? tokenUsageRaw.uncachedInputTokens),
+        cachedInputTokens: safeNumber(tokenUsageRaw.cachedInputTokens ?? tokenUsageRaw.cacheReadTokens),
+        cacheWriteTokens: safeNumber(tokenUsageRaw.cacheWriteTokens),
+        outputTokens: safeNumber(tokenUsageRaw.outputTokens),
       }
     : null
 
-  const safeBreakdown = rawBreakdown && typeof rawBreakdown === 'object'
+  const safeBreakdown = breakdownRaw && typeof breakdownRaw === 'object'
     ? {
-        systemTokens: Number(rawBreakdown.system ?? rawBreakdown.systemTokens ?? 0),
-        toolsTokens: Number(rawBreakdown.tools ?? rawBreakdown.toolsTokens ?? 0),
-        messagesTokens: Number(rawBreakdown.messages ?? rawBreakdown.messageTokens ?? 0),
+        systemTokens: safeNumber(breakdownRaw.system ?? breakdownRaw.systemTokens),
+        toolsTokens: safeNumber(breakdownRaw.tools ?? breakdownRaw.toolsTokens),
+        messagesTokens: safeNumber(breakdownRaw.messages ?? breakdownRaw.messageTokens),
         isHeuristicEstimate: true,
-        estimationNote: 'Heuristic estimate from ctx.tokenMeter.contextBreakdown; not billing or exact attribution.',
+        estimationNote: 'Heuristic estimate from DSH contextBreakdown projection/tokenMeter; not billing or exact attribution.',
       }
     : null
 
   let turnInput = 0
   let turnOutput = 0
   for (const t of Array.isArray(derivedTurns) ? derivedTurns : []) {
-    turnInput += Number(t?.inputTokens ?? 0)
-    turnOutput += Number(t?.outputTokens ?? 0)
+    turnInput += safeNumber(t?.inputTokens)
+    turnOutput += safeNumber(t?.outputTokens)
+  }
+
+  let turnsCount = Array.isArray(derivedTurns) ? derivedTurns.length : 0
+  let turnTotals = turnsCount > 0 ? { inputTokens: turnInput, outputTokens: turnOutput } : null
+
+  // Actual DSH projection path: derive per-turn totals conservatively from
+  // assistant/message usage (never from turn/end, which has no usage field).
+  if (!turnTotals && source === 'ctx.sessionProjections' && Array.isArray(events)) {
+    let input = 0
+    let output = 0
+    const turns = new Set()
+    for (const ev of events) {
+      if (!ev || ev.type !== 'assistant/message') continue
+      const data = ev.data && typeof ev.data === 'object' ? ev.data : ev
+      const usage = data.usage
+      if (!usage || typeof usage !== 'object') continue
+      turns.add(data.turn ?? ev.seq ?? turns.size)
+      input += safeNumber(usage.inputTokens ?? usage.uncachedInputTokens)
+      output += safeNumber(usage.outputTokens)
+    }
+    if (turns.size > 0) {
+      turnsCount = turns.size
+      turnTotals = { inputTokens: input, outputTokens: output }
+    }
   }
 
   return {
-    source: 'ctx.tokenMeter',
+    source,
     tokenUsage: safeUsage,
     contextBreakdown: safeBreakdown,
-    turnsCount: Array.isArray(derivedTurns) ? derivedTurns.length : 0,
-    turnTotals: { inputTokens: turnInput, outputTokens: turnOutput },
+    turnsCount,
+    turnTotals,
   }
 }
 
 export function createPureService(ctx, internals = {}) {
   const listAgyModelsFn = internals.listAgyModels ?? defaultListAgyModels
+  const now = internals.now ?? (() => Date.now())
+  const agyModelsTtlMs = internals.agyModelsTtlMs ?? 30_000
+  let agyModelsCache = null
+  let agyModelsInFlight = null
 
-  const getDshAuthorizedModels = async () => {
-    const subagents = ctx.get?.('subagents') ?? ctx.subagents
-    const catalog = ctx.get?.('modelCatalog') ?? ctx.modelCatalog
+  // `pure-models` is user-refreshed, never polled. A short TTL plus in-flight
+  // de-duplication prevents repeated `agy models` subprocesses when the panel
+  // is refreshed or several tabs ask at once.
+  const listAgyModelsCached = () => {
+    if (agyModelsTtlMs > 0 && agyModelsCache && now() < agyModelsCache.expiresAt) {
+      return Promise.resolve(agyModelsCache.value)
+    }
+    if (agyModelsInFlight) return agyModelsInFlight
+    agyModelsInFlight = Promise.resolve()
+      .then(() => listAgyModelsFn())
+      .then(result => {
+        const value = result && typeof result === 'object'
+          ? result
+          : { available: false, models: [], error: 'listAgyModels returned an invalid result' }
+        // Cache only successful catalog reads: a transient `agy` timeout or a
+        // just-fixed PATH/login must not keep showing the failure for 30s.
+        if (agyModelsTtlMs > 0 && value.available === true) {
+          agyModelsCache = { value, expiresAt: now() + agyModelsTtlMs }
+        }
+        return value
+      })
+      .finally(() => { agyModelsInFlight = null })
+    return agyModelsInFlight
+  }
+
+  const getDshAuthorizedModels = async ({ allowCatalogFallback = false } = {}) => {
+    const subagents = getService(ctx, 'subagents')
+    const selection = getService(ctx, 'subagentModelSelection')
+    const catalog = getService(ctx, 'modelCatalog')
     try {
+      // Compatibility with shims/tests that expose an explicit allowlist method.
       if (subagents && typeof subagents.listAuthorizedModels === 'function') {
         const list = await subagents.listAuthorizedModels()
-        return Array.isArray(list) ? list : []
+        return { models: Array.isArray(list) ? list : [], source: 'allowlist' }
       }
       if (subagents && typeof subagents.getModelSelectionAllowlist === 'function') {
         const list = await subagents.getModelSelectionAllowlist()
-        return Array.isArray(list) ? list : []
+        return { models: Array.isArray(list) ? list : [], source: 'allowlist' }
       }
-      if (catalog && typeof catalog.list === 'function') {
+      // DSH 0.3.0-rc.5 Host setting service. `allowedRoutes()` returns the live
+      // authorized routes, or undefined when explicit selection is disabled.
+      if (selection && typeof selection.allowedRoutes === 'function') {
+        const routes = selection.allowedRoutes()
+        if (Array.isArray(routes)) {
+          return {
+            models: routes
+              .map(route => ({ provider: String(route?.provider ?? ''), model: String(route?.model ?? '') }))
+              .filter(route => route.provider.length > 0 && route.model.length > 0),
+            source: 'allowlist',
+          }
+        }
+      }
+      if (allowCatalogFallback && catalog && typeof catalog.list === 'function') {
         const list = await catalog.list()
-        return Array.isArray(list) ? list : []
+        return { models: Array.isArray(list) ? list : [], source: 'catalog_fallback' }
       }
     } catch (error) {
       ctx.logger?.warn?.(`dsh-pure service: failed to read DSH model allowlist: ${error instanceof Error ? error.message : String(error)}`)
     }
-    return []
+    return { models: [], source: 'unavailable' }
   }
 
   return {
     getConfig() {
-      const cfgSvc = ctx.get?.('pureConfig') ?? ctx.pureConfig
+      const cfgSvc = getService(ctx, 'pureConfig')
       return cfgSvc ? cfgSvc.get() : normalizePureConfig({})
     },
 
     async saveConfig(nextConfig) {
-      const cfgSvc = ctx.get?.('pureConfig') ?? ctx.pureConfig
+      const cfgSvc = getService(ctx, 'pureConfig')
       if (!cfgSvc) throw new Error('dsh-pure config service is unavailable')
-      return cfgSvc.update(nextConfig, { persist: true })
+      if (typeof cfgSvc.updateWithMeta === 'function') {
+        const { config, persisted } = await cfgSvc.updateWithMeta(nextConfig, { persist: true })
+        return { ...config, persisted }
+      }
+      const saved = await cfgSvc.update(nextConfig, { persist: true })
+      return { ...saved, persisted: Boolean(cfgSvc.lastPersisted) }
+    },
+
+    lastSavePersisted() {
+      const cfgSvc = getService(ctx, 'pureConfig')
+      return Boolean(cfgSvc?.lastPersisted)
     },
 
     async listModels() {
-      const dshModels = await getDshAuthorizedModels()
-      const agy = listAgyModelsFn()
+      const [dshAuth, agy] = await Promise.all([
+        getDshAuthorizedModels({ allowCatalogFallback: true }),
+        listAgyModelsCached(),
+      ])
+      const dshModels = dshAuth.models
       return {
+        dshAuthorizedSource: dshAuth.source,
         dshAuthorized: dshModels.map(entry => ({
           provider: String(entry.provider ?? ''),
           model: String(entry.model ?? entry.id ?? ''),
@@ -241,9 +424,10 @@ export function createPureService(ctx, internals = {}) {
       if (provider === 'inherit' && model === 'inherit') {
         return { ok: true }
       }
-      const allowlist = await getDshAuthorizedModels()
+      // Security: authorization pre-check MUST ONLY trust dedicated subagent allowlist APIs,
+      // never generic modelCatalog.list()
+      const { models: allowlist } = await getDshAuthorizedModels({ allowCatalogFallback: false })
       if (allowlist.length === 0) {
-        // If host exposes an allowlist enforcement API, defer; if empty catalog, allow only inherit
         return {
           ok: false,
           reason: `DSH subagentModelSelection allowlist is empty or unavailable; cannot verify ${provider}/${model}`,
@@ -263,95 +447,162 @@ export function createPureService(ctx, internals = {}) {
       return { ok: true }
     },
 
-    async getAudit(agent) {
-      const session = agent?.session ?? null
-      const sessionId = session?.id ?? agent?.id ?? null
-      const tokenMeter = ctx.get?.('tokenMeter') ?? ctx.tokenMeter
-      const store = ctx.get?.('pureStateStore') ?? ctx.pureStateStore
-      const sessions = ctx.get?.('sessions') ?? ctx.sessions
+    async getAudit(agentOrSession) {
+      const tokenMeter = getService(ctx, 'tokenMeter')
+      const store = getService(ctx, 'pureStateStore')
+      const sessions = getService(ctx, 'sessions')
+      const sessionQuery = getService(ctx, 'sessionQuery')
 
-      const mainEvents = readEventsOfSession(session)
-      const mainTokens = extractTokenUsage(tokenMeter, session, mainEvents)
-      const mainTools = aggregateToolEvents(mainEvents)
-
-      // Cross-subagent aggregation: read child sessions mapped in state-store
-      const roleStats = {}
-      const childRecords = store && sessionId ? await store.listSubagentsByParent(sessionId) : []
-      for (const rec of childRecords) {
-        const role = rec.role ?? 'unknown'
-        const bucket = roleStats[role] ?? {
-          runs: 0,
-          active: 0,
-          completed: 0,
-          tripped: 0,
-          aborted: 0,
-          modelSteps: 0,
-          toolCalls: 0,
-          toolErrors: 0,
-          toolDurationMs: 0,
-          inputTokens: 0,
-          outputTokens: 0,
-        }
-        bucket.runs++
-        if (rec.status === 'active') bucket.active++
-        else if (rec.status === 'completed') bucket.completed++
-        else if (rec.status === 'tripped') bucket.tripped++
-        else if (rec.status === 'aborted') bucket.aborted++
-        bucket.modelSteps += Number(rec.counts?.modelSteps ?? 0)
-
-        let childSession = null
+      const loadAuditSession = async id => {
+        if (!id) return { session: null, release: null }
         if (sessions && typeof sessions.get === 'function') {
-          try { childSession = await sessions.get(rec.childId) } catch { childSession = null }
+          try {
+            const live = await sessions.get(id)
+            if (live) return { session: live, release: null }
+          } catch { /* fall through to cold query */ }
         }
-        if (childSession) {
-          const childEvents = readEventsOfSession(childSession)
-          const childTools = aggregateToolEvents(childEvents)
-          const childTokens = extractTokenUsage(tokenMeter, childSession, childEvents)
-          bucket.toolCalls += childTools.totalCalls
-          bucket.toolErrors += childTools.totalErrors
-          bucket.toolDurationMs += childTools.totalDurationMs
-          bucket.inputTokens += Number(childTokens.tokenUsage?.inputTokens ?? childTokens.turnTotals?.inputTokens ?? 0)
-          bucket.outputTokens += Number(childTokens.tokenUsage?.outputTokens ?? childTokens.turnTotals?.outputTokens ?? 0)
-        } else {
-          bucket.toolCalls += Number(rec.counts?.toolCalls ?? 0)
+        // DSH rc.5 cold sessions are not in ctx.sessions; sessionQuery exposes
+        // a live-preferred SessionObservation lease with the full event log.
+        if (sessionQuery && typeof sessionQuery.observeSession === 'function') {
+          try {
+            const observation = await sessionQuery.observeSession(id)
+            if (observation) {
+              return { session: observation, release: () => releaseAuditObservation(observation) }
+            }
+          } catch { /* missing/unreadable session */ }
         }
-        roleStats[role] = bucket
+        return { session: null, release: null }
       }
 
-      const easyagyRuns = store && sessionId ? await store.listEasyagyRunsByParent(sessionId) : []
-      const easyagySummary = {
-        total: easyagyRuns.length,
-        starting: easyagyRuns.filter(r => r.status === 'starting').length,
-        running: easyagyRuns.filter(r => r.status === 'running').length,
-        completed: easyagyRuns.filter(r => r.status === 'completed').length,
-        failed: easyagyRuns.filter(r => r.status === 'failed' || r.status === 'timed_out' || r.status === 'aborted').length,
-        canceled: easyagyRuns.filter(r => r.status === 'canceled').length,
+      let session = null
+      let sessionId = null
+      let mainRelease = null
+      if (typeof agentOrSession === 'string') {
+        sessionId = agentOrSession
+        const loaded = await loadAuditSession(sessionId)
+        session = loaded.session
+        mainRelease = loaded.release
+      } else if (agentOrSession && typeof agentOrSession === 'object') {
+        session = agentOrSession.session ?? null
+        sessionId = session?.id ?? agentOrSession.sessionId ?? agentOrSession.id ?? null
+        if (!session && sessionId) {
+          const loaded = await loadAuditSession(sessionId)
+          session = loaded.session
+          mainRelease = loaded.release
+        }
       }
 
-      const audit = {
-        sessionId,
-        generatedAt: new Date().toISOString(),
-        tokenSource: mainTokens.source,
-        tokenUsage: mainTokens.tokenUsage,
-        contextBreakdown: mainTokens.contextBreakdown,
-        turnsCount: mainTokens.turnsCount,
-        turnTotals: mainTokens.turnTotals,
-        mainTools,
-        byRole: roleStats,
-        easyagy: easyagySummary,
-      }
+      try {
+        const mainEvents = await readEventsOfSession(session)
+        const mainTokens = extractTokenUsage(tokenMeter, session, mainEvents, ctx)
+        const mainTools = aggregateToolEvents(mainEvents)
+        const nowMs = Date.now()
 
-      // Enforce compact payload (trim byTool breakdown if approaching 4 KiB target)
-      let bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
-      if (bytes > AUDIT_TARGET_BYTES && Object.keys(audit.mainTools.byTool).length > 8) {
-        const entries = Object.entries(audit.mainTools.byTool).slice(0, 8)
-        audit.mainTools = { ...audit.mainTools, byTool: Object.fromEntries(entries), truncated: true }
-        bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
+        // Cross-subagent aggregation: read child sessions mapped in state-store
+        const roleStats = {}
+        const childRecords = store && sessionId ? await store.listSubagentsByParent(sessionId) : []
+        // Cold child reads are independent; use bounded concurrency instead of
+        // adding one session-query round-trip per child serially. Each child's
+        // observation lease is released as soon as its stats are copied.
+        const childReads = await mapWithConcurrency(childRecords, CHILD_AUDIT_CONCURRENCY, async rec => {
+          const loaded = await loadAuditSession(rec.childId)
+          try {
+            if (!loaded.session) return { rec, missing: true }
+            const childEvents = await readEventsOfSession(loaded.session)
+            return {
+              rec,
+              missing: false,
+              tools: aggregateToolEvents(childEvents),
+              tokens: extractTokenUsage(tokenMeter, loaded.session, childEvents, ctx),
+            }
+          } finally {
+            loaded.release?.()
+          }
+        })
+        for (const read of childReads) {
+          const rec = read.rec
+          const role = rec.role ?? 'unknown'
+          const bucket = roleStats[role] ?? {
+            runs: 0,
+            active: 0,
+            completed: 0,
+            failed: 0,
+            tripped: 0,
+            aborted: 0,
+            missingSessions: 0,
+            modelSteps: 0,
+            toolCalls: 0,
+            toolErrors: 0,
+            toolDurationMs: 0,
+            wallDurationMs: 0,
+            inputTokens: 0,
+            outputTokens: 0,
+          }
+          bucket.runs++
+          if (rec.status === 'active') bucket.active++
+          else if (rec.status === 'completed') bucket.completed++
+          else if (rec.status === 'failed') bucket.failed++
+          else if (rec.status === 'tripped') bucket.tripped++
+          else if (rec.status === 'aborted') bucket.aborted++
+          bucket.modelSteps += Number(rec.counts?.modelSteps ?? 0)
+          if (typeof rec.createdAt === 'number') {
+            const endMs = rec.status === 'active'
+              ? nowMs
+              : (typeof rec.updatedAt === 'number' ? rec.updatedAt : nowMs)
+            bucket.wallDurationMs += Math.max(0, Math.round(endMs - rec.createdAt))
+          }
+
+          if (read.missing) {
+            bucket.missingSessions++
+            bucket.toolCalls += Number(rec.counts?.toolCalls ?? 0)
+          } else {
+            bucket.toolCalls += read.tools.totalCalls
+            bucket.toolErrors += read.tools.totalErrors
+            bucket.toolDurationMs += read.tools.totalDurationMs
+            bucket.inputTokens += Number(read.tokens.tokenUsage?.inputTokens ?? read.tokens.turnTotals?.inputTokens ?? 0)
+            bucket.outputTokens += Number(read.tokens.tokenUsage?.outputTokens ?? read.tokens.turnTotals?.outputTokens ?? 0)
+          }
+          roleStats[role] = bucket
+        }
+
+        const easyagyRuns = store && sessionId ? await store.listEasyagyRunsByParent(sessionId) : []
+        const easyagySummary = {
+          total: easyagyRuns.length,
+          starting: easyagyRuns.filter(r => r.status === 'starting').length,
+          running: easyagyRuns.filter(r => r.status === 'running').length,
+          completed: easyagyRuns.filter(r => r.status === 'completed').length,
+          failed: easyagyRuns.filter(r => r.status === 'failed' || r.status === 'timed_out' || r.status === 'aborted').length,
+          canceled: easyagyRuns.filter(r => r.status === 'canceled').length,
+        }
+
+        const audit = {
+          sessionId,
+          mainSessionMissing: !session,
+          generatedAt: new Date().toISOString(),
+          tokenSource: mainTokens.source,
+          tokenUsage: mainTokens.tokenUsage,
+          contextBreakdown: mainTokens.contextBreakdown,
+          turnsCount: mainTokens.turnsCount,
+          turnTotals: mainTokens.turnTotals,
+          mainTools,
+          byRole: roleStats,
+          easyagy: easyagySummary,
+        }
+
+        // Enforce compact payload (trim byTool breakdown if approaching 4 KiB target)
+        let bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
+        if (bytes > AUDIT_TARGET_BYTES && Object.keys(audit.mainTools.byTool).length > 8) {
+          const entries = Object.entries(audit.mainTools.byTool).slice(0, 8)
+          audit.mainTools = { ...audit.mainTools, byTool: Object.fromEntries(entries), truncated: true }
+          bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
+        }
+        if (bytes > AUDIT_HARD_MAX_BYTES) {
+          throw new Error(`dsh-pure audit payload exceeded ${AUDIT_HARD_MAX_BYTES} bytes (${bytes})`)
+        }
+        return audit
+      } finally {
+        mainRelease?.()
       }
-      if (bytes > AUDIT_HARD_MAX_BYTES) {
-        throw new Error(`dsh-pure audit payload exceeded ${AUDIT_HARD_MAX_BYTES} bytes (${bytes})`)
-      }
-      return audit
     },
   }
 }

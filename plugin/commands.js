@@ -1,3 +1,4 @@
+import { getService } from './ctx-service.js'
 /**
  * DSH-Pure Session Commands Remote interface (`commands.js`).
  *
@@ -8,10 +9,14 @@
  *
  * Contract (§4.4):
  *  - ALL three commands set `recordInput: false` (still acknowledging that DSH
- *    logs `command/done` with `result.text`, so outputs are minimized, never
- *    carry secrets/credentials, and are hard-capped at 32 KiB).
+ *    logs `command/done` with `result.text`), so outputs are minimized, never
+ *    carry secrets/credentials, and are hard-capped at 32 KiB.
  *  - Both `rawInput` and `CommandResult.text` use versioned JSON envelopes
  *    (`schemaVersion: 1`).
+ *
+ * DSH 0.3.0-rc.5 command definitions use `handler(invocation)` and return a
+ * `CommandResult` (`{ kind: 'success' | 'error', text }`). The `execute` alias
+ * is retained for local tests/embedders that call the legacy shape directly.
  */
 export const name = 'dsh-pure-commands'
 export const inject = ['commands', 'pureService']
@@ -35,9 +40,9 @@ function encodeEnvelope(envelope) {
       ok: false,
       error: `Command result exceeded hard cap (${bytes} > ${MAX_RESULT_BYTES} bytes)`,
     })
-    return { text: overflow }
+    return { ok: false, text: overflow }
   }
-  return { text }
+  return { ok: envelope.ok === true, text }
 }
 
 function okResult(data) {
@@ -81,8 +86,8 @@ export function parseCommandEnvelope(rawInput, { allowEmpty = false, defaultOp =
 }
 
 export function apply(ctx) {
-  const commands = ctx.get?.('commands') ?? ctx.commands
-  const service = ctx.get?.('pureService') ?? ctx.pureService
+  const commands = getService(ctx, 'commands')
+  const service = getService(ctx, 'pureService')
   if (!commands || typeof commands.register !== 'function') {
     throw new Error('dsh-pure commands requires ctx.commands.register')
   }
@@ -92,11 +97,37 @@ export function apply(ctx) {
 
   const disposers = []
 
-  disposers.push(commands.register({
+  // Wrap an internal envelope runner into both DSH rc.5's `handler(invocation)`
+  // contract and the legacy `execute(agent, rawInput) -> { text }` test shim.
+  const register = ({ name: commandName, description, run }) => {
+    const safeRun = async (agent, rawInput) => {
+      try {
+        return await run(agent, typeof rawInput === 'string' ? rawInput : '')
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error))
+      }
+    }
+    disposers.push(commands.register({
+      name: commandName,
+      description,
+      recordInput: false,
+      async handler(invocation) {
+        const result = await safeRun(invocation?.agent ?? null, invocation?.rawInput ?? '')
+        return result.ok
+          ? { kind: 'success', text: result.text }
+          : { kind: 'error', text: result.text }
+      },
+      async execute(agent, rawInput) {
+        const result = await safeRun(agent, rawInput)
+        return { text: result.text }
+      },
+    }))
+  }
+
+  register({
     name: COMMAND_NAMES.CONFIG,
     description: 'DSH-Pure role/model/budget config RPC (JSON envelope)',
-    recordInput: false,
-    async execute(_agent, rawInput) {
+    async run(_agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: false })
       if (!parsed.ok) return errorResult(parsed.error)
       const { op, config } = parsed.envelope
@@ -105,24 +136,30 @@ export function apply(ctx) {
           return okResult(service.getConfig())
         }
         if (op === 'save') {
-          if (config === undefined) {
-            return errorResult('op "save" requires a "config" object')
+          const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+          if (!isPlain(config)) {
+            return errorResult('op "save" requires a non-null "config" object')
+          }
+          if (!isPlain(config.roles) || !isPlain(config.budgets) || !isPlain(config.workflow)) {
+            return errorResult('op "save" requires a complete config with "roles", "budgets", and "workflow" objects')
           }
           const saved = await service.saveConfig(config)
-          return okResult(saved)
+          const persisted = typeof saved?.persisted === 'boolean'
+            ? saved.persisted
+            : (typeof service.lastSavePersisted === 'function' ? service.lastSavePersisted() : true)
+          return okResult({ ...saved, persisted })
         }
         return errorResult(`Unsupported pure-config op: ${op}`)
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }
     },
-  }))
+  })
 
-  disposers.push(commands.register({
+  register({
     name: COMMAND_NAMES.MODELS,
     description: 'DSH-Pure authorized DSH + Antigravity CLI models RPC (JSON envelope)',
-    recordInput: false,
-    async execute(_agent, rawInput) {
+    async run(_agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: true, defaultOp: 'list' })
       if (!parsed.ok) return errorResult(parsed.error)
       if (parsed.envelope.op !== 'list') {
@@ -134,13 +171,12 @@ export function apply(ctx) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }
     },
-  }))
+  })
 
-  disposers.push(commands.register({
+  register({
     name: COMMAND_NAMES.AUDIT,
     description: 'DSH-Pure zero-context-overhead session audit RPC (JSON envelope)',
-    recordInput: false,
-    async execute(agent, rawInput) {
+    async run(agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: true, defaultOp: 'audit' })
       if (!parsed.ok) return errorResult(parsed.error)
       if (parsed.envelope.op !== 'audit') {
@@ -152,7 +188,7 @@ export function apply(ctx) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }
     },
-  }))
+  })
 
   ctx.effect?.(() => () => {
     for (const dispose of disposers) {

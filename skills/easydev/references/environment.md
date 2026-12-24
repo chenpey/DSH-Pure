@@ -9,7 +9,7 @@
 - `runner: "dsh_subagent"`：`{ runner, provider, model, reasoningEffort }`，派发前自动预检 Host `subagentModelSelection` 白名单；`scout`、`dev`、`research` 仅允许 `dsh_subagent`。
 - `runner: "easyagy"`：`{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不参与 Host allowlist 预检）；仅 `design`、`review` 可选。
 - 运行时硬熔断预算（`budgets.<role>`）：`maxModelSteps`、`maxToolCalls`、`maxConsecutiveErrors`（默认 3 次连续同错），触发后经三层硬熔断立即锁存 `tripped` 并中止。
-- 工作流默认软预算（`workflow`）：`defaultDesignRounds: 2`、`defaultReviewRounds: 2`（用户或任务显式指定时可覆盖）。
+- 工作流默认软预算（`workflow`）：`defaultDesignRounds: 2`、`defaultReviewRounds: 2`（用户或任务显式指定时可覆盖）。主代理建账前用 `pure-config get` 读取 `data.workflow`，并以 `ledger.py init --d-max <defaultDesignRounds> --r-max <defaultReviewRounds>` 传入；未读取时按默认 2 轮。
 
 ## 分派与监督
 

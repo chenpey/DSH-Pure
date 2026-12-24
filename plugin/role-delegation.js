@@ -22,17 +22,20 @@
  *      - `easyagy_wait` / `easyagy_cancel` enforce ownership & controlled temp root,
  *        and self-heal `starting` runs via runner lock / supervisor identity / artifacts.
  */
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { ROLES } from './config.js'
-import { activeHandles as defaultActiveHandles, TERMINAL_EASYAGY_STATUSES } from './state-store.js'
+import { TERMINAL_EASYAGY_STATUSES } from './state-store.js'
+import { getService } from './ctx-service.js'
 
 export const name = 'dsh-pure-role-delegation'
-export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService']
+// Cordis inject is a service-key array; agentPresets/subagents are optional
+// and resolved through ctx.get() at call time.
+export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService', 'pureLivenessGovernor']
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   scout: Object.freeze(['read', 'glob', 'grep']),
@@ -54,6 +57,8 @@ export const ROLE_TOOL_NAMES = Object.freeze({
 export const STARTING_GRACE_MS = 60_000
 export const EASYAGY_DEFAULT_WAIT_SEC = 45
 export const EASYAGY_GRACE_SEC = 30
+const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
+const EASYAGY_MODEL_TIER_RE = /-(none|low|medium|high|xhigh|max)$/iu
 
 const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/easyagy/scripts/agy_run.py', import.meta.url))
 const SUPERVISOR_IDENTITY_FILE = '.easyagy-supervisor.json'
@@ -65,9 +70,48 @@ function defaultEasyagyRoot() {
 function getSessionEvents(agent) {
   const session = agent?.session
   if (!session) return []
+  // Legacy/test shims
   if (typeof session.getEvents === 'function') return session.getEvents() ?? []
   if (Array.isArray(session.events)) return session.events
+  // DSH 0.3.0-rc.5 Session: synchronous snapshotEvents() (readEvents() is the
+  // async full-log variant) rather than a flat events array or getEvents().
+  if (typeof session.snapshotEvents === 'function') return session.snapshotEvents() ?? []
+  if (typeof session.ownEvents === 'function') return session.ownEvents() ?? []
   return []
+}
+
+/**
+ * Resolve the nearest existing ancestor via `realpathSync` and join the remaining tail.
+ * Ensures macOS `/var/...` vs `/private/var/...` compare canonically even when target does not yet exist.
+ */
+function resolveRealWithTail(targetPath) {
+  const abs = resolve(targetPath)
+  const tail = []
+  let probe = abs
+  for (;;) {
+    try {
+      lstatSync(probe)
+      break
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err
+      const parent = dirname(probe)
+      if (parent === probe) return abs
+      tail.unshift(basename(probe))
+      probe = parent
+    }
+  }
+  const realBase = realpathSync(probe)
+  return tail.length > 0 ? join(realBase, ...tail) : realBase
+}
+
+function isStrictlyInside(parentReal, childReal) {
+  const rel = relative(parentReal, childReal)
+  return rel.length > 0 && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)
+}
+
+function isSameOrInside(parentReal, childReal) {
+  const rel = relative(parentReal, childReal)
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 /**
@@ -80,6 +124,8 @@ export function findSubagentDescriptor(agent) {
   const events = getSessionEvents(agent)
   for (const ev of events) {
     if (ev && typeof ev === 'object' && ev.type === 'subagent/descriptor') {
+      // DSH SessionEvent stores the descriptor payload under `.data`; older
+      // shims/tests used `.descriptor` or a flat event object.
       return ev.descriptor ?? ev.data ?? ev
     }
   }
@@ -91,13 +137,29 @@ export function findSubagentDescriptor(agent) {
  * root session metadata. Never guesses from agent name, label, or storage records.
  */
 export function isVerifiedUserForkRoot(agent) {
-  const header = agent?.session?.header
+  const session = agent?.session
+  const header = session?.header
   if (header && typeof header === 'object') {
+    // Explicit verified fork metadata when a host version supplies it.
     const forkMeta = header.userForkRoot ?? header.fork
     if (forkMeta && typeof forkMeta === 'object' && forkMeta.verified === true && forkMeta.isIndependentRoot === true) {
       return true
     }
+    // DSH 0.3.0-rc.5 authoritative classification: subagent children are
+    // stamped `origin: "subagent"`; an ordinary user fork is a seeded session
+    // with no subagent origin (`isSeeded: true`, `origin` absent). A side or
+    // rewind child is likewise not a managed subagent, and DSH forbids a side
+    // conversation from a subagent source.
+    if (header.origin === 'subagent') return false
+    if (header.isSeeded === true) {
+      // DSH rc.5 `buildForkCreation()` requires a fork boundary event, so an
+      // ordinary user fork always inherits at least one event. Requiring the
+      // positive count keeps seeded-but-unproven hosts on the managed side.
+      const inherited = session?.inheritedEventCount
+      if (typeof inherited === 'number' && inherited > 0) return true
+    }
   }
+  // Legacy host shims: an explicit session/fork event.
   const events = getSessionEvents(agent)
   for (const ev of events) {
     if (ev && typeof ev === 'object' && ev.type === 'session/fork') {
@@ -124,12 +186,45 @@ export function classifySession(agent) {
   if (isVerifiedUserForkRoot(agent)) {
     return { kind: 'user_fork_root', childId: null, descriptor }
   }
-  const childId = descriptor.childId ?? descriptor.sessionId ?? agent?.session?.id ?? agent?.id ?? null
-  return { kind: 'managed_subagent', childId, descriptor }
+  const descriptorChildId = descriptor.childId ?? descriptor.sessionId ?? null
+  const sessionId = agent?.session?.id ?? agent?.id ?? null
+  const childIdMismatch = Boolean(descriptorChildId && sessionId && descriptorChildId !== sessionId)
+  const childId = descriptorChildId ?? sessionId ?? null
+  return { kind: 'managed_subagent', childId, childIdMismatch, descriptor }
 }
 
 /**
- * Verify that `runDir` is strictly inside `controlledRoot` and is not a symlink.
+ * Verify that `controlledRoot` is a real directory owned by the current user (not a symlink).
+ */
+function ensureControlledRoot(controlledRoot) {
+  let st
+  try {
+    st = lstatSync(controlledRoot)
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      mkdirSync(controlledRoot, { recursive: true, mode: 0o700 })
+      st = lstatSync(controlledRoot)
+    } else {
+      throw err
+    }
+  }
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error('easyagy root must be a real directory (not a symlink)')
+  }
+  if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+    throw new Error('easyagy root is not owned by the current user')
+  }
+  if ((st.mode & 0o077) !== 0) {
+    // Tighten group/other permissions on an existing root before using it.
+    chmodSync(controlledRoot, 0o700)
+    st = lstatSync(controlledRoot)
+    if ((st.mode & 0o077) !== 0) throw new Error('easyagy root permissions must be 0700')
+  }
+  return realpathSync(controlledRoot)
+}
+
+/**
+ * Verify that `runDir` is strictly inside `controlledRoot` and is not a symlink (including dangling symlinks).
  */
 export function validateControlledRunDir(runDir, controlledRoot) {
   if (typeof runDir !== 'string' || runDir.length === 0 || runDir.includes('\0')) {
@@ -138,22 +233,42 @@ export function validateControlledRunDir(runDir, controlledRoot) {
   if (!isAbsolute(runDir)) {
     return { ok: false, reason: 'runDir must be an absolute path' }
   }
-  const rootResolved = existsSync(controlledRoot) ? realpathSync(controlledRoot) : resolve(controlledRoot)
-  const normalizedTarget = resolve(runDir)
-  if (normalizedTarget === rootResolved || !normalizedTarget.startsWith(rootResolved + sep)) {
-    return { ok: false, reason: 'runDir escapes controlled easyagy root' }
+
+  let rootResolved
+  try {
+    rootResolved = resolveRealWithTail(controlledRoot)
+  } catch {
+    return { ok: false, reason: 'Controlled easyagy root cannot be resolved' }
   }
-  if (existsSync(normalizedTarget)) {
-    const st = lstatSync(normalizedTarget)
-    if (st.isSymbolicLink() || !st.isDirectory()) {
+
+  const normalizedTarget = resolve(runDir)
+  // Check lstat directly (catches dangling symlinks where existsSync returns false)
+  let targetStat = null
+  try {
+    targetStat = lstatSync(normalizedTarget)
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      return { ok: false, reason: `Cannot inspect runDir: ${err.message}` }
+    }
+  }
+  if (targetStat) {
+    if (targetStat.isSymbolicLink() || !targetStat.isDirectory()) {
       return { ok: false, reason: 'runDir must be a real directory (not a symlink)' }
     }
-    const realTarget = realpathSync(normalizedTarget)
-    if (realTarget === rootResolved || !realTarget.startsWith(rootResolved + sep)) {
-      return { ok: false, reason: 'runDir realpath escapes controlled easyagy root' }
-    }
   }
-  return { ok: true, path: normalizedTarget }
+
+  let targetResolved
+  try {
+    targetResolved = resolveRealWithTail(normalizedTarget)
+  } catch {
+    return { ok: false, reason: 'runDir cannot be resolved (possible dangling symlink)' }
+  }
+
+  if (!isStrictlyInside(rootResolved, targetResolved)) {
+    return { ok: false, reason: 'runDir escapes controlled easyagy root' }
+  }
+
+  return { ok: true, path: targetResolved }
 }
 
 export function formatGoTimeoutSeconds(totalTimeoutSec) {
@@ -163,18 +278,27 @@ export function formatGoTimeoutSeconds(totalTimeoutSec) {
   return `${totalTimeoutSec}s`
 }
 
+const MAX_JSON_ARTIFACT_BYTES = 1024 * 1024
+
 function readJsonSafe(filePath) {
   try {
-    if (!existsSync(filePath)) return null
+    const st = lstatSync(filePath)
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_JSON_ARTIFACT_BYTES) return null
     return JSON.parse(readFileSync(filePath, 'utf8'))
   } catch {
     return null
   }
 }
 
-function mapFinalStatusToRunStatus(finalJson) {
+export function mapFinalStatusToRunStatus(finalJson) {
   const status = String(finalJson?.status ?? '').toUpperCase()
-  if (status === 'SUCCESS') return 'completed'
+  if (status === 'SUCCESS') {
+    const agy = finalJson?.easyagy
+    const valid = agy && typeof agy === 'object'
+      && agy.structured_output_valid === true
+      && agy.runner_exit_code === 0
+    return valid ? 'completed' : 'failed'
+  }
   if (status === 'CANCELED') return 'canceled'
   if (status === 'TIMED_OUT') return 'timed_out'
   return 'failed'
@@ -196,37 +320,293 @@ function makeJsonToolResult(payload) {
   }
 }
 
-function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60_000 } = {}) {
-  return spawnSync(pythonBin, [runnerPath, ...args], {
-    encoding: 'utf8',
-    timeout: timeoutMs,
-    stdio: ['ignore', 'pipe', 'pipe'],
+/**
+ * Validate an optional workspace-relative `cwd` against the active session
+ * workspace. Shared by the easyagy Host Runner and dsh_subagent delegation so
+ * the tool schema and both runners agree on the same boundary.
+ */
+function resolveWorkspaceCwd(agent, rawCwd) {
+  const sessionCwd = agent?.session?.header?.cwd ?? process.cwd()
+  if (rawCwd === undefined || rawCwd === null) return { ok: true, cwd: sessionCwd }
+  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+    return { ok: false, reason: 'cwd must be a non-empty workspace-relative path' }
+  }
+  try {
+    const sessionReal = resolveRealWithTail(sessionCwd)
+    const requestedReal = resolveRealWithTail(resolve(sessionCwd, rawCwd.trim()))
+    if (!isSameOrInside(sessionReal, requestedReal)) {
+      return { ok: false, reason: 'Requested cwd escapes active session workspace' }
+    }
+    return { ok: true, cwd: requestedReal }
+  } catch (error) {
+    return { ok: false, reason: `Invalid cwd: ${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+/**
+ * Map DSH-Pure's discriminated role config onto the DSH 0.3.0-rc.5
+ * `startActivation({ agentOptions })` contract. Inherit fields are omitted so
+ * the Host merges them over the parent's current route.
+ */
+function buildDshAgentOptions(roleCfg) {
+  const hasEffort = Boolean(roleCfg.reasoningEffort && roleCfg.reasoningEffort !== 'inherit')
+  if (roleCfg.provider === 'inherit' && roleCfg.model === 'inherit' && !hasEffort) return undefined
+  return {
+    ...(roleCfg.provider !== 'inherit' ? { provider: roleCfg.provider } : {}),
+    ...(roleCfg.model !== 'inherit' ? { model: roleCfg.model } : {}),
+    ...(hasEffort ? { reasoningEffort: roleCfg.reasoningEffort } : {}),
+  }
+}
+
+// Cap the model-facing easyagy wait payload well below the compaction pruner's
+// 8192-char threshold (cordis.patch.yml tool-result-pruner.thresholdChars)
+// while keeping the JSON intact. 6 KiB of UTF-8 bytes is at most 6144 chars,
+// leaving headroom for the surrounding tool-result envelope. The full artifact
+// remains on disk at `final_file` under the controlled run directory.
+const EASYAGY_WAIT_RESULT_MAX_BYTES = 6 * 1024
+const EASYAGY_WAIT_RESPONSE_MAX_CHARS = 4 * 1024
+// Scalar-only summary used when even the compacted result is too large. Any
+// other easyagy field (init.tools, warnings, ...) can be arbitrarily large.
+const EASYAGY_WAIT_EASY_SUMMARY_KEYS = Object.freeze([
+  'mode', 'model', 'effort', 'state', 'final_status', 'runner_exit_code',
+  'timed_out', 'canceled', 'structured_output_valid', 'duration_seconds',
+  'run_dir', 'final_file',
+])
+const EASYAGY_WAIT_SCALAR_MAX_CHARS = 256
+
+function boundScalar(value, maxChars = EASYAGY_WAIT_SCALAR_MAX_CHARS) {
+  if (typeof value === 'string') return value.length > maxChars ? value.slice(0, maxChars) : value
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'boolean') return value
+  return undefined
+}
+
+function compactEasyagySummary(easy) {
+  if (!easy || typeof easy !== 'object' || Array.isArray(easy)) return undefined
+  const summary = {}
+  for (const key of EASYAGY_WAIT_EASY_SUMMARY_KEYS) {
+    if (!Object.hasOwn(easy, key)) continue
+    const value = boundScalar(easy[key])
+    if (value !== undefined) summary[key] = value
+  }
+  return summary
+}
+
+/**
+ * Strip redundant payload from `final.json` for `easyagy_wait`:
+ *  - when structured_output is valid, omit the duplicated `response` text;
+ *  - otherwise keep a bounded response excerpt for debugging;
+ *  - always expose `final_file` so the main agent can read the intact file;
+ *  - if the value still exceeds the cap, return a metadata-only projection
+ *    instead of a truncated/corrupt JSON fragment.
+ */
+export function compactEasyagyFinalJson(finalJson, finalPath = null) {
+  if (!finalJson || typeof finalJson !== 'object' || Array.isArray(finalJson)) return finalJson
+  const easy = finalJson.easyagy && typeof finalJson.easyagy === 'object' && !Array.isArray(finalJson.easyagy)
+    ? finalJson.easyagy
+    : null
+  const structuredValid = easy?.structured_output_valid === true && finalJson.structured_output !== undefined
+  const result = {}
+  if (Object.hasOwn(finalJson, 'status')) result.status = finalJson.status
+  if (Object.hasOwn(finalJson, 'conversation_id')) result.conversation_id = finalJson.conversation_id
+  if (Object.hasOwn(finalJson, 'error')) result.error = finalJson.error
+  if (structuredValid) {
+    result.structured_output = finalJson.structured_output
+  } else if (Object.hasOwn(finalJson, 'response')) {
+    const response = finalJson.response
+    if (typeof response === 'string' && response.length > EASYAGY_WAIT_RESPONSE_MAX_CHARS) {
+      result.response = response.slice(0, EASYAGY_WAIT_RESPONSE_MAX_CHARS)
+      result.responseTruncated = true
+      result.responseBytes = Buffer.byteLength(response, 'utf8')
+    } else {
+      result.response = response
+    }
+  }
+  if (easy) result.easyagy = easy
+  if (finalPath) result.final_file = finalPath
+  if (!structuredValid) {
+    // Preserve any other small top-level fields except the already-handled response.
+    for (const [key, value] of Object.entries(finalJson)) {
+      if (key === 'response' || Object.hasOwn(result, key)) continue
+      result[key] = value
+    }
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8')
+  if (bytes > EASYAGY_WAIT_RESULT_MAX_BYTES) {
+    const boundedConversationId = boundScalar(finalJson.conversation_id)
+    const boundedError = boundScalar(finalJson.error)
+    const easySummary = compactEasyagySummary(easy)
+    const fallback = {
+      status: boundScalar(finalJson.status),
+      ...(boundedConversationId !== undefined ? { conversation_id: boundedConversationId } : {}),
+      ...(boundedError !== undefined ? { error: boundedError } : {}),
+      structured_output_omitted: structuredValid || Object.hasOwn(finalJson, 'structured_output'),
+      structured_output_bytes: Object.hasOwn(finalJson, 'structured_output')
+        ? Buffer.byteLength(JSON.stringify(finalJson.structured_output ?? null), 'utf8')
+        : 0,
+      ...(easySummary && Object.keys(easySummary).length > 0 ? { easyagy: easySummary } : {}),
+      ...(finalPath ? { final_file: finalPath } : {}),
+      result_truncated: true,
+      result_bytes: bytes,
+    }
+    if (Buffer.byteLength(JSON.stringify(fallback), 'utf8') <= EASYAGY_WAIT_RESULT_MAX_BYTES) return fallback
+    // Pathological strings (status/error/path) must not defeat the hard cap.
+    const minimal = {
+      status: boundScalar(finalJson.status, 64),
+      result_truncated: true,
+      result_bytes: bytes,
+    }
+    if (Buffer.byteLength(JSON.stringify(minimal), 'utf8') <= EASYAGY_WAIT_RESULT_MAX_BYTES) return minimal
+    return { result_truncated: true, result_bytes: bytes }
+  }
+  return result
+}
+
+// DSH 0.3.0-rc.5 `tools.register()` requires a ToolDefinition with a mandatory
+// `output: { schema, render }`; tool bodies return the canonical value and
+// throw on failure (the Host materializes the isError envelope).
+const PURE_TOOL_OUTPUT_SCHEMA = Object.freeze({ type: 'object' })
+function renderPureToolOutput(_args, value) {
+  return [{ type: 'text', text: JSON.stringify(value) }]
+}
+function canonicalToolValue(result) {
+  if (result?.isError) {
+    const info = result.error?.info
+    const message = result.error?.message ?? 'dsh-pure tool failed'
+    const error = new Error(info?.code ? `[${info.code}] ${message}` : message)
+    if (info?.code) error.code = info.code
+    throw error
+  }
+  return result?.value ?? null
+}
+
+/**
+ * Async runner spawn (never blocks Host event loop) with hard timeout SIGKILL,
+ * bounded stdout/stderr, and optional AbortSignal support.
+ */
+function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60_000, signal = null } = {}) {
+  return new Promise(resolvePromise => {
+    let settled = false
+    let timedOut = false
+    let outBytes = 0
+    let errBytes = 0
+    const outChunks = []
+    const errChunks = []
+    let timer = null
+    let child = null
+
+    const finish = result => {
+      if (settled) return
+      settled = true
+      if (timer !== null) clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+      resolvePromise(result)
+    }
+
+    const killChild = () => {
+      if (!child || child.killed) return
+      try { child.kill('SIGKILL') } catch {}
+    }
+
+    const onAbort = () => {
+      killChild()
+      finish({ status: null, stdout: Buffer.concat(outChunks).toString('utf8'), stderr: 'aborted', error: new Error('Runner aborted by signal') })
+    }
+
+    if (signal?.aborted) {
+      finish({ status: null, stdout: '', stderr: 'aborted', error: new Error('Runner aborted by signal') })
+      return
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+
+    try {
+      child = spawn(pythonBin, [runnerPath, ...args], {
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+    } catch (error) {
+      finish({ status: null, stdout: '', stderr: '', error })
+      return
+    }
+
+    timer = setTimeout(() => {
+      timedOut = true
+      killChild()
+    }, timeoutMs)
+    timer.unref?.()
+
+    child.stdout.on('data', chunk => {
+      if (outBytes < MAX_RUNNER_OUTPUT_BYTES) {
+        const remaining = MAX_RUNNER_OUTPUT_BYTES - outBytes
+        outChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk)
+        outBytes += chunk.length
+      }
+    })
+    child.stderr.on('data', chunk => {
+      if (errBytes < MAX_RUNNER_OUTPUT_BYTES) {
+        const remaining = MAX_RUNNER_OUTPUT_BYTES - errBytes
+        errChunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk)
+        errBytes += chunk.length
+      }
+    })
+    child.on('error', error => {
+      finish({
+        status: null,
+        stdout: Buffer.concat(outChunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+        error,
+      })
+    })
+    child.on('close', (code, sig) => {
+      const stdout = Buffer.concat(outChunks).toString('utf8')
+      const stderr = Buffer.concat(errChunks).toString('utf8')
+      if (timedOut) {
+        finish({ status: code, stdout, stderr, error: new Error(`Runner timed out after ${timeoutMs}ms`) })
+        return
+      }
+      if (sig) {
+        finish({ status: code, stdout, stderr, error: new Error(`Runner terminated by signal ${sig}`) })
+        return
+      }
+      finish({ status: code, stdout, stderr, error: null })
+    })
   })
 }
 
 export function createRoleDelegation(ctx, internals = {}) {
-  const handles = internals.activeHandles ?? defaultActiveHandles
+  let handles = internals.activeHandles ?? null
   const easyagyRoot = internals.easyagyRoot ?? defaultEasyagyRoot()
   const agyRunnerPath = internals.agyRunnerPath ?? BUNDLED_AGY_RUNNER
   const pythonBin = internals.pythonBin ?? process.env.DSH_PURE_PYTHON_PATH ?? 'python3'
   const spawnRunner = internals.spawnRunner ?? defaultSpawnRunner
   const now = internals.now ?? (() => Date.now())
   const startingGraceMs = internals.startingGraceMs ?? STARTING_GRACE_MS
+  const requireGovernor = internals.requireGovernor ?? false
+  const presetId = internals.presetId ?? 'dsh-pure'
 
   const getStore = () => {
-    const store = ctx.get?.('pureStateStore') ?? ctx.pureStateStore
+    const store = getService(ctx, 'pureStateStore')
     if (!store) throw new Error('dsh-pure role-delegation: pureStateStore is unavailable (fail-closed)')
     return store
   }
 
+  // Share the per-store handle map owned by `pureStateStore`; never a module
+  // singleton, so overlapping plugin instances/reloads cannot clear each other.
+  const getHandles = () => {
+    if (handles) return handles
+    const store = getStore()
+    if (!(store.activeHandles instanceof Map)) store.activeHandles = new Map()
+    handles = store.activeHandles
+    return handles
+  }
+
   const getConfig = () => {
-    const cfg = ctx.get?.('pureConfig') ?? ctx.pureConfig
+    const cfg = getService(ctx, 'pureConfig')
     if (!cfg) throw new Error('dsh-pure role-delegation: pureConfig is unavailable')
     return cfg
   }
 
-  const getService = () => {
-    const svc = ctx.get?.('pureService') ?? ctx.pureService
+  const getPureService = () => {
+    const svc = getService(ctx, 'pureService')
     if (!svc) throw new Error('dsh-pure role-delegation: pureService is unavailable')
     return svc
   }
@@ -254,9 +634,25 @@ export function createRoleDelegation(ctx, internals = {}) {
    */
   const onAgentCreated = async ({ agent }) => {
     if (!agent || typeof agent !== 'object') return { action: 'ignore' }
+
+    // Scope to dsh-pure preset when host exposes agentPresets.composedPreset
+    const presets = getService(ctx, 'agentPresets')
+    if (presets && typeof presets.composedPreset === 'function' && agent.ctx) {
+      const activePreset = presets.composedPreset(agent.ctx)
+      if (activePreset && activePreset !== presetId) {
+        return { action: 'ignore', reason: `different preset (${activePreset})` }
+      }
+    }
+
     const classification = classifySession(agent)
     if (classification.kind === 'main' || classification.kind === 'user_fork_root') {
       return { action: 'allow', kind: classification.kind }
+    }
+
+    if (classification.childIdMismatch) {
+      const reason = `managed subagent descriptor childId (${classification.childId}) does not match session id (${agent?.session?.id ?? agent?.id})`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
     }
 
     const childId = classification.childId
@@ -309,13 +705,23 @@ export function createRoleDelegation(ctx, internals = {}) {
         lockDownSubagent(agent, reason)
         throw new Error(`dsh-pure fail-closed: ${reason}`)
       }
-      agent.ctx.tools.restrict({ allow: subset })
+      try {
+        agent.ctx.tools.restrict({ allow: subset })
+      } catch (subsetError) {
+        const reason = `failed to apply fallback tools.restrict for role ${record.role}: ${subsetError instanceof Error ? subsetError.message : String(subsetError)}`
+        lockDownSubagent(agent, reason)
+        throw new Error(`dsh-pure fail-closed: ${reason}`)
+      }
     }
 
-    // Notify liveness governor if attached
-    const governor = ctx.get?.('pureLivenessGovernor') ?? ctx.pureLivenessGovernor
+    // Attach liveness governor (fail-closed if required and missing)
+    const governor = getService(ctx, 'pureLivenessGovernor')
     if (governor && typeof governor.attachAgent === 'function') {
       governor.attachAgent(agent, record)
+    } else if (requireGovernor) {
+      const reason = `pureLivenessGovernor is unavailable for managed subagent ${childId}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
     }
 
     return { action: 'restricted', childId, role: record.role, allow }
@@ -324,14 +730,17 @@ export function createRoleDelegation(ctx, internals = {}) {
   /**
    * Dispatch a `dsh_subagent` role delegation (parent delivery, immediate return).
    */
-  const dispatchDshSubagent = async (agent, role, roleCfg, args) => {
-    const subagents = ctx.get?.('subagents') ?? ctx.subagents
+  const dispatchDshSubagent = async (agent, role, roleCfg, args, signal = null) => {
+    if (!ROLES.includes(role)) {
+      return makeToolError(`Unknown DSH-Pure role: ${String(role)}`, 'INVALID_ROLE')
+    }
+    const subagents = getService(ctx, 'subagents')
     if (!subagents || typeof subagents.startActivation !== 'function') {
       return makeToolError('DSH subagents service is unavailable', 'SUBAGENTS_UNAVAILABLE')
     }
 
     // 1. Pre-check Host subagentModelSelection allowlist
-    const allowCheck = await getService().validateDshModelAllowlist(roleCfg.provider, roleCfg.model)
+    const allowCheck = await getPureService().validateDshModelAllowlist(roleCfg.provider, roleCfg.model)
     if (!allowCheck.ok) {
       return makeToolError(allowCheck.reason, 'MODEL_NOT_AUTHORIZED')
     }
@@ -341,13 +750,22 @@ export function createRoleDelegation(ctx, internals = {}) {
     const allowedTools = [...ROLE_TOOL_ALLOWLISTS[role]]
     const childId = `pure-${role}-${randomUUID()}`
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
-    const agentName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : `${role}-${childId.slice(-6)}`
+    const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
+    if (requestedName !== null && (!/^[a-z][a-z0-9-]{0,31}$/u.test(requestedName) || requestedName === 'lead')) {
+      return makeToolError('name must be 1-32 lower-case letters, digits or hyphens, starting with a letter, and must not be "lead"', 'INVALID_ARGS')
+    }
+    const agentName = requestedName ?? `${role}-${childId.slice(-6)}`
     const label = typeof args?.description === 'string' && args.description.trim()
       ? args.description.trim()
       : `DSH-Pure ${role}`
     const promptText = typeof args?.prompt === 'string' ? args.prompt : ''
     if (!promptText.trim()) {
       return makeToolError(`delegate_${role} requires a non-empty prompt`, 'INVALID_ARGS')
+    }
+
+    const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
+    if (!cwdResolution.ok) {
+      return makeToolError(cwdResolution.reason, 'INVALID_CWD')
     }
 
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
@@ -367,28 +785,26 @@ export function createRoleDelegation(ctx, internals = {}) {
       )
     }
 
-    // 3. Start activation with delivery: "parent", do NOT await activation.result
+    // 3. Start activation with delivery: "parent", do NOT await activation.result.
+    // DSH 0.3.0-rc.5 `startActivation` requires an AbortSignal and takes model
+    // overrides under `agentOptions` (not `modelSelection`). It honors the
+    // reserved `childId` for the local `spawn` provider (continuable backend).
     let activation
     try {
-      const modelSelection = roleCfg.provider === 'inherit' && roleCfg.model === 'inherit'
-        ? undefined
-        : {
-            ...(roleCfg.provider !== 'inherit' ? { provider: roleCfg.provider } : {}),
-            ...(roleCfg.model !== 'inherit' ? { model: roleCfg.model } : {}),
-            ...(roleCfg.reasoningEffort && roleCfg.reasoningEffort !== 'inherit'
-              ? { reasoningEffort: roleCfg.reasoningEffort }
-              : {}),
-          }
+      const agentOptions = buildDshAgentOptions(roleCfg)
+      const activationSignal = signal ?? new AbortController().signal
       activation = await subagents.startActivation({
         provider: 'spawn',
-        agentPreset: 'dsh-pure',
+        agentPreset: presetId,
         childId,
         name: agentName,
         label,
         prompt: [{ type: 'text', text: promptText }],
         parent: agent,
         delivery: 'parent',
-        ...(modelSelection ? { modelSelection } : {}),
+        signal: activationSignal,
+        cwd: cwdResolution.cwd,
+        ...(agentOptions ? { agentOptions } : {}),
       })
     } catch (error) {
       // Roll back pre-allocated record to 'aborted'
@@ -400,19 +816,61 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
 
     const effectiveChildId = activation?.childId ?? childId
-    try { await store.markSubagentPublished(effectiveChildId) } catch { /* best-effort */ }
-    handles.set(effectiveChildId, activation)
+    if (effectiveChildId !== childId) {
+      // Defensive compensation only. On DSH rc.5 the descriptor childId is the
+      // Session id and `startActivation` honors the supplied childId, so this
+      // branch should not fire; the serial agent/created listener would fail
+      // closed if a host ignored the reservation.
+      try {
+        await store.reserveSubagent({
+          childId: effectiveChildId,
+          parentSessionId,
+          role,
+          runner: 'dsh_subagent',
+          allowedTools,
+          budget,
+        })
+        await store.updateSubagentStatus(childId, 'aborted')
+      } catch (error) {
+        const reason = `failed to reconcile mismatched childId ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`
+        ctx.logger?.warn?.(`dsh-pure role-delegation: ${reason}`)
+        try { await activation?.dispose?.() } catch {}
+        try {
+          const subagentsSvc = getService(ctx, 'subagents')
+          if (subagentsSvc && typeof subagentsSvc.interrupt === 'function') {
+            subagentsSvc.interrupt(effectiveChildId, { kind: 'user' })
+          }
+        } catch {}
+        try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
+        return makeToolError(reason, 'CHILD_ID_MISMATCH')
+      }
+    }
+    try {
+      await store.markSubagentPublished(effectiveChildId)
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-pure role-delegation: failed to mark subagent ${effectiveChildId} published: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    const handlesMap = getHandles()
+    handlesMap.set(effectiveChildId, activation)
 
-    // Watch completion asynchronously without blocking tool return
+    // Watch completion asynchronously without blocking tool return.
+    // DSH resolves child-level failures as a SubagentResult with stopReason
+    // other than "completed", and rejects only on infrastructure faults.
     if (activation?.result && typeof activation.result.then === 'function') {
       activation.result.then(
-        async () => {
-          handles.delete(effectiveChildId)
-          try { await store.updateSubagentStatus(effectiveChildId, 'completed') } catch {}
+        async childResult => {
+          getHandles().delete(effectiveChildId)
+          const stopReason = childResult?.stopReason
+          const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
+          try {
+            await store.updateSubagentStatus(effectiveChildId, finalStatus, {
+              ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+            })
+          } catch {}
         },
         async () => {
-          handles.delete(effectiveChildId)
-          try { await store.updateSubagentStatus(effectiveChildId, 'completed') } catch {}
+          getHandles().delete(effectiveChildId)
+          try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
         },
       )
     }
@@ -431,32 +889,48 @@ export function createRoleDelegation(ctx, internals = {}) {
   /**
    * Dispatch a trusted Host `easyagy` run (`design` or `review` only).
    */
-  const dispatchEasyagy = async (agent, role, roleCfg, args) => {
-    const mode = role === 'design' ? 'design' : 'review'
+  const dispatchEasyagy = async (agent, role, roleCfg, args, signal = null) => {
+    // Fail closed instead of silently treating an unknown role as "review".
+    if (role !== 'design' && role !== 'review') {
+      return makeToolError(`easyagy runner only supports design/review roles, got ${String(role)}`, 'INVALID_ROLE')
+    }
+    if (roleCfg?.runner !== 'easyagy') {
+      return makeToolError(`delegate_${role} is not configured for the easyagy runner`, 'INVALID_RUNNER')
+    }
+    const mode = role
     const brief = typeof args?.prompt === 'string' ? args.prompt : (typeof args?.brief === 'string' ? args.brief : '')
     if (!brief.trim()) {
       return makeToolError(`delegate_${role} (easyagy) requires a non-empty prompt/brief`, 'INVALID_ARGS')
     }
 
-    const cwd = typeof args?.cwd === 'string' && args.cwd.trim()
-      ? args.cwd.trim()
-      : (agent?.session?.header?.cwd ?? process.cwd())
+    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
+    if (!parentSessionId || typeof parentSessionId !== 'string') {
+      return makeToolError('Cannot dispatch easyagy run without a valid parentSessionId', 'MISSING_PARENT_SESSION')
+    }
+
+    const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
+    if (!cwdResolution.ok) {
+      return makeToolError(cwdResolution.reason, 'INVALID_CWD')
+    }
+    const cwd = cwdResolution.cwd
 
     const timeoutDuration = formatGoTimeoutSeconds(roleCfg.totalTimeoutSec)
     const runId = `agy-${role}-${randomUUID()}`
-    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
 
-    mkdirSync(easyagyRoot, { recursive: true, mode: 0o700 })
-    const runDir = join(easyagyRoot, runId)
-    const dirCheck = validateControlledRunDir(runDir, easyagyRoot)
+    let canonicalRoot
+    try {
+      canonicalRoot = ensureControlledRoot(easyagyRoot)
+    } catch (error) {
+      return makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_RUN_DIR')
+    }
+
+    const runDir = join(canonicalRoot, runId)
+    const dirCheck = validateControlledRunDir(runDir, canonicalRoot)
     if (!dirCheck.ok) {
       return makeToolError(dirCheck.reason, 'INVALID_RUN_DIR')
     }
 
-    const briefFile = join(easyagyRoot, `.brief-${runId}.md`)
-    writeFileSync(briefFile, brief, { encoding: 'utf8', mode: 0o600 })
-
-    // 1. Pre-reserve runId -> runDir as `starting` in DSH storage BEFORE invoking `start`
+    // 1. Pre-reserve runId -> runDir as `starting` in DSH storage BEFORE writing brief or invoking `start`
     const store = getStore()
     try {
       await store.reserveEasyagyRun({
@@ -473,6 +947,18 @@ export function createRoleDelegation(ctx, internals = {}) {
       )
     }
 
+    const briefFile = join(canonicalRoot, `.brief-${runId}.md`)
+    try {
+      writeFileSync(briefFile, brief, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    } catch (error) {
+      try { rmSync(briefFile, { force: true }) } catch {}
+      try { await store.updateEasyagyRun(runId, { status: 'aborted' }) } catch {}
+      return makeToolError(
+        `Failed to write easyagy brief file: ${error instanceof Error ? error.message : String(error)}`,
+        'BRIEF_WRITE_FAILED',
+      )
+    }
+
     // 2. Spawn bundled `agy_run.py start` directly on Host (trusted Host Runner path)
     const cliArgs = [
       'start',
@@ -485,12 +971,27 @@ export function createRoleDelegation(ctx, internals = {}) {
     ]
     if (roleCfg.model) cliArgs.push('--model', roleCfg.model)
     if (roleCfg.reasoningEffort && roleCfg.reasoningEffort !== 'inherit') {
-      cliArgs.push('--effort', roleCfg.reasoningEffort)
+      const tierMatch = roleCfg.model ? EASYAGY_MODEL_TIER_RE.exec(roleCfg.model) : null
+      if (!tierMatch || tierMatch[1].toLowerCase() !== roleCfg.reasoningEffort) {
+        cliArgs.push('--effort', roleCfg.reasoningEffort)
+      }
     }
 
-    const res = spawnRunner(pythonBin, agyRunnerPath, cliArgs, { timeoutMs: 30_000 })
+    let res
+    try {
+      res = await spawnRunner(pythonBin, agyRunnerPath, cliArgs, { timeoutMs: 30_000, signal })
+    } finally {
+      try { rmSync(briefFile, { force: true }) } catch {}
+    }
+
     if (res.error || res.status !== 0) {
-      try { await store.updateEasyagyRun(runId, { status: 'aborted' }) } catch {}
+      const hasArtifacts = existsSync(join(dirCheck.path, SUPERVISOR_IDENTITY_FILE)) || existsSync(join(dirCheck.path, 'final.json'))
+      // Only lock the record to `aborted` when the runner reported a clean startup failure
+      // with no supervisor/final artifacts. Timeouts, aborts, or existing artifacts stay
+      // `starting` so wait/cancel self-healing can detect and stop any detached live runner.
+      if (!res.error && res.status !== 0 && !hasArtifacts) {
+        try { await store.updateEasyagyRun(runId, { status: 'aborted' }) } catch {}
+      }
       const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit code ${res.status}`).trim()
       return makeToolError(`easyagy start failed: ${detail}`, 'EASYAGY_START_FAILED')
     }
@@ -516,7 +1017,7 @@ export function createRoleDelegation(ctx, internals = {}) {
    * Self-heal a `starting` easyagy run by checking final.json, supervisor
    * identity + lock via a short runner wait probe, or grace-window expiry.
    */
-  const healStartingRun = async (record) => {
+  const healStartingRun = async (record, signal = null) => {
     const store = getStore()
     const finalPath = join(record.runDir, 'final.json')
     const finalJson = readJsonSafe(finalPath)
@@ -529,13 +1030,29 @@ export function createRoleDelegation(ctx, internals = {}) {
     const hasIdentity = existsSync(identityPath)
     if (hasIdentity) {
       // Short probe via runner's own wait (uses flock as liveness authority, no PID guessing)
-      const probe = spawnRunner(pythonBin, agyRunnerPath, ['wait', '--run-dir', record.runDir, '--timeout', '100ms'], { timeoutMs: 10_000 })
+      const probe = await spawnRunner(
+        pythonBin,
+        agyRunnerPath,
+        ['wait', '--run-dir', record.runDir, '--timeout', '100ms'],
+        { timeoutMs: 10_000, signal },
+      )
       const postFinal = readJsonSafe(finalPath)
       if (postFinal) {
         return store.updateEasyagyRun(record.runId, { status: mapFinalStatusToRunStatus(postFinal) })
       }
       if (!probe.error && probe.status === 0 && String(probe.stdout ?? '').includes('WAIT status=running')) {
         return store.updateEasyagyRun(record.runId, { status: 'running' })
+      }
+      if (!probe.error && probe.status === 2) {
+        // EXIT_USAGE: supervisor identity exists but is not readable/valid yet (or corrupt).
+        // Keep `starting` inside the grace window; only expire to `aborted` afterwards.
+        if (now() - (record.createdAt ?? 0) >= startingGraceMs) {
+          return store.updateEasyagyRun(record.runId, { status: 'aborted' })
+        }
+        return record
+      }
+      if (!probe.error && probe.status !== 0) {
+        return store.updateEasyagyRun(record.runId, { status: 'failed' })
       }
     }
 
@@ -561,8 +1078,13 @@ export function createRoleDelegation(ctx, internals = {}) {
       return { ok: false, error: makeToolError(`Unknown easyagy runId: ${runId}`, 'RUN_NOT_FOUND') }
     }
     const currentParentId = agent?.session?.id ?? agent?.id ?? null
-    if (record.parentSessionId !== null && currentParentId !== record.parentSessionId) {
+    if (!record.parentSessionId || !currentParentId || currentParentId !== record.parentSessionId) {
       return { ok: false, error: makeToolError(`easyagy runId ${runId} does not belong to the current session`, 'OWNERSHIP_DENIED') }
+    }
+    try {
+      ensureControlledRoot(easyagyRoot)
+    } catch (error) {
+      return { ok: false, error: makeToolError(`Controlled root check failed: ${error instanceof Error ? error.message : String(error)}`, 'PATH_DENIED') }
     }
     const dirCheck = validateControlledRunDir(record.runDir, easyagyRoot)
     if (!dirCheck.ok) {
@@ -571,37 +1093,49 @@ export function createRoleDelegation(ctx, internals = {}) {
     return { ok: true, record }
   }
 
-  const handleEasyagyWait = async (agent, args) => {
+  const handleEasyagyWait = async (agent, args, signal = null) => {
     const owned = await verifyEasyagyOwnership(agent, args?.runId)
     if (!owned.ok) return owned.error
     let record = owned.record
     const store = getStore()
 
     if (record.status === 'starting') {
-      record = await healStartingRun(record)
+      record = await healStartingRun(record, signal)
     }
 
     if (TERMINAL_EASYAGY_STATUSES.has(record.status)) {
-      const finalJson = readJsonSafe(join(record.runDir, 'final.json'))
+      const finalPath = join(record.runDir, 'final.json')
+      const finalJson = readJsonSafe(finalPath)
       return makeJsonToolResult({
         runId: record.runId,
         status: record.status,
         terminal: true,
-        result: finalJson,
+        result: compactEasyagyFinalJson(finalJson, finalPath),
+      })
+    }
+
+    // Still within startup grace window and supervisor identity has not appeared yet:
+    // do NOT invoke `agy_run.py wait` (which fails with EXIT_USAGE without supervisor identity).
+    if (record.status === 'starting' && !existsSync(join(record.runDir, SUPERVISOR_IDENTITY_FILE))) {
+      return makeJsonToolResult({
+        runId: record.runId,
+        status: 'starting',
+        terminal: false,
       })
     }
 
     const timeoutSec = Number.isInteger(args?.timeoutSec) && args.timeoutSec >= 1 && args.timeoutSec <= 300
       ? args.timeoutSec
       : EASYAGY_DEFAULT_WAIT_SEC
-    const res = spawnRunner(
+    const res = await spawnRunner(
       pythonBin,
       agyRunnerPath,
       ['wait', '--run-dir', record.runDir, '--timeout', `${timeoutSec}s`],
-      { timeoutMs: (timeoutSec + 15) * 1000 },
+      { timeoutMs: (timeoutSec + 15) * 1000, signal },
     )
 
-    const finalJson = readJsonSafe(join(record.runDir, 'final.json'))
+    const finalPath = join(record.runDir, 'final.json')
+    const finalJson = readJsonSafe(finalPath)
     if (finalJson) {
       const nextStatus = mapFinalStatusToRunStatus(finalJson)
       await store.updateEasyagyRun(record.runId, { status: nextStatus })
@@ -609,7 +1143,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         runId: record.runId,
         status: nextStatus,
         terminal: true,
-        result: finalJson,
+        result: compactEasyagyFinalJson(finalJson, finalPath),
       })
     }
 
@@ -626,27 +1160,45 @@ export function createRoleDelegation(ctx, internals = {}) {
       })
     }
 
+    if (res.error) {
+      // AbortSignal / timeout / spawn failure of the local wait probe says nothing about
+      // the detached runner; keep the current status and let the caller retry.
+      return makeToolError(`easyagy wait did not complete: ${res.error.message}`, 'EASYAGY_WAIT_ERROR')
+    }
+    if (res.status === 2) {
+      // EXIT_USAGE: runner identity/args issue; do not permanently fail a possibly live run.
+      if (record.status === 'starting') {
+        return makeJsonToolResult({ runId: record.runId, status: 'starting', terminal: false })
+      }
+      return makeToolError(`easyagy wait rejected by runner: ${(res.stderr || stdout || 'EXIT_USAGE').trim()}`, 'EASYAGY_WAIT_FAILED')
+    }
+
     await store.updateEasyagyRun(record.runId, { status: 'failed' })
     return makeToolError(`easyagy wait reported runner failure: ${(res.stderr || stdout || 'no final.json').trim()}`, 'EASYAGY_WAIT_FAILED')
   }
 
-  const handleEasyagyCancel = async (agent, args) => {
+  const handleEasyagyCancel = async (agent, args, signal = null) => {
     const owned = await verifyEasyagyOwnership(agent, args?.runId)
     if (!owned.ok) return owned.error
     let record = owned.record
     const store = getStore()
 
     if (record.status === 'starting') {
-      record = await healStartingRun(record)
+      record = await healStartingRun(record, signal)
     }
 
     if (TERMINAL_EASYAGY_STATUSES.has(record.status)) {
-      return makeJsonToolResult({
-        runId: record.runId,
-        status: record.status,
-        canceled: record.status === 'canceled',
-        idempotent: true,
-      })
+      const hasIdentity = existsSync(join(record.runDir, SUPERVISOR_IDENTITY_FILE))
+      // An `aborted` record with a live supervisor identity may still have an orphaned
+      // detached runner; fall through to the runner cancel path instead of pretending success.
+      if (!(record.status === 'aborted' && hasIdentity)) {
+        return makeJsonToolResult({
+          runId: record.runId,
+          status: record.status,
+          canceled: record.status === 'canceled' || record.status === 'aborted',
+          idempotent: true,
+        })
+      }
     }
 
     // If still in `starting` without supervisor identity yet, mark aborted idempotently
@@ -660,33 +1212,48 @@ export function createRoleDelegation(ctx, internals = {}) {
       })
     }
 
-    const res = spawnRunner(
+    const res = await spawnRunner(
       pythonBin,
       agyRunnerPath,
       ['cancel', '--run-dir', record.runDir],
-      { timeoutMs: 60_000 },
+      { timeoutMs: 60_000, signal },
     )
     const finalJson = readJsonSafe(join(record.runDir, 'final.json'))
-    const nextStatus = finalJson ? mapFinalStatusToRunStatus(finalJson) : 'canceled'
-    await store.updateEasyagyRun(record.runId, { status: nextStatus })
+    if (finalJson) {
+      const nextStatus = mapFinalStatusToRunStatus(finalJson)
+      await store.updateEasyagyRun(record.runId, { status: nextStatus })
+      return makeJsonToolResult({
+        runId: record.runId,
+        status: nextStatus,
+        canceled: nextStatus === 'canceled',
+        output: String(res.stdout ?? '').trim().slice(0, 500),
+      })
+    }
+
+    if (res.error || res.status !== 0) {
+      const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit code ${res.status}`).trim()
+      return makeToolError(`easyagy cancel failed: ${detail}`, 'EASYAGY_CANCEL_FAILED')
+    }
+
+    await store.updateEasyagyRun(record.runId, { status: 'canceled' })
     return makeJsonToolResult({
       runId: record.runId,
-      status: nextStatus,
-      canceled: nextStatus === 'canceled',
+      status: 'canceled',
+      canceled: true,
       output: String(res.stdout ?? '').trim().slice(0, 500),
     })
   }
 
-  const dispatchRole = async (agent, role, args) => {
+  const dispatchRole = async (agent, role, args, signal = null) => {
     const roleCfg = getConfig().getRole(role)
     if (roleCfg.runner === 'easyagy') {
-      return dispatchEasyagy(agent, role, roleCfg, args)
+      return dispatchEasyagy(agent, role, roleCfg, args, signal)
     }
-    return dispatchDshSubagent(agent, role, roleCfg, args)
+    return dispatchDshSubagent(agent, role, roleCfg, args, signal)
   }
 
   return {
-    activeHandles: handles,
+    get activeHandles() { return getHandles() },
     onAgentCreated,
     dispatchRole,
     handleEasyagyWait,
@@ -696,8 +1263,8 @@ export function createRoleDelegation(ctx, internals = {}) {
 }
 
 export function apply(ctx) {
-  const delegation = createRoleDelegation(ctx)
-  const tools = ctx.get?.('tools') ?? ctx.tools
+  const delegation = createRoleDelegation(ctx, { requireGovernor: true })
+  const tools = getService(ctx, 'tools')
   const disposers = []
 
   // Register `agent/created` listener (serial awaited before step 1)
@@ -707,20 +1274,39 @@ export function apply(ctx) {
   if (tools && typeof tools.register === 'function') {
     for (const role of ROLES) {
       const toolName = ROLE_TOOL_NAMES[role]
+      const properties = {
+        prompt: { type: 'string', description: 'Task prompt or brief for the delegated role.' },
+        description: { type: 'string', description: 'Short label for this delegation.' },
+        name: {
+          type: 'string',
+          description: 'Optional friendly agent name: 1-32 lower-case letters, digits or hyphens, starting with a letter; "lead" is reserved.',
+        },
+      }
+      // cwd is honored by the easyagy Host Runner (and forwarded to DSH
+      // startActivation for dsh_subagent) only for the two roles that may run
+      // through easyagy. Declaring it here makes it model-visible and keeps
+      // strict Host argument validators from rejecting calls that carry it.
+      if (role === 'design' || role === 'review') {
+        properties.cwd = {
+          type: 'string',
+          description: 'Optional workspace-relative subdirectory; must stay inside the active session workspace.',
+        }
+      }
       disposers.push(tools.register({
         name: toolName,
         description: `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
         parameters: {
           type: 'object',
           required: ['prompt'],
-          properties: {
-            prompt: { type: 'string', description: 'Task prompt or brief for the delegated role.' },
-            description: { type: 'string', description: 'Short label for this delegation.' },
-            name: { type: 'string', description: 'Optional friendly agent name.' },
-            cwd: { type: 'string', description: 'Optional workspace cwd (easyagy roles).' },
-          },
+          properties,
         },
-        execute: async (args, execCtx) => delegation.dispatchRole(execCtx?.agent, role, args),
+        output: {
+          schema: PURE_TOOL_OUTPUT_SCHEMA,
+          render: renderPureToolOutput,
+        },
+        execute: async (args, execCtx) => canonicalToolValue(
+          await delegation.dispatchRole(execCtx?.agent, role, args, execCtx?.signal ?? null),
+        ),
       }))
     }
 
@@ -735,7 +1321,13 @@ export function apply(ctx) {
           timeoutSec: { type: 'integer', description: 'Poll window in seconds (default 45, max 300).' },
         },
       },
-      execute: async (args, execCtx) => delegation.handleEasyagyWait(execCtx?.agent, args),
+      output: {
+        schema: PURE_TOOL_OUTPUT_SCHEMA,
+        render: renderPureToolOutput,
+      },
+      execute: async (args, execCtx) => canonicalToolValue(
+        await delegation.handleEasyagyWait(execCtx?.agent, args, execCtx?.signal ?? null),
+      ),
     }))
 
     disposers.push(tools.register({
@@ -748,7 +1340,13 @@ export function apply(ctx) {
           runId: { type: 'string', description: 'Run ID returned by delegate_design or delegate_review.' },
         },
       },
-      execute: async (args, execCtx) => delegation.handleEasyagyCancel(execCtx?.agent, args),
+      output: {
+        schema: PURE_TOOL_OUTPUT_SCHEMA,
+        render: renderPureToolOutput,
+      },
+      execute: async (args, execCtx) => canonicalToolValue(
+        await delegation.handleEasyagyCancel(execCtx?.agent, args, execCtx?.signal ?? null),
+      ),
     }))
   }
 

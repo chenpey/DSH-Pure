@@ -5,7 +5,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 
 const profileDir = process.cwd()
 const packageFile = join(profileDir, 'node_modules', '@local', 'dsh-pure', 'package.json')
@@ -30,13 +30,29 @@ if (args.length > 0) {
 }
 
 const before = readVersion()
-const pnpm = process.env.npm_execpath
-if (!pnpm) {
+const npmExecPath = process.env.npm_execpath
+const pnpmJsEntry = npmExecPath
+  && /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu.test(basename(npmExecPath))
+if (!npmExecPath) {
   console.error('dsh-pure-update: 请在 dsh plugin 环境中运行（例如 dsh plugin --profile desktop exec dsh-pure-update）')
   process.exit(1)
 }
 
-const result = spawnSync(process.execPath, [pnpm, 'update', '@local/dsh-pure'], {
+// pnpm's npm_execpath is a JS entry runnable via node; other launchers (native pnpm binary,
+// or npm/yarn exec paths) are rejected explicitly instead of being fed to node.
+let command = process.execPath
+let commandArgs = [npmExecPath, 'update', '@local/dsh-pure']
+if (!pnpmJsEntry) {
+  if (/^pnpm(?:\.exe|\.cmd)?$/iu.test(basename(npmExecPath))) {
+    command = npmExecPath
+    commandArgs = ['update', '@local/dsh-pure']
+  } else {
+    console.error(`dsh-pure-update: npm_execpath 不是 pnpm 入口（${npmExecPath}）；请通过 pnpm 执行 dsh-pure-update`)
+    process.exit(1)
+  }
+}
+
+const result = spawnSync(command, commandArgs, {
   cwd: profileDir,
   stdio: 'inherit',
   env: process.env,

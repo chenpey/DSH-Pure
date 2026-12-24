@@ -79,10 +79,15 @@ mindmap
 DSH-Pure/
 ├── cordis.patch.yml                # 仅声明唯一可见预设 dsh-pure + bundledSkillDir + 不暴露通用 subagent
 ├── package.json                    # @local/dsh-pure，engines.dsh: "^0.3.0-rc.5"
+├── index.js                        # 包入口占位（插件经 exports 子路径加载）
+├── icon.svg                        # 包图标
+├── locale/                         # 包级中英文文案（en.json / zh.json）
+├── README.md                       # 安装/更新/卸载与本地验证说明
+├── LICENSE                         # MIT + NO CLAUDE License (MITNC-1.0)
 ├── FULLSTACK_DESIGN.md             # 本文档
 ├── plugin/                         # DSH Host Cordis 插件层
 │   ├── preset.js                   # 唯一预设 dsh-pure 注册入口
-│   ├── config.js                   # Cordis Config (.volatile() 判别联合 Schema) + configEditor 持久化
+│   ├── config.js                   # Cordis Config (.volatile() runner 判别校验 Schema) + configEditor 持久化
 │   ├── pure-service.js             # Host 共享核心服务（配置读写 / Host 模型目录 / agy models / 审计）
 │   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长）
 │   ├── state-store.js              # 基于 DSH storage/storage-domain 的会话角色/预算/锁存 + easyagy run 映射库
@@ -92,9 +97,11 @@ DSH-Pure/
 │   ├── guard.js                    # 同仓 check_command.py 自动护栏 + 预 spill 脱敏 + bash 直启 agy_run.py 拒绝
 │   └── preset-locale/dsh-pure/     # 唯一预设中英文文案
 ├── client/                         # DSH Client Slot 原生 React 组件（会话侧栏，经 commands Remote 通信）
-│   ├── index.tsx                   # 注册会话侧栏 Slot
+│   ├── index.tsx                   # 唯一手写入口：注册会话侧栏 Slot + Commands RPC 客户端
 │   ├── RoleModelSettings.tsx       # 5 角色模型与预算配置（分离 DSH 授权模型与 Antigravity CLI）
-│   └── ContextAuditPanel.tsx       # 零上下文开销审计视图（借鉴 pi-context-view）
+│   ├── ContextAuditPanel.tsx       # 零上下文开销审计视图（借鉴 pi-context-view）
+│   ├── numeric-drafts.js           # 共享数字草稿校验纯函数（可直测）
+│   └── bundle.js                   # 生成物：scripts/build-client.mjs 编译输出（禁止手改）
 ├── rules/                          # 原 easy_ai/agent-rules（DSH 专属单一规则源）
 │   ├── base.md                     # 安全与执行底线
 │   ├── profile-fullstack.md        # 工程风格（含 Ponytail 最小实现 + shortcut:）
@@ -103,13 +110,23 @@ DSH-Pure/
 │   ├── check_command.py            # 命令与写入守卫 (policyProfile: "auto")
 │   ├── codebase_map.py             # 按需代码库导出地图
 │   ├── redaction-rules.json        # 唯一脱敏规则源
-│   └── redaction-golden.json       # 脱敏回归金样例
+│   ├── redaction-rules.sha256      # 脱敏规则源完整性哈希
+│   ├── redaction-golden.json       # 脱敏回归金样例
+│   ├── test_check_command.py       # guards pytest 回归（命令/写入/脱敏）
+│   └── test_codebase_map.py        # codebase_map pytest 回归
 ├── skills/                         # 通过 dsh-skill-filesystem bundledSkillDir 零复制挂载
 │   ├── easydev/                    # 全栈工作流编排（架构契约门禁 + 审修软预算 + 调角色委派工具）
 │   ├── easyagy/                    # 未修改 agy 无头 CLI 只读执行器（agy_run.py + 收口后的 SKILL.md）
 │   └── easyresearch/               # 联网深度调研编排（调 delegate_research）
-├── scripts/                        # 安全迁移器 (dsh-pure-sync，含 check/backup/rollback/清理旧技能)、smoke
-└── tests/                          # Node + Python 统一回归测试
+├── scripts/                        # 规则合成/脱敏导出/安全迁移器/探针与冒烟
+│   ├── compose-rules.mjs           # 合成 rules/AGENTS.md
+│   ├── build-client.mjs            # esbuild 由 client/index.tsx 单源生成 client/bundle.js（--check 校验同步）
+│   ├── dsh-pure-sync.mjs           # 安全迁移器（归属校验/备份/check/apply/rollback）
+│   ├── dsh-pure-update.mjs         # 包更新封装脚本
+│   ├── export_redaction_rules.py   # 导出脱敏规则与 sha256
+│   ├── phase0-probes.mjs           # Phase 0 实机探针清单与就绪检查
+│   └── sdk-smoke.mjs               # 隔离 SDK 冒烟脚本（initialize 校验）
+└── tests/                          # Node 回归测试（Python 测试位于 guards/ 与 skills/*/tests/）
 ```
 
 ### 3.2 端到端架构与控制流图
@@ -164,7 +181,7 @@ flowchart TB
    - **不再把“storage 有记录或属于 live subagent tree”作为进入子会话检查的前置条件**。父会话离线、live tree 不可得或 storage 丢记录时，不能因此漏判；唯一豁免必须是上述已验证的 fork 元数据，不能靠 agent name、label 或角色记录猜测。若某版本 DSH 无法可靠提供 fork 证明，则一律按第 3 条 fail-closed（把子会话 fork 视为不支持）。
    - 仍不依赖延迟写入的父 catalog。
 3. **`state-store` 持久化与生命周期（DSH `storage` / `storage-domain`）**：
-   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `tripped`（熔断触发立即锁存写回）。
+   - **状态写回时机**：`active`（预分配写入）→ `aborted`（`startActivation` 异常回滚写回） / `completed`（监听子代理正常完成事件写回） / `failed`（子代理结果 Promise 拒绝时写回） / `tripped`（熔断触发立即锁存写回）。
    - **保留策略（不破坏正常冷恢复）**：只要对应的子 Session 仍存在且可恢复，其角色记录（含 `completed` 与 `tripped`）**永久保留、不按 7 天删除**；归档与自动归档只是可逆隐藏，可通过 `unarchiveSession` 恢复，**不得清理角色记录**。7 天惰性 GC **仅清理** `aborted`、未发布孤儿记录，以及**真实持久化删除、已不可恢复**的子 Session 记录。
    - **`storage` 不可用**：任何读写异常均按 fail-closed 处理，拒绝派发或恢复子会话。
 4. **委派工具的返回与 delivery 契约**：
@@ -191,9 +208,10 @@ flowchart TB
   - **`starting` 崩溃自愈**：`easyagy_wait` / `easyagy_cancel` 必须同时接受 `starting` 与 `running` 记录。首次访问 `starting` 时，通过 runDir 的 runner 锁/supervisor identity、`meta.json`、`final.json`（或 runner 自身的短 `wait` 探测）纠正状态：进程锁存活则更新为 `running`；已有终态产物则更新为对应终态；若超过宽限期仍无 live lock、无 runner identity、无终态产物，则更新为 `aborted` 并纳入 7 天 GC。宽限期应基于 runner 既有 `SUPERVISOR_START_TIMEOUT`（15 秒）加余量（如 60 秒），不要另造 PID 猜测；`starting` 上的 cancel 也必须幂等并只操作已锁定归属的 runDir。
   - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `easyagy_wait` / `easyagy_cancel` 幂等查询，之后清理。
   - **所有权与路径强校验**：`easyagy_wait(runId, timeoutSec=45)` 与 `easyagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
+  - **`easyagy_wait` 模型可见结果上限**：压缩后的 `final.json` 投影必须低于 tool-result-pruner 的 `8192` 字符阈值（`cordis.patch.yml`），当前收紧为 `6 KiB` UTF-8 bytes，非结构化 `response` 保留前 `4 * 1024` 字符；仍超限时回退为元数据摘要（`easyagy` 仅保留固定标量白名单 `mode/model/effort/state/final_status/runner_exit_code/timed_out/canceled/structured_output_valid/duration_seconds/run_dir/final_file`，字符串字段再截断到 256 字符），完整产物留在磁盘 `final_file`，禁止把任意大对象原样塞进回退包。
   - **收口 `skills/easyagy/SKILL.md` 与运行护栏**：明确在 `DSH-Pure` 中设计/审查必须通过 `delegate_design`/`delegate_review` + `easyagy_wait`/`easyagy_cancel` 调用。除了技能文本约束，`plugin/guard.js` 的 bash `tools/pre-execute` 还要拒绝模型命令中直接执行包内 `agy_run.py`（含等价绝对路径/脚本名）的调用，使该收口成为 DSH-Pure 内的可执行护栏；Host 角色工具直接启动 runner 的路径不受此 bash guard 影响。
 
-### 4.4 判别联合 Config Schema 与 UI 通信协议
+### 4.4 runner 判别校验 Config Schema 与 UI 通信协议
 
 - **通信协议（会话侧栏 Commands Remote）**：
   - `plugin/pure-service.js` 承载全部核心逻辑，与 Host 角色工具复用同一实现。
@@ -206,7 +224,9 @@ flowchart TB
   - **不要从 `turn/end` 取用量**：DSH 的 `turn/end` 只有 `{turn, reason}`；token 用量在 `assistant/message.usage`。应复用 DSH 的 `ctx.tokenMeter`：`tokenUsage`（uncached input/output/cache）、`contextBreakdown`（system/tools/message 的启发式组成）、`deriveTurnTokenUsage(events)`（按 turn 的精确/可用汇总）。[DSH token-meter](</Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-token-meter/README.md#L49-L55>) 不重新实现 tokenizer 或用 `turn/end` 猜用量。
   - 工具调用数、工具耗时、各角色耗时来自 `tool/call` / `tool/result` 与 `state-store` 的角色映射；跨子代理统计必须读取对应子 Session，不能只读主会话日志。
   - `contextBreakdown` 的 system/tools/message 与“静态基线/历史/工具输出”均属启发式估算，不是账单或精确归因；UI 必须标注估算口径。只输出计数、耗时和 token 汇总，不返回 prompt、模型输出或工具原文；目标 ≤4 KiB，并受统一 32 KiB 硬上限保护。
-- **判别联合 Config（`.volatile()`）**：
+  - **冷子会话读取**：子会话统计以受限并发（当前 4）读取 `sessionQuery.observeSession()`；该调用返回带 `[Symbol.dispose]()` 的 `SessionObservation` 租约，聚合复制完成后必须在 `finally` 中释放（兼容 `dispose()`/`close()` 旧 shim），避免“刷新审计”泄漏观察句柄。
+- **Web 客户端单源构建**：`client/index.tsx` 是唯一手写入口，`scripts/build-client.mjs` 用 esbuild 编译 `client/*.tsx`（React 外置）并包成 DSH `window.__ModuleLoader__.load({id, factory})` 工厂输出 `client/bundle.js`；`npm test` 校验产物与源同步（`--check`），禁止手工维护第二份实现。
+- **runner 判别校验 Config（`.volatile()`；先套 runner 默认值，再经共享的 `migrateLegacyRoleConfig` 迁移旧字段，最后由 `validateRoleConfig` 校验并补全 runner 对应字段，避免联合分支默认值串字段，也避免 Loader 在 `apply()` 前拒绝旧持久化配置）**：
   - `runner: "dsh_subagent"` → `{ runner, provider, model, reasoningEffort }`（参与 Host `subagentModelSelection` 白名单预检）；
   - `runner: "easyagy"` → `{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不参与 Host allowlist 预检）；
   - 5 角色（`scout` / `design` / `dev` / `review` / `research`）独立配置，`dev` 仅允许 `runner: "dsh_subagent"`。
@@ -217,7 +237,7 @@ flowchart TB
 
 ### Phase 0：冻结基线 + 4 项实机探针（半天）
 1. **冻结工作区基线**：提交/整理当前 `DSH-Pi` 未提交修改与删除。
-2. **探针 1（`subagent/descriptor` 判定 + `agent/created` 强裁剪 + `storage`）**：验证“无 descriptor 放行、descriptor 默认进入子会话检查、仅已验证用户 fork root 豁免”的单一真理表，并验证 storage 丢失/父会话离线时仍 fail-closed；实测**用户从子会话 fork 出的独立根会话**是否继承 descriptor，并确认可可靠识别的 fork 信号（若无则明确拒绝子会话 fork）；验证 `tools.restrict` 早于首步读取工具面；验证 `.volatile()` 编辑不撤限制；验证归档/取消归档不会触发角色记录 GC。
+2. **探针 1（`subagent/descriptor` 判定 + `agent/created` 强裁剪 + `storage`）**：验证“无 descriptor 放行、descriptor 默认进入子会话检查、仅已验证用户 fork root 豁免”的单一真理表，并验证 storage 丢失/父会话离线时仍 fail-closed；实测**用户从子会话 fork 出的独立根会话**是否继承 descriptor，并确认可可靠识别的 fork 信号（若无则明确拒绝子会话 fork）；强制断言**冷恢复受管子代理始终保留 `header.origin === "subagent"`**，**普通用户 fork 的 `inheritedEventCount` 必然 > 0**，且 `isSeeded` 但无正向继承计数或带 `origin: "subagent"` 的会话绝不被豁免为 user fork root；验证 `tools.restrict` 早于首步读取工具面；验证 `.volatile()` 编辑不撤限制；验证归档/取消归档不会触发角色记录 GC。
 3. **探针 2（冷恢复 + 插件重启后的三层硬熔断）**：实测 **“子代理运行中冷恢复一次 + 插件重启一次（无 handle）+ 触发阈值”**，验证 `ctx.subagents.interrupt()`（ancestor/user authority）+ `pre-execute` 拒止 + 二次恢复 `agent/created` fail-closed 全链路。
 4. **探针 3（Commands Remote JSON-in-text / 正式 `@Remote` 可行性）**：验证会话侧栏 Slot 调用 `pure-config` / `pure-models` / `pure-audit`、输入 JSON 信封与 `configEditor.edit()`；确认 `command/run`、`command/done`（含 `result.text`）被写入会话日志的副作用，并验证不轮询、结果上限与最小化策略；验证 `pure-audit` 从 `tokenMeter`/tool events/子 Session 聚合且不返回原文、目标 ≤4 KiB；确认是否具备正式 `@Remote` 装配条件。
 5. **探针 4（`easyagy` Host Runner 与重启恢复）**：验证 `${totalTimeoutSec}s` 参数、**启动前写入 `starting` 的 `runId → runDir`** 后调用 `start`、归属与受控路径校验、重启后的 `wait(45s)`/`cancel` 及 `--timeout` 进程清理；验证 `starting` 崩溃后由 wait/cancel 根据 runner 锁与 `meta.json`/`final.json` 自愈为 running/终态/aborted，以及终态记录 7 天保留与清理。

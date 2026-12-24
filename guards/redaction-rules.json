@@ -98,6 +98,6 @@
     "flags": "i",
     "regex": "(?<![\\w.-])(?:(?:~[^/\\s\\\"']*|\\$\\{?HOME\\}?|/Users/[^/\\s\\\"']+|/home/[^/\\s\\\"']+)/\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))/)"
   },
-  "source": "easy_ai/agent-hooks/check_command.py",
+  "source": "guards/check_command.py",
   "version": "1"
 }

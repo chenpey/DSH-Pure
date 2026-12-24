@@ -132,3 +132,458 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   assert.equal(parsed.data.byRole.dev.toolDurationMs, 150)
   assert.equal(parsed.data.byRole.dev.inputTokens, 500)
 })
+
+test('pure-config save rejects null/malformed payloads and surfaces persisted=false without configEditor', async () => {
+  const registered = new Map()
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  const saveCmd = registered.get('pure-config')
+  const nullRes = JSON.parse((await saveCmd.execute(null, JSON.stringify({ schemaVersion: 1, op: 'save', config: null }))).text)
+  assert.equal(nullRes.ok, false)
+
+  const arrRes = JSON.parse((await saveCmd.execute(null, JSON.stringify({ schemaVersion: 1, op: 'save', config: [] }))).text)
+  assert.equal(arrRes.ok, false)
+
+  const okRes = JSON.parse((await saveCmd.execute(null, JSON.stringify({
+    schemaVersion: 1,
+    op: 'save',
+    config: DEFAULT_CONFIG,
+  }))).text)
+  assert.equal(okRes.ok, true)
+  assert.equal(okRes.data.persisted, false)
+})
+
+test('pure-audit reports wallDurationMs and missingSessions when child session is unavailable', async () => {
+  const registered = new Map()
+  const storage = createMemoryStorage()
+  const services = new Map([
+    ['storage', storage],
+    ['sessions', { get: async () => null }],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  await store.reserveSubagent({ childId: 'child-missing-1', parentSessionId: 'main-2', role: 'scout', allowedTools: ['read'] })
+  await store.updateSubagentStatus('child-missing-1', 'completed')
+
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  const res = JSON.parse((await registered.get('pure-audit').execute({ id: 'main-2', session: { id: 'main-2', events: [] } }, '')).text)
+  assert.equal(res.ok, true)
+  assert.equal(res.data.byRole.scout.runs, 1)
+  assert.equal(res.data.byRole.scout.missingSessions, 1)
+  assert.equal(typeof res.data.byRole.scout.wallDurationMs, 'number')
+})
+
+
+test('pure-audit handles missing session without invoking tokenMeter and marks mainSessionMissing', async () => {
+  const registered = new Map()
+  let tokenMeterCalls = 0
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+    ['tokenMeter', {
+      tokenUsage() { tokenMeterCalls++; throw new Error('tokenUsage must not be called without a session') },
+      contextBreakdown() { tokenMeterCalls++; throw new Error('contextBreakdown must not be called without a session') },
+      deriveTurnTokenUsage() { return [] },
+    }],
+  ])
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {}, effect() {}, logger: { warn() {} },
+  }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  const res = JSON.parse((await registered.get('pure-audit').execute(null, '')).text)
+  assert.equal(res.ok, true)
+  assert.equal(tokenMeterCalls, 0)
+  assert.equal(res.data.mainSessionMissing, true)
+  assert.equal(res.data.tokenSource, 'unavailable')
+})
+
+test('pure-config save rejects incomplete/unknown config and reports persisted=true when configEditor persists', async () => {
+  const registered = new Map()
+  const edits = []
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['configEditor', { edit: async (id, val) => edits.push({ id, val }) }],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {}, effect() {}, logger: { warn() {} },
+  }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+  const saveCmd = registered.get('pure-config')
+  const call = async config => JSON.parse((await saveCmd.execute(null, JSON.stringify({ schemaVersion: 1, op: 'save', config }))).text)
+
+  const incomplete = await call({ roles: DEFAULT_CONFIG.roles })
+  assert.equal(incomplete.ok, false)
+  assert.match(incomplete.error, /complete config/)
+  assert.equal(edits.length, 0)
+
+  const unknownTop = await call({ ...DEFAULT_CONFIG, extra: true })
+  assert.equal(unknownTop.ok, false)
+  assert.match(unknownTop.error, /unknown top-level field "extra"/)
+  assert.equal(edits.length, 0)
+
+  const unknownRole = await call({ ...DEFAULT_CONFIG, roles: { ...DEFAULT_CONFIG.roles, developer: { ...DEFAULT_CONFIG.roles.dev } } })
+  assert.equal(unknownRole.ok, false)
+  assert.match(unknownRole.error, /unknown role "developer"/)
+  assert.equal(edits.length, 0)
+
+  const ok = await call(DEFAULT_CONFIG)
+  assert.equal(ok.ok, true)
+  assert.equal(ok.data.persisted, true)
+  assert.equal(edits.length, 1)
+})
+
+test('pure-models marks catalog fallback source while allowlist validation stays fail-closed', async () => {
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['modelCatalog', { list: async () => [{ provider: 'p', model: 'm' }] }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+  const listed = await svc.listModels()
+  assert.equal(listed.dshAuthorizedSource, 'catalog_fallback')
+  assert.equal(listed.dshAuthorized.length, 1)
+  const check = await svc.validateDshModelAllowlist('p', 'm')
+  assert.equal(check.ok, false, 'catalog fallback must never authorize subagent models')
+})
+
+
+test('commands enforce the 32 KiB hard cap with a structured error envelope', async () => {
+  const registered = new Map()
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {}, effect() {}, logger: { warn() {} },
+  }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+  const svc = services.get('pureConfig')
+  const huge = {
+    ...DEFAULT_CONFIG,
+    roles: {
+      ...DEFAULT_CONFIG.roles,
+      dev: { ...DEFAULT_CONFIG.roles.dev, model: 'm'.repeat(40 * 1024) },
+    },
+  }
+  await svc.update(huge, { persist: false })
+  const res = JSON.parse((await registered.get('pure-config').execute(null, JSON.stringify({ schemaVersion: 1, op: 'get' }))).text)
+  assert.equal(res.ok, false)
+  assert.match(res.error, /hard cap/)
+  assert.ok(Buffer.byteLength(JSON.stringify(res)) < MAX_RESULT_BYTES)
+})
+
+test('commands expose the DSH rc.5 handler(invocation) contract alongside the envelope text', async () => {
+  const registered = new Map()
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  for (const [name, def] of registered) {
+    assert.equal(typeof def.handler, 'function', `${name} must provide handler(invocation)`)
+    assert.equal(def.recordInput, false)
+  }
+  const agent = { id: 'sess-handler', session: { id: 'sess-handler', events: [] } }
+  const ok = await registered.get('pure-config').handler({
+    commandId: 'cmd-1',
+    agent,
+    rawInput: JSON.stringify({ schemaVersion: 1, op: 'get' }),
+    attachments: [],
+    signal: new AbortController().signal,
+  })
+  assert.equal(ok.kind, 'success')
+  assert.equal(JSON.parse(ok.text).ok, true)
+
+  const bad = await registered.get('pure-config').handler({
+    commandId: 'cmd-2',
+    agent,
+    rawInput: '{not json',
+    attachments: [],
+    signal: new AbortController().signal,
+  })
+  assert.equal(bad.kind, 'error')
+  assert.equal(JSON.parse(bad.text).ok, false)
+  assert.equal(typeof bad.text, 'string')
+})
+
+test('pure-models uses DSH rc.5 subagentModelSelection.allowedRoutes and fail-closes when disabled', async () => {
+  let routes = [{ provider: 'deepseek-official', model: 'deepseek-flash' }]
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['subagentModelSelection', { allowedRoutes: () => routes }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: ['agy-m'], error: null }) })
+
+  const listed = await svc.listModels()
+  assert.equal(listed.dshAuthorizedSource, 'allowlist')
+  assert.deepEqual(listed.dshAuthorized, [{ provider: 'deepseek-official', model: 'deepseek-flash', label: undefined }])
+  assert.equal((await svc.validateDshModelAllowlist('deepseek-official', 'deepseek-flash')).ok, true)
+  assert.equal((await svc.validateDshModelAllowlist('deepseek-official', 'other-model')).ok, false)
+
+  // Disabled selection returns undefined -> explicit model selection must fail closed.
+  routes = undefined
+  assert.equal((await svc.validateDshModelAllowlist('deepseek-official', 'deepseek-flash')).ok, false)
+})
+
+test('pure-models caches agy models for 30s and deduplicates concurrent refreshes', async () => {
+  let calls = 0
+  let clock = 1_000_000
+  let releaseFirst
+  const firstGate = new Promise(resolve => { releaseFirst = resolve })
+  const services = new Map([['storage', createMemoryStorage()]])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, {
+    now: () => clock,
+    agyModelsTtlMs: 30_000,
+    listAgyModels: async () => {
+      calls++
+      if (calls === 1) await firstGate
+      return { available: true, models: [`agy-${calls}`], error: null }
+    },
+  })
+
+  const p1 = svc.listModels()
+  const p2 = svc.listModels()
+  releaseFirst()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(calls, 1, 'concurrent listModels calls must share one agy models process')
+  assert.deepEqual(r1.easyagyCli.models, ['agy-1'])
+  assert.deepEqual(r2.easyagyCli.models, ['agy-1'])
+
+  // Within the TTL, no new subprocess.
+  clock += 10_000
+  const r3 = await svc.listModels()
+  assert.equal(calls, 1)
+  assert.deepEqual(r3.easyagyCli.models, ['agy-1'])
+
+  // After the TTL, refresh once.
+  clock += 25_000
+  const r4 = await svc.listModels()
+  assert.equal(calls, 2)
+  assert.deepEqual(r4.easyagyCli.models, ['agy-2'])
+})
+
+test('pure-models retries after an unavailable agy result instead of caching the failure', async () => {
+  let calls = 0
+  const services = new Map([['storage', createMemoryStorage()]])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, {
+    now: () => 1_000_000,
+    agyModelsTtlMs: 30_000,
+    listAgyModels: async () => {
+      calls++
+      return calls === 1
+        ? { available: false, models: [], error: 'agy models timed out' }
+        : { available: true, models: ['agy-ready'], error: null }
+    },
+  })
+
+  const failed = await svc.listModels()
+  assert.equal(failed.easyagyCli.available, false)
+  const refreshed = await svc.listModels()
+  assert.equal(calls, 2, 'an unavailable result must not be cached for the TTL')
+  assert.equal(refreshed.easyagyCli.available, true)
+  assert.deepEqual(refreshed.easyagyCli.models, ['agy-ready'])
+  const cached = await svc.listModels()
+  assert.equal(calls, 2, 'a successful result is cached for the TTL')
+  assert.deepEqual(cached.easyagyCli.models, ['agy-ready'])
+})
+
+test('pure-audit reads DSH SessionEvent shapes, sessionProjections usage, and cold sessions via sessionQuery', async () => {
+  const registered = new Map()
+  const storage = createMemoryStorage()
+  const mainEvents = [
+    { type: 'tool/call', seq: 0, time: 10, data: { callId: 'c1', name: 'edit', arguments: '{"secret":"DO_NOT_LEAK"}' } },
+    { type: 'tool/result', seq: 1, time: 60, data: { message: { toolCallId: 'c1', isError: false, content: [{ type: 'text', text: 'DO_NOT_LEAK' }] } } },
+  ]
+  const childEvents = [
+    { type: 'tool/call', seq: 0, time: 100, data: { callId: 'cc1', name: 'read', arguments: '{}' } },
+    { type: 'tool/result', seq: 1, time: 140, data: { message: { toolCallId: 'cc1', isError: false, content: [] } } },
+  ]
+  const mainSession = {
+    id: 'main-rc5',
+    snapshotEvents: () => mainEvents,
+    readonlyView: () => ({}),
+  }
+  const projections = {
+    getProjections(session, keys) {
+      assert.deepEqual([...keys].sort(), ['contextBreakdown', 'tokenUsage'])
+      return {
+        values: {
+          tokenUsage: { uncachedInputTokens: 1000, cacheReadTokens: 200, cacheWriteTokens: 50, outputTokens: 300 },
+          contextBreakdown: { systemTokens: 100, toolsTokens: 200, messageTokens: 300 },
+        },
+      }
+    },
+  }
+  const services = new Map([
+    ['storage', storage],
+    ['sessionProjections', projections],
+    ['sessions', { get: id => (id === 'main-rc5' ? mainSession : undefined) }],
+    ['sessionQuery', { observeSession: async id => (id === 'cold-child' ? { events: childEvents, header: { id } } : null) }],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  await store.reserveSubagent({ childId: 'cold-child', parentSessionId: 'main-rc5', role: 'dev', allowedTools: ['read'] })
+  await store.updateSubagentStatus('cold-child', 'completed')
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  const res = await registered.get('pure-audit').handler({
+    commandId: 'audit-1',
+    agent: { id: 'main-rc5', session: mainSession },
+    rawInput: '',
+    attachments: [],
+    signal: new AbortController().signal,
+  })
+  const parsed = JSON.parse(res.text)
+  assert.equal(parsed.ok, true)
+  assert.equal(parsed.data.tokenSource, 'ctx.sessionProjections')
+  assert.equal(parsed.data.tokenUsage.inputTokens, 1000)
+  assert.equal(parsed.data.tokenUsage.cachedInputTokens, 200)
+  assert.equal(parsed.data.tokenUsage.outputTokens, 300)
+  assert.equal(parsed.data.contextBreakdown.systemTokens, 100)
+  assert.equal(parsed.data.mainTools.totalCalls, 1)
+  assert.equal(parsed.data.mainTools.totalDurationMs, 50)
+  assert.equal(parsed.data.byRole.dev.toolCalls, 1)
+  assert.equal(parsed.data.byRole.dev.missingSessions, 0, 'cold child must be read through sessionQuery')
+  assert.ok(!res.text.includes('DO_NOT_LEAK'))
+})
+
+test('pure-audit reads cold child observations with bounded concurrency and releases every lease', async () => {
+  let active = 0
+  let maxActive = 0
+  const disposed = []
+  const mainSession = { id: 'main-conc', snapshotEvents: () => [], readonlyView: () => ({}) }
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['sessions', { get: async id => (id === 'main-conc' ? mainSession : undefined) }],
+    ['sessionQuery', {
+      observeSession: async id => {
+        active++
+        maxActive = Math.max(maxActive, active)
+        await new Promise(resolve => setTimeout(resolve, 5))
+        active--
+        const index = Number(String(id).split('-').pop())
+        const events = [
+          { type: 'tool/call', seq: 0, time: 10, data: { callId: `c-${id}`, name: 'read' } },
+          { type: 'tool/result', seq: 1, time: 30, data: { message: { toolCallId: `c-${id}` } } },
+        ]
+        const observation = { header: { id }, events }
+        if (Number.isInteger(index) && index % 2 === 1) observation.dispose = () => disposed.push(id)
+        else observation[Symbol.dispose] = () => disposed.push(id)
+        return observation
+      },
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  for (let i = 0; i < 8; i++) {
+    const childId = `child-conc-${i}`
+    await store.reserveSubagent({ childId, parentSessionId: 'main-conc', role: 'dev', allowedTools: ['read'] })
+    await store.updateSubagentStatus(childId, 'completed')
+  }
+
+  const svc = createPureService(ctx)
+  const audit = await svc.getAudit('main-conc')
+  assert.equal(audit.byRole.dev.runs, 8)
+  assert.equal(audit.byRole.dev.missingSessions, 0)
+  assert.equal(audit.byRole.dev.toolCalls, 8)
+  assert.equal(audit.byRole.dev.toolDurationMs, 160)
+  assert.ok(maxActive <= 4, `cold child reads must be bounded to 4 concurrent observations, saw ${maxActive}`)
+  assert.ok(maxActive >= 2, `cold child reads must run in parallel, saw ${maxActive}`)
+  assert.equal(disposed.length, 8, 'each cold child observation lease must be released')
+  assert.deepEqual(
+    [...disposed].sort(),
+    Array.from({ length: 8 }, (_, i) => `child-conc-${i}`).sort(),
+  )
+
+  // The main-session cold observation (string target) is released too.
+  const coldAudit = await svc.getAudit('main-cold')
+  assert.equal(coldAudit.mainSessionMissing, false)
+  assert.equal(disposed.filter(id => id === 'main-cold').length, 1)
+})
+
+test('optional service lookup uses ctx.get and never touches uninjected Cordis properties', async () => {
+  const services = new Map([['storage', createMemoryStorage()]])
+  // Mimic Cordis' throwing property access for services not listed in inject.
+  const target = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+  const ctx = new Proxy(target, {
+    get(obj, prop, receiver) {
+      if (prop in obj) return Reflect.get(obj, prop, receiver)
+      throw new Error(`cannot get property "${String(prop)}" without inject`)
+    },
+  })
+
+  const svc = createPureService(ctx, { listAgyModels: () => ({ available: false, models: [], error: 'not installed' }) })
+  const models = await svc.listModels()
+  assert.equal(models.dshAuthorizedSource, 'unavailable', 'missing optional modelCatalog must resolve to unavailable')
+  assert.equal((await svc.validateDshModelAllowlist('p', 'm')).ok, false)
+
+  const store = createStateStore(ctx)
+  await store.reserveSubagent({ childId: 'c-proxy', parentSessionId: 'p', role: 'scout', allowedTools: ['read'] })
+  assert.equal((await store.getSubagent('c-proxy')).status, 'active')
+  assert.ok(Array.isArray(await store.listSubagentsByParent('p')))
+})

@@ -94,18 +94,29 @@
                   thresholdChars: 8192
                   headChars: 4096
                   tailChars: 1024
-          - id: pure-config
-            name: '@local/dsh-pure/config'
-          - id: pure-state-store
-            name: '@local/dsh-pure/state-store'
-          - id: pure-service
-            name: '@local/dsh-pure/pure-service'
-          - id: pure-commands
-            name: '@local/dsh-pure/commands'
-          - id: pure-role-delegation
-            name: '@local/dsh-pure/role-delegation'
-          - id: pure-liveness-governor
-            name: '@local/dsh-pure/liveness-governor'
+          # Preset-scope services must live in an isolate realm: agent-preset
+          # mounts reject any service leaked into the root realm. Roles,
+          # commands and tools inside this group resolve the isolated services
+          # while still inheriting root `tools` / `commands` / `subagents`.
+          - id: pure-runtime
+            name: cordis:group
+            group: true
+            isolate:
+              pureStateStore: true
+              pureService: true
+              pureLivenessGovernor: true
+              pureRoleDelegation: true
+            config:
+              - id: pure-state-store
+                name: '@local/dsh-pure/state-store'
+              - id: pure-service
+                name: '@local/dsh-pure/pure-service'
+              - id: pure-commands
+                name: '@local/dsh-pure/commands'
+              - id: pure-liveness-governor
+                name: '@local/dsh-pure/liveness-governor'
+              - id: pure-role-delegation
+                name: '@local/dsh-pure/role-delegation'
           - id: guard
             name: '@local/dsh-pure/guard'
             config:
@@ -135,3 +146,15 @@
                 - interrupt_agent
                 - wait_agent
                 - cua_run_code
+
+# The config schema row stays at the profile root so DSH's ConfigEditor can
+# address it (preset-internal rows are not editable Loader entries). Every
+# preset plugin inherits this root service through ctx.get('pureConfig').
+- insert:
+    # A bare package row makes dsh-client-modules resolve this package's
+    # dsh.client declaration and serve ./client/bundle.js to the Web shell.
+    # The package-root host entry is an intentional no-op placeholder.
+    - id: pure-client-host
+      name: '@local/dsh-pure'
+    - id: pure-config
+      name: '@local/dsh-pure/config'

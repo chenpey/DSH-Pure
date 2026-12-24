@@ -5,7 +5,7 @@
 测试与生成文件，预算内优先共享目录（util / lib / service 等）。正则提取而非语法解析，
 漏掉嵌套或动态定义是已知上限：需要精确索引时再升级。
 
-用法：python3 ~/.config/agent-hooks/codebase_map.py [根目录] [--budget 2000] </dev/null
+用法：python3 <dsh-pure>/guards/codebase_map.py [根目录] [--budget 2000] </dev/null
 """
 
 from __future__ import annotations

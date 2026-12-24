@@ -63,3 +63,75 @@ test('policy restricts main sessions and user fork roots, but skips managed suba
   assert.ok(restricted.has('fork-1'), 'verified user fork root should be governed as main session')
   assert.ok(!restricted.has('child-1'), 'managed subagent must be left to role-delegation.js')
 })
+
+test('policy deny fallback denies run_code/subagent and total restrict failure falls back to pre-execute deny', async () => {
+  const preHooks = []
+  let lastDenySpec = null
+  let visibleTools = [...OWN_TOOLS, 'run_code', 'subagent']
+
+  const makeAgent = (id, failAllRestrict) => ({
+    id,
+    session: { id, events: [], header: {} },
+    ctx: {
+      effect: () => {},
+      on: (ev, fn) => { if (ev === 'tools/pre-execute') preHooks.push(fn) },
+      tools: {
+        getAll: () => visibleTools.map(name => ({ name })),
+        restrict: spec => {
+          if (failAllRestrict || spec.allow) throw new Error('restrict unsupported')
+          lastDenySpec = spec.deny
+          return () => {}
+        },
+      },
+    },
+  })
+
+  const agentDeny = makeAgent('agent-deny', false)
+  const agentFailAll = makeAgent('agent-fail-all', true)
+  const ctx = {
+    get(name) {
+      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agents') return { list: () => [agentDeny, agentFailAll] }
+      return undefined
+    },
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+
+  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  assert.ok(Array.isArray(lastDenySpec) && lastDenySpec.includes('run_code'), 'deny fallback must deny run_code')
+  assert.ok(lastDenySpec.includes('subagent'), 'deny fallback must deny subagent')
+
+  assert.equal(preHooks.length, 1, 'total restrict failure must install pre-execute fail-closed guard')
+  const blocked = await preHooks[0]({ name: 'subagent' }, async () => ({ kind: 'allow' }))
+  assert.equal(blocked.kind, 'deny')
+})
+
+
+test('policy fails loudly (not silently) when restrict fails and agent.ctx.on is unavailable', () => {
+  const warnings = []
+  const agent = {
+    id: 'agent-no-hooks',
+    session: { id: 'agent-no-hooks', events: [], header: {} },
+    ctx: {
+      effect: () => {},
+      tools: {
+        getAll: () => OWN_TOOLS.map(name => ({ name })),
+        restrict: () => { throw new Error('restrict unsupported') },
+      },
+    },
+  }
+  const ctx = {
+    get(name) {
+      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agents') return { list: () => [agent] }
+      return undefined
+    },
+    on() {},
+    effect() {},
+    logger: { warn: msg => warnings.push(String(msg)) },
+  }
+  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  assert.ok(warnings.some(w => /could not restrict tools or install pre-execute fail-closed guard/.test(w)), 'failure must be surfaced')
+})
