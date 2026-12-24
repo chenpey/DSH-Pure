@@ -22,7 +22,8 @@ metadata:
 | quick | 局部低风险、无第二视角信号：实施、验证、自查 |
 | normal | 影响有界、具第二视角信号：独立定向审，至多 1 次局部 P2 复审 |
 | [full](references/full.md) | 高风险、重大外部契约/持久数据影响、关键不明或要闭环：门控设计、并发、独立审、有限修 |
-| gate | 外部冻结设计：先审无分歧再开发自验，跳 `r/2` 交外部终审（[gate](references/gate.md#gate-模式)） |
+
+外部终审设计按风险归入 `normal` 或 `full`，豁免设计门控与 `d/2`，直接施工并走内部独立代码审查（见 [design](references/design.md#设计者与隔离)）。
 
 ## quick 执行核心
 
@@ -34,6 +35,6 @@ metadata:
 ## 全程约束
 
 - 仅主代理控流程；预算与停止条件禁靠改名/换号绕过。
-- 除 `gate` 外，凡委派先核 [模型配置](references/environment.md#模型与运行配置)，未核实不假定 `inherit`。
+- 凡委派先核 [模型配置](references/environment.md#模型与运行配置)，未核实不假定 `inherit`。
 - 区分自查/独立审查/受阻；无委派能力按 [能力降级](references/workspace.md#能力降级与审查包) 暂停确认，不虚称闭环。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`）；到顶退出 `3` 即停报用户。

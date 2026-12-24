@@ -18,8 +18,9 @@
 | `quick` | 局部明确、低风险：最小实现、公开行为测试、自查 |
 | `normal` | 影响有界且需第二视角：实现、验证、一次独立定向审查（仅局部 P2 可原地修一次） |
 | `full` | 高风险、重大外部契约/持久数据影响或影响未明：门控设计、独立审查、有限修复与复审 |
-| `gate` | 外部传入冻结设计：先审设计再开发自验，交外部终审（重大外部契约/持久数据影响走 `full`） |
 | `design` / `plan` / `debug` / `review` / `audit` / `demo` | 对应只读设计、计划、排障、审查/瘦身审计或独立目录实验 |
+
+> 外部终审设计按风险归入 `normal` 或 `full`，豁免设计门控与 `d/2`，直接施工并走内部独立代码审查（见 [design.md](references/design.md#设计者与隔离)）。
 
 核心机制：
 - **渐进式披露**：L0 入口 [SKILL.md](SKILL.md) 管分流与 `quick` 闭环；L1/L2 规则按路径与角色按需加载。
@@ -37,7 +38,7 @@
 
 ## 规则与维护索引
 
-- **入口与主流程**：[SKILL.md](SKILL.md)、[roles.md](references/roles.md)、[triage.md](references/triage.md)、[full.md](references/full.md)、[gate.md](references/gate.md)
+- **入口与主流程**：[SKILL.md](SKILL.md)、[roles.md](references/roles.md)、[triage.md](references/triage.md)、[full.md](references/full.md)
 - **角色规范**：[role-dev.md](references/role-dev.md)、[role-review.md](references/role-review.md)、[role-design.md](references/role-design.md)
 - **专项细则**：[parallel.md](references/parallel.md)、[design.md](references/design.md)、[engineering.md](references/engineering.md)、[review.md](references/review.md)、[audit.md](references/audit.md)、[untrusted-code.md](references/untrusted-code.md)、[debug.md](references/debug.md)、[clarify.md](references/clarify.md)
 - **环境与工具**：[environment.md](references/environment.md)、[workspace.md](references/workspace.md)、[easyagy.md](references/easyagy.md)、[ledger.py](scripts/ledger.py)

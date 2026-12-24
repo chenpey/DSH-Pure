@@ -72,7 +72,7 @@
     <text x="114" y="283" class="card-title">风险分流与路径选择</text>
     <text x="68" y="318" class="card-desc">只读路径（design/plan/debug/review/audit/demo）不改代码不跑全量测试</text>
     <text x="68" y="342" class="card-desc">四问自检识别第二视角信号：无现成检查 / ≥2调用方 / 共享契约 / 要求独立审查</text>
-    <text x="68" y="366" class="card-desc">quick 自查 · normal 独立审查 · full 闭环 · gate 外部设计</text>
+    <text x="68" y="366" class="card-desc">quick 自查 · normal 独立审查 · full 闭环（外部终审设计直进施工）</text>
   </g>
 
   <!-- 02 渐进披露与按需加载 -->

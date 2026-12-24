@@ -4,9 +4,9 @@
 
 ## full 编排
 
-流程：明验收（缺边界走 [深度追问](clarify.md#深度追问按需触发)）与基线 → 门控设计（[design.md](design.md)）→ 并发开发验证与文档校准 → 冻结 → 独立并发审 → 核实修复 → 终审（有修兼复审，无修首审即终审）→ 交付。只读 `R`、写片 `W`、初审 `Rev` 与验证批 `V` 按 [parallel.md](parallel.md#并行执行) 并发（高风险过质量闸用独立工作树）。
+流程：明验收（缺边界走 [深度追问](clarify.md#深度追问按需触发)）与基线 → 门控设计（[design.md](design.md)，外部终审设计跳过）→ 并发开发验证与文档校准 → 冻结 → 独立并发审 → 核实修复 → 终审（有修兼复审，无修首审即终审）→ 交付。只读 `R`、写片 `W`、初审 `Rev` 与验证批 `V` 按 [parallel.md](parallel.md#并行执行) 并发（高风险过质量闸用独立工作树）。
 
-开工 `ledger.py init --dir <任务目录>` 建账（`gate` 沿原账，`normal` 继已用轮见 [triage](triage.md#normal-流程)），开审前 `bump d|r`、候选修 `bump attempt --issue <号>`；受阻不退；到顶退出 `3` 仅输出单行 JSON。同快照并发审只 `bump r` 1 次。
+开工 `ledger.py init --dir <任务目录>` 建账（`normal` 升级继已用轮见 [triage](triage.md#normal-流程)），开审前 `bump d|r`、候选修 `bump attempt --issue <号>`；受阻不退；到顶退出 `3` 仅输出单行 JSON。同快照并发审只 `bump r` 1 次。
 
 - **角色与派审**：写入者见 [triage](triage.md#角色与写入者)。派 `reviewer`（设计与施工/代码审查均用 `delegate_review`；设计审查传 `stage: "design"`，**施工与终审必须显式传 `stage: "dev"`**，只有独立审查任务才省略 stage）附 [role-review.md](role-review.md) 与 [review.md](review.md)（主代理免预载 `review.md`）；高风险最低「深」。若只读审查子代理无 shell 工具，主代理先落盘 diff 传路径；宿主有预设参数时按宿主约定选择可写/只读预设。
 - **审查时机**：命中门控先过 [施工闸](design.md#收敛与施工闸)；实施完优先分片并发初审；高风险公共契约被下游依赖前可阶段增量审。全修完冻结终版须新实例走 [终审两阶段](review.md#终审两阶段)（跨片/集成改收敛为 1 整包；`easyagy` 见 [easyagy.md](easyagy.md)）。
@@ -35,6 +35,6 @@
 
 ## 路径升降级与报告
 
-风险扩大携证升级不刷预算。降级（`full→normal/quick`、`normal→quick`）须同满足：新证推翻原条件且目标全立、未指定原档、无未关必关项/高影响待验证风险/争议；仅减未发生流程不退已用轮。`gate` 仅升 `full`。**能力降级≠流程降级**。
+风险扩大携证升级不刷预算。降级（`full→normal/quick`、`normal→quick`）须同满足：新证推翻原条件且目标全立、未指定原档、无未关必关项/高影响待验证风险/争议；仅减未发生流程不退已用轮。**能力降级≠流程降级**。
 
 报告含状态、改动与验证（含文档校准）、生效模型深度、`d/2`/`r/2`、问题关闭与 P3；多写附片边界与派发统计（>2.5× 披露）；启用设计补 [设计报告](design.md#报告)；仅升级/互换/适配释因；`easyagy` 按 [easyagy.md](easyagy.md) 报。
