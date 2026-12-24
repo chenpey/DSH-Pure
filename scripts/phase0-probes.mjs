@@ -14,8 +14,6 @@
  * What still requires a live DSH session + model call (release gates):
  *  - Probe 1 subagent/descriptor truth table against real subagent spawn/fork
  *    and `.volatile()` + archive/unarchive behaviour.
- *  - Probe 2 cold recovery and restart with no live handle + interrupt()
- *    authority across a real subagent activation.
  *  - Probe 3 command lifecycle logging + tokenMeter/child-session aggregation
  *    through a real session.
  *  - Probe 4 easyagy Host Runner start/wait/cancel/self-heal against the
@@ -47,16 +45,6 @@ export const PROBES = Object.freeze([
       'tools.restrict runs before step 1 reads tool face',
       '.volatile() config edit does not tear down active restriction',
       'archive/unarchiveSession does not GC role records',
-    ],
-  },
-  {
-    id: 'probe-2',
-    title: 'Cold recovery + plugin restart (no handle) + three-layer hard circuit breaker',
-    checks: [
-      'cold-recovered subagent preserves persisted counts',
-      'after plugin restart (activeHandles empty), threshold trip calls ctx.subagents.interrupt() with ancestor or trusted user authority',
-      'child tools/pre-execute synchronously denies all tools once tripped',
-      'subsequent cold recovery agent/created fails closed on tripped status',
     ],
   },
   {

@@ -4,19 +4,19 @@ import { getService } from './ctx-service.js'
  * `ctx.storageDomain` (the schema-validated KV domain form over `ctx.storage`).
  *
  * Manages:
- *  1. Subagent role records (`childId` -> role, allowedTools, budget, counts, status)
- *     - Write-back lifecycle: active -> aborted / completed / failed / tripped
- *     - Retention: valid subagent records (active, completed, tripped) live as
+ *  1. Subagent role records (`childId` -> role, allowedTools, status)
+ *     - Write-back lifecycle: active -> aborted / completed / failed
+ *     - Retention: valid subagent records (active, completed) live as
  *       long as their Session exists or is archived/auto-archived (archived
  *       sessions can be restored via unarchiveSession).
- *     - 7-day lazy GC ONLY cleans `aborted`, unpublished orphans, and truly
- *       permanently deleted/unrecoverable sessions.
+ *     - 7-day lazy GC ONLY cleans `aborted` records and records whose session
+ *       is truly permanently deleted/unrecoverable (never a live handle).
  *  2. easyagy run records (`runId` -> runDir, parentSessionId, role, mode, status)
  *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
  *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
  *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
  *  3. Per-instance in-process `activeHandles: Map<childId, SubagentActivation>`
- *     shared between `role-delegation.js` and `liveness-governor.js` through
+ *     shared between `role-delegation.js` and the state store through
  *     the `pureStateStore` service (never a module-level singleton).
  *
  * Fail-closed: any storage read/write error propagates so callers refuse to
@@ -31,8 +31,10 @@ export const inject = ['storage']
 export const STORAGE_DOMAIN = 'dsh_pure'
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 
-const SUBAGENT_PREFIX = 'subagent:'
-const EASYAGY_PREFIX = 'easyagy:'
+// DSH per-record storage keys must be path-safe (/^[a-zA-Z0-9_-]+$/);
+// no colon (or other separator outside that set) may appear in the prefix.
+const SUBAGENT_PREFIX = 'subagent-'
+const EASYAGY_PREFIX = 'easyagy-'
 
 export const TERMINAL_EASYAGY_STATUSES = Object.freeze(new Set([
   'completed', 'failed', 'canceled', 'timed_out', 'aborted',
@@ -67,7 +69,7 @@ const STORAGE_DOMAIN_SPEC = Object.freeze({
 
 /**
  * Adapt a DSH `Domain` handle to the small async KV surface used internally.
- * A single `records` table keeps the record key space (`subagent:` / `easyagy:`)
+ * A single `records` table keeps the record key space (`subagent-` / `easyagy-`)
  * and lets the backend use per-record storage for sparse, long-lived records.
  */
 function createDshDomainAdapter(domain) {
@@ -305,18 +307,6 @@ export function createStateStore(ctx, options = {}) {
           status: 'active',
           published: false,
           allowedTools: [...(record.allowedTools ?? [])],
-          budget: {
-            maxModelSteps: record.budget?.maxModelSteps ?? 20,
-            maxToolCalls: record.budget?.maxToolCalls ?? 40,
-            maxConsecutiveErrors: record.budget?.maxConsecutiveErrors ?? 3,
-          },
-          counts: {
-            modelSteps: 0,
-            toolCalls: 0,
-            consecutiveErrors: 0,
-            lastErrorSig: null,
-          },
-          tripReason: null,
           createdAt: ts,
           updatedAt: ts,
         }
@@ -340,14 +330,7 @@ export function createStateStore(ctx, options = {}) {
         if (!outcome || outcome.write !== true) {
           return outcome?.result
         }
-        const candidate = outcome.record
-        const isLatched = existing?.status === 'tripped'
-        const finalRecord = {
-          ...candidate,
-          status: isLatched ? 'tripped' : candidate.status,
-          tripReason: isLatched ? existing.tripReason : (candidate.tripReason ?? existing?.tripReason ?? null),
-          updatedAt: now(),
-        }
+        const finalRecord = { ...outcome.record, updatedAt: now() }
         await writeJson(key, finalRecord)
         return outcome.result !== undefined ? outcome.result : finalRecord
       })
@@ -363,27 +346,7 @@ export function createStateStore(ctx, options = {}) {
     async updateSubagentStatus(childId, status, extra = {}) {
       return this.mutateSubagent(childId, existing => {
         if (!existing) throw new Error(`subagent record not found: ${childId}`)
-        const finalStatus = existing.status === 'tripped' ? 'tripped' : status
-        const next = {
-          ...existing,
-          ...extra,
-          status: finalStatus,
-          tripReason: existing.status === 'tripped' ? existing.tripReason : (extra.tripReason ?? existing.tripReason),
-        }
-        return { write: true, record: next }
-      })
-    },
-
-    async updateSubagentCounts(childId, counts) {
-      return this.mutateSubagent(childId, existing => {
-        if (!existing) throw new Error(`subagent record not found: ${childId}`)
-        return {
-          write: true,
-          record: {
-            ...existing,
-            counts: { ...existing.counts, ...counts },
-          },
-        }
+        return { write: true, record: { ...existing, ...extra, status } }
       })
     },
 
@@ -465,8 +428,11 @@ export function createStateStore(ctx, options = {}) {
       let subagentsRemoved = 0
       let easyagyRemoved = 0
 
-      // 1. Subagent records: NEVER delete active/completed/tripped for live or archived sessions.
-      // Only delete `aborted`, unpublished orphans, or truly permanently deleted sessions after 7 days.
+      // 1. Subagent records: NEVER delete active/completed records for live or
+      // archived sessions. Only delete `aborted` records, or records whose session
+      // is proven permanently deleted, after 7 days. A record without a live handle
+      // (including an unpublished one left by a failed markSubagentPublished) is
+      // still only removed once `isSessionPermanentlyDeleted` proves the session gone.
       // Each decision+delete runs under the per-key lock and re-reads the record (no TOCTOU).
       const subKeys = await listKeys(SUBAGENT_PREFIX)
       for (const key of subKeys) {
@@ -477,14 +443,11 @@ export function createStateStore(ctx, options = {}) {
             const age = ts - (rec.updatedAt ?? rec.createdAt ?? 0)
             if (age < SEVEN_DAYS_MS) return
             const isAborted = rec.status === 'aborted'
-            const hasObservedActivity = handles.has(rec.childId)
-              || (rec.counts?.modelSteps ?? 0) > 0
-              || (rec.counts?.toolCalls ?? 0) > 0
-            const isUnpublishedOrphan = rec.published === false && rec.status === 'active' && !hasObservedActivity
-            const isDeleted = !isAborted && !isUnpublishedOrphan
+            const isLiveHandle = handles.has(rec.childId)
+            const isDeleted = !isAborted && !isLiveHandle
               ? await isSessionPermanentlyDeleted(ctx, rec.childId)
               : false
-            if (isAborted || isUnpublishedOrphan || isDeleted) {
+            if (isAborted || isDeleted) {
               await deleteKey(key)
               subagentsRemoved++
             }

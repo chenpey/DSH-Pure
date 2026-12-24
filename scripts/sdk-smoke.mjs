@@ -78,8 +78,9 @@ try {
     '    selectedDefault: dsh-pure',
     // A partial role override (only model, runner omitted) must resolve through
     // the root-volatile role schema to a valid runner-correct config. The
-    // second role uses legacy fields (provider + old effort + tier suffix)
-    // that must be migrated inside the Config schema before validation.
+    // second role uses legacy fields (provider + old effort + tier suffix) and
+    // the config carries a retired top-level `budgets` block: both must be
+    // migrated before validation.
     '- id: pure-config',
     '  config:',
     '    roles:',
@@ -91,6 +92,9 @@ try {
     '        model: gemini-helium-high',
     '        reasoningEffort: minimal',
     '        totalTimeoutSec: 1200',
+    '    budgets:',
+    '      review:',
+    '        maxModelSteps: 5',
     '- insert:',
     '    - id: dsh-pure-tool-surface-probe',
     `      name: '${probePlugin.replaceAll("'", "''")}'`,
@@ -252,8 +256,9 @@ try {
     throw new Error(`live pure-config save did not persist through ConfigEditor: ${JSON.stringify(cmdProbe.configSave)}`)
   }
   if (!cmdProbe.configProbe || cmdProbe.configProbe.reviewRunner !== 'easyagy'
-    || cmdProbe.configProbe.reviewEffort !== 'high' || cmdProbe.configProbe.reviewHasProvider !== false) {
-    throw new Error(`legacy easyagy role was not migrated before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
+    || cmdProbe.configProbe.reviewEffort !== 'inherit' || cmdProbe.configProbe.reviewHasProvider !== false
+    || cmdProbe.configProbe.hasBudgets !== false) {
+    throw new Error(`legacy easyagy role/budgets were not migrated before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
   }
   if (cmdProbe.maxDoneBytes > 32768) throw new Error(`command/done result exceeded 32 KiB: ${cmdProbe.maxDoneBytes}`)
   const auditBytes = cmdProbe.commands?.['pure-audit']?.dataBytes

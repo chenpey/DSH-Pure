@@ -18,7 +18,7 @@
 
 ## 设计者与隔离
 
-按 [模型配置](environment.md#模型配置) 核 `designer`（默认 `inherit` 主代理）；不可用按 [能力降级](workspace.md#能力降级与审查包) 停闸。前序 `design`/`demo` 落 `design.md` v1（已独立审计 `d=1`，否则补审）。走 [easyagy](easyagy.md) 只按模板落盘不改写。隔离见 [role-review](role-review.md#审查角色)，`gate` 例外见 [role-design](role-design.md#设计角色)；`designer=inherit` 时主代理可续施工（标「设计者=主代理」）。
+按 [模型配置](environment.md#模型与运行配置) 核 `designer`（默认 `inherit` 主代理）；不可用按 [能力降级](workspace.md#能力降级与审查包) 停闸。前序 `design`/`demo` 落 `design.md` v1（已独立审计 `d=1`，否则补审）。走 [easyagy](easyagy.md) 只按模板落盘不改写。隔离见 [role-review](role-review.md#审查角色)，`gate` 例外见 [role-design](role-design.md#设计角色)；`designer=inherit` 时主代理可续施工（标「设计者=主代理」）。
 
 ## 设计产物
 
@@ -28,7 +28,7 @@
 
 ## 设计审查与建议通道
 
-独立实例按 [review.md](review.md) 设计方向只读审（默认「标准」，高风险最低「深」）。
+独立实例（`delegate_review` 传 `stage: "design"`，使用 `roles.designReview` 模型）按 [review.md](review.md) 设计方向只读审（默认「标准」，高风险最低「深」）。
 
 - **硬约束**：每条发现给「输入/状态/顺序 → 具体错误」；无失败路径或仅缺内部实现只记建议/待验证风险，不定 P0–P3。
 - **增量复审（`d≥2`）**：附 `v(N-1)→vN` 修订摘要与上轮必关项；只核销旧必关项及修订回归，未改章节仅新报漏网 P0/P1，禁新开 P2（改记 `[建议]` 或下沉施工清单）。

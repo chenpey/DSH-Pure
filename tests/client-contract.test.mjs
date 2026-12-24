@@ -5,13 +5,14 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClientBundle } from '../scripts/build-client.mjs'
 import {
+  numericRuleFor,
   isActiveNumericDraft,
   listInvalidNumericDrafts,
 } from '../client/numeric-drafts.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('client bundle registers a DSH module factory, uses session-scoped RPC, and exposes the section entry', async () => {
+test('client bundle registers the Plugins settings card and the session audit section with host + command RPC', async () => {
   const loaded = []
   globalThis.window = { __ModuleLoader__: { load(definition) { loaded.push(definition) } } }
   const bundleUrl = `${pathToFileURL(join(ROOT, 'client', 'bundle.js')).href}?t=${Date.now()}`
@@ -34,7 +35,9 @@ test('client bundle registers a DSH module factory, uses session-scoped RPC, and
   })
   assert.equal(exports.name, 'dsh-pure-client')
   assert.equal(typeof exports.apply, 'function')
-  assert.deepEqual(exports.inject, ['slots', 'remote', 'remote.commands'])
+  assert.deepEqual(exports.inject, ['slots', 'connection', 'remote', 'remote.commands'])
+  assert.equal(exports.BUNDLE_ID, '@local/dsh-pure')
+  assert.equal(exports.SETTINGS_RPC_CHANNEL, '/dsh-pure')
   assert.equal(
     exports.default,
     undefined,
@@ -42,23 +45,34 @@ test('client bundle registers a DSH module factory, uses session-scoped RPC, and
   )
 
   const calls = []
+  const registrations = []
   const ctx = {
     slots: {
       inject(name, callback) {
-        assert.equal(name, 'conversation.session.panel.section')
+        assert.ok(
+          name === 'plugins.bundle.config' || name === 'conversation.session.panel.section',
+          `unexpected slot ${name}`,
+        )
         return callback()
       },
       register(definition, component) {
-        assert.equal(definition.name, 'conversation.session.panel.section')
-        assert.equal(definition.id, 'dsh-pure')
+        registrations.push({ definition, component })
         assert.equal(typeof component, 'function')
         return () => {}
+      },
+    },
+    connection: {
+      rpc: {
+        async call(channel, endpoint, payload) {
+          calls.push({ kind: 'host', channel, endpoint, payload })
+          return { ok: true, value: { channel, endpoint, payload } }
+        },
       },
     },
     remote: {
       commands: {
         async execute(sessionId, line, attachments) {
-          calls.push({ sessionId, line, attachments })
+          calls.push({ kind: 'command', sessionId, line, attachments })
           return {
             ok: true,
             value: {
@@ -75,24 +89,54 @@ test('client bundle registers a DSH module factory, uses session-scoped RPC, and
   }
   exports.apply(ctx)
 
-  const rpc1 = exports.createCommandRpcClient(ctx, 'session-A')
-  const cfg = await rpc1.getConfig()
-  assert.equal(cfg.sessionId, 'session-A')
-  assert.match(cfg.line, /^\/pure-config \{/u)
-  assert.deepEqual(calls[0].attachments, [])
+  const settingsRegistration = registrations.find(item => item.definition.name === 'plugins.bundle.config')
+  const auditRegistration = registrations.find(item => item.definition.name === 'conversation.session.panel.section')
+  assert.equal(settingsRegistration?.definition.key, '@local/dsh-pure')
+  assert.equal(auditRegistration?.definition.id, 'dsh-pure')
+  assert.equal(auditRegistration?.definition.label(), 'DSH-Pure 审计')
 
-  // A new session gets a new RPC client targeting the new session id.
+  // Global settings use the authenticated Host Connection channel, not session commands.
+  const hostRpc = exports.createHostRpcClient(ctx)
+  assert.equal(hostRpc.transport, 'connection-rpc')
+  const cfg = await hostRpc.getConfig()
+  assert.deepEqual(cfg, { channel: '/dsh-pure', endpoint: 'config/get', payload: {} })
+  const saved = await hostRpc.saveConfig({ roles: {} })
+  assert.deepEqual(saved, { channel: '/dsh-pure', endpoint: 'config/save', payload: { config: { roles: {} } } })
+  const models = await hostRpc.listModels()
+  assert.deepEqual(models, { channel: '/dsh-pure', endpoint: 'models/list', payload: {} })
+  assert.equal(calls.filter(item => item.kind === 'host').length, 3)
+  assert.equal(calls.filter(item => item.kind === 'command').length, 0)
+
+  const failingHost = {
+    connection: {
+      rpc: { async call() { return { ok: false, error: { code: 'dsh-pure/forbidden', message: 'owner only', details: {} } } } },
+    },
+  }
+  await assert.rejects(() => exports.createHostRpcClient(failingHost).getConfig(), /owner only/)
+  await assert.rejects(
+    () => exports.createHostRpcClient({}).listModels(),
+    /connection/,
+  )
+
+  // Session audit keeps the Command Remote with per-session envelopes.
+  const rpc1 = exports.createCommandRpcClient(ctx, 'session-A')
+  const audit = await rpc1.getAudit()
+  assert.equal(audit.sessionId, 'session-A')
+  assert.match(calls.find(item => item.kind === 'command').line, /^\/pure-audit \{/u)
+  assert.deepEqual(calls.find(item => item.kind === 'command').attachments, [])
   const rpc2 = exports.createCommandRpcClient(ctx, 'session-B')
-  const audit = await rpc2.getAudit()
-  assert.equal(audit.sessionId, 'session-B')
-  assert.match(calls[1].line, /^\/pure-audit \{/u)
-  assert.equal(calls.length, 2)
+  const auditB = await rpc2.getAudit()
+  assert.equal(auditB.sessionId, 'session-B')
+  const commandCalls = calls.filter(item => item.kind === 'command')
+  assert.equal(commandCalls.length, 2)
+  assert.equal(commandCalls[0].sessionId, 'session-A')
+  assert.equal(commandCalls[1].sessionId, 'session-B')
 
   // Remote errors surface as thrown errors.
   const failing = {
     remote: { commands: { async execute() { return { ok: false, error: { message: 'denied' } } } } },
   }
-  await assert.rejects(() => exports.createCommandRpcClient(failing, 's').listModels(), /denied/)
+  await assert.rejects(() => exports.createCommandRpcClient(failing, 's').getAudit(), /denied/)
 })
 
 test('client bundle is generated from the TSX single source and stays in sync', async () => {
@@ -102,13 +146,15 @@ test('client bundle is generated from the TSX single source and stays in sync', 
   assert.match(bundle, /Generated by scripts\/build-client\.mjs/u)
 })
 
-test('client source keeps per-session RPC memoization, panel remount keys, and validated numeric drafts', () => {
+test('client source keeps per-session audit RPC, Plugins settings registration, and validated numeric drafts', () => {
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
   assert.match(source, /useMemo\(\(\) => createCommandRpcClient\(ctx, sessionId\), \[ctx, sessionId\]\)/u)
-  assert.match(source, /key=\{`settings:\$\{sessionId \?\? 'none'\}`\}/u)
   assert.match(source, /key=\{`audit:\$\{sessionId \?\? 'none'\}`\}/u)
+  assert.match(source, /slots\.inject\('plugins\.bundle\.config'/u)
+  assert.match(source, /key: BUNDLE_ID/u)
   assert.match(bundle, /createCommandRpcClient\(ctx, sessionId\)/u)
+  assert.match(bundle, /createHostRpcClient\(ctx\)/u)
   assert.match(bundle, /isValidNumericText/u)
   assert.match(bundle, /listInvalidNumericDrafts\(numericDrafts, config\)/u)
   // The audit panel's missing-child footnote is part of the single source and
@@ -118,27 +164,92 @@ test('client source keeps per-session RPC memoization, panel remount keys, and v
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   assert.ok(!settings.includes('Number(e.target.value)'), 'TSX source must not write 0/NaN on clear')
   assert.match(settings, /if \(patch\.runner !== undefined && patch\.runner !== 'easyagy'\)/u)
+  assert.match(settings, /key: 'design', label: '设计'/u)
+  assert.match(settings, /key: 'designReview', label: '设计审查'/u)
+  assert.match(settings, /key: 'dev', label: '开发'/u)
+  assert.match(settings, /key: 'review', label: '开发审查'/u)
+  assert.match(settings, /key: 'standaloneReview', label: '独立审查'/u)
+  assert.ok(!settings.includes('Commands (Manual Refresh)'), 'the old session-panel settings chrome is gone')
+
+  // Three core scenarios grouped as 设计 / 开发 / 独立审查; the circuit-breaker
+  // budget section is gone and easyagy effort is pinned to inherit.
+  assert.match(settings, /title: '设计', hint: '设计模型 \+ 对应的设计审查模型'/u)
+  assert.match(settings, /title: '开发', hint: '开发模型 \+ 对应的开发审查模型'/u)
+  assert.match(settings, /title: '独立审查'/u)
+  assert.ok(!settings.includes('熔断预算'), 'budget section must be removed')
+  assert.ok(!/config\?\.budgets|saved\.budgets|budgets\./u.test(settings), 'client must not read or write config.budgets')
+  assert.ok(!settings.includes('modelTierConflict'), 'the tier conflict gate is gone with coupled agy model/effort')
+  // `off` is retired and DSH roles start from the high default effort.
+  const dshEffortsLine = settings.split('\n').find(line => line.startsWith('const DSH_EFFORTS ='))
+  assert.ok(dshEffortsLine && !dshEffortsLine.includes("'off'"), 'DSH_EFFORTS must not offer off')
+  // Both DSH-effort fallbacks (switching in, and an unrecognized value) must be high.
+  assert.match(
+    settings,
+    /patch\.reasoningEffort \?\? \(current\.runner === 'dsh_subagent' \? current\.reasoningEffort : 'high'\)/u,
+    'switching to dsh_subagent must start from the high default effort',
+  )
+  assert.match(
+    settings,
+    /DSH_EFFORTS\.includes\(rawEffort\) \? rawEffort : 'high'/u,
+    'an unrecognized effort must fall back to high',
+  )
+  // The easyagy branch itself (not some unrelated default) must pin inherit.
+  const easyagyBranch = settings.slice(
+    settings.indexOf("if (nextRunner === 'easyagy') {"),
+    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'easyagy') {")),
+  )
+  assert.ok(easyagyBranch.includes("reasoningEffort: 'inherit'"), 'switching a role to easyagy must pin reasoningEffort to inherit')
+  assert.ok(!bundle.includes('熔断预算'), 'generated bundle must not contain the budget section')
+  assert.ok(bundle.includes('独立审查'), 'generated bundle must carry the standalone review profile')
+
+  // Context audit panel: breaker columns are gone, standaloneReview is labelled,
+  // and the missing-session footnote covers tool calls too.
+  const auditPanel = readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8')
+  for (const [name, text] of [['ContextAuditPanel.tsx', auditPanel], ['bundle.js', bundle]]) {
+    assert.ok(!text.includes('modelSteps'), `${name} must not reference modelSteps`)
+    assert.ok(!text.includes('tripped'), `${name} must not reference tripped`)
+  }
+  assert.ok(!auditPanel.includes('<th>步数</th>'), 'audit table must not keep the 步数 column')
+  assert.ok(!auditPanel.includes('<th>熔断</th>'), 'audit table must not keep the 熔断 column')
+  assert.match(auditPanel, /if \(role === 'standaloneReview'\) return '独立审查'/u)
+  assert.match(auditPanel, /部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入/u)
+  assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
+  assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
 
 test('hidden non-easyagy timeout drafts no longer lock Save', () => {
   const config = {
     roles: {
       design: { runner: 'easyagy', totalTimeoutSec: 1200 },
+      designReview: { runner: 'easyagy', totalTimeoutSec: 1200 },
+      standaloneReview: { runner: 'easyagy', totalTimeoutSec: 1200 },
       review: { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit' },
     },
   }
   const drafts = {
     'roles.design.totalTimeoutSec': '',
+    'roles.designReview.totalTimeoutSec': '5',
+    'roles.standaloneReview.totalTimeoutSec': 'abc',
     'roles.review.totalTimeoutSec': '',
-    'budgets.design.maxModelSteps': 'not-a-number',
   }
   assert.equal(isActiveNumericDraft('roles.review.totalTimeoutSec', config), false)
   assert.equal(isActiveNumericDraft('roles.design.totalTimeoutSec', config), true)
+  assert.equal(isActiveNumericDraft('roles.designReview.totalTimeoutSec', config), true)
+  assert.equal(isActiveNumericDraft('roles.standaloneReview.totalTimeoutSec', config), true)
   assert.deepEqual(
     listInvalidNumericDrafts(drafts, config),
-    ['roles.design.totalTimeoutSec', 'budgets.design.maxModelSteps'],
+    ['roles.design.totalTimeoutSec', 'roles.designReview.totalTimeoutSec', 'roles.standaloneReview.totalTimeoutSec'],
   )
-  // Switching both roles away from easyagy hides every timeout draft.
-  const switched = { roles: { ...config.roles, design: { runner: 'dsh_subagent' } } }
-  assert.deepEqual(listInvalidNumericDrafts(drafts, switched), ['budgets.design.maxModelSteps'])
+  // Switching roles away from easyagy hides their timeout drafts.
+  const switched = {
+    roles: {
+      ...config.roles,
+      design: { runner: 'dsh_subagent' },
+      designReview: { runner: 'dsh_subagent' },
+      standaloneReview: { runner: 'dsh_subagent' },
+    },
+  }
+  assert.deepEqual(listInvalidNumericDrafts(drafts, switched), [])
+  // Retired budget keys have no numeric rule at all.
+  assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
 })

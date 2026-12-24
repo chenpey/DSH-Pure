@@ -14,18 +14,30 @@ export const name = 'dsh-pure-config'
 // opportunistically via ctx.get() so config still loads without it.
 export const inject = []
 
+// Delegation roles exposed as tools (5) plus the review model profiles
+// (designReview for `stage: "design"`, standaloneReview for a standalone review).
 export const ROLES = Object.freeze(['scout', 'design', 'dev', 'review', 'research'])
-export const EASYAGY_ELIGIBLE_ROLES = Object.freeze(['design', 'review'])
-export const EFFORTS = Object.freeze(['inherit', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-export const EASYAGY_EFFORTS = Object.freeze(['inherit', 'none', 'low', 'medium', 'high', 'xhigh', 'max'])
-const EASYAGY_MODEL_TIER_RE = /-(none|low|medium|high|xhigh|max)$/iu
+export const CONFIG_ROLES = Object.freeze(['scout', 'design', 'designReview', 'dev', 'review', 'standaloneReview', 'research'])
+export const EASYAGY_ELIGIBLE_ROLES = Object.freeze(['design', 'designReview', 'review', 'standaloneReview'])
+// `delegate_review` stage -> configured model profile. Omitting the stage is a
+// standalone review; `dev` stays the development/code review profile.
+export const REVIEW_STAGE_ROLES = Object.freeze({ design: 'designReview', dev: 'review', standalone: 'standaloneReview' })
+export const EFFORTS = Object.freeze(['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+// `off` was retired as an effort option; persisted configs carrying it are
+// normalized to the default effort (see migrateLegacyRoleConfig), so the Cordis
+// schema still accepts the legacy value before migration runs.
+export const LEGACY_EFFORTS = Object.freeze(['off'])
+const SCHEMA_EFFORTS = Object.freeze([...EFFORTS, ...LEGACY_EFFORTS])
+export const DEFAULT_ROLE_EFFORT = 'high'
+// easyagy couples model and reasoning effort: the agy model slug carries its
+// tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
+export const EASYAGY_EFFORT = 'inherit'
 const ROLE_FIELDS = Object.freeze({
   dsh_subagent: Object.freeze(['runner', 'provider', 'model', 'reasoningEffort']),
   easyagy: Object.freeze(['runner', 'model', 'reasoningEffort', 'totalTimeoutSec']),
 })
-const BUDGET_FIELDS = Object.freeze(['maxModelSteps', 'maxToolCalls', 'maxConsecutiveErrors'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds'])
-const TOP_FIELDS = Object.freeze(['roles', 'budgets', 'workflow'])
+const TOP_FIELDS = Object.freeze(['roles', 'workflow'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
 
 function assertOnlyKeys(obj, allowed, label) {
@@ -39,17 +51,11 @@ function assertOnlyKeys(obj, allowed, label) {
 export const ROLE_ALLOWED_RUNNERS = Object.freeze({
   scout: Object.freeze(['dsh_subagent']),
   design: Object.freeze(['easyagy', 'dsh_subagent']),
+  designReview: Object.freeze(['easyagy', 'dsh_subagent']),
   dev: Object.freeze(['dsh_subagent']),
   review: Object.freeze(['easyagy', 'dsh_subagent']),
+  standaloneReview: Object.freeze(['easyagy', 'dsh_subagent']),
   research: Object.freeze(['dsh_subagent']),
-})
-
-export const DEFAULT_ROLE_BUDGETS = Object.freeze({
-  scout: Object.freeze({ maxModelSteps: 12, maxToolCalls: 24, maxConsecutiveErrors: 3 }),
-  design: Object.freeze({ maxModelSteps: 20, maxToolCalls: 40, maxConsecutiveErrors: 3 }),
-  dev: Object.freeze({ maxModelSteps: 40, maxToolCalls: 80, maxConsecutiveErrors: 3 }),
-  review: Object.freeze({ maxModelSteps: 20, maxToolCalls: 40, maxConsecutiveErrors: 3 }),
-  research: Object.freeze({ maxModelSteps: 16, maxToolCalls: 12, maxConsecutiveErrors: 3 }),
 })
 
 export const DEFAULT_CONFIG = Object.freeze({
@@ -58,34 +64,45 @@ export const DEFAULT_CONFIG = Object.freeze({
       runner: 'dsh_subagent',
       provider: 'inherit',
       model: 'inherit',
-      reasoningEffort: 'low',
+      reasoningEffort: DEFAULT_ROLE_EFFORT,
     }),
     design: Object.freeze({
       runner: 'easyagy',
       model: '',
-      reasoningEffort: 'medium',
+      reasoningEffort: EASYAGY_EFFORT,
+      totalTimeoutSec: 1200,
+    }),
+    designReview: Object.freeze({
+      runner: 'easyagy',
+      model: '',
+      reasoningEffort: EASYAGY_EFFORT,
       totalTimeoutSec: 1200,
     }),
     dev: Object.freeze({
       runner: 'dsh_subagent',
       provider: 'inherit',
       model: 'inherit',
-      reasoningEffort: 'medium',
+      reasoningEffort: DEFAULT_ROLE_EFFORT,
     }),
     review: Object.freeze({
       runner: 'easyagy',
       model: '',
-      reasoningEffort: 'high',
+      reasoningEffort: EASYAGY_EFFORT,
+      totalTimeoutSec: 1200,
+    }),
+    standaloneReview: Object.freeze({
+      runner: 'easyagy',
+      model: '',
+      reasoningEffort: EASYAGY_EFFORT,
       totalTimeoutSec: 1200,
     }),
     research: Object.freeze({
       runner: 'dsh_subagent',
       provider: 'inherit',
       model: 'inherit',
-      reasoningEffort: 'medium',
+      reasoningEffort: DEFAULT_ROLE_EFFORT,
     }),
   }),
-  budgets: DEFAULT_ROLE_BUDGETS,
   workflow: Object.freeze({
     defaultReviewRounds: 2,
     defaultDesignRounds: 2,
@@ -110,7 +127,7 @@ function validateSafeString(value, label, { allowEmpty = false } = {}) {
 }
 
 function validateEffort(value, label, allowedEfforts = EFFORTS) {
-  const effort = validateSafeString(value ?? 'inherit', label)
+  const effort = validateSafeString(value ?? DEFAULT_ROLE_EFFORT, label)
   if (!allowedEfforts.includes(effort)) {
     throw new TypeError(`dsh-pure config ${label} must be one of: ${allowedEfforts.join(', ')}`)
   }
@@ -118,7 +135,7 @@ function validateEffort(value, label, allowedEfforts = EFFORTS) {
 }
 
 export function validateRoleConfig(role, raw) {
-  if (!ROLES.includes(role)) {
+  if (!CONFIG_ROLES.includes(role)) {
     throw new TypeError(`dsh-pure config unknown role: ${String(role)}`)
   }
   if (raw !== undefined && !isPlainObject(raw)) {
@@ -137,7 +154,7 @@ export function validateRoleConfig(role, raw) {
     assertOnlyKeys(merged, ROLE_FIELDS.dsh_subagent, `roles.${role}`)
     const provider = validateSafeString(merged.provider ?? 'inherit', `roles.${role}.provider`)
     const model = validateSafeString(merged.model ?? 'inherit', `roles.${role}.model`)
-    const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_CONFIG.roles[role].reasoningEffort, `roles.${role}.reasoningEffort`, EFFORTS)
+    const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `roles.${role}.reasoningEffort`, EFFORTS)
     return Object.freeze({ runner, provider, model, reasoningEffort })
   }
   // runner === 'easyagy': MUST NOT carry DSH provider field
@@ -152,44 +169,16 @@ export function validateRoleConfig(role, raw) {
   if (model && !SAFE_MODEL_RE.test(model)) {
     throw new TypeError(`dsh-pure config roles.${role}.model must not contain whitespace or control characters`)
   }
-  const reasoningEffort = validateEffort(
-    merged.reasoningEffort ?? 'medium',
-    `roles.${role}.reasoningEffort`,
-    EASYAGY_EFFORTS,
-  )
-  const tierMatch = model ? EASYAGY_MODEL_TIER_RE.exec(model) : null
-  if (tierMatch && reasoningEffort !== 'inherit' && reasoningEffort !== tierMatch[1].toLowerCase()) {
-    throw new TypeError(
-      `dsh-pure config roles.${role} model "${model}" tier suffix "-${tierMatch[1].toLowerCase()}" conflicts with reasoningEffort "${reasoningEffort}" (use "inherit" or "${tierMatch[1].toLowerCase()}")`,
-    )
+  const rawEffort = merged.reasoningEffort ?? EASYAGY_EFFORT
+  if (rawEffort !== EASYAGY_EFFORT) {
+    throw new TypeError(`dsh-pure config roles.${role}.reasoningEffort must be "${EASYAGY_EFFORT}" for the easyagy runner`)
   }
+  const reasoningEffort = EASYAGY_EFFORT
   const totalTimeoutSec = merged.totalTimeoutSec ?? 1200
   if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
     throw new TypeError(`dsh-pure config roles.${role}.totalTimeoutSec must be an integer in 30..7200`)
   }
   return Object.freeze({ runner, model, reasoningEffort, totalTimeoutSec })
-}
-
-export function validateBudgetConfig(role, raw) {
-  const defaults = DEFAULT_ROLE_BUDGETS[role]
-  if (raw !== undefined && !isPlainObject(raw)) {
-    throw new TypeError(`dsh-pure config budgets.${role} must be an object`)
-  }
-  const merged = raw === undefined ? defaults : raw
-  assertOnlyKeys(merged, BUDGET_FIELDS, `budgets.${role}`)
-  const maxModelSteps = merged.maxModelSteps ?? defaults.maxModelSteps
-  const maxToolCalls = merged.maxToolCalls ?? defaults.maxToolCalls
-  const maxConsecutiveErrors = merged.maxConsecutiveErrors ?? defaults.maxConsecutiveErrors
-  if (!Number.isInteger(maxModelSteps) || maxModelSteps < 1 || maxModelSteps > 500) {
-    throw new TypeError(`dsh-pure config budgets.${role}.maxModelSteps must be an integer in 1..500`)
-  }
-  if (!Number.isInteger(maxToolCalls) || maxToolCalls < 1 || maxToolCalls > 2000) {
-    throw new TypeError(`dsh-pure config budgets.${role}.maxToolCalls must be an integer in 1..2000`)
-  }
-  if (!Number.isInteger(maxConsecutiveErrors) || maxConsecutiveErrors < 1 || maxConsecutiveErrors > 20) {
-    throw new TypeError(`dsh-pure config budgets.${role}.maxConsecutiveErrors must be an integer in 1..20`)
-  }
-  return Object.freeze({ maxModelSteps, maxToolCalls, maxConsecutiveErrors })
 }
 
 export function normalizePureConfig(raw = {}) {
@@ -205,28 +194,19 @@ export function normalizePureConfig(raw = {}) {
   if (input.roles !== undefined && !isPlainObject(input.roles)) {
     throw new TypeError('dsh-pure config roles must be an object')
   }
-  if (input.budgets !== undefined && !isPlainObject(input.budgets)) {
-    throw new TypeError('dsh-pure config budgets must be an object')
-  }
   if (input.workflow !== undefined && !isPlainObject(input.workflow)) {
     throw new TypeError('dsh-pure config workflow must be an object')
   }
   const rolesInput = input.roles ?? {}
-  const budgetsInput = input.budgets ?? {}
   const workflowInput = input.workflow ?? {}
   for (const key of Object.keys(rolesInput)) {
-    if (!ROLES.includes(key)) throw new TypeError(`dsh-pure config roles has unknown role "${key}"`)
-  }
-  for (const key of Object.keys(budgetsInput)) {
-    if (!ROLES.includes(key)) throw new TypeError(`dsh-pure config budgets has unknown role "${key}"`)
+    if (!CONFIG_ROLES.includes(key)) throw new TypeError(`dsh-pure config roles has unknown role "${key}"`)
   }
   assertOnlyKeys(workflowInput, WORKFLOW_FIELDS, 'workflow')
 
   const roles = {}
-  const budgets = {}
-  for (const role of ROLES) {
+  for (const role of CONFIG_ROLES) {
     roles[role] = validateRoleConfig(role, rolesInput[role])
-    budgets[role] = validateBudgetConfig(role, budgetsInput[role])
   }
 
   const defaultReviewRounds = workflowInput.defaultReviewRounds ?? DEFAULT_CONFIG.workflow.defaultReviewRounds
@@ -240,45 +220,47 @@ export function normalizePureConfig(raw = {}) {
 
   return Object.freeze({
     roles: Object.freeze(roles),
-    budgets: Object.freeze(budgets),
     workflow: Object.freeze({ defaultReviewRounds, defaultDesignRounds }),
   })
 }
 
 /**
  * Migrate one legacy persisted role config so upgrades do not fail startup:
- *  - easyagy `off`/`minimal` effort -> `none`/`low` (agy_run.py enum)
  *  - legacy DSH `provider` field on easyagy roles -> dropped
- *  - model tier suffix conflicts -> align effort with the suffix
+ *  - easyagy reasoning effort is pinned to "inherit" (model slug carries the tier)
  * Shared by load-time `migrateLegacyConfig()` and the Cordis Config schema
  * transform, which runs before `apply()` can normalize anything.
  */
-export function migrateLegacyRoleConfig(rc) {
-  if (!isPlainObject(rc) || rc.runner !== 'easyagy') return rc
+export function migrateLegacyRoleConfig(rc, role) {
+  if (!isPlainObject(rc)) return rc
+  const runner = rc.runner ?? DEFAULT_CONFIG.roles[role]?.runner
+  if (runner !== 'easyagy') {
+    // Retired `off` effort on DSH roles falls back to the role default effort.
+    if (rc.reasoningEffort === 'off') return { ...rc, reasoningEffort: DEFAULT_ROLE_EFFORT }
+    return rc
+  }
   const next = { ...rc }
   if (Object.hasOwn(next, 'provider')) delete next.provider
-  if (next.reasoningEffort === 'off') next.reasoningEffort = 'none'
-  else if (next.reasoningEffort === 'minimal') next.reasoningEffort = 'low'
-  const model = typeof next.model === 'string' ? next.model.trim() : ''
-  const tier = model ? EASYAGY_MODEL_TIER_RE.exec(model) : null
-  if (tier) {
-    const tierEffort = tier[1].toLowerCase()
-    if (next.reasoningEffort === undefined) next.reasoningEffort = tierEffort
-    else if (next.reasoningEffort !== 'inherit' && next.reasoningEffort !== tierEffort) next.reasoningEffort = tierEffort
-  }
+  next.reasoningEffort = EASYAGY_EFFORT
   return next
 }
 
 /**
  * Normalize legacy persisted config values so upgrades do not fail plugin startup.
+ * The retired `budgets` block is dropped even when it is the only key present.
  */
 export function migrateLegacyConfig(raw) {
-  if (!isPlainObject(raw) || !isPlainObject(raw.roles)) return raw
-  const roles = {}
-  for (const [role, rc] of Object.entries(raw.roles)) {
-    roles[role] = migrateLegacyRoleConfig(rc)
+  if (!isPlainObject(raw)) return raw
+  const next = { ...raw }
+  delete next.budgets
+  if (isPlainObject(raw.roles)) {
+    const roles = {}
+    for (const [role, rc] of Object.entries(raw.roles)) {
+      roles[role] = migrateLegacyRoleConfig(rc, role)
+    }
+    next.roles = roles
   }
-  return { ...raw, roles }
+  return next
 }
 
 /**
@@ -298,7 +280,7 @@ export function buildCordisConfigSchema(Schema) {
     runner: def(Schema.const('dsh_subagent'), 'dsh_subagent'),
     provider: Schema.string().default('inherit'),
     model: Schema.string().default('inherit'),
-    reasoningEffort: Schema.union(EFFORTS).default(DEFAULT_CONFIG.roles[role].reasoningEffort),
+    reasoningEffort: Schema.union(SCHEMA_EFFORTS).default(DEFAULT_CONFIG.roles[role].reasoningEffort),
   }), { ...DEFAULT_CONFIG.roles[role] })
   const roleSchema = role => {
     const allowed = ROLE_ALLOWED_RUNNERS[role]
@@ -312,23 +294,19 @@ export function buildCordisConfigSchema(Schema) {
       runner: Schema.union(allowed).default(DEFAULT_CONFIG.roles[role].runner),
       provider: Schema.string(),
       model: Schema.string(),
-      reasoningEffort: Schema.union(EFFORTS),
+      reasoningEffort: Schema.union(SCHEMA_EFFORTS),
       totalTimeoutSec: Schema.natural().min(30).max(7200),
     })
     const validated = typeof Schema.transform === 'function'
-      ? Schema.transform(base, value => validateRoleConfig(role, migrateLegacyRoleConfig(value)))
+      ? Schema.transform(base, value => validateRoleConfig(role, migrateLegacyRoleConfig(value, role)))
       : base
     return def(validated, { ...DEFAULT_CONFIG.roles[role] })
   }
-  const budgetSchema = role => def(Schema.object({
-    maxModelSteps: Schema.natural().min(1).max(500).default(DEFAULT_ROLE_BUDGETS[role].maxModelSteps),
-    maxToolCalls: Schema.natural().min(1).max(2000).default(DEFAULT_ROLE_BUDGETS[role].maxToolCalls),
-    maxConsecutiveErrors: Schema.natural().min(1).max(20).default(DEFAULT_ROLE_BUDGETS[role].maxConsecutiveErrors),
-  }), { ...DEFAULT_ROLE_BUDGETS[role] })
-
+  // The root object schema stays non-strict: Schemastery keeps unknown top-level
+  // keys (`merge(result, data)`), so a legacy persisted `budgets` block reaches
+  // `apply()` and is stripped by `readHostConfig()` migration.
   return markVolatile(def(Schema.object({
-    roles: def(Schema.object(Object.fromEntries(ROLES.map(role => [role, roleSchema(role)]))), {}),
-    budgets: def(Schema.object(Object.fromEntries(ROLES.map(role => [role, budgetSchema(role)]))), {}),
+    roles: def(Schema.object(Object.fromEntries(CONFIG_ROLES.map(role => [role, roleSchema(role)]))), {}),
     workflow: def(Schema.object({
       defaultReviewRounds: Schema.natural().min(1).max(20).default(2),
       defaultDesignRounds: Schema.natural().min(1).max(20).default(2),
@@ -418,16 +396,14 @@ export function apply(ctx, config = {}) {
       return current
     },
     getRole(role) {
-      if (!ROLES.includes(role)) throw new TypeError(`Unknown DSH-Pure role: ${String(role)}`)
+      if (!CONFIG_ROLES.includes(role)) throw new TypeError(`Unknown DSH-Pure role: ${String(role)}`)
       return current.roles[role]
-    },
-    getBudget(role) {
-      if (!ROLES.includes(role)) throw new TypeError(`Unknown DSH-Pure role: ${String(role)}`)
-      return current.budgets[role]
     },
     async updateWithMeta(nextRaw, { persist = true, entryId = 'pure-config' } = {}) {
       return enqueue(async () => {
-        const validated = normalizePureConfig(migrateLegacyConfig(nextRaw))
+        // Writes are strict: migration belongs to the read/hot-reload paths, so a
+        // caller sending retired fields (e.g. `budgets`) is rejected, not rewritten.
+        const validated = normalizePureConfig(nextRaw)
         let persisted = false
         if (persist) {
           const editor = getService(ctx, 'configEditor')

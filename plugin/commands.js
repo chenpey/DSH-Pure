@@ -126,7 +126,7 @@ export function apply(ctx) {
 
   register({
     name: COMMAND_NAMES.CONFIG,
-    description: 'DSH-Pure role/model/budget config RPC (JSON envelope)',
+    description: 'DSH-Pure role/model config RPC (JSON envelope)',
     async run(_agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: false })
       if (!parsed.ok) return errorResult(parsed.error)
@@ -140,8 +140,8 @@ export function apply(ctx) {
           if (!isPlain(config)) {
             return errorResult('op "save" requires a non-null "config" object')
           }
-          if (!isPlain(config.roles) || !isPlain(config.budgets) || !isPlain(config.workflow)) {
-            return errorResult('op "save" requires a complete config with "roles", "budgets", and "workflow" objects')
+          if (!isPlain(config.roles) || !isPlain(config.workflow)) {
+            return errorResult('op "save" requires a complete config with "roles" and "workflow" objects')
           }
           const saved = await service.saveConfig(config)
           const persisted = typeof saved?.persisted === 'boolean'

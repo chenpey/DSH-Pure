@@ -10,7 +10,7 @@ import {
   mapFinalStatusToRunStatus,
   validateControlledRunDir,
 } from '../plugin/role-delegation.js'
-import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
+import { apply as applyConfig, DEFAULT_CONFIG, normalizePureConfig } from '../plugin/config.js'
 import { createPureService } from '../plugin/pure-service.js'
 
 function createMemoryStorage({ failOnSet = false } = {}) {
@@ -48,7 +48,7 @@ test('easyagy formats --timeout as Go duration ${sec}s and pre-reserves starting
         capturedCliArgs = args
         const runDirIdx = args.indexOf('--run-dir')
         const runDir = args[runDirIdx + 1]
-        const reservedEntries = [...storage.map.entries()].filter(([k]) => k.startsWith('easyagy:'))
+        const reservedEntries = [...storage.map.entries()].filter(([k]) => k.startsWith('easyagy-'))
         assert.equal(reservedEntries.length, 1, 'runId must already be persisted before start spawns')
         observedStatusBeforeStart = reservedEntries[0][1].status
         mkdirSync(runDir, { recursive: true })
@@ -81,6 +81,71 @@ test('easyagy formats --timeout as Go duration ${sec}s and pre-reserves starting
     const badCwd = await delegation.dispatchRole(parentAgent, 'design', { prompt: 'Design', cwd: '/etc' })
     assert.equal(badCwd.isError, true)
     assert.equal(badCwd.error.info.code, 'INVALID_CWD')
+  } finally {
+    rmSync(easyagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('easyagy delegate_review stage routes designReview/review/standaloneReview models separately without --effort', async () => {
+  const easyagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-test-review-stages-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    const config = normalizePureConfig({
+      roles: {
+        designReview: { runner: 'easyagy', model: 'review-a-high', totalTimeoutSec: 900 },
+        review: { runner: 'easyagy', model: 'review-b-low', totalTimeoutSec: 600 },
+        standaloneReview: { runner: 'easyagy', model: 'review-c-high', totalTimeoutSec: 1200 },
+      },
+    })
+    applyConfig(ctx, config)
+    services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+    services.set('pureService', createPureService(ctx))
+    const spawned = []
+    const delegation = createRoleDelegation(ctx, {
+      easyagyRoot,
+      spawnRunner: (_py, _runner, args) => {
+        spawned.push(args)
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, '.easyagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+        return { status: 0, stdout: '[easyagy] STARTED', stderr: '' }
+      },
+    })
+    const agent = { id: 'sess-R', session: { id: 'sess-R', header: { cwd: easyagyRoot }, events: [] } }
+
+    const designReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review design', stage: 'design' })
+    assert.equal(designReview.isError, false)
+    assert.equal(designReview.value.role, 'designReview')
+    assert.equal(designReview.value.runner, 'easyagy')
+    assert.ok(designReview.value.runId.startsWith('agy-review-'))
+    assert.equal(spawned[0][spawned[0].indexOf('--mode') + 1], 'review')
+    assert.equal(spawned[0][spawned[0].indexOf('--model') + 1], 'review-a-high')
+    const designRec = await services.get('pureStateStore').getEasyagyRun(designReview.value.runId)
+    assert.equal(designRec.role, 'designReview')
+    assert.equal(designRec.mode, 'review')
+
+    const devReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review code', stage: 'dev' })
+    assert.equal(devReview.isError, false)
+    assert.equal(devReview.value.role, 'review')
+    assert.equal(spawned[1][spawned[1].indexOf('--model') + 1], 'review-b-low')
+
+    // Omitting the stage is a standalone review.
+    const standaloneReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Standalone review' })
+    assert.equal(standaloneReview.isError, false)
+    assert.equal(standaloneReview.value.role, 'standaloneReview')
+    assert.equal(spawned[2][spawned[2].indexOf('--mode') + 1], 'review')
+    assert.equal(spawned[2][spawned[2].indexOf('--model') + 1], 'review-c-high')
+    const standaloneRec = await services.get('pureStateStore').getEasyagyRun(standaloneReview.value.runId)
+    assert.equal(standaloneRec.role, 'standaloneReview')
+    assert.equal(standaloneRec.mode, 'review')
+
+    // easyagy couples model and effort: the slug suffix is forwarded verbatim and
+    // `--effort` is never passed.
+    for (const args of spawned) {
+      assert.equal(args.includes('--effort'), false, `easyagy args must not carry --effort: ${args.join(' ')}`)
+    }
   } finally {
     rmSync(easyagyRoot, { recursive: true, force: true })
   }

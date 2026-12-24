@@ -101,7 +101,7 @@ test('pre-allocated childId rolls back to aborted when startActivation fails', a
   assert.equal(all[0].status, 'aborted')
 })
 
-test('agent/created single truth table: main allowed, verified fork root allowed, missing/storage-fail/tripped fail-closed', async () => {
+test('agent/created single truth table: main allowed, verified fork root allowed, missing/storage-fail/aborted fail-closed', async () => {
   const { delegation, store } = makeHarness()
 
   // 1. Main session (no descriptor) -> allow
@@ -151,22 +151,23 @@ test('agent/created single truth table: main allowed, verified fork root allowed
   assert.equal(rValid.action, 'restricted')
   assert.deepEqual(appliedRestrict.allow, ['read', 'glob', 'grep'])
 
-  // 5. Tripped subagent on cold recovery -> fail-closed
-  await store.updateSubagentStatus('child-scout-1', 'tripped', { tripReason: 'maxToolCalls exceeded' })
-  await assert.rejects(() => delegation.onAgentCreated({ agent: validChild }), /permanently latched tripped/)
+  // 5. Aborted subagent on cold recovery -> fail-closed
+  await store.updateSubagentStatus('child-scout-1', 'aborted')
+  await assert.rejects(() => delegation.onAgentCreated({ agent: validChild }), /was aborted/)
 
   // 6. Storage failure -> fail-closed
   const { delegation: failingDelegation } = makeHarness({ storage: createMemoryStorage({ failOnGet: true }) })
   await assert.rejects(() => failingDelegation.onAgentCreated({ agent: validChild }), /storage unavailable/)
 })
 
-test('state-store 7-day lazy GC preserves archived/live completed/tripped records and only cleans aborted/orphans/deleted', async () => {
+test('state-store 7-day lazy GC preserves archived/live/unrecoverable-unknown records and only cleans aborted/deleted', async () => {
   let clock = 1_000_000
   const sessions = {
     async getMeta(id) {
       if (id === 'archived-child') return { id, archived: true, status: 'archived' }
       if (id === 'live-completed') return { id, archived: false, status: 'active' }
       if (id === 'deleted-child') return { id, deleted: true, status: 'deleted' }
+      if (id === 'orphan-deleted') return { id, deleted: true, status: 'deleted' }
       if (id === 'cold-null-child') return null
       return { id, status: 'active' }
     },
@@ -192,7 +193,9 @@ test('state-store 7-day lazy GC preserves archived/live completed/tripped record
   await store.reserveSubagent({ childId: 'aborted-child', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
   await store.updateSubagentStatus('aborted-child', 'aborted')
 
+  // Unpublished active records are only removed once their session is proven gone.
   await store.reserveSubagent({ childId: 'orphan-unpublished', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
+  await store.reserveSubagent({ childId: 'orphan-deleted', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
 
   // Advance clock by 8 days
   clock += SEVEN_DAYS_MS + 1000
@@ -202,19 +205,19 @@ test('state-store 7-day lazy GC preserves archived/live completed/tripped record
   assert.ok(await store.getSubagent('archived-child'), 'archived session role record must NOT be GCd')
   assert.ok(await store.getSubagent('live-completed'), 'live completed role record must NOT be GCd')
   assert.ok(await store.getSubagent('cold-null-child'), 'cold/unloaded session (getMeta null) must NOT be treated as permanently deleted')
+  assert.ok(await store.getSubagent('orphan-unpublished'), 'unpublished record with a still-existing session must NOT be GCd')
   assert.equal(await store.getSubagent('deleted-child'), undefined, 'explicitly deleted session should be GCd')
   assert.equal(await store.getSubagent('aborted-child'), undefined, 'aborted record should be GCd')
-  assert.equal(await store.getSubagent('orphan-unpublished'), undefined, 'unpublished orphan should be GCd')
+  assert.equal(await store.getSubagent('orphan-deleted'), undefined, 'unpublished record whose session is permanently deleted should be GCd')
 })
 
-test('state-store 7-day lazy GC preserves unpublished record if it has live handle or observed counts', async () => {
+test('state-store 7-day lazy GC preserves unpublished records with a live handle or a still-existing session', async () => {
   let clock = 1_000_000
   const sessions = { async getMeta(id) { return { id, status: 'active' } } }
   const { store } = makeHarness({ sessions, now: () => clock })
 
+  // markSubagentPublished failure leaves published=false while the child is alive.
   await store.reserveSubagent({ childId: 'active-publish-failed', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] })
-  await store.updateSubagentCounts('active-publish-failed', { modelSteps: 1 })
-
   await store.reserveSubagent({ childId: 'live-handle-publish-failed', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
   store.activeHandles.set('live-handle-publish-failed', { dispose: async () => {} })
 
@@ -223,20 +226,29 @@ test('state-store 7-day lazy GC preserves unpublished record if it has live hand
   assert.equal(gc.subagentsRemoved, 0)
   assert.ok(await store.getSubagent('active-publish-failed'))
   assert.ok(await store.getSubagent('live-handle-publish-failed'))
+  assert.equal(store.updateSubagentCounts, undefined, 'counters were removed with the circuit breaker')
 })
 
 
-test('state-store reserveSubagent refuses to overwrite an existing tripped record', async () => {
+test('state-store reserveSubagent refuses to overwrite an existing record and stores no breaker fields', async () => {
   const { store } = makeHarness()
-  await store.reserveSubagent({ childId: 'tripped-child', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] })
-  await store.updateSubagentStatus('tripped-child', 'tripped', { tripReason: 'keep me' })
+  await store.reserveSubagent({
+    childId: 'existing-child',
+    parentSessionId: 'p1',
+    role: 'dev',
+    allowedTools: ['read'],
+    budget: { maxModelSteps: 1, maxToolCalls: 1, maxConsecutiveErrors: 1 },
+  })
+  await store.updateSubagentStatus('existing-child', 'completed')
   await assert.rejects(
-    () => store.reserveSubagent({ childId: 'tripped-child', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] }),
+    () => store.reserveSubagent({ childId: 'existing-child', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] }),
     /already exists/,
   )
-  const rec = await store.getSubagent('tripped-child')
-  assert.equal(rec.status, 'tripped')
-  assert.equal(rec.tripReason, 'keep me')
+  const rec = await store.getSubagent('existing-child')
+  assert.equal(rec.status, 'completed')
+  assert.equal(Object.hasOwn(rec, 'budget'), false)
+  assert.equal(Object.hasOwn(rec, 'counts'), false)
+  assert.equal(Object.hasOwn(rec, 'tripReason'), false)
 })
 
 test('dispatchDshSubagent disposes activation and returns CHILD_ID_MISMATCH when reconciled reserve fails', async () => {
@@ -253,7 +265,7 @@ test('dispatchDshSubagent disposes activation and returns CHILD_ID_MISMATCH when
   }
   const { store, delegation } = makeHarness({ subagents })
   await store.reserveSubagent({ childId: 'colliding-child', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] })
-  await store.updateSubagentStatus('colliding-child', 'tripped', { tripReason: 'already tripped' })
+  await store.updateSubagentStatus('colliding-child', 'completed')
   const agent = { id: 'parent-1', session: { id: 'parent-1', header: { cwd: '/tmp' }, events: [] } }
   const res = await delegation.dispatchRole(agent, 'dev', { prompt: 'do work' })
   assert.equal(res.isError, true)
@@ -261,7 +273,32 @@ test('dispatchDshSubagent disposes activation and returns CHILD_ID_MISMATCH when
   assert.equal(disposed, true)
   assert.equal(interrupts.length, 1)
   assert.equal(interrupts[0].id, 'colliding-child')
-  assert.equal((await store.getSubagent('colliding-child')).status, 'tripped')
+  assert.equal((await store.getSubagent('colliding-child')).status, 'completed')
+})
+
+test('state-store withKeyLock write failure rejects caller without emitting unhandledRejection', async () => {
+  const unhandled = []
+  const onUnhandled = err => unhandled.push(err)
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    const failingStorage = {
+      domain() { return this },
+      async get() { return undefined },
+      async set() { throw new Error('storage write failed') },
+      async delete() {},
+      async keys() { return [] },
+    }
+    const ctx = { get: k => (k === 'storage' ? failingStorage : undefined), logger: { warn() {} } }
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    await assert.rejects(
+      () => store.reserveSubagent({ childId: 'child-fail', parentSessionId: 'p1', role: 'dev', allowedTools: ['read'] }),
+      /storage write failed/,
+    )
+    await new Promise(r => setTimeout(r, 20))
+    assert.equal(unhandled.length, 0, 'withKeyLock cleanup must not produce unhandledRejection')
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+  }
 })
 
 test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-subagent forks are allowed', async () => {
@@ -411,7 +448,6 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   applyConfig(ctx, DEFAULT_CONFIG)
   services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
   services.set('pureService', createPureService(ctx))
-  services.set('pureLivenessGovernor', { attachAgent() {} })
   applyRoleDelegation(ctx)
 
   assert.equal(registered.size, 7)
@@ -422,6 +458,8 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   }
   assert.ok(registered.get('delegate_design').parameters.properties.cwd, 'delegate_design must declare cwd')
   assert.ok(registered.get('delegate_review').parameters.properties.cwd, 'delegate_review must declare cwd')
+  assert.deepEqual(registered.get('delegate_review').parameters.properties.stage.enum, ['design', 'dev', 'standalone'])
+  assert.equal(registered.get('delegate_design').parameters.properties.stage, undefined)
   assert.equal(registered.get('delegate_dev').parameters.properties.cwd, undefined)
   assert.equal(registered.get('delegate_scout').parameters.properties.cwd, undefined)
 
@@ -441,6 +479,88 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   )
 })
 
+test('delegate_review stage selects distinct standaloneReview/designReview/review profiles and rejects invalid stages', async () => {
+  const services = new Map()
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+  services.set('storage', createMemoryStorage())
+  const roleCalls = []
+  services.set('pureConfig', {
+    getRole(role) {
+      roleCalls.push(role)
+      if (role === 'designReview') {
+        return { runner: 'dsh_subagent', provider: 'provider-a', model: 'model-A', reasoningEffort: 'high' }
+      }
+      if (role === 'review') {
+        return { runner: 'dsh_subagent', provider: 'provider-b', model: 'model-B', reasoningEffort: 'low' }
+      }
+      if (role === 'standaloneReview') {
+        return { runner: 'dsh_subagent', provider: 'provider-c', model: 'model-C', reasoningEffort: 'high' }
+      }
+      throw new Error(`unexpected role ${role}`)
+    },
+  })
+  const activations = []
+  services.set('subagents', {
+    listAuthorizedModels: async () => [
+      { provider: 'provider-a', model: 'model-A' },
+      { provider: 'provider-b', model: 'model-B' },
+      { provider: 'provider-c', model: 'model-C' },
+    ],
+    startActivation: async opts => {
+      activations.push(opts)
+      return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
+    },
+  })
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  const delegation = createRoleDelegation(ctx, { activeHandles: services.get('pureStateStore').activeHandles })
+  const agent = { id: 'parent-review', session: { id: 'parent-review', header: { cwd: process.cwd() }, events: [] } }
+
+  const designReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review design', stage: 'design' })
+  assert.equal(designReview.isError, false)
+  assert.equal(designReview.value.role, 'designReview')
+  assert.ok(designReview.value.childId.startsWith('pure-design-review-'))
+  assert.equal(activations[0].agentOptions.model, 'model-A')
+  assert.equal(activations[0].agentOptions.provider, 'provider-a')
+  assert.equal(activations[0].agentOptions.reasoningEffort, 'high')
+  assert.equal((await services.get('pureStateStore').getSubagent(designReview.value.childId)).role, 'designReview')
+
+  const devReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review code', stage: 'dev' })
+  assert.equal(devReview.isError, false)
+  assert.equal(devReview.value.role, 'review')
+  assert.ok(devReview.value.childId.startsWith('pure-review-'))
+  assert.equal(activations[1].agentOptions.model, 'model-B')
+  assert.equal(activations[1].agentOptions.reasoningEffort, 'low')
+
+  // Omitting stage (or stage:"standalone") is a standalone review.
+  const standalone = await delegation.dispatchRole(agent, 'review', { prompt: 'Review this change on its own' })
+  assert.equal(standalone.isError, false)
+  assert.equal(standalone.value.role, 'standaloneReview')
+  assert.ok(standalone.value.childId.startsWith('pure-standalone-review-'))
+  assert.equal(activations[2].agentOptions.model, 'model-C')
+  assert.equal(activations[2].agentOptions.reasoningEffort, 'high')
+  const standaloneRecord = await services.get('pureStateStore').getSubagent(standalone.value.childId)
+  assert.equal(standaloneRecord.role, 'standaloneReview')
+  assert.deepEqual(standaloneRecord.allowedTools, ROLE_TOOL_ALLOWLISTS.standaloneReview)
+
+  const explicitStandalone = await delegation.dispatchRole(agent, 'review', { prompt: 'Standalone review', stage: 'standalone' })
+  assert.equal(explicitStandalone.isError, false)
+  assert.equal(explicitStandalone.value.role, 'standaloneReview')
+  assert.equal(activations[3].agentOptions.model, 'model-C')
+
+  const callsBefore = roleCalls.length
+  const badStage = await delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'qa' })
+  assert.equal(badStage.isError, true)
+  assert.equal(badStage.error.info.code, 'INVALID_ARGS')
+  assert.equal(roleCalls.length, callsBefore, 'invalid stage must fail before reading any role config')
+})
+
 test('dispatchEasyagy rejects non design/review roles instead of silently falling back to review', async () => {
   const services = new Map()
   const ctx = {
@@ -452,8 +572,7 @@ test('dispatchEasyagy rejects non design/review roles instead of silently fallin
   }
   services.set('storage', createMemoryStorage())
   services.set('pureConfig', {
-    getRole: () => ({ runner: 'easyagy', model: '', reasoningEffort: 'medium', totalTimeoutSec: 1200 }),
-    getBudget: () => ({ maxModelSteps: 1, maxToolCalls: 1, maxConsecutiveErrors: 1 }),
+    getRole: () => ({ runner: 'easyagy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
   })
   services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
   services.set('pureService', createPureService(ctx))
@@ -553,12 +672,15 @@ test('compactEasyagyFinalJson strips duplicated response, bounds large text, and
 
 test('state-store opens the real DSH rc.5 storageDomain contract (dsh_pure / per-record / KvTable)', async () => {
   const records = new Map()
+  const assertPathSafe = key => {
+    assert.match(key, /^[a-zA-Z0-9_-]+$/u, `DSH per-record key must be path-safe, got ${key}`)
+  }
   const table = {
-    get: key => records.get(key),
+    get: key => { assertPathSafe(key); return records.get(key) },
     keys: () => records.keys(),
     entries: () => records.entries(),
-    async put(key, value) { records.set(key, value) },
-    async delete(key) { return records.delete(key) },
+    async put(key, value) { assertPathSafe(key); records.set(key, value) },
+    async delete(key) { assertPathSafe(key); return records.delete(key) },
     get size() { return records.size },
   }
   let openedSpec = null
@@ -586,8 +708,12 @@ test('state-store opens the real DSH rc.5 storageDomain contract (dsh_pure / per
   assert.equal(typeof openedSpec.tables.records.valueSchema.parse, 'function')
   assert.deepEqual(openedSpec.tables.records.valueSchema.parse({ any: 'record' }), { any: 'record' })
   assert.throws(() => openedSpec.tables.records.valueSchema.parse(null), /plain object/)
-  assert.ok(records.has('subagent:child-dsh-domain'))
+  assert.ok(records.has('subagent-child-dsh-domain'))
   assert.equal((await store.getSubagent('child-dsh-domain')).role, 'scout')
+
+  await store.reserveEasyagyRun({ runId: 'run-domain-1', runDir: '/tmp/run', parentSessionId: 'p1', role: 'design', mode: 'design' })
+  assert.ok(records.has('easyagy-run-domain-1'), 'easyagy keys must also satisfy DSH path-safe key validation')
+  assert.equal((await store.getEasyagyRun('run-domain-1')).status, 'starting')
 
   await store.close()
   assert.equal(closed, true)

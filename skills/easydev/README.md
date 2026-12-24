@@ -23,13 +23,16 @@
 
 核心机制：
 - **渐进式披露**：L0 入口 [SKILL.md](SKILL.md) 管分流与 `quick` 闭环；L1/L2 规则按路径与角色按需加载。
-- **审改分离与预算**：主代理管分流与账本（`scripts/ledger.py`），通过 DSH-Pure 5 角色工具（`delegate_scout` / `delegate_design` / `delegate_dev` / `delegate_review` / `delegate_research`）派发子代理；同根因最多修 3 次，默认设计审查软预算 `d/2`、施工审查软预算 `r/2`（侧栏 `workflow` 配置是默认值来源：主代理可用 `pure-config get` 读取 `data.workflow` 后，以 `ledger.py init --d-max <n> --r-max <n>` 传入；也可用 `extend` 严格上调）。
+- **审改分离与预算**：主代理管分流与账本（`scripts/ledger.py`），通过 DSH-Pure 5 角色工具（`delegate_scout` / `delegate_design` / `delegate_dev` / `delegate_review` / `delegate_research`）派发子代理；同根因最多修 3 次，默认设计审查软预算 `d/2`、施工审查软预算 `r/2`（DSH 插件页 DSH-Pure 配置卡中的 `workflow` 是默认值来源：主代理可用 `pure-config get` 读取 `data.workflow` 后，以 `ledger.py init --d-max <n> --r-max <n>` 传入；也可用 `extend` 严格上调）。
 
 ## 角色与模型配置
 
-角色 Runner、模型、档位与熔断预算统一在 DSH-Pure 侧栏 UI（`client/`）或 `pure-config` 命令中配置（判别联合 Schema + `.volatile()` 热更新）：
-- `design` / `review` 支持 `easyagy`（受信任 Host Runner）或 `dsh_subagent`。
+角色 Runner、模型与推理深度统一在 **DSH 插件页 → DSH-Pure 详情 → 模型与运行配置** 卡片（`plugins.bundle.config`，也支持 `pure-config` 命令）中配置（判别联合 Schema + `.volatile()` 热更新）：
+- 设置页按三个核心场景分组：**设计**（`design` 设计 + `designReview` 设计审查）、**开发**（`dev` 开发 + `review` 开发审查/代码终审）、**独立审查**（`standaloneReview`）；辅助角色 `scout`（侦察）、`research`（调研）单列。共 7 个配置档。
+- `delegate_review` 用可选 `stage` 选择模型档：`stage: "design"` → `designReview`；`stage: "dev"` → `review`；**省略或 `stage: "standalone"` → `standaloneReview`**。开发/施工审查与代码终审必须显式传 `stage: "dev"`。
+- `design` / `designReview` / `review` / `standaloneReview` 支持 `easyagy`（受信任 Host Runner）或 `dsh_subagent`。
 - `scout` / `dev` / `research` 仅允许 `dsh_subagent`。
+- `easyagy` 角色的推理深度固定 `inherit`（模型名后缀即档位，如 `gemini-…-high`）；只有 `dsh_subagent` 角色可选 `reasoningEffort` 档位。已不再有步数/工具调用/连续同错的熔断预算。
 - 不再使用旧版 `~/.config/easydev/models.json` 或多宿主 `install.py`。
 
 ## 规则与维护索引

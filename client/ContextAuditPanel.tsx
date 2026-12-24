@@ -8,6 +8,22 @@
 import React, { useState, useCallback } from 'react'
 import type { PureRpcClient } from './index.tsx'
 
+function numberText(value: unknown): string {
+  const n = Number(value ?? 0)
+  return Number.isFinite(n) ? n.toLocaleString('en-US') : '0'
+}
+
+function roleLabel(role: string): string {
+  if (role === 'design') return '设计'
+  if (role === 'designReview') return '设计审查'
+  if (role === 'dev') return '开发'
+  if (role === 'review') return '开发审查'
+  if (role === 'standaloneReview') return '独立审查'
+  if (role === 'scout') return '侦察'
+  if (role === 'research') return '调研'
+  return role
+}
+
 export function ContextAuditPanel({
   rpc,
   onError,
@@ -33,104 +49,164 @@ export function ContextAuditPanel({
 
   if (!audit) {
     return (
-      <div>
-        <p style={{ fontSize: 12, opacity: 0.8 }}>
-          零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。
-        </p>
-        <button type="button" disabled={busy} onClick={refresh}>
-          {busy ? '聚合中...' : '刷新审计快照'}
-        </button>
+      <div className="dsh-pure-audit">
+        <div className="dsh-pure-audit-toolbar">
+          <span className="dsh-pure-section-hint">零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。</span>
+          <button type="button" className="dsh-pure-btn" disabled={busy} onClick={refresh} aria-busy={busy}>
+            {busy && <span className="dsh-pure-spinner" aria-hidden="true" />}
+            {busy ? '聚合中...' : '生成审计快照'}
+          </button>
+        </div>
       </div>
     )
   }
 
+  const roles = Object.entries(audit.byRole ?? {}) as Array<[string, any]>
+  const missingSessions = roles.filter(([, stats]) => (stats?.missingSessions ?? 0) > 0)
+  const easy = audit.easyagy ?? {}
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 10, fontSize: 12 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <span>数据源：{audit.tokenSource}</span>
-        <button type="button" disabled={busy} onClick={refresh}>
+    <div className="dsh-pure-audit">
+      <div className="dsh-pure-audit-toolbar">
+        <span className="dsh-pure-section-hint">数据源：{audit.tokenSource} · 会话级只读快照</span>
+        <button type="button" className="dsh-pure-btn" disabled={busy} onClick={refresh} aria-busy={busy}>
+          {busy && <span className="dsh-pure-spinner" aria-hidden="true" />}
           {busy ? '刷新中...' : '刷新'}
         </button>
       </div>
 
       {audit.mainSessionMissing && (
-        <div role="status" style={{ color: '#b45309', fontSize: 11 }}>
+        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
           主会话不可读或尚未加载：Token 与主会话工具统计不可用（仅显示已记录的子代理统计）。
         </div>
       )}
 
       {audit.tokenUsage && (
-        <section>
-          <strong>Token 用量</strong>
-          <div>
-            Input: {audit.tokenUsage.inputTokens} | CacheRead: {audit.tokenUsage.cachedInputTokens} | CacheWrite: {audit.tokenUsage.cacheWriteTokens ?? 0} | Output: {audit.tokenUsage.outputTokens}
+        <div className="dsh-pure-audit-grid">
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">输入 Token</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.tokenUsage.inputTokens)}</div>
           </div>
-          <div>Turns: {audit.turnsCount}</div>
-        </section>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">缓存读取</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.tokenUsage.cachedInputTokens)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">缓存写入</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.tokenUsage.cacheWriteTokens ?? 0)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">输出 Token</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.tokenUsage.outputTokens)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">轮次</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.turnsCount)}</div>
+          </div>
+        </div>
       )}
 
       {audit.contextBreakdown && (
-        <section>
-          <strong>上下文组成（启发式估算）</strong>
-          <div>
-            System: {audit.contextBreakdown.systemTokens} | Tools: {audit.contextBreakdown.toolsTokens} | Messages: {audit.contextBreakdown.messagesTokens}
+        <section className="dsh-pure-audit-section">
+          <div className="dsh-pure-audit-section-title">上下文组成 <span className="dsh-pure-audit-sub">启发式估算</span></div>
+          <div className="dsh-pure-audit-grid">
+            <div className="dsh-pure-stat">
+              <div className="dsh-pure-stat-label">System</div>
+              <div className="dsh-pure-stat-value">{numberText(audit.contextBreakdown.systemTokens)}</div>
+            </div>
+            <div className="dsh-pure-stat">
+              <div className="dsh-pure-stat-label">Tools</div>
+              <div className="dsh-pure-stat-value">{numberText(audit.contextBreakdown.toolsTokens)}</div>
+            </div>
+            <div className="dsh-pure-stat">
+              <div className="dsh-pure-stat-label">Messages</div>
+              <div className="dsh-pure-stat-value">{numberText(audit.contextBreakdown.messagesTokens)}</div>
+            </div>
           </div>
-          <div style={{ fontSize: 11, opacity: 0.7 }}>
-            {audit.contextBreakdown.estimationNote}
-          </div>
+          {audit.contextBreakdown.estimationNote && (
+            <div className="dsh-pure-audit-empty">{audit.contextBreakdown.estimationNote}</div>
+          )}
         </section>
       )}
 
-      <section>
-        <strong>主会话工具统计</strong>
-        <div>
-          Calls: {audit.mainTools?.totalCalls ?? 0} | Errors: {audit.mainTools?.totalErrors ?? 0} | Duration: {audit.mainTools?.totalDurationMs ?? 0}ms
+      <section className="dsh-pure-audit-section">
+        <div className="dsh-pure-audit-section-title">主会话工具统计</div>
+        <div className="dsh-pure-audit-grid">
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">调用</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.mainTools?.totalCalls ?? 0)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">错误</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.mainTools?.totalErrors ?? 0)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">总耗时</div>
+            <div className="dsh-pure-stat-value">{numberText(audit.mainTools?.totalDurationMs ?? 0)} ms</div>
+          </div>
         </div>
       </section>
 
-      <section>
-        <strong>子代理角色统计</strong>
-        {Object.keys(audit.byRole ?? {}).length === 0 ? (
-          <div style={{ opacity: 0.7 }}>暂无子代理记录</div>
+      <section className="dsh-pure-audit-section">
+        <div className="dsh-pure-audit-section-title">子代理角色统计</div>
+        {roles.length === 0 ? (
+          <div className="dsh-pure-audit-empty">暂无子代理记录</div>
         ) : (
-          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-            <thead>
-              <tr>
-                <th align="left">角色</th>
-                <th align="right">次数</th>
-                <th align="right">步数</th>
-                <th align="right">工具(错)</th>
-                <th align="right">工具/墙钟ms</th>
-                <th align="right">Token(in/out)</th>
-                <th align="right">熔断</th>
-              </tr>
-            </thead>
-            <tbody>
-              {Object.entries(audit.byRole).map(([role, stats]: [string, any]) => (
-                <tr key={role}>
-                  <td>{role}{stats.missingSessions > 0 ? ` *` : ''}</td>
-                  <td align="right">{stats.runs}</td>
-                  <td align="right">{stats.modelSteps}</td>
-                  <td align="right">{stats.toolCalls}({stats.toolErrors ?? 0})</td>
-                  <td align="right">{stats.toolDurationMs ?? 0}/{stats.wallDurationMs ?? 0}</td>
-                  <td align="right">{stats.inputTokens ?? 0}/{stats.outputTokens ?? 0}</td>
-                  <td align="right">{stats.tripped}</td>
+          <div className="dsh-pure-table-wrap">
+            <table className="dsh-pure-table">
+              <thead>
+                <tr>
+                  <th>角色</th>
+                  <th>次数</th>
+                  <th>工具（错）</th>
+                  <th>工具/墙钟 ms</th>
+                  <th>Token 入/出</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {roles.map(([role, stats]) => (
+                  <tr key={role}>
+                    <td>{roleLabel(role)}{stats.missingSessions > 0 ? ' *' : ''}</td>
+                    <td>{numberText(stats.runs)}</td>
+                    <td>{numberText(stats.toolCalls)}({numberText(stats.toolErrors ?? 0)})</td>
+                    <td>{numberText(stats.toolDurationMs ?? 0)}/{numberText(stats.wallDurationMs ?? 0)}</td>
+                    <td>{numberText(stats.inputTokens ?? 0)}/{numberText(stats.outputTokens ?? 0)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
-        {Object.values(audit.byRole ?? {}).some((s: any) => (s?.missingSessions ?? 0) > 0) && (
-          <div style={{ fontSize: 11, opacity: 0.7 }}>
-            * 部分子会话当前不可读，对应 Token 与工具耗时未计入。
+        {missingSessions.length > 0 && (
+          <div className="dsh-pure-audit-empty">
+            * 部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入。
           </div>
         )}
       </section>
 
-      <section>
-        <strong>easyagy 运行统计</strong>
-        <div>
-          Total: {audit.easyagy?.total ?? 0} | Starting: {audit.easyagy?.starting ?? 0} | Running: {audit.easyagy?.running ?? 0} | Completed: {audit.easyagy?.completed ?? 0} | Canceled: {audit.easyagy?.canceled ?? 0} | Failed: {audit.easyagy?.failed ?? 0}
+      <section className="dsh-pure-audit-section">
+        <div className="dsh-pure-audit-section-title">EasyAGY 运行统计</div>
+        <div className="dsh-pure-audit-grid">
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">总计</div>
+            <div className="dsh-pure-stat-value">{numberText(easy.total ?? 0)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">运行中</div>
+            <div className="dsh-pure-stat-value">{numberText((easy.starting ?? 0) + (easy.running ?? 0))}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">完成</div>
+            <div className="dsh-pure-stat-value">{numberText(easy.completed ?? 0)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">取消</div>
+            <div className="dsh-pure-stat-value">{numberText(easy.canceled ?? 0)}</div>
+          </div>
+          <div className="dsh-pure-stat">
+            <div className="dsh-pure-stat-label">失败</div>
+            <div className="dsh-pure-stat-value">{numberText(easy.failed ?? 0)}</div>
+          </div>
         </div>
       </section>
     </div>

@@ -1,15 +1,28 @@
 /**
- * DSH-Pure 5-role model & budget configuration panel (`RoleModelSettings.tsx`).
+ * DSH-Pure role model settings page (`RoleModelSettings.tsx`).
  *
- * Cleanly separates:
- *  - DSH Host authorized subagent models (`provider` / `model` / `reasoningEffort`)
- *  - Antigravity CLI (`easyagy`: `model` / `reasoningEffort` / `totalTimeoutSec`, NO DSH `provider`)
+ * Rendered from the Plugins page bundle card via `plugins.bundle.config`,
+ * backed by the owner-only Host RPC channel `/dsh-pure` (`config/get`,
+ * `config/save`, `models/list`). It loads the configuration on mount so the
+ * form is visible immediately; the model catalog loads independently and never
+ * blocks editing or saving.
  *
- * Enforces role runner constraints (`dev`/`scout`/`research` = `dsh_subagent` only;
- * `design`/`review` = `easyagy` | `dsh_subagent`).
+ * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
+ * review), 独立审查 (standaloneReview) — plus the workflow rounds card and the
+ * read-only support roles (scout, research).
+ *
+ * Runner constraints stay enforced here and on the Host:
+ *  - `dev` / `scout` / `research`: `dsh_subagent` only.
+ *  - `design` / `designReview` / `review` / `standaloneReview`: `easyagy` or
+ *    `dsh_subagent`.
+ *  - easyagy couples model and reasoning effort: the agy model slug carries its
+ *    tier suffix, so easyagy roles are pinned to `reasoningEffort: inherit` and
+ *    only `dsh_subagent` roles expose the effort selector.
+ *  - `delegate_review` selects `designReview` (stage "design"), `review`
+ *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
  */
-import React, { useState, useCallback } from 'react'
-import type { PureRpcClient } from './index.tsx'
+import React, { useState, useCallback, useEffect } from 'react'
+import type { HostSettingsRpcClient } from './index.tsx'
 import {
   numericRuleFor,
   isValidNumericText,
@@ -17,51 +30,109 @@ import {
   listInvalidNumericDrafts,
 } from './numeric-drafts.js'
 
-const ROLES = ['scout', 'design', 'dev', 'review', 'research'] as const
-const EASYAGY_ROLES = new Set(['design', 'review'])
-const DSH_EFFORTS = ['inherit', 'off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const EASYAGY_EFFORTS = ['inherit', 'none', 'low', 'medium', 'high', 'xhigh', 'max']
-const MODEL_TIER_RE = /-(none|low|medium|high|xhigh|max)$/iu
-
-function modelTierConflict(model: unknown, effort: unknown): string | null {
-  if (typeof model !== 'string' || model.trim() === '') return null
-  const match = MODEL_TIER_RE.exec(model.trim())
-  if (!match) return null
-  const tier = match[1].toLowerCase()
-  if (effort === 'inherit' || effort === tier) return null
-  return tier
+interface RoleMeta {
+  key: string
+  label: string
+  desc: string
+  core: boolean
+  easyagy: boolean
 }
 
-export function RoleModelSettings({
-  rpc,
-  onError,
-}: {
-  rpc: PureRpcClient
-  onError: (message: string | null) => void
-}) {
+const ROLE_META: readonly RoleMeta[] = [
+  { key: 'design', label: '设计', desc: '架构与方案设计', core: true, easyagy: true },
+  { key: 'designReview', label: '设计审查', desc: '评审设计文档与契约', core: true, easyagy: true },
+  { key: 'dev', label: '开发', desc: '编码实现与测试', core: true, easyagy: false },
+  { key: 'review', label: '开发审查', desc: '审查实现与代码终审', core: true, easyagy: true },
+  { key: 'standaloneReview', label: '独立审查', desc: '不绑定设计/开发的独立审查任务', core: true, easyagy: true },
+  { key: 'scout', label: '侦察', desc: '本地只读快速侦察', core: false, easyagy: false },
+  { key: 'research', label: '调研', desc: '只读联网深度调研', core: false, easyagy: false },
+]
+const AUX_ROLES = ROLE_META.filter(role => !role.core)
+
+interface ScenarioMeta {
+  key: string
+  title: string
+  hint: string
+  roles: readonly RoleMeta[]
+}
+
+function roleMeta(key: string): RoleMeta {
+  return ROLE_META.find(meta => meta.key === key) as RoleMeta
+}
+
+const SCENARIOS: readonly ScenarioMeta[] = [
+  { key: 'design', title: '设计', hint: '设计模型 + 对应的设计审查模型', roles: [roleMeta('design'), roleMeta('designReview')] },
+  { key: 'dev', title: '开发', hint: '开发模型 + 对应的开发审查模型', roles: [roleMeta('dev'), roleMeta('review')] },
+  { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查任务（delegate_review 不带 stage）', roles: [roleMeta('standaloneReview')] },
+]
+const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const EASYAGY_EFFORT = 'inherit'
+
+function snapshotConfig(config: any): string {
+  try {
+    return JSON.stringify({
+      roles: config?.roles ?? {},
+      workflow: config?.workflow ?? {},
+    })
+  } catch {
+    return ''
+  }
+}
+
+export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const [config, setConfig] = useState<any>(null)
   const [models, setModels] = useState<any>(null)
-  const [busy, setBusy] = useState(false)
-  const [savedNotice, setSavedNotice] = useState<string | null>(null)
-  // Keep the user's raw numeric text while editing so clearing a field does
-  // not silently write 0/NaN into config; validity gates Save instead.
+  const [loading, setLoading] = useState(true)
+  const [modelsLoading, setModelsLoading] = useState(true)
+  const [modelsError, setModelsError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<{ kind: 'success' | 'warn'; text: string } | null>(null)
+  const [baseline, setBaseline] = useState<string>('')
+  // Keep raw numeric text while editing so clearing a field never writes 0/NaN;
+  // validity gates Save instead.
   const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({})
 
-  const loadAll = useCallback(async () => {
-    setBusy(true)
-    onError(null)
-    setSavedNotice(null)
+  const loadConfig = useCallback(async () => {
+    setLoading(true)
+    setError(null)
+    setNotice(null)
     try {
-      const [cfg, mdl] = await Promise.all([rpc.getConfig(), rpc.listModels()])
+      const cfg = await rpc.getConfig()
       setConfig(cfg)
-      setModels(mdl)
+      setBaseline(snapshotConfig(cfg))
       setNumericDrafts({})
     } catch (err: any) {
-      onError(err?.message ?? String(err))
+      setError(err?.message ?? String(err))
     } finally {
-      setBusy(false)
+      setLoading(false)
     }
-  }, [rpc, onError])
+  }, [rpc])
+
+  const loadModels = useCallback(async () => {
+    setModelsLoading(true)
+    setModelsError(null)
+    try {
+      const mdl = await rpc.listModels()
+      setModels(mdl)
+    } catch (err: any) {
+      setModelsError(err?.message ?? String(err))
+    } finally {
+      setModelsLoading(false)
+    }
+  }, [rpc])
+
+  const refreshAll = useCallback(() => {
+    // Config and catalog are independent: a slow `agy models` subprocess must
+    // never delay showing the form.
+    void loadConfig()
+    void loadModels()
+  }, [loadConfig, loadModels])
+
+  useEffect(() => {
+    void loadConfig()
+    void loadModels()
+  }, [loadConfig, loadModels])
 
   const updateRoleField = (role: string, patch: Record<string, unknown>) => {
     if (patch.runner !== undefined && patch.runner !== 'easyagy') {
@@ -75,48 +146,37 @@ export function RoleModelSettings({
         return next
       })
     }
+    setNotice(null)
     setConfig((prev: any) => {
       if (!prev) return prev
       const current = prev.roles[role]
       const nextRunner = (patch.runner ?? current.runner) as string
       let nextRole: Record<string, unknown>
       if (nextRunner === 'easyagy') {
-        const rawEffort = String(patch.reasoningEffort ?? current.reasoningEffort ?? 'medium')
-        const safeEffort = EASYAGY_EFFORTS.includes(rawEffort)
-          ? rawEffort
-          : (rawEffort === 'off' ? 'none' : rawEffort === 'minimal' ? 'low' : 'medium')
+        // easyagy model and reasoning effort travel together (slug suffix).
         nextRole = {
           runner: 'easyagy',
           model: patch.model !== undefined ? patch.model : (current.runner === 'easyagy' ? current.model : ''),
-          reasoningEffort: safeEffort,
+          reasoningEffort: 'inherit',
           totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === 'easyagy' ? current.totalTimeoutSec : 1200),
         }
       } else {
+        // Switching a role onto DSH subagents starts from the default effort
+        // (high); an existing DSH role keeps its own choice unless it is retired.
+        const rawEffort = String(patch.reasoningEffort ?? (current.runner === 'dsh_subagent' ? current.reasoningEffort : 'high'))
         nextRole = {
           runner: 'dsh_subagent',
           provider: patch.provider !== undefined ? patch.provider : (current.runner === 'dsh_subagent' ? current.provider : 'inherit'),
           model: patch.model !== undefined ? patch.model : (current.runner === 'dsh_subagent' ? current.model : 'inherit'),
-          reasoningEffort: patch.reasoningEffort ?? current.reasoningEffort ?? 'medium',
+          reasoningEffort: DSH_EFFORTS.includes(rawEffort) ? rawEffort : 'high',
         }
       }
       return { ...prev, roles: { ...prev.roles, [role]: nextRole } }
     })
   }
 
-  const updateBudgetField = (role: string, field: string, value: number) => {
-    setConfig((prev: any) => {
-      if (!prev) return prev
-      return {
-        ...prev,
-        budgets: {
-          ...prev.budgets,
-          [role]: { ...prev.budgets[role], [field]: value },
-        },
-      }
-    })
-  }
-
   const updateWorkflowField = (field: 'defaultDesignRounds' | 'defaultReviewRounds', value: number) => {
+    setNotice(null)
     setConfig((prev: any) => {
       if (!prev) return prev
       return {
@@ -138,285 +198,339 @@ export function RoleModelSettings({
   }
 
   const handleSave = async () => {
-    if (!config) return
+    if (!config || saving) return
     const invalidKeys = listInvalidNumericDrafts(numericDrafts, config)
     if (invalidKeys.length > 0) {
-      onError(`存在未完成或非法的数字输入（${invalidKeys.join('、')}），请修正后再保存。`)
+      setError(`存在未完成或非法的数字输入（${invalidKeys.join('、')}），请修正后再保存。`)
       return
     }
-    const conflicts = ROLES.filter(role => {
-      const rc = (config.roles as any)?.[role]
-      return rc?.runner === 'easyagy' && modelTierConflict(rc.model, rc.reasoningEffort) !== null
-    })
-    if (conflicts.length > 0) {
-      onError(`以下角色的模型 tier 与 Reasoning Effort 冲突：${conflicts.join('、')}，请修正后再保存。`)
-      return
-    }
-    setBusy(true)
-    onError(null)
-    setSavedNotice(null)
+    setSaving(true)
+    setError(null)
+    setNotice(null)
     try {
       const saved = await rpc.saveConfig({
         roles: config.roles,
-        budgets: config.budgets,
         workflow: config.workflow,
       })
       const persisted = saved?.persisted === true
-      if (saved && typeof saved === 'object' && saved.roles && saved.budgets) {
+      if (saved && typeof saved === 'object' && saved.roles && saved.workflow) {
         const { persisted: _p, ...nextConfig } = saved
         setConfig(nextConfig)
+        setBaseline(snapshotConfig(nextConfig))
+      } else if (config) {
+        setBaseline(snapshotConfig(config))
       }
       setNumericDrafts({})
-      setSavedNotice(
+      setNotice(
         persisted
-          ? '配置已热更新并持久化（不撤除当前限制）'
-          : '配置已热更新（仅当前内存生效：Host 未提供 configEditor，重启后不会保留）',
+          ? { kind: 'success', text: '配置已保存并热更新，无需重启或重新加载。' }
+          : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。' },
       )
     } catch (err: any) {
-      onError(err?.message ?? String(err))
+      setError(err?.message ?? String(err))
     } finally {
-      setBusy(false)
+      setSaving(false)
     }
-  }
-
-  if (!config) {
-    return (
-      <div>
-        <p style={{ fontSize: 12, opacity: 0.8 }}>点击加载当前会话的角色模型与熔断预算配置（不自动轮询）。</p>
-        <button type="button" disabled={busy} onClick={loadAll}>
-          {busy ? '加载中...' : '加载配置与模型目录'}
-        </button>
-      </div>
-    )
   }
 
   const dshModels = Array.isArray(models?.dshAuthorized) ? models.dshAuthorized : []
   const dshAuthorizedSource = models?.dshAuthorizedSource ?? 'unknown'
   const agyModels = Array.isArray(models?.easyagyCli?.models) ? models.easyagyCli.models : []
   const agyError = models?.easyagyCli?.error ?? null
-  const workflow = config.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 }
+  const providers = [...new Set(dshModels.map((m: any) => String(m.provider ?? '')).filter(Boolean))]
+  const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 }
+  const dirty = Boolean(config) && snapshotConfig(config) !== baseline
+  const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
+  const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0
   const numericInvalid = (key: string): boolean => {
-    if (!isActiveNumericDraft(key, config)) return false
+    if (!config || !isActiveNumericDraft(key, config)) return false
     const raw = numericDrafts[key]
     if (raw === undefined) return false
     const rule = numericRuleFor(key)
     return rule !== null && !isValidNumericText(raw, rule)
   }
-  const invalidNumericKeys = listInvalidNumericDrafts(numericDrafts, config)
-  const tierConflictRoles = ROLES.filter(role => {
-    const rc = (config.roles as any)?.[role]
-    return rc?.runner === 'easyagy' && modelTierConflict(rc.model, rc.reasoningEffort) !== null
-  })
-  const saveDisabled = busy || invalidNumericKeys.length > 0 || tierConflictRoles.length > 0
+
+  const renderRoleCard = (meta: RoleMeta) => {
+    const rc = config?.roles?.[meta.key]
+    if (!rc) {
+      return (
+        <article key={meta.key} className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
+          <header className="dsh-pure-card-head">
+            <span className="dsh-pure-role-dot" aria-hidden="true" />
+            <span className="dsh-pure-role-name">{meta.label}</span>
+            <code className="dsh-pure-role-key">{meta.key}</code>
+          </header>
+          <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+            当前配置缺少此角色的字段，请点击「重新加载」；若仍缺失，请检查 Host 插件版本。
+          </div>
+        </article>
+      )
+    }
+    const allowEasyagy = meta.easyagy
+    return (
+      <article key={meta.key} className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
+        <header className="dsh-pure-card-head">
+          <span className="dsh-pure-role-dot" aria-hidden="true" />
+          <span className="dsh-pure-role-name">{meta.label}</span>
+          <code className="dsh-pure-role-key">{meta.key}</code>
+        </header>
+        <p className="dsh-pure-role-desc">{meta.desc}</p>
+
+        <div className="dsh-pure-runner-line">
+          <span className="dsh-pure-label" id={`dsh-pure-runner-${meta.key}`}>执行器</span>
+          {allowEasyagy ? (
+            <div className="dsh-pure-segmented" role="group" aria-labelledby={`dsh-pure-runner-${meta.key}`}>
+              <button
+                type="button"
+                className="dsh-pure-seg"
+                aria-pressed={rc.runner === 'dsh_subagent'}
+                onClick={() => updateRoleField(meta.key, { runner: 'dsh_subagent' })}
+              >
+                DSH 子代理
+              </button>
+              <button
+                type="button"
+                className="dsh-pure-seg"
+                aria-pressed={rc.runner === 'easyagy'}
+                onClick={() => updateRoleField(meta.key, { runner: 'easyagy' })}
+              >
+                EasyAGY
+              </button>
+            </div>
+          ) : (
+            <div>
+              <span className="dsh-pure-static-tag">DSH 子代理</span>
+              <span className="dsh-pure-static-note">固定</span>
+            </div>
+          )}
+        </div>
+
+        {rc.runner === 'dsh_subagent' ? (
+          <>
+            <label className="dsh-pure-field">
+              <span className="dsh-pure-label">DSH Provider</span>
+              <input
+                className="dsh-pure-input"
+                type="text"
+                value={rc.provider}
+                placeholder="inherit（继承主代理）"
+                list={`dsh-pure-providers-${meta.key}`}
+                onChange={e => updateRoleField(meta.key, { provider: e.target.value })}
+              />
+              <datalist id={`dsh-pure-providers-${meta.key}`}>
+                <option value="inherit" />
+                {providers.map(provider => <option key={provider} value={provider} />)}
+              </datalist>
+            </label>
+            <label className="dsh-pure-field">
+              <span className="dsh-pure-label">模型</span>
+              <input
+                className="dsh-pure-input"
+                type="text"
+                value={rc.model}
+                placeholder="inherit（继承主代理）"
+                list={`dsh-pure-models-${meta.key}`}
+                onChange={e => updateRoleField(meta.key, { model: e.target.value })}
+              />
+              <datalist id={`dsh-pure-models-${meta.key}`}>
+                <option value="inherit" />
+                {dshModels.map((m: any) => (
+                  <option key={`${m.provider}/${m.model}`} value={m.model}>{m.label ?? `${m.provider}/${m.model}`}</option>
+                ))}
+              </datalist>
+            </label>
+            <label className="dsh-pure-field">
+              <span className="dsh-pure-label">推理深度</span>
+              <select
+                className="dsh-pure-input"
+                value={rc.reasoningEffort}
+                onChange={e => updateRoleField(meta.key, { reasoningEffort: e.target.value })}
+              >
+                {DSH_EFFORTS.map(effort => <option key={effort} value={effort}>{effort}</option>)}
+              </select>
+            </label>
+          </>
+        ) : (
+          <>
+            <label className="dsh-pure-field">
+              <span className="dsh-pure-label">EasyAGY 模型</span>
+              <input
+                className="dsh-pure-input"
+                type="text"
+                value={rc.model}
+                placeholder="留空使用 agy 默认模型"
+                list={`dsh-pure-agy-models-${meta.key}`}
+                onChange={e => updateRoleField(meta.key, { model: e.target.value })}
+              />
+              <datalist id={`dsh-pure-agy-models-${meta.key}`}>
+                {agyModels.map((slug: string) => <option key={slug} value={slug} />)}
+              </datalist>
+              {agyError && (
+                <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
+                  模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。
+                </span>
+              )}
+            </label>
+            <div className="dsh-pure-runner-line">
+              <span className="dsh-pure-label">推理深度</span>
+              <div>
+                <span className="dsh-pure-static-tag">{EASYAGY_EFFORT}</span>
+                <span className="dsh-pure-static-note">随模型名后缀（如 -high）</span>
+              </div>
+            </div>
+            <label className="dsh-pure-field">
+              <span className="dsh-pure-label">超时（秒）</span>
+              <input
+                className="dsh-pure-input"
+                type="number"
+                min={30}
+                max={7200}
+                aria-invalid={numericInvalid(`roles.${meta.key}.totalTimeoutSec`)}
+                value={numericDrafts[`roles.${meta.key}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec)}
+                onChange={e => updateNumericDraft(`roles.${meta.key}.totalTimeoutSec`, e.target.value, value => updateRoleField(meta.key, { totalTimeoutSec: value }))}
+              />
+            </label>
+          </>
+        )}
+      </article>
+    )
+  }
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-      <div style={{ display: 'flex', gap: 8 }}>
-        <button type="button" disabled={busy} onClick={loadAll}>刷新</button>
-        <button type="button" disabled={saveDisabled} onClick={handleSave}>保存配置</button>
+    <div className="dsh-pure-page">
+      <div className="dsh-pure-hero">
+        <div className="dsh-pure-hero-main">
+          <h4 className="dsh-pure-title">模型与运行配置</h4>
+          <p className="dsh-pure-subtitle">
+            按设计、开发、独立审查三个场景指定模型与执行器：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。
+          </p>
+        </div>
+        <div className="dsh-pure-actions">
+          {loading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载配置…</span>}
+          {!loading && modelsLoading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载模型目录…</span>}
+          {config && !loading && dirty && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
+          {config && !loading && !dirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
+          <button type="button" className="dsh-pure-btn" onClick={refreshAll} disabled={loading || saving} aria-busy={loading}>
+            {loading ? <span className="dsh-pure-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
+            重新加载
+          </button>
+          <button type="button" className="dsh-pure-btn dsh-pure-btn--primary" onClick={handleSave} disabled={saveDisabled} aria-busy={saving}>
+            {saving && <span className="dsh-pure-spinner" aria-hidden="true" />}
+            保存更改
+          </button>
+        </div>
       </div>
 
-      {savedNotice && <div style={{ color: '#15803d', fontSize: 12 }}>{savedNotice}</div>}
+      {error && (
+        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
+          <span>{error}</span>
+          {!config && (
+            <button type="button" className="dsh-pure-btn dsh-pure-btn--link" onClick={refreshAll} disabled={loading}>重试</button>
+          )}
+        </div>
+      )}
+      {notice && (
+        <div className={`dsh-pure-alert dsh-pure-alert--${notice.kind}`} role="status">{notice.text}</div>
+      )}
       {invalidNumericKeys.length > 0 && (
-        <div role="alert" style={{ color: '#b91c1c', fontSize: 12 }}>
-          存在未完成或非法的数字输入，修正后才能保存配置。
+        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
+          存在未完成或非法的数字输入（{invalidNumericKeys.join('、')}），请修正后再保存。
         </div>
       )}
-      {tierConflictRoles.length > 0 && (
-        <div role="alert" style={{ color: '#b91c1c', fontSize: 12 }}>
-          存在模型 tier 与 Reasoning Effort 冲突，修正后才能保存配置。
+      {modelsError && (config || !error) && (
+        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+          模型目录加载失败：{modelsError}。仍可在卡片中手动填写模型名。
         </div>
       )}
-
       {agyError && (
-        <div role="status" style={{ color: '#b45309', fontSize: 12 }}>
-          Antigravity CLI (`agy models`) 不可用：{agyError}
+        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+          Antigravity CLI（<code>agy models</code>）不可用：{agyError}。EasyAGY 角色的模型名可手动填写。
         </div>
       )}
-
       {dshAuthorizedSource === 'catalog_fallback' && (
-        <div role="status" style={{ color: '#b45309', fontSize: 12 }}>
-          DSH 模型列表来自通用 modelCatalog（未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed）。
+        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+          DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝。
         </div>
       )}
 
-      <fieldset style={{ border: '1px solid #d1d5db', borderRadius: 6, padding: 8 }}>
-        <legend style={{ fontWeight: 600 }}>工作流软预算（easydev）</legend>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, fontSize: 12 }}>
-          <label>
-            默认设计审查轮次
-            <input
-              type="number"
-              min={1}
-              max={20}
-              value={numericDrafts['workflow.defaultDesignRounds'] ?? String(workflow.defaultDesignRounds)}
-              aria-invalid={numericInvalid('workflow.defaultDesignRounds')}
-              onChange={e => updateNumericDraft('workflow.defaultDesignRounds', e.target.value, value => updateWorkflowField('defaultDesignRounds', value))}
-            />
-          </label>
-          <label>
-            默认代码终审轮次
-            <input
-              type="number"
-              min={1}
-              max={20}
-              value={numericDrafts['workflow.defaultReviewRounds'] ?? String(workflow.defaultReviewRounds)}
-              aria-invalid={numericInvalid('workflow.defaultReviewRounds')}
-              onChange={e => updateNumericDraft('workflow.defaultReviewRounds', e.target.value, value => updateWorkflowField('defaultReviewRounds', value))}
-            />
-          </label>
+      {!config && loading && (
+        <>
+          <div className="dsh-pure-section-head">
+            <span className="dsh-pure-section-title">核心场景</span>
+            <span className="dsh-pure-section-hint">正在读取 Host 配置…</span>
+          </div>
+          <div className="dsh-pure-grid" aria-hidden="true">
+            {ROLE_META.filter(meta => meta.core).map(meta => <div key={meta.key} className="dsh-pure-skeleton" />)}
+          </div>
+        </>
+      )}
+
+      {!config && !loading && !error && (
+        <div className="dsh-pure-alert dsh-pure-alert--error" role="status">
+          未能读取 DSH-Pure 配置。请确认 Host 插件已启用并重新加载本页面，然后点击「重试」。
         </div>
-      </fieldset>
+      )}
 
-      {ROLES.map(role => {
-        const rc = config.roles?.[role]
-        const bc = config.budgets?.[role]
-        if (!rc || !bc) {
-          return (
-            <fieldset key={role} style={{ border: '1px solid #d1d5db', borderRadius: 6, padding: 8 }}>
-              <legend style={{ fontWeight: 600 }}>{role}</legend>
-              <div style={{ color: '#b45309', fontSize: 12 }}>配置缺少角色 {role} 的字段，请点击“刷新”重新加载完整配置。</div>
-            </fieldset>
-          )
-        }
-        const allowEasyagy = EASYAGY_ROLES.has(role)
-        const effortOptions = rc.runner === 'easyagy' ? EASYAGY_EFFORTS : DSH_EFFORTS
-        const tierConflict = rc.runner === 'easyagy' ? modelTierConflict(rc.model, rc.reasoningEffort) : null
-        return (
-          <fieldset key={role} style={{ border: '1px solid #d1d5db', borderRadius: 6, padding: 8 }}>
-            <legend style={{ fontWeight: 600 }}>{role}</legend>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6, fontSize: 12 }}>
-              <label>
-                Runner
-                <select
-                  value={rc.runner}
-                  disabled={!allowEasyagy}
-                  onChange={e => updateRoleField(role, { runner: e.target.value })}
-                >
-                  <option value="dsh_subagent">dsh_subagent</option>
-                  {allowEasyagy && <option value="easyagy">easyagy (Host CLI)</option>}
-                </select>
-              </label>
+      {config && (
+        <>
+          <div className="dsh-pure-section-head">
+            <span className="dsh-pure-section-title">核心场景</span>
+            <span className="dsh-pure-section-hint">设计 → 设计审查 / 开发 → 开发审查 / 独立审查</span>
+          </div>
+          {SCENARIOS.map(scenario => (
+            <section key={scenario.key} className="dsh-pure-scenario" data-scenario={scenario.key}>
+              <div className="dsh-pure-section-head">
+                <span className="dsh-pure-section-title">{scenario.title}</span>
+                <span className="dsh-pure-section-hint">{scenario.hint}</span>
+              </div>
+              <div className="dsh-pure-grid">{scenario.roles.map(renderRoleCard)}</div>
+            </section>
+          ))}
 
-              {rc.runner === 'dsh_subagent' ? (
-                <>
-                  <label>
-                    DSH Provider
-                    <input
-                      type="text"
-                      value={rc.provider}
-                      list={`dsh-providers-${role}`}
-                      onChange={e => updateRoleField(role, { provider: e.target.value })}
-                    />
-                    <datalist id={`dsh-providers-${role}`}>
-                      <option value="inherit" />
-                      {[...new Set(dshModels.map((m: any) => m.provider))].map((p: any) => (
-                        <option key={String(p)} value={String(p)} />
-                      ))}
-                    </datalist>
-                  </label>
-                  <label>
-                    DSH Model
-                    <input
-                      type="text"
-                      value={rc.model}
-                      list={`dsh-models-${role}`}
-                      onChange={e => updateRoleField(role, { model: e.target.value })}
-                    />
-                    <datalist id={`dsh-models-${role}`}>
-                      <option value="inherit" />
-                      {dshModels.map((m: any) => (
-                        <option key={`${m.provider}/${m.model}`} value={m.model} />
-                      ))}
-                    </datalist>
-                  </label>
-                </>
-              ) : (
-                <>
-                  <label>
-                    Antigravity CLI Model
-                    <input
-                      type="text"
-                      placeholder="留空用 agy 默认"
-                      value={rc.model}
-                      list={`agy-models-${role}`}
-                      onChange={e => updateRoleField(role, { model: e.target.value })}
-                    />
-                    <datalist id={`agy-models-${role}`}>
-                      {agyModels.map((slug: string) => (
-                        <option key={slug} value={slug} />
-                      ))}
-                    </datalist>
-                  </label>
-                  <label>
-                    Timeout (s, +30s grace)
-                    <input
-                      type="number"
-                      min={30}
-                      max={7200}
-                      value={numericDrafts[`roles.${role}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec)}
-                      aria-invalid={numericInvalid(`roles.${role}.totalTimeoutSec`)}
-                      onChange={e => updateNumericDraft(`roles.${role}.totalTimeoutSec`, e.target.value, value => updateRoleField(role, { totalTimeoutSec: value }))}
-                    />
-                  </label>
-                </>
-              )}
-
-              <label>
-                Reasoning Effort
-                <select
-                  value={rc.reasoningEffort}
-                  onChange={e => updateRoleField(role, { reasoningEffort: e.target.value })}
-                >
-                  {effortOptions.map(eff => <option key={eff} value={eff}>{eff}</option>)}
-                </select>
-              </label>
-
-              {tierConflict && (
-                <div role="alert" style={{ color: '#b45309', fontSize: 11, gridColumn: '1 / -1' }}>
-                  模型名后缀 -{tierConflict} 与 Reasoning Effort “{rc.reasoningEffort}” 冲突：请将 Effort 改为 inherit 或 {tierConflict}，否则保存会被拒绝。
-                </div>
-              )}
-
-              <label>
-                Max Model Steps
+          <article className="dsh-pure-workflow">
+            <div className="dsh-pure-workflow-copy">
+              <div className="dsh-pure-section-title">工作流软预算</div>
+              <p className="dsh-pure-section-hint">easydev 的默认审查轮次上限，可由任务或用户显式覆盖。</p>
+            </div>
+            <div className="dsh-pure-workflow-fields">
+              <label className="dsh-pure-field">
+                <span className="dsh-pure-label">默认设计审查轮次</span>
                 <input
-                  type="number"
-                  min={1}
-                  max={500}
-                  value={numericDrafts[`budgets.${role}.maxModelSteps`] ?? String(bc.maxModelSteps)}
-                  aria-invalid={numericInvalid(`budgets.${role}.maxModelSteps`)}
-                  onChange={e => updateNumericDraft(`budgets.${role}.maxModelSteps`, e.target.value, value => updateBudgetField(role, 'maxModelSteps', value))}
-                />
-              </label>
-
-              <label>
-                Max Tool Calls
-                <input
-                  type="number"
-                  min={1}
-                  max={2000}
-                  value={numericDrafts[`budgets.${role}.maxToolCalls`] ?? String(bc.maxToolCalls)}
-                  aria-invalid={numericInvalid(`budgets.${role}.maxToolCalls`)}
-                  onChange={e => updateNumericDraft(`budgets.${role}.maxToolCalls`, e.target.value, value => updateBudgetField(role, 'maxToolCalls', value))}
-                />
-              </label>
-
-              <label>
-                Max Consecutive Errors
-                <input
+                  className="dsh-pure-input"
                   type="number"
                   min={1}
                   max={20}
-                  value={numericDrafts[`budgets.${role}.maxConsecutiveErrors`] ?? String(bc.maxConsecutiveErrors)}
-                  aria-invalid={numericInvalid(`budgets.${role}.maxConsecutiveErrors`)}
-                  onChange={e => updateNumericDraft(`budgets.${role}.maxConsecutiveErrors`, e.target.value, value => updateBudgetField(role, 'maxConsecutiveErrors', value))}
+                  aria-invalid={numericInvalid('workflow.defaultDesignRounds')}
+                  value={numericDrafts['workflow.defaultDesignRounds'] ?? String(workflow.defaultDesignRounds)}
+                  onChange={e => updateNumericDraft('workflow.defaultDesignRounds', e.target.value, value => updateWorkflowField('defaultDesignRounds', value))}
+                />
+              </label>
+              <label className="dsh-pure-field">
+                <span className="dsh-pure-label">默认代码终审轮次</span>
+                <input
+                  className="dsh-pure-input"
+                  type="number"
+                  min={1}
+                  max={20}
+                  aria-invalid={numericInvalid('workflow.defaultReviewRounds')}
+                  value={numericDrafts['workflow.defaultReviewRounds'] ?? String(workflow.defaultReviewRounds)}
+                  onChange={e => updateNumericDraft('workflow.defaultReviewRounds', e.target.value, value => updateWorkflowField('defaultReviewRounds', value))}
                 />
               </label>
             </div>
-          </fieldset>
-        )
-      })}
+          </article>
+
+          <div className="dsh-pure-section-head">
+            <span className="dsh-pure-section-title">辅助角色</span>
+            <span className="dsh-pure-section-hint">按需启用的只读支持角色</span>
+          </div>
+          <div className="dsh-pure-grid">{AUX_ROLES.map(renderRoleCard)}</div>
+
+          <p className="dsh-pure-footnote">
+            Runner 说明：EasyAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 easyagy_wait / easyagy_cancel 管理；EasyAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+          </p>
+        </>
+      )}
     </div>
   )
 }

@@ -2,7 +2,7 @@
  * DSH-Pure role delegation, `subagent/descriptor` truth-table enforcement,
  * and trusted Host `easyagy` runner orchestration.
  *
- * Implements v3.4 §4.1 and §4.3:
+ * Implements v3.5 §4.1 and §4.3 (v3.5: review stage routing incl. standaloneReview, no liveness circuit breaker):
  *  - Zero generic `subagent` tool: exposes ONLY the 5 role tools
  *    (`delegate_scout`, `delegate_design`, `delegate_dev`, `delegate_review`,
  *    `delegate_research`) plus `easyagy_wait` and `easyagy_cancel`.
@@ -15,7 +15,7 @@
  *         independent root session metadata -> independent root session (allow).
  *      3. Has `subagent/descriptor`, all other cases -> managed subagent:
  *         MUST validate against `state-store`, apply `tools.restrict`, and
- *         fail-closed on missing record, storage error, or `status === "tripped"`.
+ *         fail-closed on missing record, storage error, or `status === "aborted"`.
  *  - `easyagy` Host Runner:
  *      - Formats `--timeout` as `${totalTimeoutSec}s` (hard cutoff = timeout + 30s grace).
  *      - Pre-reserves `runId` / `runDir` with `status: "starting"` BEFORE `start`.
@@ -28,22 +28,60 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { ROLES } from './config.js'
+import { CONFIG_ROLES, EASYAGY_ELIGIBLE_ROLES, REVIEW_STAGE_ROLES, ROLES } from './config.js'
 import { TERMINAL_EASYAGY_STATUSES } from './state-store.js'
 import { getService } from './ctx-service.js'
 
 export const name = 'dsh-pure-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
 // and resolved through ctx.get() at call time.
-export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService', 'pureLivenessGovernor']
+export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService']
+
+const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill'])
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   scout: Object.freeze(['read', 'glob', 'grep']),
   design: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill']),
   dev: Object.freeze(['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill']),
-  review: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill']),
+  review: REVIEW_ALLOWLIST,
+  // designReview / standaloneReview are review model profiles selected by
+  // `delegate_review` stage="design" / omitted-or-"standalone".
+  designReview: REVIEW_ALLOWLIST,
+  standaloneReview: REVIEW_ALLOWLIST,
   research: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill', 'web_search', 'web_fetch']),
 })
+
+// Single role metadata table: childId slug and model-facing label per profile.
+const ROLE_META = Object.freeze({
+  designReview: Object.freeze({ slug: 'design-review', label: 'delegate_review (stage="design")' }),
+  standaloneReview: Object.freeze({ slug: 'standalone-review', label: 'delegate_review (standalone)' }),
+})
+
+function roleSlugFor(role) {
+  return ROLE_META[role]?.slug ?? role
+}
+
+function roleToolLabel(role) {
+  return ROLE_META[role]?.label ?? `delegate_${role}`
+}
+
+/**
+ * Resolve a delegation call to its configured model profile.
+ * `delegate_review` keeps its single tool surface and selects `designReview`
+ * (stage "design"), `review` (stage "dev") or `standaloneReview` (stage
+ * omitted / "standalone").
+ */
+export function resolveRoleForArgs(role, args) {
+  if (role === 'designReview' || role === 'standaloneReview') return { ok: true, role }
+  if (role === 'review') {
+    const stage = args?.stage
+    if (stage === undefined || stage === null || stage === '') return { ok: true, role: REVIEW_STAGE_ROLES.standalone }
+    if (stage === 'design' || stage === 'dev' || stage === 'standalone') return { ok: true, role: REVIEW_STAGE_ROLES[stage] }
+    return { ok: false, unknown: false, reason: 'delegate_review stage must be "design", "dev" or "standalone"' }
+  }
+  if (ROLES.includes(role)) return { ok: true, role }
+  return { ok: false, unknown: true, reason: `Unknown DSH-Pure role: ${String(role)}` }
+}
 
 export const ROLE_TOOL_NAMES = Object.freeze({
   scout: 'delegate_scout',
@@ -58,7 +96,6 @@ export const STARTING_GRACE_MS = 60_000
 export const EASYAGY_DEFAULT_WAIT_SEC = 45
 export const EASYAGY_GRACE_SEC = 30
 const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
-const EASYAGY_MODEL_TIER_RE = /-(none|low|medium|high|xhigh|max)$/iu
 
 const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/easyagy/scripts/agy_run.py', import.meta.url))
 const SUPERVISOR_IDENTITY_FILE = '.easyagy-supervisor.json'
@@ -580,7 +617,6 @@ export function createRoleDelegation(ctx, internals = {}) {
   const spawnRunner = internals.spawnRunner ?? defaultSpawnRunner
   const now = internals.now ?? (() => Date.now())
   const startingGraceMs = internals.startingGraceMs ?? STARTING_GRACE_MS
-  const requireGovernor = internals.requireGovernor ?? false
   const presetId = internals.presetId ?? 'dsh-pure'
 
   const getStore = () => {
@@ -612,7 +648,7 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   /**
-   * Fail-closed lockdown for an unverified or tripped subagent.
+   * Fail-closed lockdown for an unverified or aborted subagent.
    */
   const lockDownSubagent = (agent, reason) => {
     try {
@@ -677,12 +713,6 @@ export function createRoleDelegation(ctx, internals = {}) {
       throw new Error(`dsh-pure fail-closed: ${reason}`)
     }
 
-    if (record.status === 'tripped') {
-      const reason = `subagent ${childId} is permanently latched tripped (${record.tripReason ?? 'liveness threshold exceeded'})`
-      lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
-    }
-
     if (record.status === 'aborted') {
       const reason = `subagent ${childId} was aborted`
       lockDownSubagent(agent, reason)
@@ -714,16 +744,6 @@ export function createRoleDelegation(ctx, internals = {}) {
       }
     }
 
-    // Attach liveness governor (fail-closed if required and missing)
-    const governor = getService(ctx, 'pureLivenessGovernor')
-    if (governor && typeof governor.attachAgent === 'function') {
-      governor.attachAgent(agent, record)
-    } else if (requireGovernor) {
-      const reason = `pureLivenessGovernor is unavailable for managed subagent ${childId}`
-      lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
-    }
-
     return { action: 'restricted', childId, role: record.role, allow }
   }
 
@@ -731,7 +751,7 @@ export function createRoleDelegation(ctx, internals = {}) {
    * Dispatch a `dsh_subagent` role delegation (parent delivery, immediate return).
    */
   const dispatchDshSubagent = async (agent, role, roleCfg, args, signal = null) => {
-    if (!ROLES.includes(role)) {
+    if (!CONFIG_ROLES.includes(role)) {
       return makeToolError(`Unknown DSH-Pure role: ${String(role)}`, 'INVALID_ROLE')
     }
     const subagents = getService(ctx, 'subagents')
@@ -746,21 +766,21 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
 
     const store = getStore()
-    const budget = getConfig().getBudget(role)
     const allowedTools = [...ROLE_TOOL_ALLOWLISTS[role]]
-    const childId = `pure-${role}-${randomUUID()}`
+    const roleSlug = roleSlugFor(role)
+    const childId = `pure-${roleSlug}-${randomUUID()}`
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
     const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
     if (requestedName !== null && (!/^[a-z][a-z0-9-]{0,31}$/u.test(requestedName) || requestedName === 'lead')) {
       return makeToolError('name must be 1-32 lower-case letters, digits or hyphens, starting with a letter, and must not be "lead"', 'INVALID_ARGS')
     }
-    const agentName = requestedName ?? `${role}-${childId.slice(-6)}`
+    const agentName = requestedName ?? `${roleSlug}-${childId.slice(-6)}`
     const label = typeof args?.description === 'string' && args.description.trim()
       ? args.description.trim()
       : `DSH-Pure ${role}`
     const promptText = typeof args?.prompt === 'string' ? args.prompt : ''
     if (!promptText.trim()) {
-      return makeToolError(`delegate_${role} requires a non-empty prompt`, 'INVALID_ARGS')
+      return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
     }
 
     const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
@@ -776,7 +796,6 @@ export function createRoleDelegation(ctx, internals = {}) {
         role,
         runner: 'dsh_subagent',
         allowedTools,
-        budget,
       })
     } catch (error) {
       return makeToolError(
@@ -828,7 +847,6 @@ export function createRoleDelegation(ctx, internals = {}) {
           role,
           runner: 'dsh_subagent',
           allowedTools,
-          budget,
         })
         await store.updateSubagentStatus(childId, 'aborted')
       } catch (error) {
@@ -891,16 +909,16 @@ export function createRoleDelegation(ctx, internals = {}) {
    */
   const dispatchEasyagy = async (agent, role, roleCfg, args, signal = null) => {
     // Fail closed instead of silently treating an unknown role as "review".
-    if (role !== 'design' && role !== 'review') {
+    if (!EASYAGY_ELIGIBLE_ROLES.includes(role)) {
       return makeToolError(`easyagy runner only supports design/review roles, got ${String(role)}`, 'INVALID_ROLE')
     }
     if (roleCfg?.runner !== 'easyagy') {
-      return makeToolError(`delegate_${role} is not configured for the easyagy runner`, 'INVALID_RUNNER')
+      return makeToolError(`${roleToolLabel(role)} is not configured for the easyagy runner`, 'INVALID_RUNNER')
     }
-    const mode = role
+    const mode = role === 'design' ? 'design' : 'review'
     const brief = typeof args?.prompt === 'string' ? args.prompt : (typeof args?.brief === 'string' ? args.brief : '')
     if (!brief.trim()) {
-      return makeToolError(`delegate_${role} (easyagy) requires a non-empty prompt/brief`, 'INVALID_ARGS')
+      return makeToolError(`${roleToolLabel(role)} (easyagy) requires a non-empty prompt/brief`, 'INVALID_ARGS')
     }
 
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
@@ -915,7 +933,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const cwd = cwdResolution.cwd
 
     const timeoutDuration = formatGoTimeoutSeconds(roleCfg.totalTimeoutSec)
-    const runId = `agy-${role}-${randomUUID()}`
+    const runId = `agy-${mode}-${randomUUID()}`
 
     let canonicalRoot
     try {
@@ -969,13 +987,9 @@ export function createRoleDelegation(ctx, internals = {}) {
       '--grace', `${EASYAGY_GRACE_SEC}s`,
       '--run-dir', dirCheck.path,
     ]
+    // easyagy model and reasoning effort travel together: the model slug carries
+    // its tier suffix (`-high`, ...), so `--effort` is never forwarded.
     if (roleCfg.model) cliArgs.push('--model', roleCfg.model)
-    if (roleCfg.reasoningEffort && roleCfg.reasoningEffort !== 'inherit') {
-      const tierMatch = roleCfg.model ? EASYAGY_MODEL_TIER_RE.exec(roleCfg.model) : null
-      if (!tierMatch || tierMatch[1].toLowerCase() !== roleCfg.reasoningEffort) {
-        cliArgs.push('--effort', roleCfg.reasoningEffort)
-      }
-    }
 
     let res
     try {
@@ -1245,11 +1259,14 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   const dispatchRole = async (agent, role, args, signal = null) => {
-    const roleCfg = getConfig().getRole(role)
+    const resolved = resolveRoleForArgs(role, args)
+    if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
+    const effectiveRole = resolved.role
+    const roleCfg = getConfig().getRole(effectiveRole)
     if (roleCfg.runner === 'easyagy') {
-      return dispatchEasyagy(agent, role, roleCfg, args, signal)
+      return dispatchEasyagy(agent, effectiveRole, roleCfg, args, signal)
     }
-    return dispatchDshSubagent(agent, role, roleCfg, args, signal)
+    return dispatchDshSubagent(agent, effectiveRole, roleCfg, args, signal)
   }
 
   return {
@@ -1263,7 +1280,7 @@ export function createRoleDelegation(ctx, internals = {}) {
 }
 
 export function apply(ctx) {
-  const delegation = createRoleDelegation(ctx, { requireGovernor: true })
+  const delegation = createRoleDelegation(ctx)
   const tools = getService(ctx, 'tools')
   const disposers = []
 
@@ -1292,9 +1309,18 @@ export function apply(ctx) {
           description: 'Optional workspace-relative subdirectory; must stay inside the active session workspace.',
         }
       }
+      if (role === 'review') {
+        properties.stage = {
+          type: 'string',
+          enum: ['design', 'dev', 'standalone'],
+          description: 'Optional review scenario selecting its configured model: "design" for design/architecture review, "dev" for implementation/code review, omit or "standalone" for a standalone review.',
+        }
+      }
       disposers.push(tools.register({
         name: toolName,
-        description: `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
+        description: role === 'review'
+          ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Pass stage:"design" for design/architecture review, stage:"dev" for implementation/code review, or omit (or stage:"standalone") for a standalone review.`
+          : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
         parameters: {
           type: 'object',
           required: ['prompt'],

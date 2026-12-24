@@ -1,22 +1,36 @@
 /**
- * DSH-Pure Session Panel section (`client/index.tsx`).
+ * DSH-Pure Web client (`client/index.tsx`).
  *
- * Single source of the Web client. `scripts/build-client.mjs` compiles this
- * file (and the two panel components) into `client/bundle.js`, the
- * `window.__ModuleLoader__` factory that DSH's `dsh.client` entry serves.
+ * Single source of the Web client; `scripts/build-client.mjs` compiles this
+ * file and its components into `client/bundle.js`.
  *
- * Transport: DSH 0.3.0-rc.5 `ctx.remote.commands.execute(sessionId, line, [])`
- * for the `pure-config` / `pure-models` / `pure-audit` commands. Their
- * `command/done` result text is envelope-bounded (32 KiB hard Host cap, audit
- * data <= 4 KiB) and this sidebar never polls: data loads only when the user
- * opens the panel or clicks Refresh/Save.
+ * Surfaces:
+ *  - `plugins.bundle.config` keyed by `@local/dsh-pure`: the global role/model
+ *    settings page inside the Plugins bundle detail. It talks to the Host over
+ *    the authenticated generic Connection channel `/dsh-pure` (`plugin/settings-rpc.js`),
+ *    so it needs no Session and writes no `command/run` log records.
+ *  - `conversation.session.panel.section`: the session-scoped Context Audit
+ *    view only. Audit data is inherently per-Session and keeps using the
+ *    `pure-audit` command envelope (manual refresh, never polled).
  */
 import React, { useState, useCallback, useMemo, useEffect } from 'react'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
+import { PURE_STYLES } from './styles.ts'
 
 export const SCHEMA_VERSION = 1
+export const BUNDLE_ID = '@local/dsh-pure'
+export const SETTINGS_RPC_CHANNEL = '/dsh-pure'
 
+/** Host RPC face consumed by the Plugins-page settings card. */
+export interface HostSettingsRpcClient {
+  transport: 'connection-rpc'
+  getConfig(): Promise<any>
+  saveConfig(config: any): Promise<any>
+  listModels(): Promise<any>
+}
+
+/** Session-scoped command RPC face consumed by the Context Audit view. */
 export interface PureRpcClient {
   transport: 'commands'
   getConfig(): Promise<any>
@@ -37,8 +51,35 @@ export function parseEnvelopeText(text: string): any {
 }
 
 /**
- * RPC over DSH's Commands Remote. `ctx.remote.commands.execute` resolves a
- * RemoteResult whose value is the CommandExecution carrying result.text.
+ * Settings RPC over DSH's generic Connection channel. The channel is
+ * owner-only on the Host and returns `{ ok, value | error }`, which this
+ * client unwraps into a thrown Error or the plain value.
+ */
+export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
+  async function invoke(endpoint: string, payload: Record<string, unknown>) {
+    const connection = typeof ctx?.get === 'function' ? ctx.get('connection') : ctx?.connection
+    const rpc = connection?.rpc
+    if (!rpc || typeof rpc.call !== 'function') {
+      throw new Error('DSH-Pure 需要 Host 连接服务（connection）才能读写配置')
+    }
+    const result = await rpc.call(SETTINGS_RPC_CHANNEL, endpoint, payload)
+    if (!result || result.ok !== true) {
+      throw new Error(result?.error?.message ?? 'DSH-Pure 配置请求失败')
+    }
+    return result.value
+  }
+  return {
+    transport: 'connection-rpc',
+    getConfig: () => invoke('config/get', {}),
+    saveConfig: (config: any) => invoke('config/save', { config }),
+    listModels: () => invoke('models/list', {}),
+  }
+}
+
+/**
+ * RPC over DSH's Commands Remote for the session-scoped audit view.
+ * `ctx.remote.commands.execute` resolves a RemoteResult whose value is the
+ * CommandExecution carrying result.text.
  */
 export function createCommandRpcClient(ctx: any, sessionId: string | undefined): PureRpcClient {
   async function invoke(cmd: string, payload: Record<string, unknown>) {
@@ -70,53 +111,50 @@ export function createCommandRpcClient(ctx: any, sessionId: string | undefined):
   }
 }
 
-function createSidebarComponent(ctx: any) {
-  return function DshPureSidebar(props: { sessionId?: string }) {
+function createSettingsSection(rpc: HostSettingsRpcClient) {
+  return function DshPureSettingsSection(props: { view?: string }) {
+    if (props?.view === 'summary') return null
+    return (
+      <div className="dsh-pure-root">
+        <style>{PURE_STYLES}</style>
+        <RoleModelSettings rpc={rpc} />
+      </div>
+    )
+  }
+}
+
+function createAuditSection(ctx: any) {
+  return function DshPureAuditSection(props: { sessionId?: string }) {
     const sessionId = props?.sessionId
-    const [tab, setTab] = useState<'settings' | 'audit'>('settings')
     const [error, setError] = useState<string | null>(null)
     // Rebuild on sessionId: a reused slot must never keep an RPC client closed
     // over the previous session.
     const rpc = useMemo(() => createCommandRpcClient(ctx, sessionId), [ctx, sessionId])
-    // Clear transient errors and remount both panels when the session
-    // changes, so cached audit snapshots and settings drafts never leak.
+    // Clear transient errors and remount the audit view when the session
+    // changes so cached snapshots never leak between sessions.
     useEffect(() => { setError(null) }, [sessionId])
     const handleError = useCallback((message: string | null) => setError(message), [])
 
     return (
-      <div className="dsh-pure-sidebar" style={{ padding: 12, fontFamily: 'system-ui, sans-serif' }}>
-        <header style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
-          <strong>DSH-Pure</strong>
-          <span style={{ fontSize: 11, opacity: 0.7 }}>Commands (Manual Refresh)</span>
+      <div className="dsh-pure-root dsh-pure-audit">
+        <style>{PURE_STYLES}</style>
+        <header className="dsh-pure-audit-head">
+          <span className="dsh-pure-audit-title">上下文审计</span>
+          <span className="dsh-pure-audit-sub">会话级 · 手动刷新</span>
         </header>
-        <nav style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-          <button type="button" onClick={() => setTab('settings')} aria-pressed={tab === 'settings'}>
-            角色与预算
-          </button>
-          <button type="button" onClick={() => setTab('audit')} aria-pressed={tab === 'audit'}>
-            上下文审计
-          </button>
-        </nav>
         {error && (
-          <div role="alert" style={{ color: '#b91c1c', marginBottom: 8, fontSize: 12 }}>
+          <div role="alert" className="dsh-pure-alert dsh-pure-alert--error">
             {error}
           </div>
         )}
-        {/* Both panels stay mounted across tab switches (preserving drafts),
-            but are keyed by session so cached audit/config state resets. */}
-        <div style={{ display: tab === 'settings' ? 'block' : 'none' }}>
-          <RoleModelSettings key={`settings:${sessionId ?? 'none'}`} rpc={rpc} onError={handleError} />
-        </div>
-        <div style={{ display: tab === 'audit' ? 'block' : 'none' }}>
-          <ContextAuditPanel key={`audit:${sessionId ?? 'none'}`} rpc={rpc} onError={handleError} />
-        </div>
+        <ContextAuditPanel key={`audit:${sessionId ?? 'none'}`} rpc={rpc} onError={handleError} />
       </div>
     )
   }
 }
 
 export const name = 'dsh-pure-client'
-export const inject = ['slots', 'remote', 'remote.commands']
+export const inject = ['slots', 'connection', 'remote', 'remote.commands']
 
 /**
  * DSH 0.3.0-rc.5 Client Slot registration entry.
@@ -131,13 +169,20 @@ export function apply(ctx: any) {
   if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') {
     throw new Error('dsh-pure client: slots service is unavailable')
   }
-  const Section = createSidebarComponent(ctx)
+  const SettingsSection = createSettingsSection(createHostRpcClient(ctx))
+  slots.inject('plugins.bundle.config', () => {
+    return slots.register({
+      name: 'plugins.bundle.config',
+      key: BUNDLE_ID,
+    }, SettingsSection)
+  })
+  const AuditSection = createAuditSection(ctx)
   slots.inject('conversation.session.panel.section', () => {
     return slots.register({
       name: 'conversation.session.panel.section',
       id: 'dsh-pure',
       order: 50,
-      label: () => 'DSH-Pure',
-    }, Section)
+      label: () => 'DSH-Pure 审计',
+    }, AuditSection)
   })
 }

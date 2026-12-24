@@ -3,7 +3,7 @@
   "version": "0.2.1",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
-  "description": "DSH-Pure: single-mode full-stack DeepSeek Harness bundle with 5-role delegation, three-layer liveness circuit breaker, trusted easyagy Host Runner, bundled rules/guards/skills, and native Session Panel UI.",
+  "description": "DSH-Pure: single-mode full-stack DeepSeek Harness bundle with 5-role delegation, trusted easyagy Host Runner, bundled rules/guards/skills, and native Plugins-page configuration plus session audit UI.",
   "type": "module",
   "scripts": {
     "build:client": "node scripts/build-client.mjs",
@@ -35,9 +35,9 @@
     "./config": "./plugin/config.js",
     "./pure-service": "./plugin/pure-service.js",
     "./commands": "./plugin/commands.js",
+    "./settings-rpc": "./plugin/settings-rpc.js",
     "./state-store": "./plugin/state-store.js",
     "./role-delegation": "./plugin/role-delegation.js",
-    "./liveness-governor": "./plugin/liveness-governor.js",
     "./policy": "./plugin/policy.js",
     "./guard": "./plugin/guard.js",
     "./client": "./client/bundle.js",
@@ -69,6 +69,8 @@
       "platform": "web",
       "inject": [
         "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-plugin-manager",
         "@deepseek-ai/dsh-client-ui-session-panel"
       ]
     }

@@ -128,6 +128,9 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   assert.equal(parsed.data.mainTools.totalCalls, 1)
   assert.equal(parsed.data.mainTools.totalDurationMs, 50)
   assert.equal(parsed.data.byRole.dev.runs, 1)
+  // Circuit-breaker counters were removed with liveness-governor: no audit bucket may carry them.
+  assert.equal(Object.hasOwn(parsed.data.byRole.dev, 'tripped'), false)
+  assert.equal(Object.hasOwn(parsed.data.byRole.dev, 'modelSteps'), false)
   assert.equal(parsed.data.byRole.dev.toolCalls, 1)
   assert.equal(parsed.data.byRole.dev.toolDurationMs, 150)
   assert.equal(parsed.data.byRole.dev.inputTokens, 500)
@@ -261,6 +264,12 @@ test('pure-config save rejects incomplete/unknown config and reports persisted=t
   const unknownRole = await call({ ...DEFAULT_CONFIG, roles: { ...DEFAULT_CONFIG.roles, developer: { ...DEFAULT_CONFIG.roles.dev } } })
   assert.equal(unknownRole.ok, false)
   assert.match(unknownRole.error, /unknown role "developer"/)
+  assert.equal(edits.length, 0)
+
+  // The retired circuit-breaker budget block is rejected, not silently migrated.
+  const retiredBudgets = await call({ ...DEFAULT_CONFIG, budgets: { dev: { maxModelSteps: 5 } } })
+  assert.equal(retiredBudgets.ok, false)
+  assert.match(retiredBudgets.error, /unknown top-level field "budgets"/)
   assert.equal(edits.length, 0)
 
   const ok = await call(DEFAULT_CONFIG)

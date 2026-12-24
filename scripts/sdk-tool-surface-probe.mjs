@@ -183,6 +183,7 @@ export function apply(ctx, config = {}) {
         reviewRunner: review?.runner ?? null,
         reviewEffort: review?.reasoningEffort ?? null,
         reviewHasProvider: review ? Object.hasOwn(review, 'provider') : null,
+        hasBudgets: Object.hasOwn(currentConfig, 'budgets'),
       }
       const saveExec = await commands.execute(agent, '/pure-config ' + JSON.stringify({ schemaVersion: 1, op: 'save', config: currentConfig }), [], new AbortController().signal)
       let parsedSave = null

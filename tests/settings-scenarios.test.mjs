@@ -1,0 +1,158 @@
+/**
+ * Regression contract for the three-scenario settings redesign:
+ *  - 7 config profiles (adds standaloneReview), no `budgets` anywhere
+ *  - easyagy roles are pinned to reasoningEffort "inherit"
+ *  - delegate_review routes design/dev/standalone to distinct profiles
+ *  - subagent records carry no circuit-breaker fields
+ *  - settings UI groups three scenarios and drops the budget section
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  DEFAULT_CONFIG,
+  normalizePureConfig,
+  validateRoleConfig,
+  migrateLegacyConfig,
+  apply as applyConfig,
+} from '../plugin/config.js'
+import { resolveRoleForArgs } from '../plugin/role-delegation.js'
+import { createStateStore } from '../plugin/state-store.js'
+import { numericRuleFor, isActiveNumericDraft } from '../client/numeric-drafts.js'
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+function createMemoryStorage() {
+  const map = new Map()
+  return {
+    map,
+    domain() { return this },
+    async get(k) { return map.get(k) },
+    async set(k, v) { map.set(k, v) },
+    async delete(k) { map.delete(k) },
+    async keys(prefix) { return [...map.keys()].filter(k => k.startsWith(prefix)) },
+  }
+}
+
+test('three scenario profiles: standaloneReview exists, budgets are gone, easyagy effort is inherit', () => {
+  const defaults = normalizePureConfig({})
+  assert.deepEqual(
+    Object.keys(defaults.roles).sort(),
+    ['design', 'designReview', 'dev', 'research', 'review', 'scout', 'standaloneReview'],
+  )
+  assert.deepEqual({ ...defaults.roles.standaloneReview }, {
+    runner: 'easyagy',
+    model: '',
+    reasoningEffort: 'inherit',
+    totalTimeoutSec: 1200,
+  })
+  for (const role of ['design', 'designReview', 'review', 'standaloneReview']) {
+    assert.equal(defaults.roles[role].reasoningEffort, 'inherit', `${role} must pin easyagy effort to inherit`)
+  }
+  assert.equal(Object.hasOwn(defaults, 'budgets'), false)
+  assert.equal(defaults.workflow.defaultDesignRounds, 2)
+  assert.equal(defaults.workflow.defaultReviewRounds, 2)
+})
+
+test('easyagy rejects non-inherit effort; dsh_subagent keeps the effort selector; budgets rejected on write', () => {
+  assert.throws(
+    () => validateRoleConfig('design', { runner: 'easyagy', model: 'x', reasoningEffort: 'high' }),
+    /inherit/u,
+  )
+  assert.equal(validateRoleConfig('design', { runner: 'easyagy', model: 'x' }).reasoningEffort, 'inherit')
+  assert.equal(
+    validateRoleConfig('dev', { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'high' }).reasoningEffort,
+    'high',
+  )
+  assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/u)
+})
+
+test('legacy config migration strips budgets and normalizes easyagy roles; writes stay strict', async () => {
+  const onlyBudgets = migrateLegacyConfig({ budgets: { dev: { maxModelSteps: 5 } } })
+  assert.equal(Object.hasOwn(onlyBudgets, 'budgets'), false)
+
+  const legacy = {
+    roles: {
+      design: { runner: 'easyagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
+    },
+    budgets: { design: { maxModelSteps: 9 } },
+    workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2 },
+  }
+  const migrated = migrateLegacyConfig(legacy)
+  assert.equal(Object.hasOwn(migrated, 'budgets'), false)
+  assert.equal(Object.hasOwn(migrated.roles.design, 'provider'), false)
+  assert.equal(migrated.roles.design.reasoningEffort, 'inherit')
+
+  const services = new Map()
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
+  applyConfig(ctx, legacy)
+  const svc = services.get('pureConfig')
+  assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
+  assert.equal(svc.getRole('design').reasoningEffort, 'inherit')
+  assert.equal(svc.getBudget, undefined)
+  await assert.rejects(() => svc.update({ ...svc.get(), budgets: {} }), /unknown top-level field "budgets"/u)
+})
+
+test('delegate_review routes design/dev/standalone to three distinct profiles', () => {
+  assert.deepEqual(resolveRoleForArgs('review', {}), { ok: true, role: 'standaloneReview' })
+  assert.deepEqual(resolveRoleForArgs('review', { stage: 'standalone' }), { ok: true, role: 'standaloneReview' })
+  assert.deepEqual(resolveRoleForArgs('review', { stage: 'design' }), { ok: true, role: 'designReview' })
+  assert.deepEqual(resolveRoleForArgs('review', { stage: 'dev' }), { ok: true, role: 'review' })
+  assert.equal(resolveRoleForArgs('review', { stage: 'qa' }).ok, false)
+})
+
+test('subagent records carry no circuit-breaker fields', async () => {
+  const services = new Map()
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  services.set('storage', createMemoryStorage())
+  const store = createStateStore(ctx, { now: () => 1_000_000 })
+  await store.reserveSubagent({
+    childId: 'child-1',
+    parentSessionId: 'parent-1',
+    role: 'standaloneReview',
+    runner: 'dsh_subagent',
+    allowedTools: ['read'],
+    budget: { maxModelSteps: 1, maxToolCalls: 1, maxConsecutiveErrors: 1 },
+  })
+  const rec = await store.getSubagent('child-1')
+  assert.equal(Object.hasOwn(rec, 'budget'), false)
+  assert.equal(Object.hasOwn(rec, 'counts'), false)
+  assert.equal(Object.hasOwn(rec, 'tripReason'), false)
+  assert.equal(rec.status, 'active')
+  assert.equal(rec.role, 'standaloneReview')
+  assert.equal(store.updateSubagentCounts, undefined)
+  await store.updateSubagentStatus('child-1', 'completed')
+  assert.equal((await store.getSubagent('child-1')).status, 'completed')
+})
+
+test('settings page groups three scenarios, drops the budget section, and pins easyagy effort', () => {
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  assert.ok(!settings.includes('熔断预算'), 'budget section must be gone')
+  assert.ok(!/saved\.budgets|config\?\.budgets/u.test(settings), 'client must not read config.budgets')
+  assert.match(settings, /key: 'standaloneReview', label: '独立审查'/u)
+  assert.match(settings, /key: 'designReview', label: '设计审查'/u)
+  assert.match(settings, /key: 'review', label: '开发审查'/u)
+  const easyagyBranch = settings.slice(
+    settings.indexOf("if (nextRunner === 'easyagy') {"),
+    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'easyagy') {")),
+  )
+  assert.ok(easyagyBranch.includes("reasoningEffort: 'inherit'"), 'switching to easyagy must pin inherit')
+  assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
+  assert.deepEqual(numericRuleFor('roles.standaloneReview.totalTimeoutSec'), { min: 30, max: 7200 })
+  assert.equal(isActiveNumericDraft('roles.standaloneReview.totalTimeoutSec', { roles: { standaloneReview: { runner: 'easyagy' } } }), true)
+})
+
+test('preset metadata, patch and README no longer advertise the removed circuit breaker', () => {
+  const zh = readFileSync(join(ROOT, 'plugin', 'preset-locale', 'dsh-pure', 'zh.json'), 'utf8')
+  const en = readFileSync(join(ROOT, 'plugin', 'preset-locale', 'dsh-pure', 'en.json'), 'utf8')
+  const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
+  for (const [name, text] of [['zh locale', zh], ['en locale', en], ['cordis.patch.yml', patch], ['README.md', readme]]) {
+    assert.ok(!/三层(联动)?硬?熔断/u.test(text), `${name} still mentions the removed circuit breaker`)
+    assert.ok(!/three-layer|circuit breaker/iu.test(text), `${name} still mentions the removed circuit breaker`)
+  }
+  assert.ok(!patch.includes('pureLivenessGovernor'), 'cordis.patch.yml must not isolate pureLivenessGovernor')
+  assert.ok(!patch.includes('liveness-governor'), 'cordis.patch.yml must not mount liveness-governor')
+})

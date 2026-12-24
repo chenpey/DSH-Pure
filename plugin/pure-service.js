@@ -527,10 +527,8 @@ export function createPureService(ctx, internals = {}) {
             active: 0,
             completed: 0,
             failed: 0,
-            tripped: 0,
             aborted: 0,
             missingSessions: 0,
-            modelSteps: 0,
             toolCalls: 0,
             toolErrors: 0,
             toolDurationMs: 0,
@@ -542,9 +540,7 @@ export function createPureService(ctx, internals = {}) {
           if (rec.status === 'active') bucket.active++
           else if (rec.status === 'completed') bucket.completed++
           else if (rec.status === 'failed') bucket.failed++
-          else if (rec.status === 'tripped') bucket.tripped++
           else if (rec.status === 'aborted') bucket.aborted++
-          bucket.modelSteps += Number(rec.counts?.modelSteps ?? 0)
           if (typeof rec.createdAt === 'number') {
             const endMs = rec.status === 'active'
               ? nowMs
@@ -554,7 +550,6 @@ export function createPureService(ctx, internals = {}) {
 
           if (read.missing) {
             bucket.missingSessions++
-            bucket.toolCalls += Number(rec.counts?.toolCalls ?? 0)
           } else {
             bucket.toolCalls += read.tools.totalCalls
             bucket.toolErrors += read.tools.totalErrors

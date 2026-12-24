@@ -1,4 +1,4 @@
-# DSH-Pure bundle patch (v3.4):
+# DSH-Pure bundle patch (v3.5):
 # Exposes ONLY ONE visible preset (`dsh-pure`).
 # Generic `@deepseek-ai/dsh-tool-subagent` is deliberately NOT mounted to prevent
 # role-bypass. Five role-delegation tools + subagent-control + easyagy_wait/cancel
@@ -9,7 +9,7 @@
       config:
         id: dsh-pure
         name: DSH-Pure
-        description: 全栈单模式：5 角色委派、三层硬熔断、内置规则护栏与 Skills、受信任 easyagy 执行器与侧栏配置审计。
+        description: 全栈单模式：5 角色委派、内置规则护栏与 Skills、可信 easyagy 执行器与配置/审计面板。
         order: 4.5
         plugins:
           - id: agent-instructions
@@ -24,9 +24,9 @@
                 - For local, single-module low-risk edits, work directly with official fs/fs-search/bash tools.
                 - Generic `subagent` is intentionally absent. Use the five role delegation tools instead:
                   - `delegate_scout`: read-only local reconnaissance (read, glob, grep).
-                  - `delegate_design`: read-only architecture/design proposals & reviews (supports easyagy or dsh_subagent).
+                  - `delegate_design`: read-only architecture/design proposals (supports easyagy or dsh_subagent); use `delegate_review` with stage:"design" for design review.
                   - `delegate_dev`: write-capable implementation & testing (dsh_subagent only).
-                  - `delegate_review`: independent read-only code review (supports easyagy or dsh_subagent).
+                  - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports easyagy or dsh_subagent).
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
                 - Use `easyagy_wait` and `easyagy_cancel` to manage easyagy runs; never invoke `agy_run.py` directly via bash.
@@ -104,7 +104,6 @@
             isolate:
               pureStateStore: true
               pureService: true
-              pureLivenessGovernor: true
               pureRoleDelegation: true
             config:
               - id: pure-state-store
@@ -113,8 +112,6 @@
                 name: '@local/dsh-pure/pure-service'
               - id: pure-commands
                 name: '@local/dsh-pure/commands'
-              - id: pure-liveness-governor
-                name: '@local/dsh-pure/liveness-governor'
               - id: pure-role-delegation
                 name: '@local/dsh-pure/role-delegation'
           - id: guard
@@ -158,3 +155,8 @@
       name: '@local/dsh-pure'
     - id: pure-config
       name: '@local/dsh-pure/config'
+    # Authenticated generic Connection RPC for the Plugins-page settings card.
+    # Root-scoped because the page is global (no Session context) and uses the
+    # root `pureConfig` service written by ConfigEditor.
+    - id: pure-settings-rpc
+      name: '@local/dsh-pure/settings-rpc'

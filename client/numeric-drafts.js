@@ -14,10 +14,7 @@ export function numericRuleFor(key) {
   if (key === 'workflow.defaultDesignRounds' || key === 'workflow.defaultReviewRounds') {
     return { min: 1, max: 20 }
   }
-  if (/^roles\.[a-z]+\.totalTimeoutSec$/u.test(key)) return { min: 30, max: 7200 }
-  if (/^budgets\.[a-z]+\.maxModelSteps$/u.test(key)) return { min: 1, max: 500 }
-  if (/^budgets\.[a-z]+\.maxToolCalls$/u.test(key)) return { min: 1, max: 2000 }
-  if (/^budgets\.[a-z]+\.maxConsecutiveErrors$/u.test(key)) return { min: 1, max: 20 }
+  if (/^roles\.[A-Za-z0-9]+\.totalTimeoutSec$/u.test(key)) return { min: 30, max: 7200 }
   return null
 }
 
@@ -32,7 +29,7 @@ export function isValidNumericText(raw, rule) {
   return Number.isFinite(value) && Number.isInteger(value) && value >= rule.min && value <= rule.max
 }
 
-const EASYAGY_TIMEOUT_KEY_RE = /^roles\.([a-z]+)\.totalTimeoutSec$/u
+const EASYAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u
 
 /**
  * A timeout draft is only visible/editable while that role uses the easyagy

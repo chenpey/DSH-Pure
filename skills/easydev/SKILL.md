@@ -26,7 +26,7 @@ metadata:
 
 ## quick 执行核心
 
-按 `AGENTS.md` §1/§2/§6 读约定、基线、调用方与测试；高代价歧义走 [clarify](references/clarify.md#选项式澄清)。单模块 `quick` 仅读 `AGENTS.md` 与本页；`M≥2`/`Q≥2` 补读 [parallel](references/parallel.md#并行执行)、[environment](references/environment.md#模型配置)、[roles](references/roles.md)；涉性能或未知外部能力补读 [engineering](references/engineering.md#验证调度与证据)。
+按 `AGENTS.md` §1/§2/§6 读约定、基线、调用方与测试；高代价歧义走 [clarify](references/clarify.md#选项式澄清)。单模块 `quick` 仅读 `AGENTS.md` 与本页；`M≥2`/`Q≥2` 补读 [parallel](references/parallel.md#并行执行)、[environment](references/environment.md#模型与运行配置)、[roles](references/roles.md)；涉性能或未知外部能力补读 [engineering](references/engineering.md#验证调度与证据)。
 
 1. **实施**：遵 `AGENTS.md` §1/§5，同步调用方、契约与文档，列刻意省略项。
 2. **验证与交付**：遵 `AGENTS.md` §6/§8，改后快查、交前全查，明示仅自查、未独立审查。
@@ -34,6 +34,6 @@ metadata:
 ## 全程约束
 
 - 仅主代理控流程；预算与停止条件禁靠改名/换号绕过。
-- 除 `gate` 外，凡委派先核 [模型配置](references/environment.md#模型配置)，未核实不假定 `inherit`。
+- 除 `gate` 外，凡委派先核 [模型配置](references/environment.md#模型与运行配置)，未核实不假定 `inherit`。
 - 区分自查/独立审查/受阻；无委派能力按 [能力降级](references/workspace.md#能力降级与审查包) 暂停确认，不虚称闭环。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`）；到顶退出 `3` 即停报用户。
