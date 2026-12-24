@@ -171,6 +171,21 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(settings, /key: 'standaloneReview', label: '独立审查'/u)
   assert.ok(!settings.includes('Commands (Manual Refresh)'), 'the old session-panel settings chrome is gone')
 
+  // DSH subagent model options mirror the official 子智能体 settings page:
+  // Host catalog for display names + live subagentModelSelection authorization.
+  assert.match(settings, /dshSelectionEnabled/u)
+  assert.match(settings, /dshCatalog/u)
+  assert.match(settings, /<optgroup key=\{group\.provider\} label=\{group\.providerName\}>/u)
+  assert.match(settings, /与父 Agent 相同（inherit，继承主代理）/u)
+  assert.match(settings, /未授权/u)
+  assert.match(settings, /function dshReasoningOptions/u)
+  assert.match(settings, /id\.toLowerCase\(\) !== 'off'/u)
+  assert.match(settings, /nextOptions\.includes\(String\(rc\.reasoningEffort\)\) \? rc\.reasoningEffort : 'high'/u)
+  assert.ok(!settings.includes('DSH Provider'), 'the free-text DSH Provider input is replaced by the official-style model select')
+  assert.match(bundle, /dshSelectionEnabled/u)
+  assert.match(bundle, /dshCatalog/u)
+  assert.match(bundle, /与父 Agent 相同（inherit，继承主代理）/u)
+
   // Three core scenarios grouped as 设计 / 开发 / 独立审查; the circuit-breaker
   // budget section is gone and easyagy effort is pinned to inherit.
   assert.match(settings, /title: '设计', hint: '设计模型 \+ 对应的设计审查模型'/u)

@@ -384,6 +384,92 @@ test('pure-models uses DSH rc.5 subagentModelSelection.allowedRoutes and fail-cl
   assert.equal((await svc.validateDshModelAllowlist('deepseek-official', 'deepseek-flash')).ok, false)
 })
 
+test('pure-models mirrors official subagent model options from modelController.catalog and the live allowlist', async () => {
+  let routes = [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214' }]
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['subagentModelSelection', {
+      allowedRoutes: () => routes,
+      defaultRoute: () => ({ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash' }),
+    }],
+    ['modelController', {
+      catalog: async () => ({
+        groups: [
+          { id: 'deepseek-account', name: 'DeepSeek Account', models: [{ id: 'deepseek-v4.1-flash', name: 'DeepSeek-V4.1-Flash' }] },
+          {
+            id: 'magpie',
+            name: 'Magpie',
+            models: [
+              {
+                id: 'opendesign/deepseek-v4.1-flash-1214',
+                name: 'DeepSeek V4.1 Flash 1214',
+                reasoning: { efforts: [{ id: 'off', name: 'Off' }, { id: 'high', name: 'High' }], defaultEffort: 'high' },
+              },
+              { id: 'opendesign/kimi-k3.2-flash', name: 'Kimi K3.2 Flash' },
+            ],
+          },
+        ],
+      }),
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+
+  const listed = await svc.listModels()
+  assert.equal(listed.dshSelectionEnabled, true)
+  assert.deepEqual(listed.dshDefaultRoute, { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash' })
+  assert.equal(listed.dshCatalogSource, 'modelController')
+  assert.deepEqual(listed.dshCatalog, [
+    { provider: 'deepseek-account', providerName: 'DeepSeek Account', model: 'deepseek-v4.1-flash', modelName: 'DeepSeek-V4.1-Flash' },
+    {
+      provider: 'magpie',
+      providerName: 'Magpie',
+      model: 'opendesign/deepseek-v4.1-flash-1214',
+      modelName: 'DeepSeek V4.1 Flash 1214',
+      reasoningEfforts: [{ id: 'high', name: 'High' }],
+      defaultReasoningEffort: 'high',
+    },
+    { provider: 'magpie', providerName: 'Magpie', model: 'opendesign/kimi-k3.2-flash', modelName: 'Kimi K3.2 Flash' },
+  ])
+  assert.deepEqual(listed.dshAuthorized, [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', label: undefined }])
+
+  // Turning the official switch off keeps the catalog visible but authorizes nothing.
+  routes = undefined
+  const disabled = await svc.listModels()
+  assert.equal(disabled.dshSelectionEnabled, false)
+  assert.equal(disabled.dshAuthorized.length, 0)
+  assert.equal(disabled.dshCatalog.length, 3)
+})
+
+test('pure-models falls back to the llm registry when modelController.catalog is unavailable', async () => {
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['modelController', { catalog: async () => { throw new Error('boom') } }],
+    ['llm', {
+      listProviders: () => [{ id: 'magpie', name: 'Magpie' }],
+      listModels: async provider => {
+        assert.equal(provider, 'magpie')
+        return [{ id: 'opendesign/kimi-k3.2-flash', name: 'Kimi K3.2 Flash' }]
+      },
+      resolveModelInfo: async () => ({ reasoning: { efforts: [{ id: 'low', name: 'Low' }] } }),
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+
+  const listed = await svc.listModels()
+  assert.equal(listed.dshCatalogSource, 'llm')
+  assert.deepEqual(listed.dshCatalog, [{
+    provider: 'magpie',
+    providerName: 'Magpie',
+    model: 'opendesign/kimi-k3.2-flash',
+    modelName: 'Kimi K3.2 Flash',
+    reasoningEfforts: [{ id: 'low', name: 'Low' }],
+  }])
+})
+
 test('pure-models caches agy models for 30s and deduplicates concurrent refreshes', async () => {
   let calls = 0
   let clock = 1_000_000
