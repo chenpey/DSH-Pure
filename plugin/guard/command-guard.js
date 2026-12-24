@@ -82,6 +82,18 @@ const INLINE_ENV_LITERAL_RE = /(?<![\w.])\.env(?!\.(?:example|sample|template|di
 const STDIN_DEVNULL_RE = /(?<![<>&0-9])0?<\s*\/dev\/null(?=$|[\s;|&)<>])/u
 const ENV_REDIRECT_RE = /(?<![<>&0-9])0?<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
 const TIMEOUT_DURATION_RE = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhdSMHD]?$/u
+// Options that consume the next token as their value. Every other ssh/scp flag is either
+// boolean (`-r`, `-v`, `-4`) or carries its value attached (`-p2222`), so it must not
+// swallow the operand behind it.
+const SSH_VALUE_OPTS = new Set(['-B', '-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-P', '-p', '-Q', '-R', '-S', '-W', '-w'])
+const SCP_VALUE_OPTS = new Set(['-c', '-D', '-F', '-i', '-J', '-l', '-o', '-P', '-S', '-X'])
+// `ssh -i` names an identity key, and ssh keeps those under `.ssh`; a credential
+// container such as `~/.aws/credentials` is never an identity key.
+const IDENTITY_KEY_PATH_RE = /(?:^|\/)\.ssh\//u
+
+function isIdentityKeyPath(value) {
+  return IDENTITY_KEY_PATH_RE.test(String(value).replaceAll('\\', '/'))
+}
 
 function isSimpleReadOnlyInspection(command) {
   if (/[$`|;&><\n]/u.test(command)) return false
@@ -603,9 +615,11 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       // `.env` detection below is never skipped, for any command. `isSensitivePath` is
       // only exempted for the identity files the key tools must name: the single value
       // directly after `-i` on `ssh`/`scp` (tracked by index, so a second copy of the same
-      // path, or a `-i` after `--` / after the first operand, is not exempt), and
-      // `ssh-add`/`ssh-keygen` as a whole. `-i` never exempts `.env` or other credentials
-      // (e.g. `scp -i key ~/.aws/credentials host:/tmp` is still denied).
+      // path, or a `-i` after `--` / after the ssh destination, is not exempt) and only
+      // when that value is an identity key under `.ssh` (so `ssh -i ~/.aws/credentials
+      // host` is denied), plus `ssh-add`/`ssh-keygen` as a whole. `-i` never exempts
+      // `.env` (e.g. `scp -i key ~/.aws/credentials host:/tmp` is still denied), and an
+      // option-attached value (`-F.env`, `-oIdentityFile=.env`) is not an identity file.
       // Residual gap: the remote command string in `ssh host "cat .env"` is opaque here and
       // is left to the OS sandbox.
       if (pack) {
@@ -617,10 +631,13 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
         // elsewhere in the command cannot ride along on the exemption.
         const identityIndices = new Set()
         if (base === 'ssh' || base === 'scp') {
+          const valueOpts = base === 'ssh' ? SSH_VALUE_OPTS : SCP_VALUE_OPTS
           for (let i = 0; i < clean.length; i++) {
             const tok = clean[i]
-            // `--` ends option parsing; the first operand starts the remote command / targets.
-            if (tok === '--' || !tok.startsWith('-')) break
+            // `--` ends option parsing. ssh takes options before the destination, so the
+            // first operand starts the remote command; scp (permuting getopt) also accepts
+            // options after its operands, so only `--` ends them there.
+            if (tok === '--' || (base === 'ssh' && !tok.startsWith('-'))) break
             if (tok === '-i') {
               const val = clean[i + 1]
               if (typeof val === 'string' && val && !val.startsWith('-')) {
@@ -629,9 +646,10 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
               }
               continue
             }
-            // An option may take a separate value (`-p 2222`, `-o X`): skip it so it is not
-            // mistaken for the first operand, which would hide a later `-i`.
-            if (typeof clean[i + 1] === 'string' && !clean[i + 1].startsWith('-')) i++
+            // Only an option that takes a standalone value (`-p 2222`, `-o X`) consumes the
+            // next token; a boolean flag (`-r`, `-v`) or an attached value (`-p2222`) must
+            // not swallow the operand behind it, which would hide a later `-i`.
+            if (valueOpts.has(tok) && typeof clean[i + 1] === 'string') i++
           }
         }
         // Windows separators must match the pack's `/` boundary.
@@ -639,23 +657,39 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
         for (let i = 0; i < clean.length; i++) {
           const rawArg = clean[i]
           if (rawArg.startsWith('-')) {
-            // Flag-attached paths: `-i.env`, `-i=.env`, `-ri.env`, `-iC:\app\.env`, `ssh-keygen -f.env`.
-            let attached
+            // Flag-attached paths: `-i.env`, `-i=.env`, `-ri.env`, `-iC:\app\.env`,
+            // `ssh-keygen -qf.env`, and the value-bearing options `-F`/`-S`/`-E`/`-o`
+            // (`-F.env`, `-oIdentityFile=.env`, `-oIdentityFile=~/.aws/credentials`).
+            // Only an `-i` value can be an identity file, and only under `.ssh`.
+            const attached = []
             if (base === 'ssh' || base === 'scp') {
-              const match = /^-[A-Za-z]*i(.+)$/u.exec(rawArg)
-              if (match) attached = match[1]
-            } else if (base === 'ssh-keygen' && rawArg.startsWith('-f') && rawArg.length > 2) {
-              attached = rawArg.slice(2)
+              const idMatch = /^-[A-Za-z]*i(.+)$/u.exec(rawArg)
+              if (idMatch) attached.push({ value: idMatch[1].replace(/^=/u, ''), identity: true })
+              const optMatch = /^-[FSEo](.+)$/u.exec(rawArg)
+              if (optMatch) {
+                const tail = optMatch[1]
+                const eq = tail.indexOf('=')
+                attached.push({ value: eq >= 0 ? tail.slice(eq + 1) : tail, identity: false })
+              }
+            } else if (base === 'ssh-keygen') {
+              const fMatch = /^-[A-Za-z]*f(.+)$/u.exec(rawArg)
+              if (fMatch) attached.push({ value: fMatch[1].replace(/^=/u, ''), identity: true })
             }
-            const value = attached?.replace(/^=/u, '')
-            if (value && envFileHit(value)) return deny(value)
+            for (const { value, identity } of attached) {
+              if (!value) continue
+              if (envFileHit(value)) return deny(value)
+              if (isIdentityTool) continue
+              if (identity && isIdentityKeyPath(value)) continue
+              if (isSensitivePath(value, cwd, pack, { allowSafeCredentialPaths: allowSafe })) return deny(value)
+            }
             continue
           }
           if (rawArg.includes('://')) continue
           const candidate = rawArg.includes('=') ? rawArg.split('=').slice(1).join('=') : rawArg
           if (!candidate) continue
           if (envFileHit(candidate)) return deny(candidate)
-          if (isIdentityTool || identityIndices.has(i)) continue
+          if (isIdentityTool) continue
+          if (identityIndices.has(i) && isIdentityKeyPath(candidate)) continue
           if (isSensitivePath(candidate, cwd, pack, { allowSafeCredentialPaths: allowSafe })) return deny(candidate)
         }
       }

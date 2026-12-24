@@ -409,39 +409,50 @@ export function createAuditAggregator(ctx, internals = {}) {
           .map(({ id, role, runner, model, status }) => ({ id, role, runner, model, status }))
 
         // Pairing check — contract text for FULLSTACK_DESIGN.md:
-        //  1. `aborted` dev/design records are ignored — a dispatch that failed or
-        //     rolled back never produced work that needs a review.
-        //  2. The "latest delegation" is the remaining dev/design record with the
-        //     greatest `createdAt`; a missing `createdAt` counts as -Infinity, so
-        //     undated records only win when nothing else is dated.
-        //  3. The latest delegation counts as reviewed only when a `completed`
-        //     review record exists whose `createdAt` (missing counts as 0) is >= the
-        //     latest delegation's `createdAt` AND whose stage pairs with it:
-        //     `standaloneReview` covers both `dev` and `design`; `review` pairs with
-        //     `dev` only; `designReview` pairs with `design` only.
-        //  4. No dev/design record at all -> false (nothing to pair).
-        // `hasDevWithoutReview` is therefore true when the newest dev/design
+        //  1. Ignored delegations never need a review: any `aborted` record (any
+        //     role/runner) — a dispatch that failed or rolled back produced nothing —
+        //     and a `pureagy` `design` run that ended `failed`/`canceled`/`timed_out`,
+        //     which produced no design to review (`pureagy_wait` likewise only asks
+        //     for `delegate_review(stage:"design")` once the run is `completed`).
+        //     `dev` failures are NOT ignored: partial edits still need a review.
+        //  2. `maxCreatedAt` is the greatest `createdAt` among the remaining
+        //     dev/design records (a missing `createdAt` counts as -Infinity, so
+        //     undated records only matter when nothing else is dated), and
+        //     `latestDevs` is EVERY remaining dev/design record tied at that
+        //     `maxCreatedAt` — a `createdAt` tie is never resolved by record order.
+        //  3. A delegation counts as reviewed only when a `completed` review record
+        //     exists whose `createdAt` (missing counts as 0) is >= `maxCreatedAt` AND
+        //     whose stage pairs with it: `standaloneReview` covers both `dev` and
+        //     `design`; `review` pairs with `dev` only; `designReview` pairs with
+        //     `design` only.
+        //  4. Every delegation in `latestDevs` must be covered; no dev/design record
+        //     at all -> false (nothing to pair).
+        // `hasDevWithoutReview` is therefore true when at least one newest dev/design
         // delegation is not covered by a completed, later, stage-matched review.
         // It is computed from the full record list before any payload trimming, so
         // dropping delegation rows below never changes the flag.
+        const isIgnoredDelegation = rec => rec.status === 'aborted'
+          || (rec.role === 'design' && rec.runner === 'pureagy'
+            && (rec.status === 'failed' || rec.status === 'canceled' || rec.status === 'timed_out'))
         const completedReviews = delegationRecords.filter(
           rec => rec.status === 'completed' && AUDIT_REVIEW_ROLES.has(rec.role),
         )
-        let latestDevDelegation = null
-        for (const rec of delegationRecords) {
-          if (!AUDIT_DEV_ROLES.has(rec.role) || rec.status === 'aborted') continue
-          const createdAt = rec.createdAt ?? -Infinity
-          if (latestDevDelegation === null || createdAt > (latestDevDelegation.createdAt ?? -Infinity)) {
-            latestDevDelegation = rec
-          }
-        }
-        const latestDevCreatedAt = latestDevDelegation?.createdAt ?? -Infinity
-        const hasDevWithoutReview = latestDevDelegation !== null && !completedReviews.some(rec => {
-          if ((rec.createdAt ?? 0) < latestDevCreatedAt) return false
-          if (rec.role === 'review') return latestDevDelegation.role === 'dev'
-          if (rec.role === 'designReview') return latestDevDelegation.role === 'design'
+        const pendingDevs = delegationRecords.filter(
+          rec => AUDIT_DEV_ROLES.has(rec.role) && !isIgnoredDelegation(rec),
+        )
+        const maxCreatedAt = pendingDevs.reduce(
+          (max, rec) => Math.max(max, rec.createdAt ?? -Infinity),
+          -Infinity,
+        )
+        const latestDevs = pendingDevs.filter(rec => (rec.createdAt ?? -Infinity) === maxCreatedAt)
+        const reviewCovers = (review, delegation) => {
+          if ((review.createdAt ?? 0) < maxCreatedAt) return false
+          if (review.role === 'review') return delegation.role === 'dev'
+          if (review.role === 'designReview') return delegation.role === 'design'
           return true // standaloneReview covers both dev and design
-        })
+        }
+        const hasDevWithoutReview = latestDevs.length > 0
+          && latestDevs.some(delegation => !completedReviews.some(review => reviewCovers(review, delegation)))
 
         const audit = {
           sessionId,

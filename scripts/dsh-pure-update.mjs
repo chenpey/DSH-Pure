@@ -11,10 +11,7 @@ import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { homedir } from 'node:os'
-import { PNPM_BINARY_RE, PNPM_JS_ENTRY_RE, resolveDshHome } from './lib/cli-utils.mjs'
-
-/** Windows `pnpm.cmd` shell wrapper: not spawnable without a shell, so never executed. */
-const PNPM_CMD_LAUNCHER_RE = /^pnpm\.cmd$/iu
+import { PNPM_BINARY_RE, PNPM_CMD_LAUNCHER_RE, PNPM_JS_ENTRY_RE, resolveDshHome } from './lib/cli-utils.mjs'
 
 const profileDir = process.cwd()
 const packageDir = join(profileDir, 'node_modules', '@local', 'dsh-pure')

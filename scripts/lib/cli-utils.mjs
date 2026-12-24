@@ -17,9 +17,17 @@ export const PNPM_JS_ENTRY_RE = /^pnpm(?:[-.]?\w+)?\.(?:c?js|mjs)$/iu
  * `npm_execpath` basenames that are a native pnpm executable, spawnable directly.
  * Windows `pnpm.cmd` is deliberately excluded: it is a shell wrapper, so spawning
  * it without `shell: true` fails (EINVAL on Node >= 22.19) and going through a
- * shell would be an argument-injection surface. Callers handle `.cmd` themselves.
+ * shell would be an argument-injection surface. Callers handle `.cmd` themselves
+ * via `PNPM_CMD_LAUNCHER_RE`.
  */
 export const PNPM_BINARY_RE = /^pnpm(?:\.exe)?$/iu
+/**
+ * `npm_execpath` basenames that are the Windows `pnpm.cmd` shell wrapper. It is
+ * pnpm, but it cannot be spawned without a shell (EINVAL on Node >= 22.19) and a
+ * shell would be an argument-injection surface, so it is never executed: callers
+ * detect it here to give an explicit message or fall back to direct removal.
+ */
+export const PNPM_CMD_LAUNCHER_RE = /^pnpm\.cmd$/iu
 
 /**
  * True when the module at `importMetaUrl` is the script node was started with.

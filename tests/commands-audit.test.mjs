@@ -865,6 +865,120 @@ test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation wit
   // No dev/design record at all -> nothing to pair.
   const reviewsOnly = await auditFor([child('c-review', 'review', 'completed', 10)])
   assert.equal(reviewsOnly.hasDevWithoutReview, false, 'review-only sessions need no pairing')
+
+  // createdAt ties: every delegation tied at the newest createdAt must be
+  // covered, so the flag never depends on record order.
+  const tiedOneCovered = await auditFor(
+    [child('c-dev-tied', 'dev', 'completed', 100), child('c-review', 'review', 'completed', 200)],
+    [run('agy-design-tied', 'design', 'completed', 100)],
+  )
+  assert.equal(tiedOneCovered.hasDevWithoutReview, true, 'a covered dev tie does not excuse the uncovered design tie')
+
+  const tiedOneCoveredReversed = await auditFor([
+    { childId: 'agy-design-tied', role: 'design', runner: 'pureagy', status: 'completed', createdAt: 100 },
+    child('c-review', 'review', 'completed', 200),
+    child('c-dev-tied', 'dev', 'completed', 100),
+  ])
+  assert.equal(tiedOneCoveredReversed.hasDevWithoutReview, true, 'the uncovered tie is flagged in either record order')
+
+  const tiedBothCovered = await auditFor(
+    [
+      child('c-dev-tied', 'dev', 'completed', 100),
+      child('c-review', 'review', 'completed', 200),
+      child('c-design-review', 'designReview', 'completed', 200),
+    ],
+    [run('agy-design-tied', 'design', 'completed', 100)],
+  )
+  assert.equal(tiedBothCovered.hasDevWithoutReview, false, 'both tied delegations covered -> no gap')
+
+  const tiedSameStage = await auditFor([
+    child('c-dev-a', 'dev', 'completed', 100),
+    child('c-dev-b', 'dev', 'completed', 100),
+    child('c-review', 'review', 'completed', 200),
+  ])
+  assert.equal(tiedSameStage.hasDevWithoutReview, false, 'one completed dev review covers both tied dev delegations')
+
+  // A failed/canceled/timed_out pureagy design run produced no design to review,
+  // matching pureagy_wait which only asks for a review on a completed design run.
+  for (const status of ['failed', 'canceled', 'timed_out']) {
+    const designDeadRun = await auditFor(
+      [child('c-dev', 'dev', 'completed', 100), child('c-review', 'review', 'completed', 200)],
+      [run(`agy-design-${status}`, 'design', status, 300)],
+    )
+    assert.equal(designDeadRun.hasDevWithoutReview, false, `a ${status} pureagy design run must not require a review`)
+    assert.equal(designDeadRun.delegations[0].status, status, 'the dead design run still appears in the delegation summary')
+  }
+
+  // `dev` failures are kept: partial edits may already exist and still need review.
+  const failedDev = await auditFor([child('c-dev-failed', 'dev', 'failed', 100)])
+  assert.equal(failedDev.hasDevWithoutReview, true, 'a failed dev delegation still needs a review')
+
+  // Only pureagy design runs get that exemption; a failed dsh_subagent design
+  // delegation still counts.
+  const failedSubagentDesign = await auditFor([
+    { childId: 'c-design-failed', role: 'design', runner: 'dsh_subagent', status: 'failed', createdAt: 100 },
+  ])
+  assert.equal(failedSubagentDesign.hasDevWithoutReview, true, 'the exemption is scoped to pureagy design runs')
+})
+
+test('pure-audit ignores failed/canceled pureagy design runs stored in the real state store', async () => {
+  const registered = new Map()
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['sessions', { get: async () => null }],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  let clock = 2_000_000
+  const store = createStateStore(ctx, { activeHandles: new Map(), now: () => clock })
+  services.set('pureStateStore', store)
+
+  await store.reserveSubagent({
+    childId: 'child-dev-1',
+    parentSessionId: 'main-design-dead',
+    role: 'dev',
+    runner: 'dsh_subagent',
+    model: 'deepseek-official/deepseek-flash',
+    allowedTools: ['edit'],
+  })
+  await store.updateSubagentStatus('child-dev-1', 'completed')
+  clock += 1000
+  await store.reserveSubagent({
+    childId: 'child-review-1',
+    parentSessionId: 'main-design-dead',
+    role: 'review',
+    runner: 'dsh_subagent',
+    model: 'deepseek-official/deepseek-flash',
+    allowedTools: ['read'],
+  })
+  await store.updateSubagentStatus('child-review-1', 'completed')
+  clock += 1000
+  await store.reservePureagyRun({
+    runId: 'agy-design-dead',
+    runDir: '/tmp/dsh-pure-audit-dead-design',
+    parentSessionId: 'main-design-dead',
+    role: 'design',
+    model: 'design-x-high',
+  })
+  await store.updatePureagyRun('agy-design-dead', { status: 'failed' })
+
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+  const audit = JSON.parse(
+    (await registered.get('pure-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
+  )
+  assert.equal(audit.ok, true)
+  assert.equal(audit.data.delegations[0].id, 'agy-design-dead', 'the newest record still heads the delegation summary')
+  assert.equal(audit.data.delegations[0].status, 'failed')
+  assert.equal(audit.data.hasDevWithoutReview, false, 'a failed pureagy design run does not open a pairing gap')
+
+  // Flipping the same run to `completed` (a real design to review) reopens it.
+  await store.updatePureagyRun('agy-design-dead', { status: 'completed' })
+  const reviewed = JSON.parse(
+    (await registered.get('pure-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
+  )
+  assert.equal(reviewed.data.hasDevWithoutReview, true, 'a completed design run with only a dev review still needs a design review')
 })
 
 test('pure-audit caps delegation rows at 12, sorts undated records last, and trims detail before aggregate stats', async () => {

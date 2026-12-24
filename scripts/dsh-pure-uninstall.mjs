@@ -32,6 +32,7 @@ import { PACKAGE_ROOT, isPlainObject, isStrictlyInside } from '../plugin/lib/sha
 import {
   MANAGED_MARKER,
   PNPM_BINARY_RE,
+  PNPM_CMD_LAUNCHER_RE,
   PNPM_JS_ENTRY_RE,
   STORAGE_DOMAIN,
   isMainModule,
@@ -45,8 +46,6 @@ export const OWNED_ROW_IDS = Object.freeze(['preset-dsh-pure', 'pure-client-host
 const OWNED_MODULE_PREFIX = `${PACKAGE_NAME}/`
 const UNINSTALL_WRITE_OPTIONS = { tempTag: 'dsh-pure-uninstall', preserveMode: true }
 const TEMP_RUN_ROOT = 'dsh-pure-pureagy'
-/** Windows `pnpm.cmd` shell wrapper: not spawnable without a shell, so never executed. */
-const PNPM_CMD_LAUNCHER_RE = /^pnpm\.cmd$/iu
 const TEMP_RUN_DIR_RE = /^pureagy-[A-Za-z0-9_]+$/u
 const TEMP_DETACHED_LOG_RE = /^pureagy-detached-[A-Za-z0-9_]+\.log$/u
 
@@ -450,12 +449,12 @@ export function applyUninstall(options = {}) {
         || lstatOrUndefined(join(plan.profileDir, 'node_modules', key)) !== undefined)
       if (residue.length > 0) {
         const skipped = dropDependency(plan.profileDir, residue)
-        const reason = result.ok
-          ? 'left residue'
+        const attempt = result.ok
+          ? 'pnpm remove left residue'
           : result.skipped
-            ? result.reason ?? 'pnpm was not the launcher'
-            : `failed: ${result.output || 'unknown error'}`
-        notes.push(`pnpm remove ${reason}; removed the dependency entry and node_modules copy directly`)
+            ? `pnpm remove skipped: ${result.reason ?? 'pnpm was not the launcher'}`
+            : `pnpm remove failed: ${result.output || 'unknown error'}`
+        notes.push(`${attempt}; removed the dependency entry and node_modules copy directly`)
         for (const path of skipped) notes.push(`left ${path} in place: not a removable copy of ${PACKAGE_NAME}`)
       } else if (!result.ok && !result.skipped) {
         notes.push(`pnpm remove failed: ${result.output || 'unknown error'}`)

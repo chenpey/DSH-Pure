@@ -327,3 +327,39 @@ test('pure-JS checkCommand scopes the ssh/scp -i exemption by position and catch
     assert.equal(checkCommand(cmd, opts), undefined, `should allow: ${JSON.stringify(cmd)}`)
   }
 })
+
+test('pure-JS checkCommand keeps the ssh/scp -i exemption aligned with real option parsing', () => {
+  const pack = loadRulePack()
+  const opts = { cwd: ROOT, pack, platform: 'darwin' }
+
+  const blocked = [
+    // Boolean flags (`-r`, `-v`) and attached values (`-p2222`) must not swallow the
+    // operand behind them, and the `-i` exemption never covers a credential container.
+    'timeout 30 scp -r dist -i ~/.aws/credentials user@host:/tmp',
+    'timeout 30 ssh -v -i ~/.aws/credentials user@host ls',
+    'timeout 30 ssh -p2222 -i ~/.aws/credentials user@host ls',
+    // Option-attached values are not identity files, so they take the full sensitive-path check.
+    'timeout 30 ssh -oIdentityFile=.env user@host',
+    'timeout 30 ssh -F.env user@host',
+    'timeout 30 scp -F.env dist/app.tar user@host:/tmp',
+    'timeout 30 ssh -oIdentityFile=~/.aws/credentials user@host',
+    // Combined short flags on ssh-keygen still expose the `-f` value.
+    'ssh-keygen -qf.env',
+  ]
+  for (const cmd of blocked) {
+    const reason = checkCommand(cmd, opts)
+    assert.equal(typeof reason, 'string', `should block: ${JSON.stringify(cmd)}`)
+    assert.ok(reason.length > 0, `deny reason must be non-empty: ${JSON.stringify(cmd)}`)
+  }
+
+  // Identity keys named via `-i` stay allowed whatever option spelling precedes them.
+  const allowed = [
+    'timeout 30 scp -r dist -i ~/.ssh/id_ed25519 user@host:/tmp',
+    'timeout 30 ssh -v -i ~/.ssh/id_ed25519 user@host ls',
+    'timeout 30 scp -o StrictHostKeyChecking=no -i ~/.ssh/id_ed25519 dist/app.tar user@host:/tmp',
+    'timeout 30 ssh -p 2222 -i ~/.ssh/id_ed25519 user@host ls',
+  ]
+  for (const cmd of allowed) {
+    assert.equal(checkCommand(cmd, opts), undefined, `should allow: ${JSON.stringify(cmd)}`)
+  }
+})
