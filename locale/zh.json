@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "DSH-Pure",
-    "description": "DSH-Pure 全栈单模式扩展包。"
+    "description": "DSH-Pure 全栈单模式扩展包。",
+    "detail": "DETAIL.md"
   }
 }

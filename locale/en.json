@@ -1,6 +1,7 @@
 {
   "meta": {
     "title": "DSH-Pure",
-    "description": "Single-mode full-stack DeepSeek Harness bundle."
+    "description": "Single-mode full-stack DeepSeek Harness bundle.",
+    "detail": "DETAIL.md"
   }
 }
