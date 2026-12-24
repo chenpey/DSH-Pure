@@ -87,6 +87,7 @@ DSH-Pure/
 ├── plugin/                         # DSH Host Cordis 插件层
 │   ├── preset.js                   # 唯一预设 dsh-pure 注册入口
 │   ├── config.js                   # Cordis Config (.volatile() runner 判别校验 Schema) + configEditor 持久化
+│   ├── rules-sync.js               # profile 加载时自动写入/刷新托管 $DSH_HOME/AGENTS.md（auto 模式）
 │   ├── pure-service.js             # Host 共享核心服务（配置读写 / Host 模型目录 / agy models / 审计）
 │   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长）
 │   ├── settings-rpc.js             # Plugins 页配置 Host RPC（/dsh-pure owner-only config/get · config/save · models/list）
@@ -120,7 +121,7 @@ DSH-Pure/
 │   ├── compose-rules.mjs           # 合成 rules/AGENTS.md
 │   ├── build-client.mjs            # esbuild 由 client/index.tsx 单源生成 client/bundle.js（--check 校验同步）
 │   ├── dsh-pure-sync.mjs           # 安全迁移器（归属校验/备份/check/apply/rollback）
-│   ├── dsh-pure-update.mjs         # 包更新封装脚本
+│   ├── dsh-pure-update.mjs         # 包更新封装脚本（更新后以新装包跑 dsh-pure-sync --apply）
 │   ├── dsh-pure-uninstall.mjs      # 完整卸载器（依赖/选择/patch 行/state/备份/AGENTS.md/临时运行）
 │   ├── phase0-probes.mjs           # Phase 0 实机探针清单与就绪检查
 │   └── sdk-smoke.mjs               # 隔离 SDK 冒烟脚本（initialize 校验）
@@ -247,7 +248,7 @@ flowchart TB
 ### Phase 1：单仓融合、旧技能清理与安全迁移器（1–2 天）
 1. 更名 `@local/dsh-pure`，`engines.dsh` 锁定 `^0.3.0-rc.5`；迁入 `easy_ai` 的 `rules/`、`guards/`、`skills/{puredev,pureagy,easyresearch}`（更新 `pureagy/SKILL.md` 收口调用路径，舍弃 `bench/` 与多宿主脚本）。
 2. `dsh-skill-filesystem` 配置 `bundledSkillDir` 挂载包内 `skills/`；`plugin/guard.js` 在 Host 进程内纯 JS 执行命令/写入/路径守卫，并加载同仓 `guards/redaction-rules.json`。
-3. 实现 `scripts/dsh-pure-sync.mjs`（保留归属校验、冲突阻断、备份、`--check`、`--rollback`）：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理 `~/.agents/skills/{puredev,pureagy,easyresearch}` 受管遮蔽副本（见 `SHADOWED_SKILLS`）。
+3. 实现 `scripts/dsh-pure-sync.mjs`（保留归属校验、冲突阻断、备份、`--check`、`--rollback`）：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理 `~/.agents/skills/{puredev,pureagy,easyresearch}` 受管遮蔽副本（见 `SHADOWED_SKILLS`）。`plugin/rules-sync.js`（行 `pure-rules-sync`）在每次 profile 加载时以 `auto` 模式调用同一套 `planSync/applySync`：只写带托管标记的 `AGENTS.md`（缺失或过期才写，原子替换），符号链接、未托管文件与遮蔽技能副本留给显式 `dsh-pure-sync --apply`；`dsh-pure-update` 更新成功后以新装包里的 `dsh-pure-sync --apply` 子进程跑一次完整同步，因此安装与更新无需手工 sync。
 4. 在 `plugin/guard.js` 的 bash pre-execute 增加 DSH-Pure 专属规则：拒绝模型直接经 `bash` 执行包内 `agy_run.py`（含等价绝对路径/脚本名）；Host 角色工具直启 runner 不受影响，并补充回归测试。
 
 ### Phase 2：角色委派与会话侧栏 UI（2–3 天）

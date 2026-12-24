@@ -26,7 +26,9 @@ dsh plugin --profile desktop exec dsh-pure-uninstall --apply
 
 `dsh-pure-update` 封装 `pnpm update @local/dsh-pure`，并在完成后打印版本变化或 `DSH-Pure 版本未变化：<当前版本>`。安装、更新、卸载后重启 DSH，新会话生效。
 
-**卸载用 `dsh-pure-uninstall`**（默认 `--check` 只打印计划，`--apply` 才动手）：它一次清掉插件在本机写入的全部内容 —— 依赖与 `node_modules`（先 `pnpm remove`，launcher 不是 pnpm 时直接改 manifest 与目录）、`dsh.profile.bundles` 条目、profile `cordis.patch.yml` 里属于本包的行（其余行与注释原样保留）、`$DSH_HOME/storages/dsh_pure`、`$DSH_HOME/.dsh-pure-backups`、带托管标记的 `$DSH_HOME/AGENTS.md`，以及临时产物 `dsh-pure-pureagy/`、`pureagy-*` 运行目录与 `pureagy-detached-*.log`。不带托管标记的 `AGENTS.md` 与符号链接只报告不动。
+**文档随安装与更新自动同步**：插件在每次 profile 加载时（`plugin/rules-sync.js`，行 `pure-rules-sync`）把本包的 `rules/base.md` + `rules/profile-fullstack.md` 合成写入托管的 `$DSH_HOME/AGENTS.md` —— 缺失或与当前规则不一致才写（原子替换），写前备份到 `$DSH_HOME/.dsh-pure-backups`。**自动同步只处理这一份带托管标记的文件**：profile 加载时只检查 `$DSH_HOME/AGENTS.md`，没有托管标记的文件、符号链接与目录一律不动并记一条警告；`~/.agents/skills/{puredev,pureagy,easyresearch}` 遮蔽副本不在加载路径里，由 `dsh-pure-update` 与 `dsh-pure-sync --apply` 清理。`dsh-pure-update` 更新成功后会以新装包里的 `dsh-pure-sync --apply` 跑一次完整同步（含遮蔽副本清理与旧软链接管），不必等重启；需要预览或回滚时运行 `dsh plugin --profile desktop exec dsh-pure-sync --check|--rollback`（同样遵循 `$DSH_HOME`）。注意：手动删掉带托管标记的 `AGENTS.md` 后，下次 profile 加载会重新写回；想保留自己的规则就改用不带该标记的文件。
+
+**卸载用 `dsh-pure-uninstall`**（默认 `--check` 只打印计划，`--apply` 才动手）：它一次清掉插件在本机写入的全部内容 —— 依赖与 `node_modules`（先 `pnpm remove`，launcher 不是 pnpm 时直接改 manifest 与目录）、`dsh.profile.bundles` 条目、profile `cordis.patch.yml` 里属于本包的行（含你在配置卡保存的角色配置；其余行与注释原样保留）、`$DSH_HOME/storages/dsh_pure`、`$DSH_HOME/.dsh-pure-backups`、带托管标记的 `$DSH_HOME/AGENTS.md`，以及临时产物 `dsh-pure-pureagy/`、`pureagy-*` 运行目录与 `pureagy-detached-*.log`。不带托管标记的 `AGENTS.md` 与符号链接只报告不动。
 
 `dsh plugin --profile desktop remove` 只移除依赖与 bundle 选择，profile patch 里的配置行、state、备份、`AGENTS.md` 与临时运行都会留下，重装后旧配置会重新生效 —— 因此卸载走上面的 `dsh-pure-uninstall`。
 

@@ -155,6 +155,10 @@
       name: '@local/dsh-pure'
     - id: pure-config
       name: '@local/dsh-pure/config'
+    # Keeps the managed $DSH_HOME/AGENTS.md in step with the bundled rules on
+    # every profile load, so install and update need no separate sync step.
+    - id: pure-rules-sync
+      name: '@local/dsh-pure/rules-sync'
     # Authenticated generic Connection RPC for the Plugins-page settings card.
     # Root-scoped because the page is global (no Session context) and uses the
     # root `pureConfig` service written by ConfigEditor.

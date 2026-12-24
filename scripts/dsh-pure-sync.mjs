@@ -23,6 +23,7 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -35,6 +36,12 @@ import { composeRulesText } from './compose-rules.mjs'
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const SHADOWED_SKILLS = Object.freeze(['puredev', 'pureagy', 'easyresearch'])
 const MANAGED_MARKER = '<!-- dsh-pure:managed'
+
+/** `$DSH_HOME` when set, otherwise `~/.dsh`; shared by the CLI, the plugin and the update wrapper. */
+export function resolveDshHome(home = homedir()) {
+  const env = process.env.DSH_HOME?.trim()
+  return env !== undefined && env.length > 0 ? resolve(env) : join(home, '.dsh')
+}
 const KNOWN_LEGACY_LINK_RE = /(?:^|[\\/])(?:\.config[\\/]agent-rules|easy_ai|DSH-Pure)(?:$|[\\/])/u
 
 function sha256(content) {
@@ -121,7 +128,12 @@ function isLegacyManagedAgentsTarget(targetPath) {
     return { exists: true, managed: false, kind: 'other' }
   }
   if (lst.isSymbolicLink()) {
-    const link = readlinkSync(targetPath)
+    let link
+    try {
+      link = readlinkSync(targetPath)
+    } catch {
+      return { exists: true, managed: false, kind: 'unreadable' }
+    }
     const managed = isKnownLegacyLinkTarget(link, targetPath)
     const kind = existsSync(targetPath) ? 'symlink' : 'dangling-symlink'
     return { exists: true, managed, kind, linkTarget: link }
@@ -129,10 +141,16 @@ function isLegacyManagedAgentsTarget(targetPath) {
   if (!lst.isFile()) {
     return { exists: true, managed: false, kind: 'other' }
   }
-  const content = readFileSync(targetPath, 'utf8')
+  let content
+  try {
+    content = readFileSync(targetPath, 'utf8')
+  } catch {
+    return { exists: true, managed: false, kind: 'unreadable' }
+  }
   return {
     exists: true,
     managed: isManagedAgentsContent(content),
+    hasMarker: content.startsWith(MANAGED_MARKER),
     kind: 'file',
     sha256: sha256(content),
   }
@@ -154,7 +172,12 @@ function inspectShadowedSkillDir(skillDir, skillName) {
     return { exists: true, managed: false, kind: 'other' }
   }
   if (lst.isSymbolicLink()) {
-    const link = readlinkSync(skillDir)
+    let link
+    try {
+      link = readlinkSync(skillDir)
+    } catch {
+      return { exists: true, managed: false, kind: 'unreadable' }
+    }
     const managed = isKnownLegacyLinkTarget(link, skillDir)
     return { exists: true, managed, kind: 'symlink', linkTarget: link }
   }
@@ -171,15 +194,19 @@ function inspectShadowedSkillDir(skillDir, skillName) {
   if (!mdStat.isFile() || mdStat.isSymbolicLink()) {
     return { exists: true, managed: false, kind: 'unmanaged-dir' }
   }
-  const text = readFileSync(skillMd, 'utf8')
+  let text
+  try {
+    text = readFileSync(skillMd, 'utf8')
+  } catch {
+    return { exists: true, managed: false, kind: 'unreadable' }
+  }
   const managed = hasStrictSkillFrontmatter(text, skillName)
   return { exists: true, managed, kind: 'dir' }
 }
 
-export function planSync({ home = homedir(), repoRoot = REPO_ROOT } = {}) {
-  const dshDir = join(home, '.dsh')
+export function planSync({ home = homedir(), dshHome = join(home, '.dsh'), skillsRoot = join(home, '.agents', 'skills'), repoRoot = REPO_ROOT, auto = false } = {}) {
+  const dshDir = dshHome
   const agentsTarget = join(dshDir, 'AGENTS.md')
-  const skillsRoot = join(home, '.agents', 'skills')
   const backupRoot = join(dshDir, '.dsh-pure-backups')
   const desiredAgents = composeRulesText({
     base: readFileSync(join(repoRoot, 'rules', 'base.md'), 'utf8'),
@@ -190,10 +217,48 @@ export function planSync({ home = homedir(), repoRoot = REPO_ROOT } = {}) {
   const conflicts = []
   const actions = []
 
+  if (auto) {
+    // Profile-load / update path: only ever (re)write the marked file itself.
+    // Legacy symlinks, marker-less files and shadowed skill copies stay with the
+    // explicit `dsh-pure-sync --apply` run.
+    let skipped
+    if (agentsInfo.exists && agentsInfo.kind !== 'file') {
+      skipped = agentsInfo.kind === 'unreadable'
+        ? `${agentsTarget} could not be read; left untouched`
+        : agentsInfo.managed
+          ? `${agentsTarget} is a ${agentsInfo.kind}; run dsh-pure-sync --apply to take it over`
+          : `${agentsTarget} (${agentsInfo.kind}) is not managed by DSH-Pure; left untouched`
+    } else if (agentsInfo.exists && agentsInfo.hasMarker !== true) {
+      skipped = `unmanaged AGENTS.md at ${agentsTarget} (no ownership marker); left untouched`
+    } else if (!agentsInfo.exists || agentsInfo.sha256 !== sha256(desiredAgents)) {
+      actions.push({
+        type: 'write_agents_md',
+        target: agentsTarget,
+        previousKind: agentsInfo.kind,
+        previousLinkTarget: agentsInfo.linkTarget ?? null,
+      })
+    }
+    return {
+      ok: true,
+      inSync: skipped === undefined && actions.length === 0,
+      skipped,
+      home,
+      dshDir,
+      agentsTarget,
+      skillsRoot,
+      backupRoot,
+      desiredAgents,
+      actions,
+      conflicts,
+    }
+  }
+
   if (agentsInfo.exists && !agentsInfo.managed) {
     conflicts.push({
       target: agentsTarget,
-      reason: `Unmanaged user file or symlink at ${agentsTarget}; refusing to overwrite without manual intervention`,
+      reason: agentsInfo.kind === 'unreadable'
+        ? `${agentsTarget} could not be read; refusing to touch it`
+        : `Unmanaged user file or symlink at ${agentsTarget}; refusing to overwrite without manual intervention`,
     })
   } else if (!agentsInfo.exists || agentsInfo.kind !== 'file' || agentsInfo.sha256 !== sha256(desiredAgents)) {
     actions.push({
@@ -240,8 +305,11 @@ export function planSync({ home = homedir(), repoRoot = REPO_ROOT } = {}) {
 
 export function applySync(options = {}) {
   const plan = planSync(options)
+  if (plan.skipped !== undefined) {
+    return { applied: false, blocked: false, inSync: false, skipped: plan.skipped, conflicts: [], actions: [], backupDir: null }
+  }
   if (!plan.ok) {
-    return { applied: false, blocked: true, conflicts: plan.conflicts, actions: plan.actions, backupDir: null }
+    return { applied: false, blocked: true, inSync: false, conflicts: plan.conflicts, actions: plan.actions, backupDir: null }
   }
   if (plan.inSync) {
     return { applied: false, blocked: false, inSync: true, conflicts: [], actions: [], backupDir: null }
@@ -272,7 +340,6 @@ export function applySync(options = {}) {
           linkTarget: action.previousLinkTarget,
         })
         flushManifest()
-        rmSync(action.target, { force: true })
       } else if (action.previousKind === 'file') {
         const backupPath = join(backupDir, 'AGENTS.md')
         cpSync(action.target, backupPath)
@@ -289,7 +356,28 @@ export function applySync(options = {}) {
         })
         flushManifest()
       }
-      writeFileSync(action.target, plan.desiredAgents, 'utf8')
+      const tmp = `${action.target}.dsh-pure-sync-${randomBytes(4).toString('hex')}`
+      try {
+        writeFileSync(tmp, plan.desiredAgents, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+        try {
+          // rename(2) replaces the link itself, so taking over a symlink has no
+          // window where AGENTS.md is missing.
+          renameSync(tmp, action.target)
+        } catch (error) {
+          // Only a Windows-style refusal to replace an existing link may fall back
+          // to unlink + rename; any other failure leaves the original untouched.
+          const replacingLink = action.previousKind === 'symlink' || action.previousKind === 'dangling-symlink'
+          const linkRefusal = ['EPERM', 'EACCES', 'EEXIST'].includes(error?.code)
+          if (process.platform !== 'win32' || !replacingLink || !linkRefusal) throw error
+          rmSync(action.target, { force: true })
+          renameSync(tmp, action.target)
+        }
+      } catch (error) {
+        try {
+          rmSync(tmp, { force: true })
+        } catch { /* nothing to clean */ }
+        throw error
+      }
     } else if (action.type === 'remove_shadowed_skill') {
       if (action.previousKind === 'symlink') {
         manifest.entries.push({
@@ -317,21 +405,19 @@ export function applySync(options = {}) {
   return { applied: true, blocked: false, inSync: false, conflicts: [], actions: plan.actions, backupDir }
 }
 
-function isAllowedRollbackTarget(targetPath, home) {
+function isAllowedRollbackTarget(targetPath, dshHome, skillsRoot) {
   const resolved = resolve(targetPath)
-  const agentsTarget = resolve(home, '.dsh', 'AGENTS.md')
-  if (resolved === agentsTarget) return true
-  const skillsRoot = resolve(home, '.agents', 'skills')
-  return SHADOWED_SKILLS.some(skill => resolved === join(skillsRoot, skill))
+  if (resolved === resolve(dshHome, 'AGENTS.md')) return true
+  return SHADOWED_SKILLS.some(skill => resolved === resolve(skillsRoot, skill))
 }
 
-export function rollbackSync({ home = homedir(), backupId = null } = {}) {
+export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), skillsRoot = join(home, '.agents', 'skills'), backupId = null } = {}) {
   if (backupId !== null) {
     if (typeof backupId !== 'string' || !backupId || backupId.includes('/') || backupId.includes('\\') || backupId === '.' || backupId === '..') {
       return { rolledBack: false, error: `Invalid backupId: ${String(backupId)}` }
     }
   }
-  const backupRoot = join(home, '.dsh', '.dsh-pure-backups')
+  const backupRoot = join(dshHome, '.dsh-pure-backups')
   if (!existsSync(backupRoot)) {
     return { rolledBack: false, error: `No backup directory found at ${backupRoot}` }
   }
@@ -376,7 +462,7 @@ export function rollbackSync({ home = homedir(), backupId = null } = {}) {
 
   // Pre-validate all entries before deleting or mutating any target
   for (const entry of entries) {
-    if (!entry || typeof entry !== 'object' || typeof entry.target !== 'string' || !isAllowedRollbackTarget(entry.target, home)) {
+    if (!entry || typeof entry !== 'object' || typeof entry.target !== 'string' || !isAllowedRollbackTarget(entry.target, dshHome, skillsRoot)) {
       return { rolledBack: false, error: `Refusing to roll back out-of-bounds target: ${String(entry?.target)}` }
     }
     if (!ALLOWED_ENTRY_TYPES.has(entry.type)) {
@@ -412,7 +498,18 @@ export function rollbackSync({ home = homedir(), backupId = null } = {}) {
   return { rolledBack: true, backupId: chosen, restoredCount: entries.length }
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule() {
+  if (!process.argv[1]) return false
+  const self = fileURLToPath(import.meta.url)
+  const normalize = path => (process.platform === 'win32' ? path.toLowerCase() : path)
+  try {
+    return normalize(realpathSync(process.argv[1])) === normalize(realpathSync(self))
+  } catch {
+    return normalize(resolve(process.argv[1])) === normalize(resolve(self))
+  }
+}
+
+if (isMainModule()) {
   const rawArgs = process.argv.slice(2)
   const ALLOWED_FLAGS = new Set(['--check', '--apply', '--rollback'])
   const unknown = rawArgs.filter(a => !ALLOWED_FLAGS.has(a))
@@ -421,8 +518,9 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(2)
   }
   const mode = rawArgs[0] ?? '--check'
+  const options = { dshHome: resolveDshHome() }
   if (mode === '--rollback') {
-    const res = rollbackSync()
+    const res = rollbackSync(options)
     if (!res.rolledBack) {
       console.error(`dsh-pure-sync rollback failed: ${res.error}`)
       process.exit(1)
@@ -431,7 +529,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(0)
   }
   if (mode === '--apply') {
-    const res = applySync()
+    const res = applySync(options)
     if (res.blocked) {
       console.error('dsh-pure-sync blocked due to unmanaged conflicts:')
       for (const c of res.conflicts) console.error(`- ${c.target}: ${c.reason}`)
@@ -445,7 +543,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.exit(0)
   }
   // --check
-  const plan = planSync()
+  const plan = planSync(options)
   console.log(JSON.stringify({
     ok: plan.ok,
     inSync: plan.inSync,

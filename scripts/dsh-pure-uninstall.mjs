@@ -24,7 +24,7 @@
  */
 import { spawnSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -32,7 +32,7 @@ import { fileURLToPath } from 'node:url'
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const PACKAGE_NAME = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).name
 /** Top-level rows this package's own `cordis.patch.yml` inserts into a profile. */
-export const OWNED_ROW_IDS = Object.freeze(['preset-dsh-pure', 'pure-client-host', 'pure-config', 'pure-settings-rpc'])
+export const OWNED_ROW_IDS = Object.freeze(['preset-dsh-pure', 'pure-client-host', 'pure-config', 'pure-rules-sync', 'pure-settings-rpc'])
 const OWNED_MODULE_PREFIX = `${PACKAGE_NAME}/`
 const MANAGED_MARKER = '<!-- dsh-pure:managed'
 const STORAGE_DOMAIN = 'dsh_pure'
@@ -244,10 +244,18 @@ function planPaths(dshHome, tmpDir) {
   const agents = join(dshHome, 'AGENTS.md')
   const agentsStat = lstatOrUndefined(agents)
   if (agentsStat?.isFile()) {
-    const managed = readFileSync(agents, 'utf8').startsWith(MANAGED_MARKER)
-    actions.push(managed
-      ? { type: 'remove_path', target: agents, detail: 'managed global rules' }
-      : { type: 'keep', target: agents, detail: 'unmanaged AGENTS.md left untouched' })
+    let content
+    try {
+      content = readFileSync(agents, 'utf8')
+    } catch {
+      actions.push({ type: 'keep', target: agents, detail: 'AGENTS.md could not be read; left untouched' })
+      content = undefined
+    }
+    if (content !== undefined) {
+      actions.push(content.startsWith(MANAGED_MARKER)
+        ? { type: 'remove_path', target: agents, detail: 'managed global rules' }
+        : { type: 'keep', target: agents, detail: 'unmanaged AGENTS.md left untouched' })
+    }
   } else if (agentsStat?.isSymbolicLink()) {
     actions.push({ type: 'keep', target: agents, detail: 'AGENTS.md is a symlink; remove it yourself if it points at DSH-Pure rules' })
   }
@@ -293,12 +301,22 @@ export function planUninstall(options = {}) {
   if (bundleEntries.length > 0) {
     actions.push({ type: 'remove_bundle_entry', names: bundleEntries, detail: 'dsh.profile.bundles' })
   }
+  const binShims = planBinShims(profileDir, depKeys)
+  if (binShims.length > 0) actions.push({ type: 'remove_bin_shim', targets: binShims, detail: 'node_modules/.bin' })
 
   const patchPath = join(profileDir, 'cordis.patch.yml')
   if (existsSync(patchPath)) {
-    const { removedIds } = rewritePatch(readFileSync(patchPath, 'utf8'))
-    if (removedIds.length > 0) {
-      actions.push({ type: 'remove_patch_row', ids: removedIds, detail: 'profile cordis.patch.yml' })
+    let patchText
+    try {
+      patchText = readFileSync(patchPath, 'utf8')
+    } catch {
+      actions.push({ type: 'keep', target: patchPath, detail: 'cordis.patch.yml could not be read; patch rows left untouched' })
+    }
+    if (patchText !== undefined) {
+      const { removedIds } = rewritePatch(patchText)
+      if (removedIds.length > 0) {
+        actions.push({ type: 'remove_patch_row', ids: removedIds, detail: 'profile cordis.patch.yml' })
+      }
     }
   }
 
@@ -361,6 +379,58 @@ function dropDependency(profileDir, keys) {
   return skipped
 }
 
+/**
+ * `node_modules/.bin` shims that belong to this package: symlinks whose resolved
+ * target sits inside one of our install directories, and shell/Windows wrappers
+ * that reach one of our package keys through `../` or `node_modules/`.
+ */
+function planBinShims(profileDir, keys) {
+  const nodeModules = join(profileDir, 'node_modules')
+  const names = [...new Set([PACKAGE_NAME, ...keys])]
+  const roots = names.map(name => join(nodeModules, name))
+  const realRoots = roots.map(root => realpathOrSelf(root))
+  const segment = names.map(name => name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|')
+  const wrapperRe = new RegExp(`(?:^|[\\s"'\`=(/])(?:\\.\\./|node_modules/)(?:${segment})/`, 'u')
+  const shims = []
+  for (const bin of Object.keys(readJson(join(PACKAGE_ROOT, 'package.json'))?.bin ?? {})) {
+    for (const candidate of [bin, `${bin}.cmd`, `${bin}.ps1`]) {
+      const shim = join(nodeModules, '.bin', candidate)
+      const stat = lstatOrUndefined(shim)
+      if (stat === undefined) continue
+      if (stat.isSymbolicLink()) {
+        let link
+        try {
+          link = readlinkSync(shim)
+        } catch {
+          continue
+        }
+        const target = resolve(dirname(shim), link)
+        const realTarget = realpathOrSelf(target)
+        const inside = (list, value) => list.some(root => value === root || isInsideDir(root, value))
+        if (inside(roots, target) || inside(realRoots, realTarget)) shims.push(shim)
+      } else if (stat.isFile()) {
+        let text
+        try {
+          text = readFileSync(shim, 'utf8')
+        } catch {
+          continue
+        }
+        if (wrapperRe.test(text.replaceAll('\\', '/'))) shims.push(shim)
+      }
+    }
+  }
+  return shims
+}
+
+/** `realpathSync` with the lexical path as the fallback for missing targets. */
+function realpathOrSelf(path) {
+  try {
+    return realpathSync(path)
+  } catch {
+    return path
+  }
+}
+
 function dropBundleEntries(profileDir, names) {
   const manifestPath = join(profileDir, 'package.json')
   const manifest = readJson(manifestPath)
@@ -398,6 +468,8 @@ export function applyUninstall(options = {}) {
       }
     } else if (action.type === 'remove_bundle_entry') {
       dropBundleEntries(plan.profileDir, action.names)
+    } else if (action.type === 'remove_bin_shim') {
+      for (const shim of action.targets) rmSync(shim, { force: true })
     } else if (action.type === 'remove_patch_row') {
       const patchPath = join(plan.profileDir, 'cordis.patch.yml')
       writeFileAtomic(patchPath, rewritePatch(readFileSync(patchPath, 'utf8')).text)
@@ -415,10 +487,22 @@ function formatAction(action) {
   if (action.type === 'remove_patch_row') return `remove  ${action.detail}: row ${action.ids.join(', ')}`
   if (action.type === 'remove_dependency') return `remove  dependency ${action.keys.join(', ')} (${action.detail})`
   if (action.type === 'remove_bundle_entry') return `remove  ${action.detail}: ${action.names.join(', ')}`
+  if (action.type === 'remove_bin_shim') return `remove  ${action.detail}: ${action.targets.join(', ')}`
   return `remove  ${action.target} (${action.detail})`
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function isMainModule() {
+  if (!process.argv[1]) return false
+  const self = fileURLToPath(import.meta.url)
+  const normalize = path => (process.platform === 'win32' ? path.toLowerCase() : path)
+  try {
+    return normalize(realpathSync(process.argv[1])) === normalize(realpathSync(self))
+  } catch {
+    return normalize(resolve(process.argv[1])) === normalize(resolve(self))
+  }
+}
+
+if (isMainModule()) {
   const rawArgs = process.argv.slice(2)
   const VALUE_FLAGS = { '--profile-dir': 'profileDir', '--dsh-home': 'dshHome', '--tmp-dir': 'tmpDir' }
   const options = {}

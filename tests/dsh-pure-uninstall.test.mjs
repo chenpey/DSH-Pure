@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { OWNED_ROW_IDS, applyUninstall, planUninstall, rewritePatch } from '../scripts/dsh-pure-uninstall.mjs'
@@ -40,20 +40,20 @@ const PATCH = [
   '',
 ].join('\n')
 
-function makeFixture({ agents = '<!-- dsh-pure:managed source=rules/base.md -->\n# rules\n', dependencyKey = '@local/dsh-pure' } = {}) {
+function makeFixture({ agents = '<!-- dsh-pure:managed source=rules/base.md -->\n# rules\n', dependencyKey = '@local/dsh-pure', installDir = '@local/dsh-pure', bundleEntry = '@local/dsh-pure' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-pure-uninstall-'))
   const home = join(root, 'home')
   const dshHome = join(home, '.dsh')
   const profileDir = join(dshHome, 'profiles', 'desktop')
   const tmpDir = join(root, 'tmp')
   const nodeModules = join(profileDir, 'node_modules')
-  for (const dir of [profileDir, join(nodeModules, '@local', 'dsh-pure'), tmpDir]) mkdirSync(dir, { recursive: true })
+  for (const dir of [profileDir, join(nodeModules, installDir), tmpDir]) mkdirSync(dir, { recursive: true })
   writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
     name: 'dsh-profile-desktop',
-    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@local/dsh-pure', 'easydsh'] } },
+    dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', bundleEntry, 'easydsh'] } },
     dependencies: { [dependencyKey]: 'github:chenpey/DSH-Pure', easydsh: 'github:chenpey/easy_suite' },
   }, null, 2) + '\n')
-  writeFileSync(join(nodeModules, '@local', 'dsh-pure', 'package.json'), JSON.stringify({ name: '@local/dsh-pure', version: '0.5.0' }))
+  writeFileSync(join(nodeModules, installDir, 'package.json'), JSON.stringify({ name: '@local/dsh-pure', version: '0.5.0' }))
   writeFileSync(join(profileDir, 'cordis.patch.yml'), PATCH)
   if (agents !== null) writeFileSync(join(dshHome, 'AGENTS.md'), agents)
   mkdirSync(join(dshHome, 'storages', 'dsh_pure', 'records'), { recursive: true })
@@ -222,6 +222,64 @@ test('applyUninstall keeps an unmanaged AGENTS.md or a symlinked one and reports
     assert.equal(existsSync(target), true)
   } finally {
     linked.cleanup()
+  }
+})
+
+test('applyUninstall removes our node_modules/.bin shims and keeps foreign ones', () => {
+  const fixture = makeFixture()
+  try {
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    symlinkSync('../@local/dsh-pure/scripts/dsh-pure-sync.mjs', join(binDir, 'dsh-pure-sync'))
+    symlinkSync('../easydsh/scripts/easydsh.mjs', join(binDir, 'easydsh'))
+    applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    assert.equal(existsSync(join(binDir, 'dsh-pure-sync')), false)
+    assert.equal(lstatSync(join(binDir, 'easydsh')).isSymbolicLink(), true)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('applyUninstall never removes a shim whose package name merely starts with ours', () => {
+  const fixture = makeFixture()
+  try {
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    const foreign = join(fixture.nodeModules, '@local', 'dsh-pure-notours', 'scripts', 'dsh-pure-sync.mjs')
+    mkdirSync(join(fixture.nodeModules, '@local', 'dsh-pure-notours', 'scripts'), { recursive: true })
+    writeFileSync(foreign, '// other package\n')
+    symlinkSync('../@local/dsh-pure-notours/scripts/dsh-pure-sync.mjs', join(binDir, 'dsh-pure-sync'))
+    const plan = planUninstall(fixture.options)
+    assert.equal(plan.actions.some(action => action.type === 'remove_bin_shim'), false)
+    applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    assert.equal(lstatSync(join(binDir, 'dsh-pure-sync')).isSymbolicLink(), true)
+    assert.equal(existsSync(foreign), true)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('applyUninstall still removes our shims after pnpm already dropped the package', () => {
+  const fixture = makeFixture()
+  try {
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    symlinkSync('../@local/dsh-pure/scripts/dsh-pure-sync.mjs', join(binDir, 'dsh-pure-sync'))
+    const outcome = applyUninstall({
+      ...fixture.options,
+      runPnpm: () => {
+        const path = join(fixture.profileDir, 'package.json')
+        const manifest = JSON.parse(readFileSync(path, 'utf8'))
+        delete manifest.dependencies['@local/dsh-pure']
+        writeFileSync(path, JSON.stringify(manifest, null, 2) + '\n')
+        rmSync(join(fixture.nodeModules, '@local', 'dsh-pure'), { recursive: true, force: true })
+        return { ok: true }
+      },
+    })
+    assert.equal(outcome.applied, true)
+    assert.equal(existsSync(join(binDir, 'dsh-pure-sync')), false)
+  } finally {
+    fixture.cleanup()
   }
 })
 
@@ -527,4 +585,158 @@ test('OWNED_ROW_IDS stays in sync with the top-level rows of the bundle patch', 
     .map(line => /^ {4}- id: ['"]?([^'"\s]+)['"]?(?:\s+#.*)?$/u.exec(line)?.[1])
     .filter(Boolean)
   assert.deepEqual([...topLevel].sort(), [...OWNED_ROW_IDS].sort())
+})
+
+test('wrapper-file shims are matched by whole package path segments only', () => {
+  const fixture = makeFixture()
+  try {
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    const ours = join(binDir, 'dsh-pure-sync')
+    writeFileSync(ours, '#!/bin/sh\nexec node "$basedir/../@local/dsh-pure/scripts/dsh-pure-sync.mjs" "$@"\n')
+    const windows = join(binDir, 'dsh-pure-sync.cmd')
+    writeFileSync(windows, '@ECHO off\r\nnode "%~dp0\\..\\@local\\dsh-pure\\scripts\\dsh-pure-sync.mjs" %*\r\n')
+    const powershell = join(binDir, 'dsh-pure-sync.ps1')
+    writeFileSync(powershell, '#!/usr/bin/env pwsh\n& "$basedir/../@local/dsh-pure/scripts/dsh-pure-sync.mjs" $args\n')
+    const foreign = join(binDir, 'dsh-pure-update')
+    writeFileSync(foreign, '#!/bin/sh\nexec node "$basedir/../@local/dsh-pure-notours/scripts/dsh-pure-update.mjs" "$@"\n')
+
+    const plan = planUninstall(fixture.options)
+    const shims = plan.actions.find(action => action.type === 'remove_bin_shim')?.targets ?? []
+    assert.deepEqual(shims.map(path => basename(path)).sort(), ['dsh-pure-sync', 'dsh-pure-sync.cmd', 'dsh-pure-sync.ps1'])
+
+    applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    assert.equal(existsSync(ours), false)
+    assert.equal(existsSync(windows), false)
+    assert.equal(existsSync(powershell), false)
+    assert.equal(existsSync(foreign), true)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an npm alias install directory is removed together with its dependency and bundle entry', () => {
+  const fixture = makeFixture({ dependencyKey: 'my-pure', installDir: 'my-pure', bundleEntry: 'my-pure' })
+  try {
+    const plan = planUninstall(fixture.options)
+    assert.deepEqual(plan.actions[0].keys, ['my-pure'])
+    assert.deepEqual(plan.actions[1].names, ['my-pure'])
+    applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(Object.keys(manifest.dependencies), ['easydsh'])
+    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base', 'easydsh'])
+    assert.equal(existsSync(join(fixture.nodeModules, 'my-pure')), false)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a foreign wrapper naming an alias-like segment elsewhere is not treated as ours', () => {
+  const fixture = makeFixture({ dependencyKey: 'my-pure', installDir: 'my-pure', bundleEntry: 'my-pure' })
+  try {
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    const foreign = join(binDir, 'dsh-pure-sync')
+    writeFileSync(foreign, '#!/bin/sh\nexec node "$basedir/../@other/my-pure/scripts/dsh-pure-sync.mjs" "$@"\n')
+    const plan = planUninstall(fixture.options)
+    assert.equal(plan.actions.some(action => action.type === 'remove_bin_shim'), false)
+    applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    assert.equal(existsSync(foreign), true)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an unreadable shim is skipped instead of aborting the plan', () => {
+  const fixture = makeFixture()
+  try {
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    const locked = join(binDir, 'dsh-pure-sync')
+    writeFileSync(locked, '#!/bin/sh\nexec node "$basedir/../@local/dsh-pure/scripts/dsh-pure-sync.mjs" "$@"\n')
+    chmodSync(locked, 0o000)
+    try {
+      const plan = planUninstall(fixture.options)
+      assert.equal(plan.ok, true)
+      if (process.getuid?.() !== 0) {
+        const shims = plan.actions.find(action => action.type === 'remove_bin_shim')?.targets ?? []
+        assert.equal(shims.includes(locked), false, 'an unreadable shim must not be claimed')
+      }
+    } finally {
+      chmodSync(locked, 0o600)
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('the CLI still works when launched through a symlink', () => {
+  const fixture = makeFixture()
+  try {
+    const link = join(fixture.root, 'dsh-pure-uninstall-link')
+    symlinkSync(SCRIPT, link)
+    const check = spawnSync(process.execPath, [
+      link, '--check',
+      '--profile-dir', fixture.profileDir,
+      '--dsh-home', fixture.dshHome,
+      '--tmp-dir', fixture.tmpDir,
+    ], { encoding: 'utf8' })
+    assert.equal(check.status, 0, check.stderr)
+    assert.match(check.stdout, /dry run, nothing was changed/u)
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('a shim symlinked straight into the pnpm store is removed while the store copy survives', () => {
+  const fixture = makeFixture()
+  try {
+    const store = join(fixture.root, 'store', 'dsh-pure')
+    mkdirSync(join(store, 'scripts'), { recursive: true })
+    writeFileSync(join(store, 'package.json'), JSON.stringify({ name: '@local/dsh-pure', version: '0.6.0' }))
+    writeFileSync(join(store, 'scripts', 'dsh-pure-sync.mjs'), '// sync\n')
+    const installed = join(fixture.nodeModules, '@local', 'dsh-pure')
+    rmSync(installed, { recursive: true, force: true })
+    symlinkSync(store, installed)
+    const binDir = join(fixture.nodeModules, '.bin')
+    mkdirSync(binDir, { recursive: true })
+    const shim = join(binDir, 'dsh-pure-sync')
+    symlinkSync(join(store, 'scripts', 'dsh-pure-sync.mjs'), shim)
+
+    const plan = planUninstall(fixture.options)
+    const shims = plan.actions.find(action => action.type === 'remove_bin_shim')?.targets ?? []
+    assert.deepEqual(shims, [shim])
+    applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    assert.equal(existsSync(shim), false)
+    assert.equal(existsSync(join(store, 'scripts', 'dsh-pure-sync.mjs')), true, 'the store copy must survive')
+  } finally {
+    fixture.cleanup()
+  }
+})
+
+test('an unreadable AGENTS.md or cordis.patch.yml is reported and left untouched', () => {
+  if (process.getuid?.() === 0) return
+  const fixture = makeFixture()
+  try {
+    const agents = join(fixture.dshHome, 'AGENTS.md')
+    const patch = join(fixture.profileDir, 'cordis.patch.yml')
+    chmodSync(agents, 0o000)
+    chmodSync(patch, 0o000)
+    try {
+      const plan = planUninstall(fixture.options)
+      assert.equal(plan.ok, true)
+      const keeps = plan.actions.filter(action => action.type === 'keep').map(action => action.target)
+      assert.ok(keeps.includes(agents), 'unreadable AGENTS.md must be kept')
+      assert.ok(keeps.includes(patch), 'unreadable cordis.patch.yml must be kept')
+      assert.equal(plan.actions.some(action => action.type === 'remove_patch_row'), false)
+      applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+      assert.equal(existsSync(agents), true)
+      assert.equal(existsSync(patch), true)
+    } finally {
+      chmodSync(agents, 0o600)
+      chmodSync(patch, 0o600)
+    }
+  } finally {
+    fixture.cleanup()
+  }
 })

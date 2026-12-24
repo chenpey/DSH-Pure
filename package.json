@@ -34,6 +34,7 @@
     "./package.json": "./package.json",
     "./presets/dsh-pure": "./plugin/preset.js",
     "./config": "./plugin/config.js",
+    "./rules-sync": "./plugin/rules-sync.js",
     "./pure-service": "./plugin/pure-service.js",
     "./commands": "./plugin/commands.js",
     "./settings-rpc": "./plugin/settings-rpc.js",

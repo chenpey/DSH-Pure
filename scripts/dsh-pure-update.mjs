@@ -2,13 +2,27 @@
 /**
  * Short wrapper around `pnpm update @local/dsh-pure` for a DSH profile.
  * Run through `dsh plugin --profile <name> exec dsh-pure-update` (cwd = profile dir).
+ * After a successful update it runs the *newly installed* `dsh-pure-sync --apply`
+ * so the managed `$DSH_HOME/AGENTS.md` and the shadowed skill copies follow the
+ * updated rules without waiting for the next profile load. The sync runs in a
+ * fresh process because pnpm may have swapped the package directory under us.
  */
 import { spawnSync } from 'node:child_process'
-import { readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { existsSync, readFileSync } from 'node:fs'
+import { basename, dirname, join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 
 const profileDir = process.cwd()
-const packageFile = join(profileDir, 'node_modules', '@local', 'dsh-pure', 'package.json')
+const packageDir = join(profileDir, 'node_modules', '@local', 'dsh-pure')
+const packageFile = join(packageDir, 'package.json')
+
+/** `$DSH_HOME` of this profile: `<dshHome>/profiles/<name>` wins over the ambient env. */
+function resolveDshHome() {
+  const parent = dirname(profileDir)
+  if (basename(parent) === 'profiles') return resolve(dirname(parent))
+  const env = process.env.DSH_HOME?.trim()
+  return env !== undefined && env.length > 0 ? resolve(env) : join(homedir(), '.dsh')
+}
 
 function readVersion() {
   try {
@@ -70,4 +84,19 @@ if (after === '') {
   console.log(`DSH-Pure 版本未变化：${after}`)
 } else {
   console.log(`DSH-Pure 已更新：${before || '未知'} → ${after}`)
+}
+
+// The update may have changed the bundled rules: run the freshly installed sync
+// tool in its own process so the updated rules and logic are the ones applied.
+const syncScript = join(packageDir, 'scripts', 'dsh-pure-sync.mjs')
+if (!existsSync(syncScript)) {
+  console.warn(`dsh-pure-update: 未找到 ${syncScript}，跳过全局规则同步`)
+} else {
+  const synced = spawnSync(process.execPath, [syncScript, '--apply'], {
+    cwd: profileDir,
+    stdio: 'inherit',
+    env: { ...process.env, DSH_HOME: resolveDshHome() },
+  })
+  if (synced.error) console.warn(`dsh-pure-update: 全局规则同步失败：${synced.error.message}`)
+  else if (synced.status !== 0) console.warn(`dsh-pure-update: 全局规则同步未完成（dsh-pure-sync 退出码 ${synced.status ?? 'null'}）`)
 }
