@@ -13,8 +13,8 @@ window.__ModuleLoader__.load({
     var __getProtoOf = Object.getPrototypeOf;
     var __hasOwnProp = Object.prototype.hasOwnProperty;
     var __export = (target, all) => {
-      for (var name in all)
-        __defProp(target, name, { get: all[name], enumerable: true });
+      for (var name2 in all)
+        __defProp(target, name2, { get: all[name2], enumerable: true });
     };
     var __copyProps = (to, from, except, desc) => {
       if (from && typeof from === "object" || typeof from === "function") {
@@ -40,8 +40,8 @@ window.__ModuleLoader__.load({
       SCHEMA_VERSION: () => SCHEMA_VERSION,
       apply: () => apply,
       createCommandRpcClient: () => createCommandRpcClient,
-      default: () => index_default,
       inject: () => inject,
+      name: () => name,
       parseEnvelopeText: () => parseEnvelopeText
     });
     module.exports = __toCommonJS(index_exports);
@@ -400,7 +400,7 @@ window.__ModuleLoader__.load({
       async function invoke(cmd, payload) {
         if (!sessionId) throw new Error("DSH-Pure requires an active session");
         const line = `/${cmd} ${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}`;
-        const remote = ctx?.remote ?? (typeof ctx?.get === "function" ? ctx.get("remote") : void 0);
+        const remote = typeof ctx?.get === "function" ? ctx.get("remote") : ctx?.remote;
         const commands = remote?.commands;
         if (!commands || typeof commands.execute !== "function") {
           throw new Error("DSH-Pure requires the commands Remote");
@@ -435,9 +435,10 @@ window.__ModuleLoader__.load({
         return /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-sidebar", style: { padding: 12, fontFamily: "system-ui, sans-serif" } }, /* @__PURE__ */ import_react3.default.createElement("header", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 } }, /* @__PURE__ */ import_react3.default.createElement("strong", null, "DSH-Pure"), /* @__PURE__ */ import_react3.default.createElement("span", { style: { fontSize: 11, opacity: 0.7 } }, "Commands (Manual Refresh)")), /* @__PURE__ */ import_react3.default.createElement("nav", { style: { display: "flex", gap: 8, marginBottom: 12 } }, /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", onClick: () => setTab("settings"), "aria-pressed": tab === "settings" }, "角色与预算"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", onClick: () => setTab("audit"), "aria-pressed": tab === "audit" }, "上下文审计")), error && /* @__PURE__ */ import_react3.default.createElement("div", { role: "alert", style: { color: "#b91c1c", marginBottom: 8, fontSize: 12 } }, error), /* @__PURE__ */ import_react3.default.createElement("div", { style: { display: tab === "settings" ? "block" : "none" } }, /* @__PURE__ */ import_react3.default.createElement(RoleModelSettings, { key: `settings:${sessionId ?? "none"}`, rpc, onError: handleError })), /* @__PURE__ */ import_react3.default.createElement("div", { style: { display: tab === "audit" ? "block" : "none" } }, /* @__PURE__ */ import_react3.default.createElement(ContextAuditPanel, { key: `audit:${sessionId ?? "none"}`, rpc, onError: handleError })));
       };
     }
+    var name = "dsh-pure-client";
     var inject = ["slots", "remote", "remote.commands"];
     function apply(ctx) {
-      const slots = ctx?.slots ?? (typeof ctx?.get === "function" ? ctx.get("slots") : void 0);
+      const slots = typeof ctx?.get === "function" ? ctx.get("slots") : ctx?.slots;
       if (!slots || typeof slots.inject !== "function" || typeof slots.register !== "function") {
         throw new Error("dsh-pure client: slots service is unavailable");
       }
@@ -451,7 +452,6 @@ window.__ModuleLoader__.load({
         }, Section);
       });
     }
-    var index_default = apply;
     return module.exports
   },
 })

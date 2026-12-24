@@ -44,7 +44,7 @@ export function createCommandRpcClient(ctx: any, sessionId: string | undefined):
   async function invoke(cmd: string, payload: Record<string, unknown>) {
     if (!sessionId) throw new Error('DSH-Pure requires an active session')
     const line = `/${cmd} ${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}`
-    const remote = ctx?.remote ?? (typeof ctx?.get === 'function' ? ctx.get('remote') : undefined)
+    const remote = typeof ctx?.get === 'function' ? ctx.get('remote') : ctx?.remote
     const commands = remote?.commands
     if (!commands || typeof commands.execute !== 'function') {
       throw new Error('DSH-Pure requires the commands Remote')
@@ -115,13 +115,19 @@ function createSidebarComponent(ctx: any) {
   }
 }
 
+export const name = 'dsh-pure-client'
 export const inject = ['slots', 'remote', 'remote.commands']
 
 /**
  * DSH 0.3.0-rc.5 Client Slot registration entry.
+ *
+ * Must NOT export a bare `default` function: Cordis / DSH client module loader
+ * unwraps `mod.default ?? mod`, so a bare `export default apply` drops the
+ * sibling named `inject` array and crashes with `cannot get property "slots"
+ * without inject`.
  */
 export function apply(ctx: any) {
-  const slots = ctx?.slots ?? (typeof ctx?.get === 'function' ? ctx.get('slots') : undefined)
+  const slots = typeof ctx?.get === 'function' ? ctx.get('slots') : ctx?.slots
   if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') {
     throw new Error('dsh-pure client: slots service is unavailable')
   }
@@ -135,5 +141,3 @@ export function apply(ctx: any) {
     }, Section)
   })
 }
-
-export default apply

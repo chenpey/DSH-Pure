@@ -1,4 +1,25 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36" fill="none">
-  <path d="M8.5 11.2C8.5 10.26 9.26 9.5 10.2 9.5H25.8C26.74 9.5 27.5 10.26 27.5 11.2C27.5 12.14 26.74 12.9 25.8 12.9H21.9V25.1C21.9 26.04 21.14 26.8 20.2 26.8C19.26 26.8 18.5 26.04 18.5 25.1V12.9H14.6V25.1C14.6 26.04 13.84 26.8 12.9 26.8C11.96 26.8 11.2 26.04 11.2 25.1V12.9H10.2C9.26 12.9 8.5 12.14 8.5 11.2Z" fill="#5B8DEF"/>
-  <path d="M26.2 18.2C28.2 19.6 28.9 22.2 27.9 24.6C27.2 26.2 25.6 27.4 23.8 27.7C22.7 27.9 21.6 27.7 20.7 27.2C20.1 26.9 19.8 26.2 20.1 25.5C20.4 24.9 21.1 24.6 21.8 24.8C22.4 25 23 25 23.6 24.8C24.5 24.6 25.1 24 25.4 23.1C25.8 21.9 25.4 20.6 24.4 19.9C23.8 19.5 23.6 18.8 23.9 18.1C24.3 17.4 25.1 17.1 25.8 17.5L26.2 18.2Z" fill="#A8C4FF"/>
+  <defs>
+    <linearGradient id="pure-outer" x1="8" y1="5" x2="28" y2="31" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="52%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="pure-facet" x1="18" y1="6" x2="29" y2="25" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#93C5FD" stop-opacity="0.35"/>
+    </linearGradient>
+    <linearGradient id="pure-core" x1="18" y1="12" x2="18" y2="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+  <!-- Faceted crystalline diamond (Pure) -->
+  <path d="M18 4.5L29.5 14.2C30.2 14.8 30.2 15.9 29.6 16.6L19.3 30.8C18.6 31.7 17.4 31.7 16.7 30.8L6.4 16.6C5.8 15.9 5.8 14.8 6.5 14.2L18 4.5Z" fill="url(#pure-outer)"/>
+  <!-- Upper-right luminous facet -->
+  <path d="M18 4.5L29.5 14.2C30 14.6 30.1 15.3 29.9 15.9L18 15.9V4.5Z" fill="url(#pure-facet)"/>
+  <!-- Subtle left crown highlight -->
+  <path d="M18 4.5L12.2 15.9H6.1C5.9 15.3 6 14.6 6.5 14.2L18 4.5Z" fill="#7DD3FC" fill-opacity="0.32"/>
+  <!-- Pure inner four-point spark core -->
+  <path d="M18 11.4L19.6 15.6L23.8 17.2L19.6 18.8L18 23L16.4 18.8L12.2 17.2L16.4 15.6L18 11.4Z" fill="url(#pure-core)"/>
 </svg>

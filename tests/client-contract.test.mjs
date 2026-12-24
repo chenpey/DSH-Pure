@@ -32,8 +32,14 @@ test('client bundle registers a DSH module factory, uses session-scoped RPC, and
     assert.equal(name, 'react')
     return ReactStub
   })
+  assert.equal(exports.name, 'dsh-pure-client')
   assert.equal(typeof exports.apply, 'function')
   assert.deepEqual(exports.inject, ['slots', 'remote', 'remote.commands'])
+  assert.equal(
+    exports.default,
+    undefined,
+    'client plugin must not export a bare default function that shadows named inject',
+  )
 
   const calls = []
   const ctx = {
