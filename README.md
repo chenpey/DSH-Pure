@@ -1,6 +1,6 @@
 # DSH-Pure (`@local/dsh-pure`)
 
-单仓全栈 DeepSeek Harness 扩展包（面向 `engines.dsh: "^0.3.0-rc.5"`，Node `>=22.19.0`），基于 [FULLSTACK_DESIGN.md](./FULLSTACK_DESIGN.md) v3.4 落地。
+单仓全栈 DeepSeek Harness 扩展包（面向 `engines.dsh: "^0.3.0-rc.5"`，Node `>=22.19.0`）。
 
 - 最低运行底座：DSH `0.3.0-rc.5`（`engines.dsh: ^0.3.0-rc.5`）；Node `>=22.19.0`
 - 包名 / 唯一可见模式 ID：`@local/dsh-pure` / `dsh-pure`
@@ -21,19 +21,10 @@
 ```sh
 dsh plugin --profile desktop add github:chenpey/DSH-Pure
 dsh plugin --profile desktop exec dsh-pure-update
-dsh plugin --profile desktop exec dsh-pure-update --version
 dsh plugin --profile desktop remove @local/dsh-pure
 ```
 
 `dsh-pure-update` 封装 `pnpm update @local/dsh-pure`，并在完成后打印版本变化或 `DSH-Pure 版本未变化：<当前版本>`。安装、更新、卸载后重启 DSH，新会话生效。
-
-### 3. 规则同步与旧技能清理（从 DSH-Pi / easy_ai 迁移时）
-
-```sh
-dsh plugin --profile desktop exec dsh-pure-sync --check
-dsh plugin --profile desktop exec dsh-pure-sync --apply
-dsh plugin --profile desktop exec dsh-pure-sync --rollback
-```
 
 ## 核心特性
 
