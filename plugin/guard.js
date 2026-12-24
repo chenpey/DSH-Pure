@@ -1,67 +1,92 @@
 /**
- * DSH-Pure automatic guard adapter (`guard.js`).
+ * DSH-Pure lightweight pure-JS guard (`guard.js`).
  *
- * Defaults to the in-repo `guards/check_command.py` and
- * `guards/redaction-rules.json` (+ `.sha256`).
- *
- * Adds the DSH-Pure bash pre-execute guardrail (§4.3):
- *  - Rejects any model `bash` command that attempts to directly invoke
- *    `agy_run.py` (by basename, relative/absolute path, quoted/escaped path,
- *    or python invocation), enforcing that `easyagy` runs go strictly through
- *    Host role tools (`delegate_design` / `delegate_review` + `easyagy_wait` /
- *    `easyagy_cancel`).
+ * Replaces the external 5,200-line Python `check_command.py` subprocess with a
+ * zero-cold-start in-process Node guard, relying on DSH's OS sandbox (Seatbelt)
+ * as the backstop for deep interpreter/shell evasion while enforcing:
+ *  1. Anti-hang: blocks interactive commands, non-batch `top`, un-timeouted
+ *     network/probe commands, and truncated late-stage `</dev/null` pipes.
+ *  2. Dangerous operations: blocks disk/device writes, destructive `rm -rf`
+ *     outside disposable/temp targets, `find -delete`/`-exec rm`, recursive
+ *     root/home `chmod`/`chown`, destructive `git`, and `curl|sh`.
+ *  3. Secret & `.env` protection: blocks `.env*` and credential-dir access
+ *     across path tools and `bash`, blocks full `env`/`printenv` dumps, scans
+ *     commands and `write`/`edit` payloads for secrets, and redacts tool
+ *     outputs using `guards/redaction-rules.json` (+ `.sha256`).
+ *  4. DSH-Pure contract: blocks direct `bash` invocations of `agy_run.py`.
  */
-import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 export const name = 'dsh-pure-guard'
 export const inject = ['tools']
 
-const BUNDLED_CHECKER = fileURLToPath(new URL('../guards/check_command.py', import.meta.url))
 const PACK_FILE = fileURLToPath(new URL('../guards/redaction-rules.json', import.meta.url))
 const HASH_FILE = fileURLToPath(new URL('../guards/redaction-rules.sha256', import.meta.url))
 const BUNDLED_AGY_RUNNER = fileURLToPath(new URL('../skills/easyagy/scripts/agy_run.py', import.meta.url))
 
-const CHECKER_TOOLS = new Set(['bash', 'write', 'edit'])
 const PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'grep', 'glob'])
+const WRITE_TOOLS = new Set(['write', 'edit'])
 const LOCAL_CONTENT_TOOLS = new Set([
   'read', 'read_image', 'grep', 'glob', 'bash', 'write', 'edit', 'skill', 'cua_run_code',
 ])
 const WEB_CONTENT_TOOLS = new Set(['web_search', 'web_fetch'])
 
-const DEFAULT_TIMEOUT_MS = 8000
-const DEFAULT_MAX_OUTPUT_BYTES = 65536
-const DEFAULT_PROBE_TIMEOUT_MS = 8000
 const CHUNK_SIZE = 32768
 const CHUNK_OVERLAP = 4096
+const MAX_CMD_DEPTH = 4
 
-// Matches direct invocations of agy_run.py (basename, relative/absolute path,
-// redirects, variable assignments, quoted/escaped path, python -m/-um/-magy_run, or globs).
+// --- DSH-Pure direct agy_run.py bash block ---
 const DIRECT_AGY_RUNNER_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run\.py(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
 const DIRECT_AGY_MODULE_RE = /(?:^|[\s"'`;&|(])(?:-[A-Za-z]*m\s*|--module(?:=|\s*))['"]?agy_run(?:$|\.|[\s"'`;&|)<>=])/iu
 const DIRECT_AGY_GLOB_RE = /(?:^|[\s"'`;&|(\\/<>=])(?:skills\/easyagy\/scripts\/[^\s"'`;&|)]*\.py|agy_run[*?\[\]][^\s"'`;&|)]*\.py|agy_run\.p[*?\[\]][^\s"'`;&|)]*|agy_[*?\[\]][^\s"'`;&|)]*\.py|agy[*?\[\]][^\s"'`;&|)]*\.py|a[*?\[\]]y_run[^\s"'`;&|)]*\.py|agy_r[*?\[\]]n\.py)(?:$|[\s"'`;&|)<>=])/iu
 const READONLY_INSPECT_RE = /^\s*(?:git\s+(?:diff|log|show|grep|blame|status|ls-files)\b|(?:grep|rg|cat|ls|stat|head|tail|wc|file)\b)/u
-// Interpreter invocation, including env/assignment prefixes and absolute paths.
 const PYTHON_INTERPRETER_RE = /(?:^|[\s;&|(])(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*(?:[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\s|$)/iu
-// The runner module name without the `.py` suffix (e.g. `python3 -c "import agy_run"`).
 const AGY_RUNNER_MODULE_TOKEN_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
 const EASYAGY_SCRIPTS_PATH_RE = /skills[\\/]+easyagy[\\/]+scripts/iu
-// `python3 *.py`, `python3 a*.py` — a wildcard script passed directly to Python.
 const PYTHON_GLOB_SCRIPT_RE = /(?:^|[\s;&|(])python(?:\d+(?:\.\d+)*)?\s+[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
-// Any wildcard Python script path, e.g. `./a*.py` or `*.py` after `cd`.
 const SCRIPT_GLOB_RE = /(?:^|[\s;&|(])(?:\.\/)?[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
-// Shells or direct execution combined with an easyagy scripts path.
 const SHELL_EXECUTION_RE = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|source|eval|exec)\b/iu
 
-/**
- * Conservative exemption for simple read-only inspection commands that merely *mention*
- * the runner path (e.g. `git diff -- skills/easyagy/scripts/agy_run.py`). Any shell
- * composition/execution features keep the command blocked.
- */
+// --- Lightweight command guard tables ---
+const INTERACTIVE_CMDS = new Set([
+  'vim', 'vi', 'nano', 'emacs', 'less', 'more', 'htop', 'script', 'telnet', 'ftp',
+])
+const STDIN_FILTER_CMDS = new Set([
+  'grep', 'egrep', 'fgrep', 'rg', 'sed', 'awk', 'jq', 'cat', 'head', 'tail', 'wc',
+  'sort', 'uniq', 'cut', 'tr', 'tee', 'xargs',
+])
+const PREFIX_WRAPPERS = new Set([
+  'sudo', 'doas', 'env', 'command', 'exec', 'nohup', 'nice', 'time', 'rtk', 'stdbuf', 'setsid',
+])
+const SHELL_CMDS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
+const PIPE_SHELL_TARGETS = new Set([...SHELL_CMDS, 'eval', 'su', 'source', '.'])
+const SAFE_DEV_SINKS = new Set(['/dev/null', '/dev/zero', '/dev/stdout', '/dev/stderr', '/dev/tty'])
+const DISKUTIL_DESTRUCTIVE = new Set([
+  'erasedisk', 'erasevolume', 'eraseoptical', 'partitiondisk', 'reformat',
+  'zerodisk', 'randomdisk', 'secureerase', 'mergepartitions', 'splitpartition',
+])
+const RM_DISPOSABLE_DIRS = new Set([
+  '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.nox', '.cache',
+  '.next', '.nuxt', '.svelte-kit', '.turbo', '.vite', '.parcel-cache', '.output', '.eggs',
+  '.venv', 'venv', 'node_modules', 'dist', 'build', 'target', 'out', 'htmlcov', 'coverage', 'scratch',
+])
+const RM_TEMP_ROOTS = ['/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp']
+const RM_MACOS_TMP_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T\/.+/u
+const RM_TEMP_NAME_RE = /^\.?(?:tmp|temp)(?:[-_.].*)?$/u
+const RM_EXPANSION_RE = /[$`*?\[\]{}]/u
+const CREDENTIAL_SAFE_READERS = new Set(['cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'stat', 'ls', 'diff'])
+const ENV_SENSITIVE_NAME_RE = /(?:SECRET|TOKEN|PASS(?:WD|WORD)?|KEY|AUTH|CRED(?:ENTIAL)?|COOKIE|SESSION|PRIVATE|CERT|SIG(?:NATURE|NING)?|WEBHOOK|DSN|JWT|BEARER|OAUTH|PEM|PROXY|(?:DATABASE|DB|POSTGRES|MYSQL|REDIS|MONGO|AMQP)_?UR[IL]|(?:^|_)PAT(?:$|_))/iu
+const ENV_FILTER_ANCHORED_RE = /^\^([A-Za-z_][A-Za-z0-9_]*)=$/u
+const INLINE_ENV_LITERAL_RE = /(?<![\w.])\.env(?!\.(?:example|sample|template|dist)\b)(?![A-Za-z0-9_])/iu
+const STDIN_DEVNULL_RE = /(?<![<>&0-9])0?<\s*\/dev\/null(?=$|[\s;|&)<>])/u
+const ENV_REDIRECT_RE = /(?<![<>&0-9])0?<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
+const TIMEOUT_DURATION_RE = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhdSMHD]?$/u
+const SECRET_PLACEHOLDERS = new Set(['AKIAIOSFODNN7EXAMPLE'])
+
 function isSimpleReadOnlyInspection(command) {
   if (/[$`|;&><\n]/u.test(command)) return false
   if (/(?:^|\s)(?:-c|--exec|-exec|-e|--output|--ext-diff|--textconv)(?:\s|=|$)/u.test(command)) return false
@@ -72,47 +97,21 @@ function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function hasNul(value) {
-  return typeof value === 'string' && value.includes('\0')
-}
-
-function validatePathString(value, label) {
-  if (typeof value !== 'string' || value.length === 0 || value.trim().length === 0 || hasNul(value)) {
-    throw new TypeError(`dsh-pure guard ${label} must be a non-empty string without NUL`)
-  }
-  return value
-}
-
-/**
- * Returns true if a bash command attempts to directly invoke `agy_run.py`.
- * Only blocks bash tool calls; Host role tools spawn `agy_run.py` directly
- * outside `bash` and are unaffected.
- * Note: static pattern check covers common direct/redirect/quoted/glob/-m forms;
- * arbitrary indirect execution via external scripts cannot be statically decided.
- */
 export function isDirectAgyRunnerBashCommand(command, bundledRunnerPath = BUNDLED_AGY_RUNNER) {
   if (typeof command !== 'string' || command.trim().length === 0) return false
-  // Join bash line continuations first (e.g. `agy_\<newline>run.py`).
   const joined = command.replace(/\\\r?\n/gu, '')
   if (isSimpleReadOnlyInspection(joined)) return false
-  // Collapse simple backslash escapes and intra-word quotes (e.g. agy""_run.py, agy\_run.py)
   const unescaped = joined.replace(/\\(.)/gu, '$1')
   const quoteCollapsed = unescaped.replace(/["']/gu, '')
   for (const view of [joined, unescaped, quoteCollapsed]) {
     if (DIRECT_AGY_RUNNER_RE.test(view) || DIRECT_AGY_MODULE_RE.test(view) || DIRECT_AGY_GLOB_RE.test(view)) {
       return true
     }
-    if (bundledRunnerPath && view.includes(bundledRunnerPath)) {
-      return true
-    }
+    if (bundledRunnerPath && view.includes(bundledRunnerPath)) return true
     const hasPython = PYTHON_INTERPRETER_RE.test(view)
     const mentionsRunnerModule = AGY_RUNNER_MODULE_TOKEN_RE.test(view)
     const mentionsScriptsDir = EASYAGY_SCRIPTS_PATH_RE.test(view)
-    // `PYTHONPATH=skills/easyagy/scripts python3 -c "import agy_run"` and
-    // `python3 -c "import agy_run"` bypass a `.py`/`-m`-only pattern.
     if (hasPython && mentionsRunnerModule) return true
-    // `cd skills/easyagy/scripts && python3 *.py start` and any interpreter /
-    // shell / wildcard-script execution that reaches the easyagy scripts dir.
     if (mentionsScriptsDir && (hasPython || PYTHON_GLOB_SCRIPT_RE.test(view) || SCRIPT_GLOB_RE.test(view) || SHELL_EXECUTION_RE.test(view))) {
       return true
     }
@@ -124,23 +123,7 @@ export function normalizeConfig(config = {}) {
   if (!isPlainObject(config)) throw new TypeError('dsh-pure guard config must be an object')
   const enableChecker = config.enableChecker ?? true
   if (typeof enableChecker !== 'boolean') throw new TypeError('dsh-pure guard enableChecker must be a boolean')
-  const checkerPath = config.checkerPath === undefined ? undefined : validatePathString(config.checkerPath, 'checkerPath')
-  const pythonPath = config.pythonPath === undefined ? undefined : validatePathString(config.pythonPath, 'pythonPath')
-  const timeoutMs = config.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600000) {
-    throw new TypeError('dsh-pure guard timeoutMs must be an integer in 1..600000')
-  }
-  const maxOutputBytes = config.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES
-  if (!Number.isInteger(maxOutputBytes) || maxOutputBytes < 1024 || maxOutputBytes > 4194304) {
-    throw new TypeError('dsh-pure guard maxOutputBytes must be an integer in 1024..4194304')
-  }
-  return Object.freeze({
-    enableChecker,
-    ...(checkerPath === undefined ? {} : { checkerPath }),
-    ...(pythonPath === undefined ? {} : { pythonPath }),
-    timeoutMs,
-    maxOutputBytes,
-  })
+  return Object.freeze({ enableChecker })
 }
 
 function compileRule(pattern) {
@@ -269,56 +252,560 @@ export function isSensitivePath(rawPath, cwd = process.cwd(), pack = loadRulePac
   return resolved !== undefined && pathIsSensitive(resolved, pack, allowSafeCredentialPaths)
 }
 
-export function buildCheckerPayload(exec) {
-  const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
-  let input = args
-  if (exec?.name === 'edit' && typeof args.new_string === 'string') {
-    input = {
-      ...args,
-      file_path: args.file_path,
-      content: args.new_string,
+// ============================================================================
+// Lightweight pure-JS command & write guard
+// ============================================================================
+
+function splitOutsideQuotes(text, seps) {
+  const ordered = [...seps].sort((a, b) => b.length - a.length)
+  const parts = []
+  let buf = ''
+  let quote = null
+  let atWordStart = true
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (quote === "'") {
+      buf += ch
+      if (ch === "'") quote = null
+      continue
     }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < text.length) {
+        buf += text.slice(i, i + 2)
+        i++
+        continue
+      }
+      buf += ch
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === '\\' && i + 1 < text.length) {
+      buf += text.slice(i, i + 2)
+      i++
+      atWordStart = false
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      buf += ch
+      atWordStart = false
+      continue
+    }
+    if (atWordStart && ch === '#') {
+      const nl = text.indexOf('\n', i)
+      i = nl === -1 ? text.length : nl - 1
+      atWordStart = true
+      continue
+    }
+    const two = text.slice(i, i + 2)
+    if (two === '<&' || two === '>&' || two === '&>') {
+      buf += two
+      i++
+      atWordStart = true
+      continue
+    }
+    let matched = null
+    for (const sep of ordered) {
+      if (text.startsWith(sep, i)) {
+        if (sep === '|' && text.startsWith('||', i)) continue
+        matched = sep
+        break
+      }
+    }
+    if (matched !== null) {
+      if (buf.trim()) parts.push(buf.trim())
+      buf = ''
+      i += matched.length - 1
+      atWordStart = true
+      continue
+    }
+    buf += ch
+    atWordStart = /\s/u.test(ch) || ';|&()<>'.includes(ch)
   }
-  const payload = {
-    toolName: exec?.name,
-    input,
-    policyProfile: 'auto',
-    hostCapabilities: { stdinDevnull: true },
-  }
-  const cwd = exec?.agent?.session?.header?.cwd
-  if (typeof cwd === 'string' && cwd.length > 0) payload.cwd = cwd
-  return payload
+  if (buf.trim()) parts.push(buf.trim())
+  return parts
 }
 
-export async function mapAutoVerdict(verdict, next) {
-  if (verdict === undefined) return next()
-  switch (verdict?.decision) {
-    case 'allow':
-      return next()
-    case 'deny':
-    case 'fix': {
-      const reason = typeof verdict.reason === 'string' && verdict.reason
-        ? verdict.reason
-        : 'dsh-pure auto guard denied the call.'
-      const fixed = typeof verdict.fixed_command === 'string' ? verdict.fixed_command : ''
-      if (!fixed) return { kind: 'deny', reason }
-      return {
-        kind: 'deny',
-        reason: `${reason}\n修复后的完整命令：${fixed}\n预执行钩子不能改写已记录/已展示的参数；请按修复后的命令重新调用。`,
+function tokenize(segment) {
+  const tokens = []
+  let cur = ''
+  let inToken = false
+  let quote = null
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      else cur += ch
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < segment.length) {
+        cur += segment[i + 1]
+        i++
+      } else if (ch === '"') {
+        quote = null
+      } else {
+        cur += ch
+      }
+      continue
+    }
+    if (/\s/u.test(ch)) {
+      if (inToken) {
+        tokens.push(cur)
+        cur = ''
+        inToken = false
+      }
+      continue
+    }
+    inToken = true
+    if (ch === '\\' && i + 1 < segment.length) {
+      cur += segment[i + 1]
+      i++
+    } else if (ch === "'" || ch === '"') {
+      quote = ch
+    } else {
+      cur += ch
+    }
+  }
+  if (inToken) tokens.push(cur)
+  return tokens
+}
+
+function stripRedirects(args) {
+  const out = []
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (/^(?:\d*|&)[<>]+$/u.test(a)) {
+      i++
+      continue
+    }
+    if (/^(?:\d*|&)[<>]/u.test(a)) continue
+    out.push(a)
+  }
+  return out
+}
+
+function unwrapCommand(tokens) {
+  let i = 0
+  let hasTimeout = false
+  let envIndex = -1
+  while (i < tokens.length) {
+    let tok = tokens[i]
+    if (/^(?:\d*|&)[<>]+$/u.test(tok)) {
+      i += 2
+      continue
+    }
+    if (/^(?:\d*|&)[<>]/u.test(tok)) {
+      i++
+      continue
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/u.test(tok)) {
+      i++
+      continue
+    }
+    tok = tok.replace(/^[({!]+/u, '')
+    if (!tok) {
+      i++
+      continue
+    }
+    const base = basename(tok)
+    if (base === 'timeout' || base === 'gtimeout') {
+      i++
+      while (i < tokens.length && tokens[i].startsWith('-')) {
+        const flag = tokens[i]
+        i += (flag === '-k' || flag === '-s' || flag === '--kill-after' || flag === '--signal') ? 2 : 1
+      }
+      if (i < tokens.length && TIMEOUT_DURATION_RE.test(tokens[i])) {
+        const val = Number.parseFloat(tokens[i].replace(/[smhdSMHD]$/u, ''))
+        if (Number.isFinite(val) && val > 0) hasTimeout = true
+        i++
+      }
+      continue
+    }
+    if (PREFIX_WRAPPERS.has(base)) {
+      i++
+      if (base === 'env') {
+        envIndex = i
+        while (i < tokens.length && tokens[i].startsWith('-')) {
+          const f = tokens[i]
+          if (f === '--') { i++; break }
+          i += (f === '-u' || f === '-C' || f === '-S' || f === '--unset' || f === '--chdir') ? 2 : 1
+        }
+        continue
+      }
+      while (i < tokens.length && tokens[i].startsWith('-')) {
+        const f = tokens[i]
+        i += (f === '-u' || f === '-g' || f === '-n' || f === '-C') ? 2 : 1
+      }
+      continue
+    }
+    return { base, args: tokens.slice(i + 1), hasTimeout, envDump: false }
+  }
+  const envDump = envIndex >= 0 && !tokens.slice(envIndex).some(t => t === '-h' || t === '--help' || t === '--version')
+  return { base: '', args: [], hasTimeout, envDump }
+}
+
+function findFixedSecret(text, pack) {
+  if (typeof text !== 'string' || text.length === 0 || !pack) return undefined
+  for (const rule of pack.fixed) {
+    rule.regex.lastIndex = 0
+    const match = rule.regex.exec(text)
+    if (match && !SECRET_PLACEHOLDERS.has(match[0])) return rule.name
+  }
+  return undefined
+}
+
+function isPositiveNumber(val, integerOnly = false) {
+  if (typeof val !== 'string' || val.length === 0) return false
+  if (integerOnly) return /^\d+$/u.test(val) && Number.parseInt(val, 10) >= 1
+  const n = Number(val)
+  return Number.isFinite(n) && n > 0
+}
+
+function topIsBatch(args, platform = process.platform) {
+  const clean = stripRedirects(args)
+  if (platform === 'darwin') {
+    for (let i = 0; i < clean.length; i++) {
+      const a = clean[i]
+      const val = a === '-l' ? clean[i + 1] : (a.startsWith('-l') ? a.slice(2) : undefined)
+      if (val !== undefined) return isPositiveNumber(val, true) && Number.parseInt(val, 10) <= 20
+    }
+    return false
+  }
+  if (platform === 'linux') {
+    let hasB = false
+    let validN = false
+    for (let i = 0; i < clean.length; i++) {
+      const a = clean[i]
+      if (a === '--batch' || (a.startsWith('-') && !a.startsWith('--') && a.includes('b'))) hasB = true
+      if (a === '-n' || a === '--iterations') {
+        const v = clean[i + 1]
+        if (isPositiveNumber(v, true) && Number.parseInt(v, 10) <= 20) validN = true
+        i++
+      } else if (a.startsWith('--iterations=')) {
+        const v = a.slice('--iterations='.length)
+        if (isPositiveNumber(v, true) && Number.parseInt(v, 10) <= 20) validN = true
+      } else if (/^-[^-]*n\d+$/u.test(a)) {
+        const v = a.slice(a.indexOf('n') + 1)
+        if (isPositiveNumber(v, true) && Number.parseInt(v, 10) <= 20) validN = true
       }
     }
-    case 'force_ask':
-      return {
-        kind: 'deny',
-        reason: 'dsh-pure auto guard returned force_ask, violating the automatic profile contract (fail-closed).',
-      }
-    default:
-      return {
-        kind: 'deny',
-        reason: `dsh-pure auto guard returned unknown decision ${JSON.stringify(verdict?.decision)} (fail-closed).`,
-      }
+    return hasB && validN
   }
+  return false
 }
+
+function checkNetworkTimeout(base, args, hasTimeout) {
+  if (hasTimeout) return undefined
+  if (base === 'ssh' || base === 'scp') {
+    return `远程命令 \`${base}\` 必须加外层硬超时（如 \`timeout 30\` / \`gtimeout 30\`），防止阻塞。`
+  }
+  const specs = {
+    curl: { shorts: ['-m'], longs: ['--max-time'], intOnly: false, hint: '`-m 15` / `--max-time 15`' },
+    wget: { shorts: ['-T'], longs: ['--timeout'], intOnly: false, hint: '`-T 15` / `--timeout=15`' },
+    nc: { shorts: ['-w', '-G'], longs: [], intOnly: false, hint: '`-w 5`' },
+    ping: { shorts: ['-c'], longs: [], intOnly: true, hint: '`-c 4`' },
+  }
+  const spec = specs[base]
+  if (!spec) return undefined
+  const clean = stripRedirects(args)
+  for (let i = 0; i < clean.length; i++) {
+    const a = clean[i]
+    if (a === '--') break
+    if (spec.shorts.includes(a) || spec.longs.includes(a)) {
+      if (isPositiveNumber(clean[i + 1], spec.intOnly)) return undefined
+      return `网络命令 \`${base}\` 的超时参数必须为正数（如 ${spec.hint}）。`
+    }
+    for (const s of spec.shorts) {
+      if (a.startsWith(s) && a.length > s.length) {
+        if (isPositiveNumber(a.slice(s.length), spec.intOnly)) return undefined
+        return `网络命令 \`${base}\` 的超时参数必须为正数（如 ${spec.hint}）。`
+      }
+    }
+    for (const l of spec.longs) {
+      if (a.startsWith(`${l}=`)) {
+        if (isPositiveNumber(a.slice(l.length + 1), spec.intOnly)) return undefined
+        return `网络命令 \`${base}\` 的超时参数必须为正数（如 ${spec.hint}）。`
+      }
+    }
+  }
+  return `网络命令 \`${base}\` 必须显式设置硬超时（如 ${spec.hint} 或外层 \`timeout\`），防止卡死。`
+}
+
+function isStrictSubpath(target, root) {
+  const rel = relative(root, target)
+  return rel.length > 0 && rel !== '.' && rel !== '..' && !rel.startsWith('..') && !isAbsolute(rel)
+}
+
+function isCriticalTarget(raw, cwd) {
+  const stripped = raw.trim().replace(/\/+(?:\*+|\.\*)\/*$/u, '') || (raw.trim().startsWith('/') ? '/' : '.')
+  if (stripped === '/' || stripped === '~' || stripped === '$HOME' || stripped === '${HOME}' || stripped === '.' || stripped === '..') {
+    return true
+  }
+  if (RM_EXPANSION_RE.test(stripped)) return false
+  const resolved = normalizePath(stripped, cwd)
+  if (!resolved) return false
+  const real = resolvedPathWithSuffix(resolved) ?? resolved
+  if (real === '/') return true
+  const home = resolve(homedir())
+  if (real === home || isStrictSubpath(home, real)) return true
+  const cwdReal = resolvedPathWithSuffix(resolve(cwd)) ?? resolve(cwd)
+  if (real === cwdReal || isStrictSubpath(cwdReal, real)) return true
+  return false
+}
+
+function isDisposableRmTarget(raw, cwd, pack) {
+  if (!raw || RM_EXPANSION_RE.test(raw)) return false
+  const resolved = normalizePath(raw, cwd)
+  if (!resolved) return false
+  const real = resolvedPathWithSuffix(resolved) ?? resolved
+  if (real.split('/').includes('.git')) return false
+  if (pack && isSensitivePath(real, cwd, pack, { allowSafeCredentialPaths: false })) return false
+  if (RM_MACOS_TMP_RE.test(real) || RM_TEMP_ROOTS.some(r => isStrictSubpath(real, r))) return true
+  const cwdReal = resolvedPathWithSuffix(resolve(cwd)) ?? resolve(cwd)
+  if (!isStrictSubpath(real, cwdReal)) return false
+  const relParts = relative(cwdReal, real).split('/').filter(Boolean)
+  return relParts.some(p => RM_DISPOSABLE_DIRS.has(p) || RM_TEMP_NAME_RE.test(p))
+}
+
+function checkRm(args, cwd, pack) {
+  const clean = stripRedirects(args)
+  let recursive = false
+  const targets = []
+  let afterDash = false
+  for (const a of clean) {
+    if (!afterDash && a === '--') { afterDash = true; continue }
+    if (!afterDash && a.startsWith('-')) {
+      if (a === '--recursive' || (!a.startsWith('--') && /[rR]/u.test(a.slice(1)))) recursive = true
+      continue
+    }
+    targets.push(a)
+  }
+  if (!recursive) return undefined
+  for (const t of targets) {
+    if (isCriticalTarget(t, cwd)) {
+      return `拒绝递归删除根目录、家目录、当前工作目录或其上级 \`${t}\`。`
+    }
+  }
+  if (targets.length > 0 && targets.every(t => isDisposableRmTarget(t, cwd, pack))) return undefined
+  return `拒绝递归删除非临时/非可重建目标（${targets.slice(0, 3).join('、') || 'rm -r'}）；如确需删除请由用户手工执行。`
+}
+
+function checkDiskAndPerms(base, args, cwd) {
+  if (base === 'dd') {
+    for (const a of stripRedirects(args)) {
+      if (a.startsWith('of=')) {
+        const dest = a.slice(3).replace(/^\/+/u, '/')
+        if (dest.startsWith('/dev/') && !SAFE_DEV_SINKS.has(dest) && !/^\/dev\/(?:fd|pts|shm)\//u.test(dest)) {
+          return `禁止写入磁盘/设备节点 \`${dest}\`。`
+        }
+      }
+    }
+  }
+  if (base === 'mkfs' || base.startsWith('mkfs.') || base.startsWith('newfs_') || base === 'wipefs' || base === 'blkdiscard') {
+    return `禁止格式化或擦除磁盘设备 \`${base}\`。`
+  }
+  if (base === 'diskutil') {
+    const pos = stripRedirects(args).filter(a => !a.startsWith('-')).map(a => a.toLowerCase())
+    if (pos[0] && (DISKUTIL_DESTRUCTIVE.has(pos[0]) || pos[0].startsWith('erase') || (pos[0] === 'apfs' && pos[1] && /^(?:delete|erase)/u.test(pos[1])))) {
+      return `禁止执行破坏性磁盘操作 \`diskutil ${pos.slice(0, 2).join(' ')}\`。`
+    }
+  }
+  if (base === 'chmod' || base === 'chown' || base === 'chgrp') {
+    const clean = stripRedirects(args)
+    const recursive = clean.some(a => a === '--recursive' || (a.startsWith('-') && !a.startsWith('--') && a.includes('R')))
+    if (recursive) {
+      const targets = clean.filter(a => !a.startsWith('-')).slice(1)
+      for (const t of targets) {
+        if (isCriticalTarget(t, cwd)) return `禁止对根目录/家目录/工作目录递归修改权限或属主 \`${t}\`。`
+      }
+    }
+  }
+  return undefined
+}
+
+function checkGit(args) {
+  const clean = stripRedirects(args)
+  let i = 0
+  while (i < clean.length && clean[i].startsWith('-')) {
+    const f = clean[i]
+    i += (f === '-C' || f === '-c' || f === '--git-dir' || f === '--work-tree') ? 2 : 1
+  }
+  const sub = clean[i]
+  if (!sub) return undefined
+  const rest = clean.slice(i + 1)
+  if (sub === 'reset' && rest.includes('--hard')) return '拒绝执行不可逆的 `git reset --hard`。'
+  if (sub === 'clean' && rest.some(a => a === '--force' || (/^-[^-]*f/u.test(a))) && !rest.some(a => a === '--dry-run' || /^-[^-]*n/u.test(a))) {
+    return '拒绝执行不可逆的 `git clean -f`。'
+  }
+  if (sub === 'push' && rest.some(a => a === '--force' || a === '-f' || a.startsWith('--force-with-lease') || (a.startsWith('+') && a.length > 1))) {
+    return '拒绝执行强推 `git push --force`。'
+  }
+  if (sub === 'branch' && (rest.some(a => /^-[^-]*D/u.test(a)) || (rest.some(a => a === '-d' || a === '--delete') && rest.some(a => a === '-f' || a === '--force')))) {
+    return '拒绝强制删除分支 `git branch -D`。'
+  }
+  if (sub === 'rebase' || sub === 'filter-branch') return `拒绝改写提交历史的 \`git ${sub}\`。`
+  if (sub === 'stash' && rest.some(a => a === 'drop' || a === 'clear')) return '拒绝不可逆的 `git stash drop/clear`。'
+  if (sub === 'worktree' && rest[0] === 'remove' && rest.some(a => a === '-f' || a === '--force')) {
+    return '拒绝强制删除工作树 `git worktree remove --force`。'
+  }
+  return undefined
+}
+
+function isSafeEnvPipe(stages, segIdx) {
+  if (segIdx + 1 >= stages.length) return false
+  const nextTokens = stripRedirects(tokenize(stages[segIdx + 1]))
+  if (nextTokens.length === 0) return false
+  const cmd = basename(nextTokens[0])
+  if (cmd !== 'grep' && cmd !== 'egrep') return false
+  const pattern = nextTokens.slice(1).find(t => !t.startsWith('-'))
+  if (!pattern) return false
+  const m = ENV_FILTER_ANCHORED_RE.exec(pattern)
+  return m !== null && !ENV_SENSITIVE_NAME_RE.test(m[1])
+}
+
+export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack(), platform = process.platform, depth = 0 } = {}) {
+  if (typeof command !== 'string' || command.trim().length === 0) return undefined
+  if (depth > MAX_CMD_DEPTH) return '命令嵌套过深，已阻断。'
+
+  const secretHit = findFixedSecret(command, pack)
+  if (secretHit) return `命令行包含疑似敏感凭据（${secretHit}），已阻断。`
+
+  const statements = splitOutsideQuotes(command, ['&&', '||', ';', '\n'])
+  for (const stmt of statements) {
+    const stages = splitOutsideQuotes(stmt, ['|'])
+    const stageBases = stages.map(s => unwrapCommand(tokenize(s)).base)
+    for (let i = 0; i < stageBases.length; i++) {
+      if (stageBases[i] === 'curl' || stageBases[i] === 'wget') {
+        if (stageBases.slice(i + 1).some(b => PIPE_SHELL_TARGETS.has(b))) {
+          return '拒绝将网络下载内容直接管道交给 shell 执行（`curl|sh`）。'
+        }
+      }
+    }
+
+    for (let segIdx = 0; segIdx < stages.length; segIdx++) {
+      const seg = stages[segIdx]
+      const tokens = tokenize(seg)
+      const { base, args, hasTimeout, envDump } = unwrapCommand(tokens)
+
+      if (segIdx > 0 && STDIN_FILTER_CMDS.has(base) && STDIN_DEVNULL_RE.test(seg)) {
+        return `管道非首段的 \`${base}\` 带 \`</dev/null\` 会截断上游输出导致空结果，请移除该重定向。`
+      }
+
+      // Check `< .env*` input redirects
+      ENV_REDIRECT_RE.lastIndex = 0
+      let redir
+      while ((redir = ENV_REDIRECT_RE.exec(seg)) !== null) {
+        if (pack && testRegex(pack.envFile.regex, redir[1])) {
+          return `拒绝重定向读取环境变量文件 \`${redir[1]}\`。`
+        }
+      }
+
+      if (envDump) {
+        if (!isSafeEnvPipe(stages, segIdx)) return '拒绝打印全部环境变量（可能暴露密钥）。'
+        continue
+      }
+      if (!base) continue
+
+      if (base === 'printenv') {
+        const vars = stripRedirects(args).filter(a => !a.startsWith('-'))
+        if (vars.length === 0) {
+          if (!isSafeEnvPipe(stages, segIdx)) return '拒绝打印全部环境变量（可能暴露密钥）。'
+        } else if (vars.some(v => ENV_SENSITIVE_NAME_RE.test(v))) {
+          return '拒绝读取疑似敏感环境变量。'
+        }
+      }
+
+      // Recursively inspect `sh -c` / `bash -lc` / `zsh -c`
+      if (SHELL_CMDS.has(base)) {
+        const cIdx = args.findIndex(a => a === '-c' || /^-[^-]*c$/u.test(a))
+        if (cIdx >= 0 && typeof args[cIdx + 1] === 'string') {
+          const nested = checkCommand(args[cIdx + 1], { cwd, pack, platform, depth: depth + 1 })
+          if (nested) return nested
+        }
+      }
+
+      // 1. Anti-hang
+      if (INTERACTIVE_CMDS.has(base)) {
+        return `禁止执行交互式命令 \`${base}\`（会阻塞卡死），请改用非交互替代方案。`
+      }
+      if (base === 'top' && !topIsBatch(args, platform)) {
+        const hint = platform === 'darwin' ? 'macOS 请用 `top -l 1`' : 'Linux 请用 `top -b -n 1`'
+        return `禁止无批处理参数执行 \`top\`（${hint}）。`
+      }
+      const netErr = checkNetworkTimeout(base, args, hasTimeout)
+      if (netErr) return netErr
+
+      // 2. Dangerous operations
+      const diskErr = checkDiskAndPerms(base, args, cwd)
+      if (diskErr) return diskErr
+      if (base === 'rm') {
+        const rmErr = checkRm(args, cwd, pack)
+        if (rmErr) return rmErr
+      }
+      if (base === 'find') {
+        const clean = stripRedirects(args)
+        if (clean.includes('-delete')) return '拒绝批量删除命令 `find -delete`。'
+        const execIdx = clean.findIndex(a => a === '-exec' || a === '-execdir' || a === '-ok' || a === '-okdir')
+        if (execIdx >= 0 && ['rm', 'rmdir', 'shred'].includes(basename(clean[execIdx + 1] ?? ''))) {
+          return '拒绝批量删除命令 `find -exec rm`。'
+        }
+      }
+      if (base === 'git') {
+        const gitErr = checkGit(args)
+        if (gitErr) return gitErr
+      }
+
+      // 3. Secrets & .env access via bash
+      if ((base.startsWith('python') || base === 'node' || base === 'nodejs') && args.some(a => INLINE_ENV_LITERAL_RE.test(a) || (pack && testRegex(pack.sensitiveDir.regex, a)))) {
+        return '拒绝在内联脚本中直接访问 `.env` 或敏感凭据目录。'
+      }
+      const keyCmd = (base === 'ssh' || base === 'scp') && args.includes('-i') || base === 'ssh-add' || base === 'ssh-keygen'
+      if (!keyCmd && pack) {
+        const allowSafe = CREDENTIAL_SAFE_READERS.has(base) && !/>/u.test(seg)
+        for (const rawArg of stripRedirects(args)) {
+          if (rawArg.startsWith('-') || rawArg.includes('://')) continue
+          const candidate = rawArg.includes('=') ? rawArg.split('=').slice(1).join('=') : rawArg
+          if (!candidate) continue
+          if (testRegex(pack.envFile.regex, candidate) || isSensitivePath(candidate, cwd, pack, { allowSafeCredentialPaths: allowSafe })) {
+            return `拒绝通过 \`${base}\` 访问敏感文件或凭据目录（\`${basename(candidate) || candidate}\`）。`
+          }
+        }
+      }
+    }
+  }
+  return undefined
+}
+
+export function checkWritePayload(exec, pack) {
+  const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
+  const texts = []
+  for (const key of ['content', 'new_string', 'newText', 'ReplacementContent']) {
+    if (typeof args[key] === 'string') texts.push(args[key])
+  }
+  if (Array.isArray(args.edits)) {
+    for (const item of args.edits) {
+      if (!isPlainObject(item)) continue
+      for (const key of ['new_string', 'newText', 'content', 'ReplacementContent']) {
+        if (typeof item[key] === 'string') texts.push(item[key])
+      }
+      if (Array.isArray(item.lines)) {
+        for (const line of item.lines) {
+          if (typeof line === 'string') texts.push(line)
+        }
+      }
+    }
+  }
+  for (const text of texts) {
+    const hit = findFixedSecret(text, pack)
+    if (hit) return `写入内容包含疑似敏感凭据（${hit}），已阻断。`
+  }
+  return undefined
+}
+
+// ============================================================================
+// Output redaction & sensitive path filtering (post-execute / execute)
+// ============================================================================
 
 function replacePatternChunked(text, regex, replacement) {
   if (text.length === 0) return text
@@ -588,195 +1075,8 @@ async function applyResultGuard(exec, result, next, pack, logger) {
   }
 }
 
-function checkerPathOf(cfg, env = process.env) {
-  return cfg.checkerPath
-    ?? env.DSH_PURE_CHECKER_PATH
-    ?? env.EASYAI_CHECK_COMMAND
-    ?? BUNDLED_CHECKER
-}
-
-function parsePythonVersion(text) {
-  const match = /^(\d+)\.(\d+)(?:\.(\d+))?/.exec(String(text))
-  return match === null ? undefined : { major: Number(match[1]), minor: Number(match[2]) }
-}
-
-export function resolveRuntimePython({
-  platform = process.platform,
-  runtimeRoot,
-  dshHome = process.env.DSH_HOME,
-  home = homedir(),
-  exists = existsSync,
-} = {}) {
-  const root = runtimeRoot ?? join(dshHome && dshHome.trim().length > 0 ? dshHome : join(home, '.dsh'), 'dsh-runtimes', 'dsh-primary-runtime')
-  let info
-  try {
-    info = JSON.parse(readFileSync(join(root, 'runtime.json'), 'utf8'))
-  } catch {
-    return undefined
-  }
-  const version = parsePythonVersion(info?.python)
-  const versionName = version === undefined ? undefined : `python${version.major}.${version.minor}`
-  const names = platform === 'win32'
-    ? [
-        ...(versionName === undefined ? [] : [`dependencies/python/${versionName}.exe`]),
-        'dependencies/python/python.exe',
-        'dependencies/python/Scripts/python.exe',
-        'dependencies/python/bin/python.exe',
-      ]
-    : [
-        ...(versionName === undefined ? [] : [`dependencies/python/bin/${versionName}`]),
-        'dependencies/python/bin/python3',
-      ]
-  for (const nameItem of names) {
-    const candidate = join(root, ...nameItem.split('/'))
-    if (exists(candidate)) return candidate
-  }
-  return undefined
-}
-
-export function pythonCandidates(cfg, options = {}) {
-  const env = options.env ?? process.env
-  const candidates = []
-  const add = value => {
-    if (typeof value === 'string' && value.length > 0 && !candidates.includes(value)) candidates.push(value)
-  }
-  add(cfg.pythonPath)
-  add(env.DSH_PURE_PYTHON_PATH)
-  add(resolveRuntimePython(options))
-  add(options.platform === 'win32' ? 'python' : 'python3')
-  add('python')
-  return candidates
-}
-
-function parseCheckerResult(stdout) {
-  const raw = stdout.trim()
-  if (raw === '') return { kind: 'allow' }
-  try {
-    const value = JSON.parse(raw)
-    if (!isPlainObject(value) || typeof value.decision !== 'string') {
-      return { kind: 'error', message: 'checker JSON has no string decision' }
-    }
-    return { kind: 'verdict', verdict: value }
-  } catch {
-    return { kind: 'error', message: 'checker output is not valid JSON' }
-  }
-}
-
-// shortcut: each guarded bash/write/edit call currently cold-starts Python
-// (probeChecker at plugin load; runChecker per call). This is bounded by
-// timeoutMs/maxOutputBytes and keeps the checker zero-state; if profiling shows
-// edit-heavy latency, evolve this to a persistent JSON-RPC worker.
-function runChecker(cfg, payload, signal) {
-  return new Promise(resolvePromise => {
-    let settled = false
-    let timedOut = false
-    let overflow = false
-    let total = 0
-    const out = []
-    const err = []
-    let timer = null
-    let child = null
-    const finish = result => {
-      if (settled) return
-      settled = true
-      if (timer !== null) clearTimeout(timer)
-      if (signal) signal.removeEventListener('abort', onAbort)
-      resolvePromise(result)
-    }
-    const kill = () => {
-      if (child === null || child.killed) return
-      try { child.kill('SIGKILL') } catch {}
-    }
-    const onAbort = () => {
-      kill()
-      finish({ kind: 'cancel' })
-    }
-    if (signal?.aborted) {
-      finish({ kind: 'cancel' })
-      return
-    }
-    if (signal) signal.addEventListener('abort', onAbort, { once: true })
-    try {
-      child = spawn(cfg.pythonPath, [cfg.checkerPath, '--mode', 'json'], { stdio: ['pipe', 'pipe', 'pipe'] })
-    } catch (error) {
-      finish({ kind: 'error', message: error instanceof Error ? error.message : String(error) })
-      return
-    }
-    timer = setTimeout(() => {
-      timedOut = true
-      kill()
-    }, cfg.timeoutMs)
-    timer.unref?.()
-    child.stdout.on('data', chunk => {
-      total += chunk.length
-      if (total > cfg.maxOutputBytes) {
-        overflow = true
-        kill()
-        return
-      }
-      out.push(chunk)
-    })
-    child.stderr.on('data', chunk => {
-      if (err.reduce((sum, item) => sum + item.length, 0) < 4096) err.push(chunk)
-    })
-    child.on('error', error => finish({ kind: 'error', message: error instanceof Error ? error.message : String(error) }))
-    child.on('close', (code, signalName) => {
-      if (signal?.aborted) {
-        finish({ kind: 'cancel' })
-        return
-      }
-      if (timedOut) {
-        finish({ kind: 'error', message: `checker timed out after ${cfg.timeoutMs}ms` })
-        return
-      }
-      if (overflow) {
-        finish({ kind: 'error', message: `checker output exceeded ${cfg.maxOutputBytes} bytes` })
-        return
-      }
-      if (code !== 0) {
-        const stderr = Buffer.concat(err).toString('utf8').trim().slice(0, 500)
-        finish({
-          kind: 'error',
-          message: `checker exited ${code === null ? `by signal ${signalName}` : `with code ${code}`}${stderr ? `: ${stderr}` : ''}`,
-        })
-        return
-      }
-      finish(parseCheckerResult(Buffer.concat(out).toString('utf8')))
-    })
-    child.stdin.on('error', () => {})
-    child.stdin.end(JSON.stringify(payload))
-  })
-}
-
-function probeChecker(cfg) {
-  const payload = {
-    toolName: 'bash',
-    input: { command: '$CMD' },
-    policyProfile: 'auto',
-    hostCapabilities: { stdinDevnull: true },
-  }
-  const probe = spawnSync(cfg.pythonPath, [cfg.checkerPath, '--mode', 'json'], {
-    input: JSON.stringify(payload),
-    encoding: 'utf8',
-    timeout: cfg.probeTimeoutMs,
-    maxBuffer: cfg.maxOutputBytes + 1,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-  if (probe.error) return { ok: false, reason: probe.error.code ?? probe.error.message }
-  if (probe.signal) return { ok: false, reason: `signal ${probe.signal}` }
-  if (probe.status !== 0) return { ok: false, reason: `exit ${probe.status}` }
-  const out = (probe.stdout ?? '').trim()
-  if (out === '') return { ok: true }
-  try {
-    const parsed = JSON.parse(out)
-    return { ok: false, reason: `auto profile probe returned ${String(parsed?.decision)}` }
-  } catch {
-    return { ok: false, reason: 'auto profile probe returned invalid JSON' }
-  }
-}
-
 export function apply(ctx, config = {}, internals = {}) {
-  const cfg = { ...normalizeConfig(config), probeTimeoutMs: DEFAULT_PROBE_TIMEOUT_MS }
+  const cfg = normalizeConfig(config)
   const logger = ctx.logger
   const loadPack = internals.loadRulePack ?? loadRulePack
   let pack
@@ -808,6 +1108,7 @@ export function apply(ctx, config = {}, internals = {}) {
     return next()
   })
 
+  // Sensitive path pre-execute guardrail for file/search tools
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!PATH_TOOLS.has(exec?.name)) return next()
     if (pack === undefined) {
@@ -834,67 +1135,40 @@ export function apply(ctx, config = {}, internals = {}) {
 
   if (!cfg.enableChecker) return
 
-  const registerCheckerFailClosed = reason => {
-    logger?.warn?.(`dsh-pure auto guard fail-closed: ${reason}`)
-    ctx.on('tools/pre-execute', async (exec, next) => {
-      if (!CHECKER_TOOLS.has(exec?.name)) return next()
-      return { kind: 'deny', reason: `dsh-pure auto guard unavailable (fail-closed): ${reason}` }
-    })
-  }
-
-  let checkerPath
-  let active
-  const attempts = []
-  try {
-    checkerPath = checkerPathOf(cfg)
-  } catch (error) {
-    registerCheckerFailClosed(`cannot resolve checker path: ${error instanceof Error ? error.message : String(error)}`)
-    return
-  }
-  if (!existsSync(checkerPath)) {
-    registerCheckerFailClosed(`checker not found at ${checkerPath}`)
-    return
-  }
-  for (const pythonPath of pythonCandidates(cfg, { env: process.env })) {
-    const candidate = { ...cfg, pythonPath, checkerPath, probeTimeoutMs: DEFAULT_PROBE_TIMEOUT_MS }
-    const result = probeChecker(candidate)
-    if (result.ok) {
-      active = candidate
-      break
-    }
-    attempts.push(`${pythonPath}: ${result.reason}`)
-  }
-  if (active === undefined) {
-    registerCheckerFailClosed(`no usable Python/checker with automatic profile (${attempts.join('; ') || 'none'})`)
-    return
-  }
-
+  // Pure-JS command & write-content guardrail (zero Python subprocess)
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (!CHECKER_TOOLS.has(exec?.name)) return next()
-    const result = await runChecker(active, buildCheckerPayload(exec), exec.signal)
-    if (result.kind === 'allow') return mapAutoVerdict(result.verdict, next)
-    if (result.kind === 'cancel') return { kind: 'cancel' }
-    if (result.kind === 'error') {
-      return { kind: 'deny', reason: `dsh-pure auto guard failed closed: ${result.message}` }
+    if (exec?.name === 'bash') {
+      if (pack === undefined) {
+        return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
+      }
+      const cmd = isPlainObject(exec?.arguments) ? exec.arguments.command : ''
+      const denied = checkCommand(cmd, { cwd: cwdOf(exec), pack })
+      if (denied) return { kind: 'deny', reason: denied }
+      return next()
     }
-    if (result.kind === 'verdict') return mapAutoVerdict(result.verdict, next)
-    return { kind: 'deny', reason: 'dsh-pure auto guard failed closed: unknown result' }
+    if (WRITE_TOOLS.has(exec?.name)) {
+      if (pack === undefined) {
+        return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
+      }
+      const denied = checkWritePayload(exec, pack)
+      if (denied) return { kind: 'deny', reason: denied }
+      return next()
+    }
+    return next()
   })
 }
 
 export const __testing = Object.freeze({
-  BUNDLED_CHECKER,
   BUNDLED_AGY_RUNNER,
   CHUNK_SIZE,
   CHUNK_OVERLAP,
-  CHECKER_TOOLS,
   PATH_TOOLS,
+  WRITE_TOOLS,
   LOCAL_CONTENT_TOOLS,
   WEB_CONTENT_TOOLS,
-  checkerPathOf,
-  parseCheckerResult,
-  runChecker,
-  probeChecker,
   replacePatternChunked,
   isSafeCredentialTail,
+  tokenize,
+  splitOutsideQuotes,
+  topIsBatch,
 })

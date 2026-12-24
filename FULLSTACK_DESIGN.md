@@ -49,7 +49,7 @@ mindmap
       starting 由 wait/cancel 对 runner 锁与终态产物自愈，超时转 aborted
       终态 run 记录保留 7 天便于幂等 wait/cancel
     单仓融合与安全迁移
-      同仓 guards/check_command.py 与脱敏规则
+      纯 JS 进程内 guard.js 与 guards/redaction-rules.json 脱敏规则
       bundledSkillDir 零复制挂载内置 Skills
       迁移器安全清理旧 ~/.agents/skills 遮蔽
       保留备份 / 归属校验 / --check / --rollback
@@ -93,7 +93,7 @@ DSH-Pure/
 │   ├── state-store.js              # 基于 DSH storage/storage-domain 的会话角色/工具白名单 + easyagy run 映射库
 │   ├── role-delegation.js          # 5 角色委派工具（parent delivery 立即返回） + easyagy_wait/cancel + 共享 activeHandles + agent/created 裁剪
 │   ├── policy.js                   # 主模式工具白名单（严禁暴露通用 subagent）
-│   ├── guard.js                    # 同仓 check_command.py 自动护栏 + 预 spill 脱敏 + bash 直启 agy_run.py 拒绝
+│   ├── guard.js                    # 纯 JS 轻量命令/写入/路径护栏 + 预 spill 脱敏 + bash 直启 agy_run.py 拒绝
 │   └── preset-locale/dsh-pure/     # 唯一预设中英文文案
 ├── client/                         # DSH Client Slot 原生 React 组件（Plugins 页配置卡 + 会话上下文审计）
 │   ├── index.tsx                   # 唯一手写入口：plugins.bundle.config 配置卡（/dsh-pure RPC）+ 会话侧栏审计（commands）
@@ -106,24 +106,21 @@ DSH-Pure/
 │   ├── base.md                     # 安全与执行底线
 │   ├── profile-fullstack.md        # 工程风格（含 Ponytail 最小实现 + shortcut:）
 │   └── AGENTS.md                   # 自动合成产物（经安全迁移器同步至 ~/.dsh/AGENTS.md）
-├── guards/                         # 原 easy_ai/agent-hooks（随包内置）
-│   ├── check_command.py            # 命令与写入守卫 (policyProfile: "auto")
+├── guards/                         # 脱敏规则源与代码库导出地图（命令守卫已内聚至 plugin/guard.js）
 │   ├── codebase_map.py             # 按需代码库导出地图
 │   ├── redaction-rules.json        # 唯一脱敏规则源
 │   ├── redaction-rules.sha256      # 脱敏规则源完整性哈希
 │   ├── redaction-golden.json       # 脱敏回归金样例
-│   ├── test_check_command.py       # guards pytest 回归（命令/写入/脱敏）
 │   └── test_codebase_map.py        # codebase_map pytest 回归
 ├── skills/                         # 通过 dsh-skill-filesystem bundledSkillDir 零复制挂载
 │   ├── easydev/                    # 全栈工作流编排（架构契约门禁 + 审修软预算 + 调角色委派工具）
 │   ├── easyagy/                    # 未修改 agy 无头 CLI 只读执行器（agy_run.py + 收口后的 SKILL.md）
 │   └── easyresearch/               # 联网深度调研编排（调 delegate_research）
-├── scripts/                        # 规则合成/脱敏导出/安全迁移器/探针与冒烟
+├── scripts/                        # 规则合成/安全迁移器/探针与冒烟
 │   ├── compose-rules.mjs           # 合成 rules/AGENTS.md
 │   ├── build-client.mjs            # esbuild 由 client/index.tsx 单源生成 client/bundle.js（--check 校验同步）
 │   ├── dsh-pure-sync.mjs           # 安全迁移器（归属校验/备份/check/apply/rollback）
 │   ├── dsh-pure-update.mjs         # 包更新封装脚本
-│   ├── export_redaction_rules.py   # 导出脱敏规则与 sha256
 │   ├── phase0-probes.mjs           # Phase 0 实机探针清单与就绪检查
 │   └── sdk-smoke.mjs               # 隔离 SDK 冒烟脚本（initialize 校验）
 └── tests/                          # Node 回归测试（Python 测试位于 guards/ 与 skills/*/tests/）
@@ -205,7 +202,7 @@ flowchart TB
   - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, status: "starting", createdAt }`；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
   - **`starting` 崩溃自愈**：`easyagy_wait` / `easyagy_cancel` 必须同时接受 `starting` 与 `running` 记录。首次访问 `starting` 时，通过 runDir 的 runner 锁/supervisor identity、`meta.json`、`final.json`（或 runner 自身的短 `wait` 探测）纠正状态：进程锁存活则更新为 `running`；已有终态产物则更新为对应终态；若超过宽限期仍无 live lock、无 runner identity、无终态产物，则更新为 `aborted` 并纳入 7 天 GC。宽限期应基于 runner 既有 `SUPERVISOR_START_TIMEOUT`（15 秒）加余量（如 60 秒），不要另造 PID 猜测；`starting` 上的 cancel 也必须幂等并只操作已锁定归属的 runDir。
   - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `easyagy_wait` / `easyagy_cancel` 幂等查询，之后清理。
-  - **所有权与路径强校验**：`easyagy_wait(runId, timeoutSec=45)` 与 `easyagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
+  - **所有权与路径强校验**：`easyagy_wait(runId, timeoutSec=120)` 与 `easyagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
   - **`easyagy_wait` 模型可见结果上限**：压缩后的 `final.json` 投影必须低于 tool-result-pruner 的 `8192` 字符阈值（`cordis.patch.yml`），当前收紧为 `6 KiB` UTF-8 bytes，非结构化 `response` 保留前 `4 * 1024` 字符；仍超限时回退为元数据摘要（`easyagy` 仅保留固定标量白名单 `mode/model/effort/state/final_status/runner_exit_code/timed_out/canceled/structured_output_valid/duration_seconds/run_dir/final_file`，字符串字段再截断到 256 字符），完整产物留在磁盘 `final_file`，禁止把任意大对象原样塞进回退包。
   - **收口 `skills/easyagy/SKILL.md` 与运行护栏**：明确在 `DSH-Pure` 中设计/审查必须通过 `delegate_design`/`delegate_review` + `easyagy_wait`/`easyagy_cancel` 调用。除了技能文本约束，`plugin/guard.js` 的 bash `tools/pre-execute` 还要拒绝模型命令中直接执行包内 `agy_run.py`（含等价绝对路径/脚本名）的调用，使该收口成为 DSH-Pure 内的可执行护栏；Host 角色工具直接启动 runner 的路径不受此 bash guard 影响。
 
@@ -248,7 +245,7 @@ flowchart TB
 
 ### Phase 1：单仓融合、旧技能清理与安全迁移器（1–2 天）
 1. 更名 `@local/dsh-pure`，`engines.dsh` 锁定 `^0.3.0-rc.5`；迁入 `easy_ai` 的 `rules/`、`guards/`、`skills/{easydev,easyagy,easyresearch}`（更新 `easyagy/SKILL.md` 收口调用路径，舍弃 `bench/` 与多宿主脚本）。
-2. `dsh-skill-filesystem` 配置 `bundledSkillDir` 挂载包内 `skills/`；`plugin/guard.js` 默认加载同仓 `guards/check_command.py` 与 `guards/redaction-rules.json`。
+2. `dsh-skill-filesystem` 配置 `bundledSkillDir` 挂载包内 `skills/`；`plugin/guard.js` 在 Host 进程内纯 JS 执行命令/写入/路径守卫，并加载同仓 `guards/redaction-rules.json`。
 3. 实现 `scripts/dsh-pure-sync.mjs`（保留归属校验、冲突阻断、备份、`--check`、`--rollback`）：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理旧 `~/.agents/skills/{easydev,easyagy,easyresearch}` 受管副本。
 4. 在 `plugin/guard.js` 的 bash pre-execute 增加 DSH-Pure 专属规则：拒绝模型直接经 `bash` 执行包内 `agy_run.py`（含等价绝对路径/脚本名）；Host 角色工具直启 runner 不受影响，并补充回归测试。
 

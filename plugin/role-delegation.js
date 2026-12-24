@@ -93,7 +93,7 @@ export const ROLE_TOOL_NAMES = Object.freeze({
 
 // Based on agy_run.py SUPERVISOR_START_TIMEOUT (15s) + 45s safety margin = 60s.
 export const STARTING_GRACE_MS = 60_000
-export const EASYAGY_DEFAULT_WAIT_SEC = 45
+export const EASYAGY_DEFAULT_WAIT_SEC = 120
 export const EASYAGY_GRACE_SEC = 30
 const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
 
@@ -1338,13 +1338,13 @@ export function apply(ctx) {
 
     disposers.push(tools.register({
       name: 'easyagy_wait',
-      description: 'Wait up to timeoutSec (default 45s) for a Host-managed easyagy run by runId.',
+      description: 'Wait up to timeoutSec (default 120s) for a Host-managed easyagy run by runId.',
       parameters: {
         type: 'object',
         required: ['runId'],
         properties: {
           runId: { type: 'string', description: 'Run ID returned by delegate_design or delegate_review.' },
-          timeoutSec: { type: 'integer', description: 'Poll window in seconds (default 45, max 300).' },
+          timeoutSec: { type: 'integer', description: 'Poll window in seconds (default 120, max 300).' },
         },
       },
       output: {

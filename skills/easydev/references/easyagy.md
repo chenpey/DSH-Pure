@@ -7,7 +7,7 @@
   - 设计审查：`delegate_review` 传 `stage: "design"`（当 `roles.designReview.runner == "easyagy"` 时由 Host 启动 `agy_run.py --mode review`，立即返回 `runId`）。
   - 开发 / 代码终审：`delegate_review` 传 `stage: "dev"`（当 `roles.review.runner == "easyagy"` 时由 Host 启动 `agy_run.py --mode review`，立即返回 `runId`）。
   - 独立审查任务：`delegate_review` 省略 stage 或传 `stage: "standalone"`（当 `roles.standaloneReview.runner == "easyagy"` 时走同一路径）。
-  - 轮询与取消：`easyagy_wait(runId, timeoutSec=45)` / `easyagy_cancel(runId)`；Host 自动校验 `parentSessionId` 归属与受控临时目录，并自愈 `starting` 状态。
+  - 轮询与取消：`easyagy_wait(runId, timeoutSec=120)` / `easyagy_cancel(runId)`；Host 自动校验 `parentSessionId` 归属与受控临时目录，并自愈 `starting` 状态。
 - **模型与档位**：在 DSH 插件页 DSH-Pure 详情配置卡中只设置 `roles.design` / `roles.designReview` / `roles.review` / `roles.standaloneReview` 的 `model`（取自 `agy models`，如 `gemini-…-high`）；easyagy 模型与推理深度绑定，`reasoningEffort` 固定 `inherit`、不单独设档，Host 也不会传 `--effort`。
 - **执行边界与红线**：详见 [easyagy SKILL](../../easyagy/SKILL.md) 与 [environment.md](environment.md)；若 `agy` CLI 不可用，按 [降级](workspace.md#能力降级与审查包) 处置或切换角色 `runner` 为 `dsh_subagent`。
 

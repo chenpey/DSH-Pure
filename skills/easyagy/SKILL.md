@@ -17,7 +17,7 @@ metadata:
 
 - **设计任务**：调用 `delegate_design`（当 `design` 角色配置 `runner: "easyagy"` 时由 Host 自动预留 `runId`/`runDir` 并以 `--timeout ${totalTimeoutSec}s` + `30s` grace 启动 `agy_run.py start`）。
 - **审查任务**：调用 `delegate_review`：`stage: "design"` → `designReview`（设计审查）、`stage: "dev"` → `review`（开发/代码终审，**必须显式传 `stage: "dev"`**）、省略或 `stage: "standalone"` → `standaloneReview`（独立审查）；对应角色配置 `runner: "easyagy"` 时走同一受信任 Host Runner 路径。
-- **轮询与取消**：使用 `easyagy_wait(runId, timeoutSec=45)` 与 `easyagy_cancel(runId)`。Host 会校验 `runId` 存在、归属当前会话且 `runDir` 位于受控临时根目录内；`starting` 状态崩溃会在首次 `wait`/`cancel` 时基于 runner 锁与终态产物自愈。
+- **轮询与取消**：使用 `easyagy_wait(runId, timeoutSec=120)` 与 `easyagy_cancel(runId)`。Host 会校验 `runId` 存在、归属当前会话且 `runDir` 位于受控临时根目录内；`starting` 状态崩溃会在首次 `wait`/`cancel` 时基于 runner 锁与终态产物自愈。
 - **严禁经 `bash` 直接执行 `agy_run.py`**：`plugin/guard.js` 的 `tools/pre-execute` 护栏会直接拒绝模型命令中的 `agy_run.py` 调用。
 
 ## 准备与红线
