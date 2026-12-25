@@ -1,12 +1,12 @@
-# DSH-Pure 全栈开发模式详细设计文档（v0.11.1 · 基于 v3.5 三场景设置校准）
+# DSH-Pure 全栈开发模式详细设计文档（v0.12.0 · 基于 v3.5 三场景设置校准）
 
 > **核心定位**：将原旧版插件与 `easy_ai` 的核心能力融合为单一项目 **`DSH-Pure`**（`@local/dsh-pure`），仅面向 DeepSeek Harness（`engines.dsh: "^0.3.0-rc.5"`），在 DSH 模式选择器中**仅暴露 1 个单纯模式 `dsh-pure`**。
-> 本版在 v3.5（三场景设置、去熔断预算、`pureagy` 固定 `inherit`）之上同步校准至 `v0.11.1` 现行实现：统一 6 分片在途并发上限（缺 `parentSessionId` fail-closed + 非终态 `hardDeadlineAt` 先查 `final.json` 再惰性 `timed_out`）、`specRef` 注入 brief 头部、`settings-rpc` 独立 512 KiB 通道与全量模型目录、`catalog_fallback` 预览未授权、`pure-audit` 优先 `ctx.sessionProjections`、以及纯 JS 启发式防呆/防卡死护栏边界（不维护完整 Bash 解析器，对抗隔离交由 DSH OS 沙箱）。
+> 本版在 v3.5（三场景设置、去熔断预算、`pureagy` 固定 `inherit`）之上同步校准至 `v0.12.0` 现行实现：统一 6 分片在途并发上限（缺 `parentSessionId` fail-closed + 非终态 `hardDeadlineAt` 先查 `final.json` 再惰性 `timed_out`）、`specRef` 注入 brief 头部、`settings-rpc` 独立 512 KiB 通道与全量模型目录、`catalog_fallback` 预览未授权、`pure-audit` 优先 `ctx.sessionProjections`、以及纯 JS 启发式防呆/防卡死护栏边界（不维护完整 Bash 解析器，对抗隔离交由 DSH OS 沙箱）。
 > v3.4 历史说明（除 §2 表第 2、5 项被 v3.5 取代外仍有效）：基于 v3.3 的接口级校准，修正第五轮审阅发现的剩余问题：Commands 结果日志副作用与输入协议、归档 Session 的角色记录生命周期、`pureagy` run 先预留后启动、`delegate_*` 的 delivery/返回语义、fork 后 `subagent/descriptor` 判定，以及 `agy_run.py` 直启护栏。
 
 - **运行底座**：`engines.dsh: "^0.3.0-rc.5"`（有上界紧耦合约束），Node `>=22.19.0`
 - **单一仓库 / 包名 / 唯一可见模式**：`DSH-Pure` / `@local/dsh-pure` / **`dsh-pure`**
-- **文档版本**：v0.11.1（基于 v3.5 三场景设置与去熔断预算校准，2026-12-25）
+- **文档版本**：v0.12.0（基于 v3.5 三场景设置与去熔断预算校准，2026-12-25）
 
 ---
 
@@ -14,7 +14,7 @@
 
 ```mermaid
 flowchart LR
-    Root["DSH-Pure v0.11.1"]
+    Root["DSH-Pure v0.12.0"]
 
     Root --> M1["唯一模式与零绕过"]
     M1 --> M1a["DSH 内只暴露 1 个模式 dsh-pure"]
@@ -265,7 +265,7 @@ flowchart LR
   - 5 个委派工具角色（`scout` / `design` / `dev` / `review` / `research`）加 `designReview` 设计审查与 `standaloneReview` 独立审查两个审查模型档，共 **7 个配置角色**（`scout` / `design` / `designReview` / `dev` / `review` / `standaloneReview` / `research`）；`dev` / `scout` / `research` 仅允许 `runner: "dsh_subagent"`，`design` / `designReview` / `review` / `standaloneReview` 可选 `pureagy` 或 `dsh_subagent`。顶层字段只有 `roles` 与 `workflow`，`budgets` 已移除（旧配置的 `budgets` 在读取/热更新路径由 `migrateLegacyConfig` 剥离，写入路径严格拒绝）。
   - `delegate_review` 可选 `stage: "design" | "dev" | "standalone"`：`stage: "design"` → `designReview`（设计/架构评审），`stage: "dev"` → `review`（实现/代码终审），**省略或 `"standalone"` → `standaloneReview`（独立审查）**；三者 `pureagy` 模式仍为 `review`，`dsh_subagent` 的 childId 前缀分别为 `pure-design-review-` / `pure-review-` / `pure-standalone-review-`，记录与工具白名单按所选档独立保存。旧持久化配置缺少 `designReview` / `standaloneReview` 时由默认值补齐，`roles.review` 语义保持为开发审查。
 
-### 4.5 运行期护栏与 preset 配置快照（v0.11.1 校准）
+### 4.5 运行期护栏与 preset 配置快照（v0.12.0 校准）
 
 - **纯 JS 护栏（`plugin/guard.js` + `plugin/guard/`）**：零 Python 子进程；钩子分别是 `tools/execute` 与 `tools/post-execute`（工具结果脱敏/收回），以及四条 `tools/pre-execute`（runner 直启拒绝、敏感路径拦截、**写回护栏**、bash 命令护栏——只有最后一条受 `enableChecker` 控制）。
   - **定位与非目标（安全边界）**：`plugin/guard/command-guard.js` 是**低延迟启发式防呆与防卡死护栏**——防止模型陷入无尽等待或空输出反复重试（交互命令、非批处理 `top`、无超时网络命令、管道后段 `</dev/null` 截断）、防止误操作（`rm -rf`、破坏性 `git`/`diskutil`、`curl|sh`）、防止误读 `.env`/凭据目录与直启 `agy_run.py`。它**不是对抗性安全沙箱，刻意不维护完整 Bash 语法解析器**（不建模算术上下文、heredoc 状态机、`case` 语法、`$'...'` 引用或 `eval`/`xargs`/`busybox` 模拟）；对抗性执行隔离由 **DSH OS 沙箱**兜底。
@@ -280,12 +280,12 @@ flowchart LR
 
 ## 5. Phase 0 实机探针与分阶段实施计划
 
-> **状态（v0.11.1）**：Phase 0–3 已全部落地并进入维护期，下列排期与探针清单是当时的执行记录（阶段工期/探针措辞保留原文，行为以 §4 与代码为准）。`scripts/phase0-probes.mjs` 已删除，实机 SDK 冒烟由 `npm run smoke` 承担；本节的 `@Remote`、`tokenMeter` 等表述亦属当时口径（现状见 §4.4/§4.5）。
+> **状态（v0.12.0）**：Phase 0–3 已全部落地并进入维护期，下列排期与探针清单是当时的执行记录（阶段工期/探针措辞保留原文，行为以 §4 与代码为准）。`scripts/phase0-probes.mjs` 已删除，实机 SDK 冒烟由 `npm run smoke` 承担；本节的 `@Remote`、`tokenMeter` 等表述亦属当时口径（现状见 §4.4/§4.5）。
 
 ### Phase 0：冻结基线 + 3 项活跃实机探针（探针 2 已随 v3.5 移除；半天）
 1. **冻结工作区基线**：提交/整理原旧版插件仓库的未提交修改与删除。
 2. **探针 1（`subagent/descriptor` 判定 + `agent/created` 强裁剪 + `storage`）**：验证“无 descriptor 放行、descriptor 默认进入子会话检查、仅已验证用户 fork root 豁免”的单一真理表，并验证 storage 丢失/父会话离线时仍 fail-closed；实测**用户从子会话 fork 出的独立根会话**是否继承 descriptor，并确认可可靠识别的 fork 信号（若无则明确拒绝子会话 fork）；强制断言**冷恢复受管子代理始终保留 `header.origin === "subagent"`**，**普通用户 fork 的 `inheritedEventCount` 必然 > 0**，且 `isSeeded` 但无正向继承计数或带 `origin: "subagent"` 的会话绝不被豁免为 user fork root；验证 `tools.restrict` 早于首步读取工具面；验证 `.volatile()` 编辑不撤限制；验证归档/取消归档不会触发角色记录 GC。
-3. **探针 2（已随 v3.5 移除）**：原「冷恢复 + 插件重启后的三层硬熔断」探针作废（Phase 0 探针脚本 `scripts/phase0-probes.mjs` 亦于 v0.11.1 删除，实机校验由 `npm run smoke` 承担）。剩余探针 1/3/4 继续覆盖 descriptor 判定、命令协议与 pureagy Runner。
+3. **探针 2（已随 v3.5 移除）**：原「冷恢复 + 插件重启后的三层硬熔断」探针作废（Phase 0 探针脚本 `scripts/phase0-probes.mjs` 亦于 v0.12.0 删除，实机校验由 `npm run smoke` 承担）。剩余探针 1/3/4 继续覆盖 descriptor 判定、命令协议与 pureagy Runner。
 4. **探针 3（Commands Remote JSON-in-text / 正式 `@Remote` 可行性）**：验证会话侧栏 Slot 调用 `pure-config` / `pure-models` / `pure-audit`、输入 JSON 信封与 `configEditor.edit()`；确认 `command/run`、`command/done`（含 `result.text`）被写入会话日志的副作用，并验证不轮询、结果上限与最小化策略；验证 `pure-audit` 从 `tokenMeter`/tool events/子 Session 聚合且不返回原文、目标 ≤4 KiB；确认是否具备正式 `@Remote` 装配条件。
 5. **探针 4（`pureagy` Host Runner 与重启恢复）**：验证 `${totalTimeoutSec}s` 参数、**启动前写入 `starting` 的 `runId → runDir`** 后调用 `start`、归属与受控路径校验、重启后的 `wait(120s)`/`cancel` 及 `--timeout` 进程清理；验证 `starting` 崩溃后由 wait/cancel 根据 runner 锁与 `meta.json`/`final.json` 自愈为 running/终态/aborted，以及终态记录 7 天保留与清理。
 
