@@ -18,6 +18,7 @@ import {
   formatGoTimeoutSeconds,
   isValidStructuredSuccess,
   mapFinalStatusToRunStatus,
+  readPureagyFinalStatus,
   validateControlledRunDir,
 } from './lib/pureagy-runner.js'
 
@@ -180,8 +181,12 @@ function canonicalToolValue(result) {
 
 export function createRoleDelegation(ctx, internals = {}) {
   let handles = internals.activeHandles ?? null
+  const now = internals.now ?? (() => Date.now())
   const presetId = internals.presetId ?? 'dsh-pure'
   const maxActiveShards = internals.maxActiveShards ?? DEFAULT_MAX_ACTIVE_SHARDS
+  if (!Number.isInteger(maxActiveShards) || maxActiveShards < 1) {
+    throw new Error(`dsh-pure role-delegation: maxActiveShards must be a positive integer, got ${String(maxActiveShards)}`)
+  }
   const handleParents = new Map()
   const pendingDispatches = new Map()
   const dispatchLocks = new Map()
@@ -503,6 +508,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     })
   }
 
+  // Default fallback TTL for legacy non-terminal pureagy records that were
+  // persisted without `hardDeadlineAt` (max role timeout 7200s + 30s grace + 60s buffer).
+  const LEGACY_PUREAGY_TTL_MS = (7200 + 30 + 60) * 1000
+
   const countActiveShards = async parentSessionId => {
     const store = getStore()
     const handlesMap = getHandles()
@@ -517,7 +526,22 @@ export function createRoleDelegation(ctx, internals = {}) {
       if (owner === parentSessionId) activeDsh++
     }
     const pureagyRuns = await store.listPureagyRunsByParent(parentSessionId)
-    const activePureagy = pureagyRuns.filter(rec => rec && !TERMINAL_PUREAGY_STATUSES.has(rec.status)).length
+    const ts = now()
+    let activePureagy = 0
+    for (const rec of pureagyRuns) {
+      if (!rec || TERMINAL_PUREAGY_STATUSES.has(rec.status)) continue
+      const deadline = Number.isFinite(rec.hardDeadlineAt)
+        ? rec.hardDeadlineAt
+        : (rec.createdAt ?? 0) + LEGACY_PUREAGY_TTL_MS
+      if (ts > deadline) {
+        // Check `final.json` first so a run that actually succeeded on disk is
+        // settled to its true status rather than blindly overwritten as `timed_out`.
+        const settledStatus = readPureagyFinalStatus(rec.runDir) ?? 'timed_out'
+        try { await store.updatePureagyRun(rec.runId, { status: settledStatus }, { onlyIfNonTerminal: true }) } catch {}
+        continue
+      }
+      activePureagy++
+    }
     const pending = pendingDispatches.get(parentSessionId) ?? 0
     return activeDsh + activePureagy + pending
   }
@@ -528,44 +552,45 @@ export function createRoleDelegation(ctx, internals = {}) {
     const effectiveRole = resolved.role
     const roleCfg = getConfig().getRole(effectiveRole)
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
-    const enforceConcurrency = typeof parentSessionId === 'string' && parentSessionId.length > 0
-      && Number.isInteger(maxActiveShards) && maxActiveShards > 0
+    // Fail-closed: the 6-shard cap is per parent session, so a dispatch without a
+    // parent session id has no attribution and is refused instead of skipping the cap.
+    if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
+      return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')
+    }
 
     let releasePending = null
-    if (enforceConcurrency) {
-      let slotError = null
-      await withDispatchLock(parentSessionId, async () => {
-        let activeCount
-        try {
-          activeCount = await countActiveShards(parentSessionId)
-        } catch (error) {
-          slotError = makeToolError(
-            `Storage unavailable while checking active shard concurrency: ${error instanceof Error ? error.message : String(error)}`,
-            'STORAGE_ERROR',
-          )
-          return
-        }
-        if (activeCount >= maxActiveShards) {
-          slotError = makeToolError(
-            `当前会话并发分片已达上限（${maxActiveShards} 个在途分片，开发与审查共用）；请等待现有分片完成后再派发，或按任务规模合并为更少分片。`,
-            'CONCURRENCY_LIMIT_REACHED',
-          )
-          return
-        }
-        pendingDispatches.set(parentSessionId, (pendingDispatches.get(parentSessionId) ?? 0) + 1)
-        // Release exactly once, either as soon as the dispatch is registered
-        // in handlesMap / pureagy store (so it is not double-counted) or in finally.
-        let released = false
-        releasePending = () => {
-          if (released) return
-          released = true
-          const next = (pendingDispatches.get(parentSessionId) ?? 1) - 1
-          if (next <= 0) pendingDispatches.delete(parentSessionId)
-          else pendingDispatches.set(parentSessionId, next)
-        }
-      })
-      if (slotError) return slotError
-    }
+    let slotError = null
+    await withDispatchLock(parentSessionId, async () => {
+      let activeCount
+      try {
+        activeCount = await countActiveShards(parentSessionId)
+      } catch (error) {
+        slotError = makeToolError(
+          `Storage unavailable while checking active shard concurrency: ${error instanceof Error ? error.message : String(error)}`,
+          'STORAGE_ERROR',
+        )
+        return
+      }
+      if (activeCount >= maxActiveShards) {
+        slotError = makeToolError(
+          `当前会话并发分片已达上限（${maxActiveShards} 个在途分片，开发与审查共用）；请等待现有分片完成后再派发，或按任务规模合并为更少分片。`,
+          'CONCURRENCY_LIMIT_REACHED',
+        )
+        return
+      }
+      pendingDispatches.set(parentSessionId, (pendingDispatches.get(parentSessionId) ?? 0) + 1)
+      // Release exactly once, either as soon as the dispatch is registered
+      // in handlesMap / pureagy store (so it is not double-counted) or in finally.
+      let released = false
+      releasePending = () => {
+        if (released) return
+        released = true
+        const next = (pendingDispatches.get(parentSessionId) ?? 1) - 1
+        if (next <= 0) pendingDispatches.delete(parentSessionId)
+        else pendingDispatches.set(parentSessionId, next)
+      }
+    })
+    if (slotError) return slotError
 
     try {
       if (roleCfg.runner === 'pureagy') {
@@ -602,34 +627,34 @@ export function apply(ctx) {
     for (const role of ROLES) {
       const toolName = ROLE_TOOL_NAMES[role]
       const properties = {
-        prompt: { type: 'string', description: 'Task prompt or brief for the delegated role.' },
+        prompt: { type: 'string', description: 'Task prompt or brief.' },
         description: { type: 'string', description: 'Short label for this delegation.' },
         name: {
           type: 'string',
-          description: 'Optional friendly agent name: 1-32 lower-case letters, digits or hyphens, starting with a letter; "lead" is reserved.',
+          description: 'Optional agent name: 1-32 lower-case letters, digits or hyphens, letter first; "lead" reserved.',
         },
       }
       if (role === 'design' || role === 'review') {
         properties.cwd = {
           type: 'string',
-          description: 'Optional workspace-relative subdirectory; must stay inside the active session workspace.',
+          description: 'Optional workspace-relative subdirectory inside the session workspace.',
         }
       }
       if (role === 'review') {
         properties.stage = {
           type: 'string',
           enum: ['design', 'dev', 'standalone'],
-          description: 'Optional review scenario selecting its configured model: "design" for design/architecture review, "dev" for implementation/code review, omit or "standalone" for a standalone review.',
+          description: 'Review scenario: "design" for design/architecture, "dev" for implementation/code, omit or "standalone" for a standalone review.',
         }
         properties.specRef = {
           type: 'string',
-          description: '可选：本次送审依据的冻结规格路径或标识，用于规格外形态冻结闸（仅 pureagy runner 生效并回报 outOfSpecCount，dsh_subagent 返回 specRefIgnored）；不传时按 in-spec 处理。',
+          description: 'Optional frozen-spec path/identifier: the pureagy runner prepends it to the brief and reports outOfSpecCount (dsh_subagent returns specRefIgnored).',
         }
       }
       disposers.push(tools.register({
         name: toolName,
         description: role === 'review'
-          ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Pass stage:"design" for design/architecture review, stage:"dev" for implementation/code review, or omit (or stage:"standalone") for a standalone review. Optionally pass specRef to enable out-of-spec finding counting.`
+          ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). stage:"design" for design/architecture review, stage:"dev" for implementation/code review, omit for a standalone review; optional specRef enables out-of-spec counting.`
           : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
         parameters: {
           type: 'object',
@@ -653,8 +678,8 @@ export function apply(ctx) {
         type: 'object',
         required: ['runId'],
         properties: {
-          runId: { type: 'string', description: 'Run ID returned by delegate_design or delegate_review.' },
-          timeoutSec: { type: 'integer', description: 'Poll window in seconds (default 120, range 1-300; out-of-range values are clamped).' },
+          runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review.' },
+          timeoutSec: { type: 'integer', description: 'Poll window in seconds (1-300, default 120; clamped).' },
         },
       },
       output: {
@@ -673,7 +698,7 @@ export function apply(ctx) {
         type: 'object',
         required: ['runId'],
         properties: {
-          runId: { type: 'string', description: 'Run ID returned by delegate_design or delegate_review.' },
+          runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review.' },
         },
       },
       output: {

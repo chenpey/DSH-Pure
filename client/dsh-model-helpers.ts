@@ -115,29 +115,6 @@ export function snapshotConfig(config: any): string {
   }
 }
 
-/** Serialize drafts with sorted keys so key order never counts as a change. */
-export function normalizeDrafts(drafts: Record<string, string> | null | undefined): string {
-  const sorted: Record<string, string> = {}
-  for (const key of Object.keys(drafts ?? {}).sort()) sorted[key] = (drafts as Record<string, string>)[key]
-  return JSON.stringify(sorted)
-}
-
-/** True when config fields or raw numeric drafts changed after a save was submitted. */
-export function hasUnsavedChangesSince(
-  submittedConfigSnapshot: string,
-  submittedDraftsSnapshot: string,
-  latestConfig: any,
-  latestDrafts: Record<string, string>,
-): boolean {
-  let submittedDrafts: Record<string, string> = {}
-  try {
-    const parsed = JSON.parse(submittedDraftsSnapshot || '{}')
-    if (parsed && typeof parsed === 'object') submittedDrafts = parsed
-  } catch {}
-  return snapshotConfig(latestConfig) !== submittedConfigSnapshot
-    || normalizeDrafts(latestDrafts) !== normalizeDrafts(submittedDrafts)
-}
-
 /**
  * Drop valid numeric drafts whose numeric value already equals the current
  * config field (e.g. `"02"` committed as 2). Invalid, non-equivalent, or

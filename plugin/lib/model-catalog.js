@@ -13,17 +13,30 @@ import { getService } from '../ctx-service.js'
 
 const execFileAsync = promisify(execFile)
 
-function parseAgyModelsOutput(stdout) {
+const AGY_HEADER_WORD_RE = /^(?:models?|name|available|usage|default|provider|id)$/iu
+
+export function parseAgyModelsOutput(stdout) {
   const models = []
   for (const rawLine of String(stdout ?? '').split(/\r?\n/u)) {
     const line = rawLine.trim()
-    if (!line || line.startsWith('#') || /^model\b/i.test(line) || /^[-=]+$/u.test(line)) continue
-    const token = line.split(/\s+/u)[0]
-    if (token && /^[a-z0-9][a-z0-9._:-]*$/iu.test(token) && !models.includes(token)) {
+    if (!line || line.startsWith('#') || /^[-=]+$/u.test(line) || line.endsWith(':')) continue
+    // Strip leading bullet / default marker (`* gemini-x`, `- gemini-x`) before
+    // extracting the model identifier token.
+    const body = line.replace(/^[*•-]\s+/u, '')
+    const token = body.split(/\s+/u)[0]
+    if (!token || token.endsWith(':') || token.endsWith('.') || AGY_HEADER_WORD_RE.test(token)) continue
+    if (/^[a-z0-9][a-z0-9._:/@+-]*$/iu.test(token) && !models.includes(token)) {
       models.push(token)
     }
   }
   return models
+}
+
+const MAX_AGY_ERROR_CHARS = 1024
+
+function boundAgyError(error) {
+  const text = error instanceof Error ? error.message : String(error)
+  return text.length > MAX_AGY_ERROR_CHARS ? `${text.slice(0, MAX_AGY_ERROR_CHARS)}…` : text
 }
 
 async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
@@ -32,6 +45,9 @@ async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
       encoding: 'utf8',
       timeout: timeoutMs,
       maxBuffer: 256 * 1024,
+      windowsHide: true,
+      // On Windows, `agy` is typically a `.cmd` shim which Node refuses to spawn without shell.
+      shell: process.platform === 'win32',
     })
     return {
       available: true,
@@ -42,7 +58,7 @@ async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
     return {
       available: false,
       models: [],
-      error: error instanceof Error ? error.message : String(error),
+      error: boundAgyError(error),
     }
   }
 }
@@ -134,13 +150,18 @@ export function createModelCatalog(ctx, internals = {}) {
         const value = result && typeof result === 'object'
           ? result
           : { available: false, models: [], error: 'listAgyModels returned an invalid result' }
-        // Cache only successful catalog reads: a transient `agy` timeout or a
-        // just-fixed PATH/login must not keep showing the failure for 30s.
-        if (agyModelsTtlMs > 0 && value.available === true) {
+        // Cache only non-empty successful catalog reads: a transient `agy` timeout,
+        // warning-only empty output, or just-fixed PATH/login must not stick for 30s.
+        if (agyModelsTtlMs > 0 && value.available === true && Array.isArray(value.models) && value.models.length > 0) {
           agyState.cache = { value, expiresAt: now() + agyModelsTtlMs }
         }
         return value
       })
+      .catch(error => ({
+        available: false,
+        models: [],
+        error: boundAgyError(error),
+      }))
       .finally(() => { agyState.inFlight = null })
     return agyState.inFlight
   }
@@ -305,7 +326,7 @@ export function createModelCatalog(ctx, internals = {}) {
         pureagyCli: {
           available: Boolean(agy.available),
           models: [...(agy.models ?? [])],
-          error: agy.error ?? null,
+          error: agy.error ? boundAgyError(agy.error) : null,
         },
       }
     },

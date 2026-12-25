@@ -185,27 +185,30 @@ export function apply(ctx, config = {}, internals = {}) {
     return next()
   })
 
+  // Redaction write-back invariant: unconditional. `enableChecker` only governs the
+  // bash command guardrail — turning it off must never allow a redacted view, a
+  // baked-in gateway placeholder or a fixed-prefix secret to be written to disk.
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (!WRITE_TOOLS.has(exec?.name)) return next()
+    if (pack === undefined) {
+      return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
+    }
+    const denied = checkWritePayload(exec, pack)
+    if (denied) return { kind: 'deny', reason: denied }
+    return next()
+  })
+
   if (!cfg.enableChecker) return
 
-  // Pure-JS command & write-content guardrail (zero Python subprocess)
+  // Pure-JS command guardrail (zero Python subprocess)
   ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec?.name === 'bash') {
-      if (pack === undefined) {
-        return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
-      }
-      const cmd = isPlainObject(exec?.arguments) ? exec.arguments.command : ''
-      const denied = checkCommand(cmd, { cwd: cwdOf(exec), pack })
-      if (denied) return { kind: 'deny', reason: denied }
-      return next()
+    if (exec?.name !== 'bash') return next()
+    if (pack === undefined) {
+      return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
     }
-    if (WRITE_TOOLS.has(exec?.name)) {
-      if (pack === undefined) {
-        return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
-      }
-      const denied = checkWritePayload(exec, pack)
-      if (denied) return { kind: 'deny', reason: denied }
-      return next()
-    }
+    const cmd = isPlainObject(exec?.arguments) ? exec.arguments.command : ''
+    const denied = checkCommand(cmd, { cwd: cwdOf(exec), pack })
+    if (denied) return { kind: 'deny', reason: denied }
     return next()
   })
 }

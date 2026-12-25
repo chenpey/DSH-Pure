@@ -22,6 +22,7 @@ const READ_MIN_BUDGET_MS = 250
 const GIT_TIMEOUT_MS = 1000
 const MAX_DEPTH = 4
 const MAX_READ_BYTES = 65536
+const MAX_MAP_BUDGET_BYTES = 16 * 1024
 
 const SKIP_DIR = /(^|\/)(node_modules|\.git|dist|build|out|vendor|venv|\.venv|__pycache__|coverage|\.next|target|migrations|fixtures|tests?|__tests__|spec)(\/|$)/
 const SKIP_FILE = /(^|\/)(test_[^/]*|[^/]*(_test|\.test|\.spec|\.gen|\.min|\.d)\.[a-z]+)$/i
@@ -207,6 +208,9 @@ function readHeadUtf8(filePath) {
 }
 
 export function buildMap(root, budget = 2000, deadline = nowMs() + TOTAL_BUDGET_MS) {
+  const effectiveBudget = Number.isFinite(budget)
+    ? Math.min(Math.max(Math.trunc(budget), 16), MAX_MAP_BUDGET_BYTES)
+    : 2000
   const startMs = nowMs()
   const absRoot = resolve(root)
   const effectiveLimit = Math.min(
@@ -214,9 +218,12 @@ export function buildMap(root, budget = 2000, deadline = nowMs() + TOTAL_BUDGET_
     startMs + TOTAL_BUDGET_MS + WALK_FALLBACK_BUDGET_MS + READ_MIN_BUDGET_MS,
   )
   const listed = listFiles(absRoot, Math.min(deadline, effectiveLimit - READ_MIN_BUDGET_MS), effectiveLimit)
+  // listFiles 的 git 超时/目录遍历可能已耗尽原 deadline；在 effectiveLimit 内给读取阶段少量保底，
+  // 避免候选集非空却输出空地图，同时不无视调用方传入的紧 deadline。
+  const readDeadline = Math.min(effectiveLimit, Math.max(deadline, nowMs() + READ_MIN_BUDGET_MS))
   const files = []
   for (const relPath of listed) {
-    if (files.length >= MAX_FILES) break
+    if (files.length >= MAX_FILES || nowMs() > readDeadline) break
     try {
       const st = lstatSync(join(absRoot, relPath))
       if (st.isSymbolicLink() || !st.isFile()) continue
@@ -227,9 +234,6 @@ export function buildMap(root, budget = 2000, deadline = nowMs() + TOTAL_BUDGET_
   }
 
   const perDir = new Map()
-  // listFiles 的 git 超时/目录遍历可能已耗尽原 deadline；在 effectiveLimit 内给读取阶段少量保底，
-  // 避免候选集非空却输出空地图，同时不无视调用方传入的紧 deadline。
-  const readDeadline = Math.min(effectiveLimit, Math.max(deadline, nowMs() + READ_MIN_BUDGET_MS))
   for (const relPath of files) {
     if (nowMs() > readDeadline) break
     let text
@@ -264,7 +268,7 @@ export function buildMap(root, budget = 2000, deadline = nowMs() + TOTAL_BUDGET_
     }
     const line = `${directory}/: ${names.slice(0, 30).join(', ')}${names.length > 30 ? ', ...' : ''}`
     const lineBytes = Buffer.byteLength(line, 'utf8')
-    if (used + lineBytes > budget) {
+    if (used + lineBytes > effectiveBudget) {
       skipped++
       continue
     }
@@ -293,7 +297,9 @@ function parseCliArgs(argv) {
     }
   }
   if (!Number.isFinite(budget)) budget = 2000
-  return { root, budget: Math.max(budget, 16) }
+  // Bound both ends: the map is model-facing context, so a fat `--budget` must
+  // not be able to flood the session with tens of kilobytes of export lines.
+  return { root, budget: Math.min(Math.max(budget, 16), MAX_MAP_BUDGET_BYTES) }
 }
 
 const isMain = (() => {

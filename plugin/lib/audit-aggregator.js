@@ -8,6 +8,10 @@ import { getService } from '../ctx-service.js'
 import { MAX_PAYLOAD_BYTES, isPlainObject, readSessionEvents } from './shared.js'
 
 export const AUDIT_TARGET_BYTES = 4096
+// The `/pure-audit` command returns `{"schemaVersion":1,"ok":true,"data":…}`, and
+// DSH logs that whole envelope as `result.text`; reserve it so the envelope plus
+// the audit object still fits the target.
+const AUDIT_ENVELOPE_RESERVE_BYTES = 64
 
 // shortcut: 12 delegation rows, raise only after the client panel asks for a
 // full list and the audit payload budget can absorb it.
@@ -20,11 +24,12 @@ const AUDIT_REVIEW_ROLES = Object.freeze(new Set(['review', 'designReview', 'sta
  * Compute tool call counts and latency totals from session events.
  * Supports DSH rc.5 `SessionEvent` (`{type, data, time}`, tool/result carries
  * `data.message.toolCallId/isError`) as well as legacy flat test/event shapes.
- * Never extracts tool arguments or tool outputs.
+ * Never extracts tool arguments or tool outputs. Per-tool breakdowns are not
+ * collected: the audit panel renders only these totals, and an unrendered
+ * breakdown would eat the 4 KiB budget that rendered detail needs.
  */
 function aggregateToolEvents(events) {
   const startTimes = new Map()
-  const byTool = new Map()
   let totalCalls = 0
   let totalErrors = 0
   let totalDurationMs = 0
@@ -38,34 +43,21 @@ function aggregateToolEvents(events) {
       : (typeof data.timestamp === 'number' ? data.timestamp : null)
     if (type === 'tool/call') {
       const id = data.callId ?? data.id ?? ev.callId ?? ev.id
-      const toolName = typeof data.name === 'string' ? data.name : 'unknown'
       totalCalls++
-      const bucket = byTool.get(toolName) ?? { calls: 0, errors: 0, totalMs: 0 }
-      bucket.calls++
-      byTool.set(toolName, bucket)
-      if (id !== undefined && timestamp !== null) startTimes.set(id, { toolName, ts: timestamp })
+      if (id !== undefined && timestamp !== null) startTimes.set(id, { ts: timestamp })
     } else if (type === 'tool/result') {
       const message = data.message && typeof data.message === 'object' ? data.message : null
       const id = data.callId ?? data.id ?? ev.callId ?? ev.id ?? message?.toolCallId
       const started = id !== undefined ? startTimes.get(id) : undefined
-      const toolName = typeof data.name === 'string' ? data.name : (started?.toolName ?? 'unknown')
-      const bucket = byTool.get(toolName) ?? { calls: 0, errors: 0, totalMs: 0 }
       const isError = data.isError === true || ev.isError === true || message?.isError === true
-      if (isError) {
-        totalErrors++
-        bucket.errors++
-      }
+      if (isError) totalErrors++
       let durationMs = typeof data.durationMs === 'number' && Number.isFinite(data.durationMs)
         ? data.durationMs
         : (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) ? ev.durationMs : null)
       if (durationMs === null && started && timestamp !== null) {
         durationMs = Math.max(0, timestamp - started.ts)
       }
-      if (durationMs !== null) {
-        totalDurationMs += durationMs
-        bucket.totalMs += durationMs
-      }
-      byTool.set(toolName, bucket)
+      if (durationMs !== null) totalDurationMs += durationMs
     }
   }
 
@@ -73,12 +65,6 @@ function aggregateToolEvents(events) {
     totalCalls,
     totalErrors,
     totalDurationMs: Math.round(totalDurationMs),
-    byTool: Object.fromEntries(
-      [...byTool.entries()]
-        .sort((a, b) => b[1].calls - a[1].calls)
-        .slice(0, 20)
-        .map(([k, v]) => [k, { calls: v.calls, errors: v.errors, totalMs: Math.round(v.totalMs) }]),
-    ),
   }
 }
 
@@ -204,7 +190,6 @@ function extractTokenUsage(tokenMeter, session, events, ctx = null) {
         systemTokens: safeNumber(breakdownRaw.system ?? breakdownRaw.systemTokens),
         toolsTokens: safeNumber(breakdownRaw.tools ?? breakdownRaw.toolsTokens),
         messagesTokens: safeNumber(breakdownRaw.messages ?? breakdownRaw.messageTokens),
-        isHeuristicEstimate: true,
         estimationNote: 'Heuristic estimate from DSH contextBreakdown projection/tokenMeter; not billing or exact attribution.',
       }
     : null
@@ -328,12 +313,10 @@ export function createAuditAggregator(ctx, internals = {}) {
         for (const read of childReads) {
           const rec = read.rec
           const role = rec.role ?? 'unknown'
+          // Per-status counters are not shipped: the panel renders runs plus the
+          // status-blind aggregates below.
           const bucket = roleStats[role] ?? {
             runs: 0,
-            active: 0,
-            completed: 0,
-            failed: 0,
-            aborted: 0,
             missingSessions: 0,
             toolCalls: 0,
             toolErrors: 0,
@@ -343,10 +326,6 @@ export function createAuditAggregator(ctx, internals = {}) {
             outputTokens: 0,
           }
           bucket.runs++
-          if (rec.status === 'active') bucket.active++
-          else if (rec.status === 'completed') bucket.completed++
-          else if (rec.status === 'failed') bucket.failed++
-          else if (rec.status === 'aborted') bucket.aborted++
           if (typeof rec.createdAt === 'number') {
             const endMs = rec.status === 'active'
               ? nowMs
@@ -457,12 +436,10 @@ export function createAuditAggregator(ctx, internals = {}) {
         const audit = {
           sessionId,
           mainSessionMissing: !session,
-          generatedAt: new Date(nowMs).toISOString(),
           tokenSource: mainTokens.source,
           tokenUsage: mainTokens.tokenUsage,
           contextBreakdown: mainTokens.contextBreakdown,
           turnsCount: mainTokens.turnsCount,
-          turnTotals: mainTokens.turnTotals,
           mainTools,
           byRole: roleStats,
           pureagy: pureagySummary,
@@ -470,18 +447,14 @@ export function createAuditAggregator(ctx, internals = {}) {
           hasDevWithoutReview,
         }
 
-        // Enforce compact payload. Detail is trimmed before aggregate stats: drop
-        // the delegation rows first (flagged for the panel), then the byTool
-        // breakdown, and only then fail on the hard cap.
+        // Enforce compact payload. Only rendered fields are shipped, so the
+        // delegation rows are the one detail block to drop first (flagged for the
+        // panel); the remaining aggregate stats must fit the target as they are.
+        const budget = AUDIT_TARGET_BYTES - AUDIT_ENVELOPE_RESERVE_BYTES
         let bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
-        if (bytes > AUDIT_TARGET_BYTES && audit.delegations.length > 0) {
+        if (bytes > budget && audit.delegations.length > 0) {
           audit.delegations = []
           audit.delegationsTruncated = true
-          bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
-        }
-        if (bytes > AUDIT_TARGET_BYTES && Object.keys(audit.mainTools.byTool).length > 8) {
-          const entries = Object.entries(audit.mainTools.byTool).slice(0, 8)
-          audit.mainTools = { ...audit.mainTools, byTool: Object.fromEntries(entries), truncated: true }
           bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
         }
         if (bytes > MAX_PAYLOAD_BYTES) {

@@ -12,6 +12,7 @@
  * Exit codes: 0 in sync / applied / rolled back; 2 unmanaged conflicts or bad
  * arguments; 1 a rollback that could not be performed.
  */
+import { homedir } from 'node:os'
 import { applySync, planSync, resolveDshHome, rollbackSync } from '../plugin/lib/rules-sync-core.js'
 import { isMainModule } from './lib/cli-utils.mjs'
 
@@ -24,7 +25,9 @@ if (isMainModule(import.meta.url)) {
     process.exit(2)
   }
   const mode = rawArgs[0] ?? '--check'
-  const options = { dshHome: resolveDshHome() }
+  // `dsh plugin --profile <name> exec dsh-pure-sync` runs with cwd = profile dir, so
+  // derive $DSH_HOME from the profile layout exactly like dsh-pure-update/uninstall.
+  const options = { dshHome: resolveDshHome(homedir(), { profileDir: process.cwd(), preferProfile: true }) }
   if (mode === '--rollback') {
     const res = rollbackSync(options)
     if (!res.rolledBack) {

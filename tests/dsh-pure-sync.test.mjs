@@ -208,6 +208,27 @@ test('the sync CLI honours DSH_HOME instead of always writing ~/.dsh', () => {
   }
 })
 
+test('the sync CLI derives DSH_HOME from the profile directory when run through a profile', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-profile-'))
+  try {
+    const profileDsh = join(fakeHome, 'profile-dsh')
+    const profileDir = join(profileDsh, 'profiles', 'desktop')
+    mkdirSync(profileDir, { recursive: true })
+    const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+    // `dsh plugin --profile desktop exec dsh-pure-sync` runs with cwd = profile dir;
+    // the profile layout must win over an ambient DSH_HOME, exactly like
+    // dsh-pure-update / dsh-pure-uninstall.
+    const env = { ...process.env, HOME: fakeHome, DSH_HOME: join(fakeHome, 'ambient-dsh') }
+    const result = spawnSync(process.execPath, [script, '--apply'], { encoding: 'utf8', cwd: profileDir, env })
+    assert.equal(result.status, 0, result.stderr)
+    assert.equal(existsSync(join(profileDsh, 'AGENTS.md')), true, 'the profile-derived DSH_HOME receives AGENTS.md')
+    assert.equal(existsSync(join(fakeHome, 'ambient-dsh', 'AGENTS.md')), false, 'an ambient DSH_HOME must not win over the profile layout')
+    assert.equal(existsSync(join(fakeHome, '.dsh', 'AGENTS.md')), false)
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
+})
+
 test('rollbackSync accepts the same custom skillsRoot as planSync', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-skills-'))
   try {

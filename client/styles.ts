@@ -6,6 +6,9 @@
  * single-source esbuild pipeline unchanged (no second CSS artifact).
  */
 export const PURE_STYLES = `
+.dsh-pure-root {
+  display: block;
+}
 .dsh-pure-page,
 .dsh-pure-audit {
   color: var(--dsw-alias-label-primary, #111827);
@@ -170,7 +173,6 @@ export const PURE_STYLES = `
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 10%, transparent);
   color: var(--dsw-alias-state-warn-label, #92400e);
 }
-.dsh-pure-alert strong { font-weight: 600; }
 
 /* Sections */
 .dsh-pure-section-head {
@@ -318,7 +320,6 @@ export const PURE_STYLES = `
   border-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4176e6));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-focus-ring-color, #4176e6) 18%, transparent);
 }
-.dsh-pure-input:disabled { opacity: 0.55; cursor: not-allowed; }
 .dsh-pure-input[aria-invalid="true"] {
   border-color: var(--dsw-alias-state-error-primary, #dc2626);
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 16%, transparent);

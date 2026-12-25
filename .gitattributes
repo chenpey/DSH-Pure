@@ -1,0 +1,3 @@
+# Generated esbuild output of `npm run build:client` (client/*.tsx + client/*.ts).
+# Marked generated so diffs, review surfaces and language stats ignore it.
+client/bundle.js linguist-generated=true -diff -text

@@ -599,7 +599,7 @@ test('review prompting tells the reviewer to mark specScope so out-of-spec findi
   assert.ok(roleReview.includes('不要求扩写实现分支'), 'role-review.md must keep the no-widening rule')
 })
 
-test('client model helpers and unsaved-changes guard are unit-tested directly', async () => {
+test('client model helpers are unit-tested directly', async () => {
   const helpers = await import('../client/dsh-model-helpers.ts')
   assert.deepEqual(helpers.decodeDshRoute(helpers.encodeDshRoute('prov', 'm"odel')), { provider: 'prov', model: 'm"odel' })
   assert.equal(helpers.decodeDshRoute('inherit')?.provider, 'inherit')
@@ -611,17 +611,6 @@ test('client model helpers and unsaved-changes guard are unit-tested directly', 
   assert.equal(authorizedKeys.size, 2)
   assert.equal(groups.length, 1)
   assert.equal(groups[0].models.length, 1)
-
-  const cfg = { roles: { dev: { model: 'a' } }, workflow: { defaultReviewRounds: 2 } }
-  const snap = helpers.snapshotConfig(cfg)
-  assert.equal(helpers.hasUnsavedChangesSince(snap, '{}', cfg, {}), false)
-  assert.equal(helpers.hasUnsavedChangesSince(snap, '{}', { ...cfg, roles: { dev: { model: 'b' } } }, {}), true)
-  assert.equal(helpers.hasUnsavedChangesSince(snap, '{}', cfg, { 'roles.pureagy.totalTimeoutSec': '' }), true, 'draft-only edits during save must not be silently cleared')
-
-  // Draft key order never counts as an edit (both string and JSON snapshots).
-  assert.equal(helpers.hasUnsavedChangesSince(snap, '{"b":"2","a":"1"}', cfg, { a: '1', b: '2' }), false)
-  assert.equal(helpers.hasUnsavedChangesSince(snap, helpers.normalizeDrafts({ b: '2', a: '1' }), cfg, { a: '1', b: '2' }), false)
-  assert.equal(helpers.hasUnsavedChangesSince(snap, '{"a":"1","b":"2"}', cfg, { a: '1', b: '3' }), true)
 
   // P1-5: equivalent numeric drafts ("1200"/"01200") are cleaned up without
   // leaving phantom unsaved changes, while invalid or differing drafts stay.
@@ -638,8 +627,7 @@ test('client model helpers and unsaved-changes guard are unit-tested directly', 
     }, numericCfg),
     { 'roles.design.totalTimeoutSec': '', 'workflow.defaultDesignRounds': '3' },
   )
-  const cleaned = helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '1200' }, numericCfg)
-  assert.equal(helpers.hasUnsavedChangesSince(helpers.snapshotConfig(numericCfg), '{}', numericCfg, cleaned), false)
+  assert.deepEqual(helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '1200' }, numericCfg), {})
 
   // Runner memory and effort fallbacks.
   const memory = helpers.collectRunnerMemory({
@@ -676,6 +664,27 @@ test('handleSave updates baseline to saved config even when editedDuringSave is 
   const saveSlice = settings.slice(settings.indexOf('const handleSave ='), settings.indexOf('const dshAuthorized ='))
   const ifIdx = saveSlice.indexOf('if (!editedDuringSave)')
   const baselineIdx = saveSlice.indexOf('setBaseline(snapshotConfig(savedBaseline))')
+  assert.ok(ifIdx >= 0, 'handleSave must branch on editedDuringSave')
   assert.ok(baselineIdx !== -1 && baselineIdx < ifIdx, 'savedBaseline must be set before branching on editedDuringSave')
   assert.equal(saveSlice.slice(ifIdx).includes('setBaseline('), false, 'branch bodies must not overwrite baseline inconsistently')
+})
+
+test('catalog_fallback is a preview: its routes are never authorized and banners do not double up', async () => {
+  const helpers = await import('../client/dsh-model-helpers.ts')
+  // What the settings page passes when the Host reports `catalog_fallback`: the
+  // preview entries are not an allowlist, so every option stays unauthorized.
+  const preview = helpers.buildDshModelGroups(
+    [{ provider: 'p', model: 'm1', modelName: 'Model 1' }],
+    [],
+  )
+  assert.equal(preview.authorizedKeys.size, 0)
+  assert.equal(preview.groups[0].models[0].authorized, false)
+
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  assert.match(settings, /dshAuthorizedSource === 'catalog_fallback' \? \[\] : dshAuthorized/u)
+  assert.match(settings, /buildDshModelGroups\(dshCatalog, dshAuthorizedSelectable\)/u)
+  assert.match(settings, /dshAuthorizedCount=\{dshAuthorizedSelectable\.length\}/u)
+
+  const banners = readFileSync(join(ROOT, 'client', 'SettingsStatusBanners.tsx'), 'utf8')
+  assert.match(banners, /dshAuthorizedSource !== 'catalog_fallback' && dshAuthorizedCount === 0/u, 'the no-allowlist banner must not double up with the catalog_fallback banner')
 })

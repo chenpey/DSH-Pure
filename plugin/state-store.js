@@ -373,6 +373,7 @@ export function createStateStore(ctx, options = {}) {
           model: record.model ?? null,
           status: 'starting',
           hasSpecRef: Boolean(record.hasSpecRef),
+          hardDeadlineAt: Number.isFinite(record.hardDeadlineAt) ? record.hardDeadlineAt : null,
           createdAt: ts,
           updatedAt: ts,
           endedAt: null,
@@ -386,11 +387,14 @@ export function createStateStore(ctx, options = {}) {
       return readJson(`${PUREAGY_PREFIX}${runId}`)
     },
 
-    async updatePureagyRun(runId, patch) {
+    async updatePureagyRun(runId, patch, { onlyIfNonTerminal = false } = {}) {
       const key = `${PUREAGY_PREFIX}${runId}`
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
         if (!existing) throw new Error(`pureagy run record not found: ${runId}`)
+        if (onlyIfNonTerminal && TERMINAL_PUREAGY_STATUSES.has(existing.status)) {
+          return existing
+        }
         const ts = now()
         const nextStatus = patch.status ?? existing.status
         const endedAt = TERMINAL_PUREAGY_STATUSES.has(nextStatus)

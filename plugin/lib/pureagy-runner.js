@@ -23,7 +23,7 @@ export const PUREAGY_DEFAULT_WAIT_SEC = 120
 export const PUREAGY_GRACE_SEC = 30
 const WAIT_DEDUP_WINDOW_MS = 15_000
 const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
-const MAX_JSON_ARTIFACT_BYTES = 1024 * 1024
+const MAX_JSON_ARTIFACT_BYTES = 8 * 1024 * 1024
 
 const SUPERVISOR_IDENTITY_FILE = '.pureagy-supervisor.json'
 const IDENTITY_UNAVAILABLE_RE = /no readable \.pureagy-supervisor\.json|supervisor identity is invalid/u
@@ -44,6 +44,12 @@ function combineRunnerOutput(res) {
 // remains on disk at `final_file` under the controlled run directory.
 const PUREAGY_WAIT_RESULT_MAX_BYTES = 6 * 1024
 const PUREAGY_WAIT_RESPONSE_MAX_CHARS = 4 * 1024
+// `progress` is echoed from the runner's stdout on every still-running wait; cap
+// it so one pathological line cannot push the wait result past the pruner.
+const PUREAGY_WAIT_PROGRESS_MAX_CHARS = 1024
+// Bytes reserved for the optional `response`/`responseTruncated`/`responseBytes`
+// members when sizing the response excerpt against the 6 KiB payload cap.
+const PUREAGY_WAIT_RESPONSE_ENVELOPE_BYTES = 160
 // Scalar-only summary used when even the compacted result is too large. Any
 // other pureagy field (init.tools, warnings, ...) can be arbitrarily large.
 const PUREAGY_WAIT_SUMMARY_KEYS = Object.freeze([
@@ -55,6 +61,44 @@ const PUREAGY_WAIT_SCALAR_MAX_CHARS = 256
 
 export function defaultPureagyRoot() {
   return join(tmpdir(), 'dsh-pure-pureagy')
+}
+
+// `specRef` is a path/identifier, never free-form text: collapse it onto one line
+// and bound it before it is persisted or prepended to the runner brief.
+const SPEC_REF_MAX_CHARS = 512
+
+function normalizeSpecRef(raw) {
+  if (typeof raw !== 'string') return ''
+  const collapsed = raw.replace(/[\r\n\t\v\f\u0085\u2028\u2029]+/gu, ' ').trim()
+  if (collapsed.length <= SPEC_REF_MAX_CHARS) return collapsed
+  return Array.from(collapsed).slice(0, SPEC_REF_MAX_CHARS).join('').trim()
+}
+
+/**
+ * Brief header carrying the frozen-spec pointer. Without it `specRef` would only
+ * flip a boolean in the run record and Antigravity would never learn where the
+ * frozen spec lives.
+ */
+function specRefBriefHeader(specRef, mode) {
+  const lines = [`冻结规格（specRef）：${specRef}`]
+  if (mode === 'review') {
+    lines.push('审查以该冻结规格为唯一形态基准：凡该规格或本简报未定义的输入形态，findings[].specScope 标 "out-of-spec"，只记入残余边界或上呈用户决策，不要求扩写实现分支。')
+  }
+  return `${lines.join('\n')}\n\n`
+}
+
+/**
+ * Bound the still-running `progress` excerpt echoed from runner stdout, so a long
+ * line from the supervisor cannot push the wait result past the pruner threshold.
+ */
+function boundProgress(stdout) {
+  const text = String(stdout ?? '').split('\n').slice(0, 4).join('\n')
+  if (text.length <= PUREAGY_WAIT_PROGRESS_MAX_CHARS) return text
+  // Count code points so a truncation never splits a surrogate pair or adds a
+  // spurious ellipsis when astral characters fit within the code-point budget.
+  const chars = Array.from(text)
+  if (chars.length <= PUREAGY_WAIT_PROGRESS_MAX_CHARS) return text
+  return `${chars.slice(0, PUREAGY_WAIT_PROGRESS_MAX_CHARS).join('')}…`
 }
 
 /**
@@ -175,14 +219,31 @@ export function mapFinalStatusToRunStatus(finalJson) {
   return 'failed'
 }
 
+/**
+ * Inspect `final.json` under `runDir` without spawning a subprocess; returns the
+ * mapped terminal status if a valid artifact is already on disk, or `null`.
+ */
+export function readPureagyFinalStatus(runDir) {
+  if (typeof runDir !== 'string' || runDir.length === 0) return null
+  const finalJson = readJsonSafe(join(runDir, 'final.json'))
+  return finalJson ? mapFinalStatusToRunStatus(finalJson) : null
+}
+
 function boundScalar(value, maxChars = PUREAGY_WAIT_SCALAR_MAX_CHARS) {
-  if (typeof value === 'string') return value.length > maxChars ? value.slice(0, maxChars) : value
+  if (typeof value === 'string') {
+    if (value.length <= maxChars) return value
+    const chars = Array.from(value)
+    return chars.length <= maxChars ? value : chars.slice(0, maxChars).join('')
+  }
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'boolean') return value
   return undefined
 }
 
-function compactPureagySummary(pure) {
+const PUREAGY_WAIT_MAX_WARNINGS = 3
+const PUREAGY_WAIT_WARNING_MAX_CHARS = 200
+
+function compactPureagySummary(pure, { includeWarnings = false } = {}) {
   if (!pure || typeof pure !== 'object' || Array.isArray(pure)) return undefined
   const summary = {}
   for (const key of PUREAGY_WAIT_SUMMARY_KEYS) {
@@ -190,13 +251,43 @@ function compactPureagySummary(pure) {
     const value = boundScalar(pure[key])
     if (value !== undefined) summary[key] = value
   }
+  // When structured output is invalid or the run failed, preserve up to 3 short
+  // warnings so the primary diagnostic clue survives without bloating valid runs.
+  if (includeWarnings && Array.isArray(pure.warnings) && pure.warnings.length > 0) {
+    const boundedWarnings = pure.warnings
+      .slice(0, PUREAGY_WAIT_MAX_WARNINGS)
+      .map(w => boundScalar(typeof w === 'string' ? w : JSON.stringify(w), PUREAGY_WAIT_WARNING_MAX_CHARS))
+      .filter(w => typeof w === 'string' && w.length > 0)
+    if (boundedWarnings.length > 0) summary.warnings = boundedWarnings
+  }
   return summary
 }
 
 /**
+ * Truncate `text` so both its UTF-16 length and its UTF-8 byte length stay within
+ * bounds, never splitting a surrogate pair. Returns the original text when it fits.
+ */
+function truncateToBudget(text, maxChars, maxBytes) {
+  if (text.length <= maxChars && Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { text, truncated: false }
+  }
+  let out = ''
+  let bytes = 0
+  for (const ch of text) {
+    if (out.length + ch.length > maxChars) break
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > maxBytes) break
+    out += ch
+    bytes += chBytes
+  }
+  return { text: out, truncated: true }
+}
+
+/**
  * Strip redundant payload from `final.json` for `pureagy_wait`:
- *  - when structured_output is valid, omit the duplicated `response` text;
- *  - otherwise keep a bounded response excerpt for debugging;
+ *  - when `isValidStructuredSuccess` holds, omit the duplicated `response` text;
+ *  - otherwise keep a response excerpt bounded by the remaining byte budget
+ *    (so multi-byte text never aborts straight to the metadata-only fallback);
  *  - always expose `final_file` so the main agent can read the intact file;
  *  - if the value still exceeds the cap, return a metadata-only projection
  *    instead of a truncated/corrupt JSON fragment.
@@ -206,47 +297,84 @@ export function compactPureagyFinalJson(finalJson, finalPath = null) {
   const pure = finalJson.pureagy && typeof finalJson.pureagy === 'object' && !Array.isArray(finalJson.pureagy)
     ? finalJson.pureagy
     : null
-  const structuredValid = pure?.structured_output_valid === true && finalJson.structured_output !== undefined
+  // The single structured-success predicate also gates status mapping and
+  // out-of-spec counting: `structured_output_valid` alone is not a verdict
+  // (`runner_exit_code !== 0` never counts), so its response excerpt stays visible.
+  const structuredValid = isValidStructuredSuccess(finalJson) && finalJson.structured_output !== undefined
   const result = {}
   if (Object.hasOwn(finalJson, 'status')) result.status = finalJson.status
   if (Object.hasOwn(finalJson, 'conversation_id')) result.conversation_id = finalJson.conversation_id
   if (Object.hasOwn(finalJson, 'error')) result.error = finalJson.error
   if (structuredValid) {
     result.structured_output = finalJson.structured_output
-  } else if (Object.hasOwn(finalJson, 'response')) {
+  }
+  if (pure) {
+    // Slim first: `warnings`/`init.tools` are unbounded and would otherwise push a
+    // perfectly good result over the cap on the very first measurement.
+    const pureSummary = compactPureagySummary(pure, { includeWarnings: !structuredValid })
+    if (pureSummary && Object.keys(pureSummary).length > 0) result.pureagy = pureSummary
+  }
+  if (finalPath) result.final_file = finalPath
+  if (!structuredValid) {
+    // Preserve any other small top-level fields except the already-handled
+    // response and raw pureagy block (which was already projected above).
+    for (const [key, value] of Object.entries(finalJson)) {
+      if (key === 'response' || key === 'pureagy' || Object.hasOwn(result, key)) continue
+      result[key] = value
+    }
+  }
+  const resultBytes = () => Buffer.byteLength(JSON.stringify(result), 'utf8')
+  if (!structuredValid && Object.hasOwn(finalJson, 'response')) {
     const response = finalJson.response
-    if (typeof response === 'string' && response.length > PUREAGY_WAIT_RESPONSE_MAX_CHARS) {
-      result.response = response.slice(0, PUREAGY_WAIT_RESPONSE_MAX_CHARS)
-      result.responseTruncated = true
-      result.responseBytes = Buffer.byteLength(response, 'utf8')
+    if (typeof response === 'string') {
+      // Size the excerpt against what is left of the byte cap: 4096 CJK chars are
+      // ~12 KiB of UTF-8 and would otherwise skip straight to the summary fallback.
+      const budget = Math.max(
+        0,
+        PUREAGY_WAIT_RESULT_MAX_BYTES - Buffer.byteLength(JSON.stringify({ ...result, response: '' }), 'utf8') - PUREAGY_WAIT_RESPONSE_ENVELOPE_BYTES,
+      )
+      const fitted = truncateToBudget(response, PUREAGY_WAIT_RESPONSE_MAX_CHARS, budget)
+      result.response = fitted.text
+      if (fitted.truncated) {
+        result.responseTruncated = true
+        result.responseBytes = Buffer.byteLength(response, 'utf8')
+      }
+      // JSON escaping (`"`, `\`, control chars) can inflate the excerpt slightly;
+      // shrink it to fit rather than dropping the whole excerpt.
+      for (let attempt = 0; attempt < 3 && resultBytes() > PUREAGY_WAIT_RESULT_MAX_BYTES; attempt++) {
+        const excess = resultBytes() - PUREAGY_WAIT_RESULT_MAX_BYTES
+        const shrunk = truncateToBudget(result.response, result.response.length, Math.max(0, Buffer.byteLength(result.response, 'utf8') - excess - 8))
+        if (shrunk.text.length === result.response.length) break
+        result.response = shrunk.text
+        result.responseTruncated = true
+        result.responseBytes = Buffer.byteLength(response, 'utf8')
+      }
     } else {
       result.response = response
     }
   }
-  if (pure) result.pureagy = pure
-  if (finalPath) result.final_file = finalPath
-  if (!structuredValid) {
-    // Preserve any other small top-level fields except the already-handled response.
-    for (const [key, value] of Object.entries(finalJson)) {
-      if (key === 'response' || Object.hasOwn(result, key)) continue
-      result[key] = value
-    }
-  }
-  const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8')
+  const bytes = resultBytes()
   if (bytes > PUREAGY_WAIT_RESULT_MAX_BYTES) {
     const boundedConversationId = boundScalar(finalJson.conversation_id)
     const boundedError = boundScalar(finalJson.error)
-    const pureSummary = compactPureagySummary(pure)
+    const pureSummary = compactPureagySummary(pure, { includeWarnings: !structuredValid })
+    const so = finalJson.structured_output && typeof finalJson.structured_output === 'object' && !Array.isArray(finalJson.structured_output)
+      ? finalJson.structured_output
+      : null
+    const boundedVerdict = so ? boundScalar(so.verdict, 64) : undefined
+    const boundedSummary = so ? boundScalar(so.summary, 512) : undefined
     const fallback = {
       status: boundScalar(finalJson.status),
       ...(boundedConversationId !== undefined ? { conversation_id: boundedConversationId } : {}),
       ...(boundedError !== undefined ? { error: boundedError } : {}),
+      ...(boundedVerdict !== undefined ? { verdict: boundedVerdict } : {}),
+      ...(boundedSummary !== undefined ? { summary: boundedSummary } : {}),
       structured_output_omitted: structuredValid || Object.hasOwn(finalJson, 'structured_output'),
       structured_output_bytes: Object.hasOwn(finalJson, 'structured_output')
         ? Buffer.byteLength(JSON.stringify(finalJson.structured_output ?? null), 'utf8')
         : 0,
       ...(pureSummary && Object.keys(pureSummary).length > 0 ? { pureagy: pureSummary } : {}),
-      ...(finalPath ? { final_file: finalPath } : {}),
+      ...(finalPath ? { final_file: finalPath, hint: 'Full structured output is preserved at final_file; read it directly.' } : {}),
       result_truncated: true,
       result_bytes: bytes,
     }
@@ -254,6 +382,7 @@ export function compactPureagyFinalJson(finalJson, finalPath = null) {
     // Pathological strings (status/error/path) must not defeat the hard cap.
     const minimal = {
       status: boundScalar(finalJson.status, 64),
+      ...(finalPath ? { final_file: boundScalar(finalPath, 512) } : {}),
       result_truncated: true,
       result_bytes: bytes,
     }
@@ -278,10 +407,12 @@ export function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60
     let timer = null
     let child = null
 
+    let forceSettleTimer = null
     const finish = result => {
       if (settled) return
       settled = true
       if (timer !== null) clearTimeout(timer)
+      if (forceSettleTimer !== null) clearTimeout(forceSettleTimer)
       if (signal) signal.removeEventListener('abort', onAbort)
       resolvePromise(result)
     }
@@ -293,6 +424,8 @@ export function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60
 
     const onAbort = () => {
       killChild()
+      child?.stdout?.destroy?.()
+      child?.stderr?.destroy?.()
       finish({ status: null, stdout: Buffer.concat(outChunks).toString('utf8'), stderr: 'aborted', error: new Error('Runner aborted by signal') })
     }
 
@@ -314,6 +447,19 @@ export function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60
     timer = setTimeout(() => {
       timedOut = true
       killChild()
+      // If a grandchild inherited stdout/stderr pipes, `close` may never fire
+      // after SIGKILL; force-settle shortly after so pending slots cannot leak.
+      forceSettleTimer = setTimeout(() => {
+        child?.stdout?.destroy?.()
+        child?.stderr?.destroy?.()
+        finish({
+          status: null,
+          stdout: Buffer.concat(outChunks).toString('utf8'),
+          stderr: Buffer.concat(errChunks).toString('utf8'),
+          error: new Error(`Runner timed out after ${timeoutMs}ms`),
+        })
+      }, 500)
+      forceSettleTimer.unref?.()
     }, timeoutMs)
     timer.unref?.()
 
@@ -394,6 +540,10 @@ export function createPureagyRunner({
     if (!brief.trim()) {
       return makeToolError(`${roleToolLabel(role)} (pureagy) requires a non-empty prompt`, 'INVALID_ARGS')
     }
+    // The frozen-spec pointer travels into the brief itself; the run record only
+    // keeps `hasSpecRef` so `outOfSpecCount` counting stays a boolean gate.
+    const specRef = normalizeSpecRef(args?.specRef)
+    const briefText = specRef === '' ? brief : `${specRefBriefHeader(specRef, mode)}${brief}`
 
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
     if (!parentSessionId || typeof parentSessionId !== 'string') {
@@ -432,7 +582,8 @@ export function createPureagyRunner({
         parentSessionId,
         role,
         model,
-        hasSpecRef: Boolean(typeof args?.specRef === 'string' && args.specRef.trim()),
+        hasSpecRef: specRef.length > 0,
+        hardDeadlineAt: now() + (roleCfg.totalTimeoutSec + PUREAGY_GRACE_SEC + 60) * 1000,
       })
     } catch (error) {
       return makeToolError(
@@ -444,7 +595,7 @@ export function createPureagyRunner({
 
     const briefFile = join(canonicalRoot, `.brief-${runId}.md`)
     try {
-      writeFileSync(briefFile, brief, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+      writeFileSync(briefFile, briefText, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
     } catch (error) {
       try { rmSync(briefFile, { force: true }) } catch {}
       try { await store.updatePureagyRun(runId, { status: 'aborted' }) } catch {}
@@ -713,7 +864,7 @@ export function createPureagyRunner({
         runId: record.runId,
         status: 'running',
         terminal: false,
-        progress: stdout.split('\n').slice(0, 4).join('\n'),
+        progress: boundProgress(stdout),
       }
       const recordedAt = now()
       pruneWaitDedup(recordedAt)

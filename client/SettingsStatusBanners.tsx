@@ -65,14 +65,14 @@ export function SettingsStatusBanners({
           官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。
         </div>
       )}
-      {hasModels && dshSelectionEnabled !== false && dshAuthorizedCount === 0 && (
+      {hasModels && dshSelectionEnabled !== false && dshAuthorizedSource !== 'catalog_fallback' && dshAuthorizedCount === 0 && (
         <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
           没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。
         </div>
       )}
       {dshAuthorizedSource === 'catalog_fallback' && (
         <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝。
+          DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。
         </div>
       )}
     </>

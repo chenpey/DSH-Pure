@@ -25,7 +25,7 @@
 
 ## 角色与写入者
 
-开工核 [模型配置](environment.md#模型与运行配置)。审查者须与设计者、实现者为不同实例；设计者可兼实现者。写入者取首项：① 获授权自查（[能力降级](workspace.md#能力降级与审查包)）→ 主代理写，标「自查（非独立）」交审查包；② `W=1` 且 `developer` 模型深度均 `inherit` → 主代理写、委派独立审，标「实现=主代理」；③ `W≥2` 或非 `inherit` → 委派 `developer`（[roles.md](roles.md)）。同写集同刻仅一写入者，并行见 [parallel.md](parallel.md#并行执行)。
+开工核 [模型配置](environment.md#模型与运行配置)。审查者须与设计者、实现者为不同实例；设计者可兼实现者。写入者取首项：① 获授权自查（[能力降级](workspace.md#能力降级与审查包)）→ 主代理写，标「自查（非独立）」交审查包；② `W=1` 且 `developer` 模型深度均 `inherit`（`developer` 默认深度为 `high`，只有显式配 `reasoningEffort: "inherit"` 且 `provider`/`model` 为 `inherit` 才命中 ②，默认配置走 ③）→ 主代理写、委派独立审，标「实现=主代理」；③ `W≥2` 或非 `inherit` → 委派 `developer`（[roles.md](roles.md)）。同写集同刻仅一写入者，并行见 [parallel.md](parallel.md#并行执行)。
 
 ## normal 流程
 

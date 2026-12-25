@@ -20,7 +20,9 @@ export const inject = []
 
 export const SETTINGS_RPC_CHANNEL = '/dsh-pure'
 export const SETTINGS_REQUEST_MAX_BYTES = 64 * 1024
-const SETTINGS_RESPONSE_MAX_BYTES = 32 * 1024
+// Settings RPC is out-of-band (never written to session logs / model context);
+// keep a generous ceiling so multi-provider model catalogs never truncate.
+const SETTINGS_RESPONSE_MAX_BYTES = 512 * 1024
 
 function failure(code, message) {
   return { ok: false, error: { code, message, details: {} } }

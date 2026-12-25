@@ -9,8 +9,9 @@
  *     preset, exercising preset mount, tool registration (including mandatory
  *     DSH ToolDefinition output contracts), `agent/created`, and policy.
  *
- * Full Phase 0 probes that require a live model / subagent activation remain
- * gated by `scripts/phase0-probes.mjs` and a real DSH session.
+ * Manual release gates that require a live model / subagent activation (Phase 0
+ * probe records in FULLSTACK_DESIGN.md §5) remain a human sign-off on top of a
+ * real DSH session.
  *
  * Usage:
  *   DSH_INSTALL_DIR=/path/to/dsh DSH_NODE_EXECUTABLE=/path/to/node node scripts/sdk-smoke.mjs
@@ -284,7 +285,7 @@ try {
   await rpc('shutdown', {}, 15_000).catch(() => {})
 } finally {
   await stopChild(child)
-  rmSync(runRoot, { recursive: true, force: true })
+  try { rmSync(runRoot, { recursive: true, force: true }) } catch {}
 }
 
 /**

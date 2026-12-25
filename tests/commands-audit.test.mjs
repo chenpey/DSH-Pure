@@ -124,7 +124,15 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   assert.equal(parsed.ok, true)
   assert.equal(parsed.data.tokenSource, 'ctx.tokenMeter')
   assert.equal(parsed.data.tokenUsage.inputTokens, 1200)
-  assert.equal(parsed.data.contextBreakdown.isHeuristicEstimate, true)
+  // The breakdown is a heuristic estimate and says so in the rendered note; no
+  // unrendered boolean flag is shipped alongside it.
+  assert.match(parsed.data.contextBreakdown.estimationNote, /Heuristic estimate/u)
+  assert.equal(Object.hasOwn(parsed.data.contextBreakdown, 'isHeuristicEstimate'), false)
+  // Only panel-rendered fields travel: no timestamp, no per-tool or per-status detail.
+  assert.equal(Object.hasOwn(parsed.data, 'generatedAt'), false)
+  assert.equal(Object.hasOwn(parsed.data, 'turnTotals'), false)
+  assert.equal(Object.hasOwn(parsed.data.mainTools, 'byTool'), false)
+  assert.equal(Object.hasOwn(parsed.data.byRole.dev, 'active'), false)
   assert.equal(parsed.data.mainTools.totalCalls, 1)
   assert.equal(parsed.data.mainTools.totalDurationMs, 50)
   assert.equal(parsed.data.byRole.dev.runs, 1)
@@ -304,6 +312,91 @@ test('pure-models marks catalog fallback source while allowlist validation stays
   assert.equal(check.ok, false, 'catalog fallback must never authorize subagent models')
 })
 
+
+test('pure-models returns the full model catalog without truncating and bounds agy CLI errors', async () => {
+  const longName = 'x'.repeat(60)
+  const catalogGroups = [{
+    id: 'magpie',
+    name: 'Magpie',
+    models: Array.from({ length: 600 }, (_, i) => ({
+      id: `model-${i}-${longName}`,
+      name: `Model ${i} ${'名'.repeat(20)}`,
+    })),
+  }]
+  const firstRoute = { provider: 'magpie', model: `model-0-${longName}` }
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['subagentModelSelection', { allowedRoutes: () => [firstRoute] }],
+    ['modelController', { catalog: async () => ({ groups: catalogGroups }) }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createPureService(ctx, {
+    listAgyModels: () => ({ available: false, models: [], error: 'E'.repeat(5000) }),
+  })
+
+  const listed = await svc.listModels()
+  assert.equal(listed.dshCatalog.length, 600, 'models/list must not silently drop catalog entries')
+  assert.equal(listed.dshCatalogTruncated, undefined)
+  assert.deepEqual(listed.dshAuthorized, [{ provider: 'magpie', model: firstRoute.model, label: undefined }])
+  assert.equal(listed.pureagyCli.error.length, 1025, 'agy CLI error text is bounded to 1024 chars + ellipsis')
+  assert.ok(listed.pureagyCli.error.endsWith('…'))
+
+  // A rejecting listAgyModels provider must degrade to pureagyCli.available=false instead of failing models/list.
+  const svcErr = createPureService(ctx, {
+    listAgyModels: async () => { throw new Error('agy binary crashed') },
+  })
+  const degraded = await svcErr.listModels()
+  assert.equal(degraded.pureagyCli.available, false)
+  assert.match(degraded.pureagyCli.error, /agy binary crashed/u)
+  assert.equal(degraded.dshCatalog.length, 600)
+
+  // Direct parser coverage against real `agy models` output format plus header/bullet edge cases.
+  const { parseAgyModelsOutput } = await import('../plugin/lib/model-catalog.js')
+  const realAgyOutput = [
+    'gemini-4-neon-high            Gemini Neon (High)',
+    'gemini-4-neon-xhigh           Gemini Neon (XHigh)',
+    'gemini-4-neon-medium          Gemini Neon (Medium)',
+    'gemini-4-neon-low             Gemini Neon (Low)',
+    'gemini-4-carbon-medium        Gemini Carbon (Medium)',
+    'gemini-4-carbon-high          Gemini Carbon (High)',
+    'gemini-4-carbon-low           Gemini Carbon (Low)',
+    'gemini-helium-high            Gemini Helium (High)',
+    'gemini-helium-xhigh           Gemini Helium (XHigh)',
+    'gemini-helium-medium          Gemini Helium (Medium)',
+    'gemini-helium-low             Gemini Helium (Low)',
+    'gemini-4-hydrogen-high        Gemini Hydrogen (High)',
+    'gemini-4-hydrogen-xhigh       Gemini Hydrogen (XHigh)',
+    'gemini-4-hydrogen-medium      Gemini Hydrogen (Medium)',
+    'gemini-4-hydrogen-low         Gemini Hydrogen (Low)',
+    'gemini-pro-orchestrator-neon  Orchestrator (Neon)',
+    'gemini-pro-orchestrator       Orchestrator (Carbon)',
+    'claude-opus-5-5-low           Claude Opus 5.5 (Low)',
+    'claude-opus-5-5-medium        Claude Opus 5.5 (Medium)',
+    'claude-opus-5-5-high          Claude Opus 5.5 (High)',
+    'claude-sonnet-5-5-low         Claude Sonnet 5.5 (Low)',
+    'claude-sonnet-5-5-medium      Claude Sonnet 5.5 (Medium)',
+    'claude-sonnet-5-5-high        Claude Sonnet 5.5 (High)',
+  ].join('\n')
+  const parsedReal = parseAgyModelsOutput(realAgyOutput)
+  assert.equal(parsedReal.length, 23)
+  assert.equal(parsedReal[0], 'gemini-4-neon-high')
+  assert.equal(parsedReal.at(-1), 'claude-sonnet-5-5-high')
+
+  const parsedEdges = parseAgyModelsOutput([
+    'Available models:',
+    'Models   Description',
+    'Name     Tier',
+    '---',
+    '* gemini-helium-high   (default)',
+    '- opendesign/kimi-k3.2-flash',
+    'gemini-x@1.6.2',
+    'model-x',
+    '1. ignore bare index',
+    'Usage: agy models',
+  ].join('\n'))
+  assert.deepEqual(parsedEdges, ['gemini-helium-high', 'opendesign/kimi-k3.2-flash', 'gemini-x@1.6.2', 'model-x'])
+})
 
 test('commands enforce the 32 KiB hard cap with a structured error envelope', async () => {
   const registered = new Map()
@@ -1032,30 +1125,39 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
   assert.equal(sparse.delegations[1].model, null)
   assert.equal(sparse.hasDevWithoutReview, true)
 
-  // Oversized payload: the delegation rows are dropped first (and flagged), the
-  // aggregate byTool stats survive, and the payload still fits the 4 KiB target.
-  const padding = 'x'.repeat(100)
-  const mainEvents = Array.from({ length: 20 }, (_, i) => ({
-    type: 'tool/call',
-    id: `call-${i}`,
-    name: `tool_${i}_${padding}`,
-    timestamp: i,
-  }))
-  const trimmed = await auditFor({
-    childRecords: Array.from({ length: 6 }, (_, i) => ({
+  // Oversized payload: the delegation rows are the only detail block, so they are
+  // dropped first (and flagged); the aggregate role/tool stats that the panel
+  // renders survive and still fit the 4 KiB target.
+  const paddedRole = 'r'.repeat(40)
+  const untrimmed = await auditFor({
+    childRecords: Array.from({ length: 8 }, (_, i) => ({
       childId: `child-${i}`,
-      role: 'scout',
+      role: `role-${i}-${paddedRole}`,
       runner: 'dsh_subagent',
       model: 'inherit',
       status: 'completed',
       createdAt: 1_000 + i,
     })),
     pureagyRecords: datedRuns.slice(0, 6),
-    mainEvents,
+  })
+  assert.equal(untrimmed.delegations.length, 12, 'within budget the delegation rows are kept')
+  assert.equal(untrimmed.delegationsTruncated, undefined)
+
+  const trimmed = await auditFor({
+    childRecords: Array.from({ length: 14 }, (_, i) => ({
+      childId: `child-${i}`,
+      role: `role-${i}-${paddedRole}`,
+      runner: 'dsh_subagent',
+      model: 'inherit',
+      status: 'completed',
+      createdAt: 1_000 + i,
+    })),
+    pureagyRecords: datedRuns.slice(0, 6),
   })
   assert.equal(trimmed.delegations.length, 0, 'delegation rows are the first detail trimmed')
   assert.equal(trimmed.delegationsTruncated, true)
-  assert.equal(Object.keys(trimmed.mainTools.byTool).length, 20, 'aggregate tool stats survive detail trimming')
+  assert.equal(Object.keys(trimmed.byRole).length, 14, 'aggregate role stats survive detail trimming')
+  assert.equal(trimmed.mainTools.totalCalls, 0)
   assert.equal(trimmed.hasDevWithoutReview, false, 'the pairing flag is computed before trimming')
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= AUDIT_TARGET_BYTES)
 })

@@ -1,15 +1,25 @@
 /**
- * Pure-JS command & write-payload guard tables and checks for the DSH-Pure
- * guard (replaces the external Python `check_command.py` subprocess).
+ * Pure-JS command & write-payload guardrail for DSH-Pure
+ * (replaces the external Python `check_command.py` subprocess).
  *
- * Enforces:
- *  1. Anti-hang: interactive commands, non-batch `top`, un-timeouted
- *     network/probe commands, truncated late-stage `</dev/null` pipes.
- *  2. Dangerous operations: disk/device writes, destructive `rm -rf` outside
+ * Positioning (Goal):
+ *  Low-latency heuristic guardrail against accidental LLM mistakes and tool-hang
+ *  retry loops:
+ *  1. Anti-hang / empty-output retry loops: interactive commands, non-batch `top`,
+ *     un-timeouted network/probe commands, late-stage `</dev/null` pipe truncation.
+ *  2. Accidental destructive ops: disk/device writes, `rm -rf` outside
  *     disposable/temp targets, `find -delete`/`-exec rm`, recursive root/home
  *     `chmod`/`chown`, destructive `git`, and `curl|sh`.
- *  3. Secret & `.env` protection across `bash` and `write`/`edit` payloads.
+ *  3. Accidental secret & `.env` exposure across `bash` and `write`/`edit` payloads.
  *  4. DSH-Pure contract: blocks direct `bash` invocations of the bundled runner.
+ *
+ * Explicit Non-Goal (Security Boundary):
+ *  This module is NOT an adversarial security sandbox and deliberately does NOT
+ *  implement a full Bash grammar parser (no arithmetic context tracking, heredoc
+ *  state machines, `case` pattern syntax, ANSI-C `$'...'` quoting, or `eval`/
+ *  wrapper emulation). True execution isolation against adversarial or
+ *  prompt-injected commands is enforced by the DSH OS sandbox. Do not expand
+ *  heuristic lexers here to chase adversarial shell-grammar corner cases.
  */
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -41,8 +51,8 @@ const DIRECT_AGY_GLOB_RE = new RegExp(
   + `(?:$|[\\s"'\`;&|)<>=])`,
   'iu',
 )
-const READONLY_INSPECT_RE = /^\s*(?:git\s+(?:diff|log|show|grep|blame|status|ls-files)\b|(?:grep|rg|cat|ls|stat|head|tail|wc|file)\b)/u
-const PYTHON_INTERPRETER_RE = /(?:^|[\s;&|(])(?:env\s+)?(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*(?:[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\s|$)/iu
+const READONLY_INSPECT_RE = /^\s*(?:git\s+(?:diff|log|show|grep|blame|status|ls-files|commit|tag|notes)\b|(?:grep|rg|cat|ls|stat|head|tail|wc|file)\b)/u
+const PYTHON_INTERPRETER_RE = /(?:^|[\s;&|(])(?:[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\s|$)/iu
 const AGY_RUNNER_MODULE_TOKEN_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
 const PUREAGY_SCRIPTS_PATH_RE = new RegExp(AGY_RUNNER_DIR_FLEX_RE, 'iu')
 const PYTHON_GLOB_SCRIPT_RE = /(?:^|[\s;&|(])python(?:\d+(?:\.\d+)*)?\s+[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
@@ -81,7 +91,7 @@ const ENV_SENSITIVE_NAME_RE = /(?:SECRET|TOKEN|PASS(?:WD|WORD)?|KEY|AUTH|CRED(?:
 const ENV_FILTER_ANCHORED_RE = /^\^([A-Za-z_][A-Za-z0-9_]*)=$/u
 const INLINE_ENV_LITERAL_RE = /(?<![\w.])\.env(?!\.(?:example|sample|template|dist)\b)(?![A-Za-z0-9_])/iu
 const STDIN_DEVNULL_RE = /(?<![<>&0-9])0?<\s*\/dev\/null(?=$|[\s;|&)<>])/u
-const ENV_REDIRECT_RE = /(?<![<>&0-9])0?<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
+const ENV_REDIRECT_RE = /(?<![<>&0-9])\d*<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
 const TIMEOUT_DURATION_RE = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhdSMHD]?$/u
 // `ssh -i` names an identity key, and ssh keeps those directly under `.ssh`; a credential
 // container such as `~/.aws/credentials` is never an identity key.
@@ -108,16 +118,20 @@ function isIdentityKeyPath(value, cwd) {
 
 function isSimpleReadOnlyInspection(command) {
   if (/[$`|;&><\n]/u.test(command)) return false
-  if (/(?:^|\s)(?:-c|--exec|-exec|-e|--output|--ext-diff|--textconv)(?:\s|=|$)/u.test(command)) return false
+  if (/(?:^|\s)(?:-c|--exec|-exec|-e|--output|--ext-diff|--textconv|--pre|-O|--open-files-in-pager)(?:\s|=|$)/u.test(command)) return false
   return READONLY_INSPECT_RE.test(command)
 }
 
 export function isDirectAgyRunnerBashCommand(command, bundledRunnerPath = BUNDLED_AGY_RUNNER) {
   if (typeof command !== 'string' || command.trim().length === 0) return false
   const joined = command.replace(/\\\r?\n/gu, '')
-  if (isSimpleReadOnlyInspection(joined)) return false
   const unescaped = joined.replace(/\\(.)/gu, '$1')
   const quoteCollapsed = unescaped.replace(/["']/gu, '')
+  // Check read-only inspection against all three views so quoted/escaped flags
+  // like `rg "--pre"` or `rg --p\re` cannot evade the dangerous-flag denylist.
+  if (isSimpleReadOnlyInspection(joined) && isSimpleReadOnlyInspection(unescaped) && isSimpleReadOnlyInspection(quoteCollapsed)) {
+    return false
+  }
   for (const view of [joined, unescaped, quoteCollapsed]) {
     if (DIRECT_AGY_RUNNER_RE.test(view) || DIRECT_AGY_MODULE_RE.test(view) || DIRECT_AGY_GLOB_RE.test(view)) {
       return true
@@ -176,7 +190,7 @@ function splitOutsideQuotes(text, seps) {
       continue
     }
     const two = text.slice(i, i + 2)
-    if (two === '<&' || two === '>&' || two === '&>') {
+    if (two === '<&' || two === '>&' || two === '&>' || (two === '|&' && !seps.includes('|&'))) {
       buf += two
       i++
       atWordStart = true
@@ -202,6 +216,61 @@ function splitOutsideQuotes(text, seps) {
   }
   if (buf.trim()) parts.push(buf.trim())
   return parts
+}
+
+/**
+ * Lightweight scan for `$(...)` and backtick command substitutions outside
+ * single quotes. Intentionally heuristic (no full Bash grammar state machine).
+ */
+function matchClosingParen(text, openIndex) {
+  let depth = 0
+  let quote = null
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i]
+    if (quote === "'") { if (ch === "'") quote = null; continue }
+    if (ch === '\\') { i++; continue }
+    if (quote === '"') { if (ch === '"') quote = null; continue }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch === '(') depth++
+    else if (ch === ')') {
+      depth--
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function collectCommandSubstitutions(command) {
+  const found = []
+  let singleQuoted = false
+  let doubleQuoted = false
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]
+    if (ch === '\\' && !singleQuoted && i + 1 < command.length) { i++; continue }
+    if (singleQuoted) { if (ch === "'") singleQuoted = false; continue }
+    if (ch === "'" && !doubleQuoted) { singleQuoted = true; continue }
+    if (ch === '"') { doubleQuoted = !doubleQuoted; continue }
+    if (ch === '$' && command[i + 1] === '(') {
+      const end = matchClosingParen(command, i + 1)
+      if (end > 0) {
+        found.push(command.slice(i + 2, end))
+        i = end
+      }
+      continue
+    }
+    if (ch === '`') {
+      let end = -1
+      for (let k = i + 1; k < command.length; k++) {
+        if (command[k] === '\\') { k++; continue }
+        if (command[k] === '`') { end = k; break }
+      }
+      if (end > 0) {
+        found.push(command.slice(i + 1, end))
+        i = end
+      }
+    }
+  }
+  return found
 }
 
 function tokenize(segment) {
@@ -527,16 +596,25 @@ function isSafeEnvPipe(stages, segIdx) {
   return m !== null && !ENV_SENSITIVE_NAME_RE.test(m[1])
 }
 
-export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack(), platform = process.platform, depth = 0 } = {}) {
+export function checkCommand(command, { cwd = process.cwd(), pack = undefined, platform = process.platform, depth = 0 } = {}) {
   if (typeof command !== 'string' || command.trim().length === 0) return undefined
   if (depth > MAX_CMD_DEPTH) return '命令嵌套过深，已阻断。'
+  const activePack = pack === undefined
+    ? (() => { try { return loadRulePack() } catch { return null } })()
+    : pack
 
-  const secretHit = findFixedSecret(command, pack)
+  const secretHit = findFixedSecret(command, activePack)
   if (secretHit) return `命令行包含疑似敏感凭据（${secretHit}），已阻断。`
 
-  const statements = splitOutsideQuotes(command, ['&&', '||', ';', '\n'])
+  // Nested substitutions (`$(...)`, backticks) run as real commands of their own.
+  for (const nested of collectCommandSubstitutions(command)) {
+    const nestedError = checkCommand(nested, { cwd, pack: activePack, platform, depth: depth + 1 })
+    if (nestedError) return nestedError
+  }
+
+  const statements = splitOutsideQuotes(command, ['&&', '||', ';', '\n', '&'])
   for (const stmt of statements) {
-    const stages = splitOutsideQuotes(stmt, ['|'])
+    const stages = splitOutsideQuotes(stmt, ['|&', '|'])
     const stageBases = stages.map(s => unwrapCommand(tokenize(s)).base)
     for (let i = 0; i < stageBases.length; i++) {
       if (stageBases[i] === 'curl' || stageBases[i] === 'wget') {
@@ -555,12 +633,15 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
         return `管道非首段的 \`${base}\` 带 \`</dev/null\` 会截断上游输出导致空结果，请移除该重定向。`
       }
 
-      // Check `< .env*` input redirects
+      // Check `< .env*` and `< <sensitive-path>` input redirects
       ENV_REDIRECT_RE.lastIndex = 0
       let redir
       while ((redir = ENV_REDIRECT_RE.exec(seg)) !== null) {
-        if (pack && testRegex(pack.envFile.regex, redir[1])) {
+        if (activePack && testRegex(activePack.envFile.regex, redir[1])) {
           return `拒绝重定向读取环境变量文件 \`${redir[1]}\`。`
+        }
+        if (activePack && isSensitivePath(redir[1], cwd, activePack)) {
+          return `拒绝重定向读取敏感凭据路径 \`${redir[1]}\`。`
         }
       }
 
@@ -579,11 +660,11 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
         }
       }
 
-      // Recursively inspect `sh -c` / `bash -lc` / `zsh -c`
+      // Recursively inspect `sh -c` / `bash -lc` / `zsh -c` / `sh -ce`
       if (SHELL_CMDS.has(base)) {
-        const cIdx = args.findIndex(a => a === '-c' || /^-[^-]*c$/u.test(a))
+        const cIdx = args.findIndex(a => a === '-c' || /^-[^-]*c[^-]*$/u.test(a))
         if (cIdx >= 0 && typeof args[cIdx + 1] === 'string') {
-          const nested = checkCommand(args[cIdx + 1], { cwd, pack, platform, depth: depth + 1 })
+          const nested = checkCommand(args[cIdx + 1], { cwd, pack: activePack, platform, depth: depth + 1 })
           if (nested) return nested
         }
       }
@@ -603,7 +684,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       const diskErr = checkDiskAndPerms(base, args, cwd)
       if (diskErr) return diskErr
       if (base === 'rm') {
-        const rmErr = checkRm(args, cwd, pack)
+        const rmErr = checkRm(args, cwd, activePack)
         if (rmErr) return rmErr
       }
       if (base === 'find') {
@@ -620,7 +701,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       }
 
       // 3. Secrets & .env access via bash
-      if ((base.startsWith('python') || base === 'node' || base === 'nodejs') && args.some(a => INLINE_ENV_LITERAL_RE.test(a) || (pack && testRegex(pack.sensitiveDir.regex, a)))) {
+      if ((base.startsWith('python') || base === 'node' || base === 'nodejs') && args.some(a => INLINE_ENV_LITERAL_RE.test(a) || (activePack && testRegex(activePack.sensitiveDir.regex, a)))) {
         return '拒绝在内联脚本中直接访问 `.env` 或敏感凭据目录。'
       }
       // Plan A invariant — no ssh/scp option parsing anywhere:
@@ -637,7 +718,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
       // `.env` spelling inside it (`ssh host "cat .env"`) is denied by the sweep, while a
       // computed or encoded remote path (`ssh host 'cat $(echo .e)nv'`) stays opaque here
       // and is left to the OS sandbox.
-      if (pack) {
+      if (activePack) {
         const allowSafe = CREDENTIAL_SAFE_READERS.has(base) && !/>/u.test(seg)
         const deny = target => `拒绝通过 \`${base}\` 访问敏感文件或凭据目录（\`${basename(target) || target}\`）。`
         const clean = stripRedirects(args)
@@ -652,7 +733,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
           ? 1
           : -1
         // Windows separators must match the pack's `/` boundary.
-        const envFileHit = value => testRegex(pack.envFile.regex, String(value).replaceAll('\\', '/'))
+        const envFileHit = value => testRegex(activePack.envFile.regex, String(value).replaceAll('\\', '/'))
         // 1. `.env` sweep: never exempted, so it runs before any other consideration. The pack
         //    regex is end-anchored, so a quote/separator inside a token (`IdentityFile=".env"`,
         //    `cat .env;id`) hides the hit from the whole-token view; every fragment is tested
@@ -671,7 +752,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
           }
         }
         // 2. `isSensitivePath`, exempted only by the two cases above.
-        const sensitive = view => isSensitivePath(view, cwd, pack, { allowSafeCredentialPaths: allowSafe })
+        const sensitive = view => isSensitivePath(view, cwd, activePack, { allowSafeCredentialPaths: allowSafe })
         for (let i = 0; i < clean.length; i++) {
           const rawArg = clean[i]
           if (rawArg.startsWith('-')) {
@@ -716,11 +797,16 @@ export function checkWritePayload(exec, pack) {
     && typeof args.content === 'string'
     && typeof args.file_path === 'string'
     && args.file_path.trim().length > 0) {
-    const targetPath = resolve(cwdOf(exec), args.file_path)
+    // `normalizePath` expands `~` like the path guard does; a plain `resolve` would
+    // look up a literal `~/...` under the cwd, find nothing and silently skip the
+    // redaction write-back comparison.
+    const targetPath = normalizePath(args.file_path, cwdOf(exec))
     let diskText = null
     try {
-      const st = statSync(targetPath)
-      if (st.isFile() && st.size <= 2 * 1024 * 1024) diskText = readFileSync(targetPath, 'utf8')
+      if (targetPath !== undefined) {
+        const st = statSync(targetPath)
+        if (st.isFile() && st.size <= 2 * 1024 * 1024) diskText = readFileSync(targetPath, 'utf8')
+      }
     } catch { /* skip the disk comparison only; the payload checks below still run */ }
     if (diskText !== null) {
       const knownNames = new Set(

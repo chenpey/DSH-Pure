@@ -98,8 +98,15 @@ test('settings RPC rejects oversized requests/responses and reports handler fail
   assert.equal(tooBig.ok, false)
   assert.equal(tooBig.error.code, 'dsh-pure/invalid-args')
 
+  // A large multi-provider model catalog (~100 KiB) passes cleanly over settings RPC.
+  const largeCatalog = createSettingsRpcHandler({
+    listModels: async () => ({ dshCatalog: 'm'.repeat(100 * 1024) }),
+  })
+  const okLarge = await largeCatalog('models/list', {}, new AbortController().signal, ownerPeer)
+  assert.equal(okLarge.ok, true)
+
   const noisy = createSettingsRpcHandler({
-    getConfig: () => ({ data: 'y'.repeat(40 * 1024) }),
+    getConfig: () => ({ data: 'y'.repeat(520 * 1024) }),
   })
   const tooLarge = await noisy('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(tooLarge.ok, false)

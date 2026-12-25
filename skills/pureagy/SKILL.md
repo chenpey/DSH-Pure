@@ -34,4 +34,4 @@ metadata:
 - 非成功终态（`ERROR`、`TIMED_OUT`、`CANCELED`、`NO_RESULT`、`START_FAILED`、`aborted`）如实报告错误原因并交用户决定下一步；不自动重试或改写代码。
 - 展示字段：
   - `design`：`title`、`summary`、`recommendation`、`design`、`alternatives`、`decisions`、`risks`、`open_questions`、`validation_plan`、`references`。
-  - `review`：`verdict`、`summary`、逐条 `findings`（严重度、类别、标题、证据、影响、建议、置信度）、`coverage`、`unknowns`。
+  - `review`：`verdict`、`summary`、逐条 `findings`（严重度、类别、标题、证据、影响、建议、置信度；可选 `specScope`：`in-spec`/`out-of-spec`，`delegate_review` 传 `specRef` 时 `out-of-spec` 计入 `outOfSpecCount`/`outOfSpecNotice`，仅记残余边界或上呈用户、禁据此扩写实现）、`coverage`、`unknowns`。

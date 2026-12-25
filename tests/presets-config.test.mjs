@@ -265,6 +265,14 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
   assert.equal(Object.hasOwn(dsh, 'totalTimeoutSec'), false)
   // Retired `off` effort on a DSH role is normalized to the default effort.
   assert.equal(designNode._transform({ runner: 'dsh_subagent', reasoningEffort: 'off' }).reasoningEffort, 'high')
+  // DSH-only roles (`scout`/`dev`/`research`) also transform & validate via Schema.transform.
+  for (const dshOnlyRole of ['scout', 'dev', 'research']) {
+    const nodeRef = schema._fields.roles._fields[dshOnlyRole]
+    assert.equal(typeof nodeRef._transform, 'function', `${dshOnlyRole} schema must attach transform`)
+    const migrated = nodeRef._transform({ runner: 'dsh_subagent', reasoningEffort: 'off' })
+    assert.equal(migrated.reasoningEffort, 'high')
+    assert.throws(() => nodeRef._transform({ runner: 'dsh_subagent', totalTimeoutSec: 60 }))
+  }
   // A legacy partial pureagy role without `runner` falls back to the role's
   // default runner and is normalized to the pinned effort.
   const legacyNoRunner = designNode._transform({ provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal' })

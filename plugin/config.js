@@ -273,12 +273,21 @@ export function buildCordisConfigSchema(Schema) {
   // is both legal and exactly what the config service needs: Loader commits a
   // volatile-only edit in place via updateVolatile() rather than restarting the
   // plugin, so active tool restrictions are retained.
-  const dshRoleSchema = role => def(Schema.object({
-    runner: def(Schema.const('dsh_subagent'), 'dsh_subagent'),
-    provider: Schema.string().default('inherit'),
-    model: Schema.string().default('inherit'),
-    reasoningEffort: Schema.union(SCHEMA_EFFORTS).default(DEFAULT_CONFIG.roles[role].reasoningEffort),
-  }), { ...DEFAULT_CONFIG.roles[role] })
+  // `dsh_subagent`-only roles need the same transform as the flexible roles: the
+  // legacy `off` effort must be migrated and validated in the Schemastery stage,
+  // not only in `apply()`/`migrateLegacyConfig()`.
+  const dshRoleSchema = role => {
+    const base = Schema.object({
+      runner: def(Schema.const('dsh_subagent'), 'dsh_subagent'),
+      provider: Schema.string().default('inherit'),
+      model: Schema.string().default('inherit'),
+      reasoningEffort: Schema.union(SCHEMA_EFFORTS).default(DEFAULT_CONFIG.roles[role].reasoningEffort),
+    })
+    const validated = typeof Schema.transform === 'function'
+      ? Schema.transform(base, value => validateRoleConfig(role, migrateLegacyRoleConfig(value, role)))
+      : base
+    return def(validated, { ...DEFAULT_CONFIG.roles[role] })
+  }
   const roleSchema = role => {
     const allowed = ROLE_ALLOWED_RUNNERS[role]
     if (!allowed.includes('pureagy')) return dshRoleSchema(role)

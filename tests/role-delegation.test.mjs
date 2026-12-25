@@ -726,6 +726,218 @@ test('compactPureagyFinalJson strips duplicated response, bounds large text, and
   assert.doesNotThrow(() => JSON.stringify(hugeError))
 })
 
+test('compactPureagyFinalJson gates the response excerpt on the unified success predicate and bounds multi-byte text', () => {
+  const maxBytes = 6 * 1024
+  // `runner_exit_code !== 0` is never a verdict (isValidStructuredSuccess), so a
+  // response excerpt must stay visible for debugging instead of being dropped.
+  const nonZeroExit = compactPureagyFinalJson({
+    status: 'SUCCESS',
+    response: 'R'.repeat(50_000),
+    structured_output: { verdict: 'approve', findings: [] },
+    pureagy: { structured_output_valid: true, runner_exit_code: 1 },
+  }, '/tmp/run/final.json')
+  assert.equal(nonZeroExit.responseTruncated, true)
+  assert.equal(typeof nonZeroExit.response, 'string')
+  assert.ok(nonZeroExit.response.length > 0)
+  assert.ok(Buffer.byteLength(JSON.stringify(nonZeroExit), 'utf8') <= maxBytes)
+
+  // 4096 CJK chars are ~12 KiB of UTF-8: the excerpt shrinks to the remaining
+  // byte budget instead of dropping the whole response into the summary fallback.
+  const cjk = compactPureagyFinalJson({
+    status: 'ERROR',
+    response: '错'.repeat(4096),
+    pureagy: { structured_output_valid: false, runner_exit_code: 2 },
+  }, '/tmp/run/final.json')
+  assert.equal(cjk.result_truncated, undefined, 'a multi-byte response must not force the metadata-only fallback')
+  assert.equal(cjk.responseTruncated, true)
+  assert.equal(cjk.responseBytes, 4096 * 3)
+  assert.ok(cjk.response.length > 1000)
+  assert.equal(cjk.response, '错'.repeat(cjk.response.length), 'no multi-byte character is cut in half')
+  assert.ok(Buffer.byteLength(JSON.stringify(cjk), 'utf8') <= maxBytes)
+
+  // Huge `pureagy` metadata is slimmed before the cap is measured, so a valid
+  // structured result never degrades because warnings/init are large.
+  const bigMeta = compactPureagyFinalJson({
+    status: 'SUCCESS',
+    structured_output: { verdict: 'approve', findings: [] },
+    pureagy: {
+      structured_output_valid: true,
+      runner_exit_code: 0,
+      warnings: ['w'.repeat(50_000)],
+      init: { tools: 't'.repeat(50_000) },
+    },
+  }, '/tmp/run/final.json')
+  assert.deepEqual(bigMeta.structured_output, { verdict: 'approve', findings: [] })
+  assert.equal(Object.hasOwn(bigMeta, 'result_truncated'), false)
+  assert.equal(bigMeta.pureagy.runner_exit_code, 0)
+  assert.equal(Object.hasOwn(bigMeta.pureagy, 'warnings'), false)
+  assert.equal(Object.hasOwn(bigMeta.pureagy, 'init'), false)
+  assert.ok(Buffer.byteLength(JSON.stringify(bigMeta), 'utf8') <= maxBytes)
+})
+
+test('pureagy review brief carries the frozen specRef pointer and keeps the prompt verbatim', async () => {
+  let briefText = null
+  const h = makeReviewHarness({
+    spawnRunner: (_py, _runner, args) => {
+      if (args[0] === 'start') {
+        briefText = readFileSync(args[args.indexOf('--brief-file') + 1], 'utf8')
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+        return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+      }
+      return { status: 0, stdout: 'WAIT status=running', stderr: '' }
+    },
+  })
+  try {
+    const agent = { id: 's-spec', session: { id: 's-spec', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', {
+      prompt: 'Review the diff',
+      stage: 'dev',
+      specRef: '  docs/frozen\nSPEC.md\n',
+    })
+    assert.equal(started.isError, false)
+    // A multi-line specRef is collapsed onto one line so it cannot inject brief lines.
+    assert.match(briefText, /^冻结规格（specRef）：docs\/frozen SPEC\.md$/mu)
+    assert.match(briefText, /specScope/u)
+    assert.ok(briefText.endsWith('Review the diff'), 'the caller prompt stays verbatim after the header')
+
+    await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review only', stage: 'dev' })
+    assert.equal(briefText, 'Review only', 'without specRef the brief is the prompt as-is')
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy_wait bounds the still-running progress excerpt', async () => {
+  const h = makeReviewHarness({
+    spawnRunner: (_py, _runner, args) => {
+      if (args[0] === 'start') {
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+        return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+      }
+      return { status: 0, stdout: `WAIT status=running ${'p'.repeat(20_000)}`, stderr: '' }
+    },
+  })
+  try {
+    const agent = { id: 's-progress', session: { id: 's-progress', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
+    const w = await h.delegation.handlePureagyWait(agent, { runId: started.value.runId })
+    assert.equal(w.isError, false)
+    assert.equal(w.value.status, 'running')
+    assert.equal(w.value.progress.length, 1025, '1024-char cap plus the ellipsis marker')
+    assert.ok(w.value.progress.endsWith('…'))
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('delegation fails closed without a parentSessionId and validates maxActiveShards', async () => {
+  const { ctx, store, delegation } = makeHarness()
+  for (const badAgent of [null, { id: '', session: { id: '' } }, { id: '   ', session: { id: '   ' } }]) {
+    const res = await delegation.dispatchRole(badAgent, 'dev', { prompt: 'Shard' })
+    assert.equal(res.isError, true)
+    assert.equal(res.error.info.code, 'MISSING_PARENT_SESSION')
+  }
+  for (const badCap of [0, -1, 1.5, Number.NaN]) {
+    assert.throws(
+      () => createRoleDelegation(ctx, { activeHandles: store.activeHandles, maxActiveShards: badCap }),
+      /maxActiveShards must be a positive integer/u,
+    )
+  }
+})
+
+test('compactPureagyFinalJson bounds warnings, preserves verdict/summary/hint on fallback, and boundProgress keeps astral chars intact', async () => {
+  const compacted = compactPureagyFinalJson({
+    status: 'FAILED',
+    pureagy: { warnings: ['w'.repeat(4000), 'second warning'], init: { tools: ['a', 'b'] } },
+    response: 'short error',
+  }, '/tmp/final.json')
+  assert.equal(Object.hasOwn(compacted.pureagy ?? {}, 'init'), false, 'raw non-whitelisted pureagy fields must not leak')
+  assert.equal(compacted.pureagy.warnings.length, 2, 'bounded warnings stay visible for structured_output_valid=false diagnostics')
+  assert.equal(compacted.pureagy.warnings[0].length, 200)
+  assert.equal(compacted.response, 'short error')
+
+  // Oversized structured_output fallback preserves verdict, summary, and final_file hint.
+  const oversized = compactPureagyFinalJson({
+    status: 'SUCCESS',
+    pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+    structured_output: { verdict: 'revise', summary: 'Found 3 issues', findings: Array.from({ length: 100 }, () => 'f'.repeat(200)) },
+  }, '/tmp/big-final.json')
+  assert.equal(oversized.result_truncated, true)
+  assert.equal(oversized.verdict, 'revise')
+  assert.equal(oversized.summary, 'Found 3 issues')
+  assert.equal(oversized.final_file, '/tmp/big-final.json')
+  assert.match(oversized.hint, /final_file/u)
+
+  // H1 & B-N1: orphaned non-terminal pureagy runs past their hardDeadlineAt are lazily
+  // expired; if a valid final.json is already on disk, settle to `completed` instead
+  // of blindly overwriting it as `timed_out`.
+  let clock = 1_000_000
+  const ttlHarness = makeHarness({ now: () => clock })
+  const finishedDir = mkdtempSync(join(tmpdir(), 'dsh-pure-ttl-final-'))
+  try {
+    writeFileSync(join(finishedDir, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      structured_output: { verdict: 'approve', findings: [] },
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+    }))
+    await ttlHarness.store.reservePureagyRun({
+      runId: 'agy-orphan-1',
+      runDir: '/tmp/orphan-1-nonexistent',
+      parentSessionId: 'parent-ttl',
+      role: 'review',
+      hardDeadlineAt: clock + 60_000,
+    })
+    await ttlHarness.store.reservePureagyRun({
+      runId: 'agy-finished-1',
+      runDir: finishedDir,
+      parentSessionId: 'parent-ttl',
+      role: 'design',
+      hardDeadlineAt: clock + 60_000,
+    })
+    clock += 120_000
+    const capHarness = createRoleDelegation(ttlHarness.ctx, {
+      activeHandles: ttlHarness.store.activeHandles,
+      now: () => clock,
+      maxActiveShards: 1,
+    })
+    const dshAgent = { id: 'parent-ttl', session: { id: 'parent-ttl', header: { cwd: '/tmp' }, events: [] } }
+    // Both expired runs are lazily released; the one with final.json settles as `completed`.
+    const res = await capHarness.dispatchRole(dshAgent, 'dev', { prompt: 'Work' })
+    assert.notEqual(res.error?.info?.code, 'CONCURRENCY_LIMIT_REACHED')
+    assert.equal((await ttlHarness.store.getPureagyRun('agy-orphan-1')).status, 'timed_out')
+    assert.equal((await ttlHarness.store.getPureagyRun('agy-finished-1')).status, 'completed')
+  } finally {
+    rmSync(finishedDir, { recursive: true, force: true })
+  }
+
+  // 600 emoji = 1200 UTF-16 code units (> 1024), but 600 code points (<= 1024): no spurious ellipsis.
+  const emojiLine = `WAIT status=running ${'🚀'.repeat(600)}`
+  const h = makeReviewHarness({
+    spawnRunner: (_py, _runner, args) => {
+      if (args[0] === 'start') {
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+        return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+      }
+      return { status: 0, stdout: emojiLine, stderr: '' }
+    },
+  })
+  try {
+    const agent = { id: 's-emoji', session: { id: 's-emoji', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
+    const w = await h.delegation.handlePureagyWait(agent, { runId: started.value.runId })
+    assert.equal(w.isError, false)
+    assert.equal(w.value.progress, emojiLine)
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
 test('state-store opens the real DSH rc.5 storageDomain contract (dsh_pure / per-record / KvTable)', async () => {
   const records = new Map()
   const assertPathSafe = key => {

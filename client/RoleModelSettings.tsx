@@ -278,7 +278,11 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const dshSelectionEnabled: boolean | null = typeof models?.dshSelectionEnabled === 'boolean' ? models.dshSelectionEnabled : null
   const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : []
   const agyError = models?.pureagyCli?.error ?? null
-  const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorized)
+  // `catalog_fallback` is an unverified preview list: dispatch still fail-closes
+  // against the subagentModelSelection allowlist, so those entries must never be
+  // rendered as selectable authorized routes.
+  const dshAuthorizedSelectable = dshAuthorizedSource === 'catalog_fallback' ? [] : dshAuthorized
+  const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorizedSelectable)
 
   const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 }
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline
@@ -341,7 +345,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         loading={loading}
         hasModels={Boolean(models)}
         dshSelectionEnabled={dshSelectionEnabled}
-        dshAuthorizedCount={dshAuthorized.length}
+        dshAuthorizedCount={dshAuthorizedSelectable.length}
         dshAuthorizedSource={dshAuthorizedSource}
         onRetry={refreshAll}
       />
@@ -359,8 +363,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       )}
 
       {!config && !loading && !error && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="status">
-          未能读取 DSH-Pure 配置。请确认 Host 插件已启用并重新加载本页面，然后点击「重试」。
+        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
+          <span>未能读取 DSH-Pure 配置。请确认 Host 插件已启用，或点击「重试」。</span>
+          <button type="button" className="dsh-pure-btn dsh-pure-btn--link" onClick={refreshAll}>重试</button>
         </div>
       )}
 
