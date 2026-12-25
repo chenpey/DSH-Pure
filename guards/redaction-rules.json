@@ -1,16 +1,34 @@
 {
   "contextualPatterns": [
     {
-      "flags": "i",
-      "name": "contextual-high-entropy",
-      "regex": "\\b(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\\b\\s*[:=]\\s*(?:[\\\"']([A-Za-z0-9+/=_-]{24,})[\\\"']|([A-Za-z0-9+/=_-]{24,}))"
-    },
-    {
       "flags": "m",
       "name": "env-secret-assignment",
-      "regex": "^(?:export\\s+)?(?:[A-Z][A-Z0-9_]*)?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]*\\s*=\\s*.+$"
+      "regex": "(?<=^[ \\t]{0,32}(?:export[ \\t]{1,8}|declare[ \\t]{1,8}-x[ \\t]{1,8})?(?:[A-Z][A-Z0-9_]{0,63})?(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A-Z0-9_]{0,63}[ \\t]{0,16}=[ \\t]{0,16})(?!(?:(['\"])(?:\\$\\{[A-Za-z_][A-Za-z0-9_]*(?:[:?+-][^}\"'\\r\\n]*)?\\}|\\$[A-Za-z_][A-Za-z0-9_]*)(?=[/\\\\]|\\1)|(?:\\$\\{[A-Za-z_][A-Za-z0-9_]*(?:[:?+-][^}\\s'\"\\r\\n]*)?\\}|\\$[A-Za-z_][A-Za-z0-9_]*)(?=[/\\\\\\t \\r]|$)|['\"]?(?:[Cc][Hh][Aa][Nn][Gg][Ee][Mm][Ee]|[Ee][Xx][Aa][Mm][Pp][Ll][Ee]|[Pp][Ll][Aa][Cc][Ee][Hh][Oo][Ll][Dd][Ee][Rr]|[Yy][Oo][Uu][Rr]_)|#))(?:'[^'\\n]+'|\"(?:\\\\.|[^\"\\\\\\n])+\"|[^\\s'\"]+)"
     }
   ],
+  "contextualSecret": {
+    "ignoreValues": [
+      "changeme",
+      "example",
+      "placeholder",
+      "your_"
+    ],
+    "keyNames": [
+      "password",
+      "passwd",
+      "secret",
+      "token",
+      "api[_-]?key",
+      "access[_-]?key",
+      "private[_-]?key",
+      "client[_-]?secret",
+      "refresh[_-]?token",
+      "access[_-]?token",
+      "bearer"
+    ],
+    "minLength": 20,
+    "name": "contextual-secret"
+  },
   "credentialDirNames": [
     ".aws",
     ".docker",
@@ -30,7 +48,7 @@
     {
       "flags": "",
       "name": "Private Key",
-      "regex": "-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----"
+      "regex": "-----BEGIN (?:(?:RSA|EC|OPENSSH|DSA|PGP|ENCRYPTED|SSH2 ENCRYPTED) )?PRIVATE KEY(?: BLOCK)?-----"
     },
     {
       "flags": "",
@@ -81,6 +99,36 @@
       "flags": "i",
       "name": "Bearer Token",
       "regex": "\\bBearer\\s+[A-Za-z0-9._~+/=-]{20,}"
+    },
+    {
+      "flags": "",
+      "name": "Google OAuth Access Token",
+      "regex": "\\bya29\\.[A-Za-z0-9_.-]{20,}[A-Za-z0-9_-]\\b"
+    },
+    {
+      "flags": "",
+      "name": "Google OAuth Refresh Token",
+      "regex": "(?<![A-Za-z0-9_./-])1//0[A-Za-z0-9_-]{20,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "AWS SSO Token",
+      "regex": "\\bao[ar]A{4}[A-Za-z0-9_-]{40,}(?::[A-Za-z0-9+/=_-]{20,})?\\b"
+    },
+    {
+      "flags": "",
+      "name": "GitLab Token",
+      "regex": "\\bglpat-[A-Za-z0-9_-]{20,}\\b"
+    },
+    {
+      "flags": "",
+      "name": "npm Token",
+      "regex": "\\bnpm_[A-Za-z0-9]{36}\\b"
+    },
+    {
+      "flags": "",
+      "name": "Google OAuth Client Secret",
+      "regex": "\\bGOCSPX-[A-Za-z0-9_-]{20,}\\b"
     }
   ],
   "safeCredentialPaths": {

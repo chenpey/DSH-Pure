@@ -2,64 +2,64 @@
   "version": "1",
   "cases": [
     {
-      "name": "github-token",
-      "input": "token=ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-      "local": true,
-      "web": true
-    },
-    {
-      "name": "private-key-header",
-      "input": "-----BEGIN PRIVATE KEY-----",
-      "local": true,
-      "web": true
-    },
-    {
-      "name": "aws-access-key",
-      "input": "key=AKIAABCDEFGHIJKLMNOP",
-      "local": true,
-      "web": true
-    },
-    {
       "name": "uuid",
       "input": "request 123e4567-e89b-12d3-a456-426614174000",
-      "local": false,
-      "web": false
+      "localOutput": "request 123e4567-e89b-12d3-a456-426614174000",
+      "webOutput": "request 123e4567-e89b-12d3-a456-426614174000"
     },
     {
       "name": "commit-sha",
       "input": "commit 0123456789abcdef0123456789abcdef01234567",
-      "local": false,
-      "web": false
+      "localOutput": "commit 0123456789abcdef0123456789abcdef01234567",
+      "webOutput": "commit 0123456789abcdef0123456789abcdef01234567"
     },
     {
       "name": "long-url",
       "input": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret",
-      "local": false,
-      "web": false
+      "localOutput": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret",
+      "webOutput": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret"
     },
     {
       "name": "stack-trace",
       "input": "    at Object.<anonymous> (/Users/example/project/src/app.js:42:13)",
-      "local": false,
-      "web": false
+      "localOutput": "    at Object.<anonymous> (/Users/example/project/src/app.js:42:13)",
+      "webOutput": "    at Object.<anonymous> (/Users/example/project/src/app.js:42:13)"
     },
     {
       "name": "env-assignment",
       "input": "API_KEY=notARealSecret123",
-      "local": true,
-      "web": false
+      "localOutput": "API_KEY=[REDACTED:env-secret-assignment]",
+      "webOutput": "API_KEY=notARealSecret123"
     },
     {
-      "name": "contextual-high-entropy",
-      "input": "secret: 'aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW'",
-      "local": true,
-      "web": false
+      "name": "contextual-secret-plain",
+      "input": "api_key=AbCdEf1234567890XyZwVu",
+      "localOutput": "api_key=[REDACTED:contextual-secret]",
+      "webOutput": "api_key=AbCdEf1234567890XyZwVu"
     },
     {
-      "name": "password-keyword",
-      "input": "password: 'aB3dE5fG7hI9jK1lM3nO5pQ7rS9tU1vW'",
-      "local": true,
-      "web": false
+      "name": "contextual-secret-json-key",
+      "input": "{\"password\": \"8kD9fJ2mQx7Lp4Rt6Vw8Yz\"}",
+      "localOutput": "{\"password\": \"[REDACTED:contextual-secret]\"}",
+      "webOutput": "{\"password\": \"8kD9fJ2mQx7Lp4Rt6Vw8Yz\"}"
+    },
+    {
+      "name": "env-assignment-changeme",
+      "input": "API_KEY=changeme",
+      "localOutput": "API_KEY=changeme",
+      "webOutput": "API_KEY=changeme"
+    },
+    {
+      "name": "env-assignment-template",
+      "input": "API_KEY=${FOO}",
+      "localOutput": "API_KEY=${FOO}",
+      "webOutput": "API_KEY=${FOO}"
+    },
+    {
+      "name": "env-assignment-empty",
+      "input": "API_KEY=",
+      "localOutput": "API_KEY=",
+      "webOutput": "API_KEY="
     }
   ]
 }

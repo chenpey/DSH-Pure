@@ -14,7 +14,7 @@
 import { homedir } from 'node:os'
 import { basename, relative, resolve } from 'node:path'
 import { AGY_RUNNER_REL_DIR, BUNDLED_AGY_RUNNER, isPlainObject } from '../lib/shared.js'
-import { findFixedSecret, loadRulePack, testRegex } from './rules.js'
+import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, loadRulePack, testRegex } from './rules.js'
 import { isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
 
 const MAX_CMD_DEPTH = 4
@@ -725,6 +725,11 @@ export function checkWritePayload(exec, pack) {
     }
   }
   for (const text of texts) {
+    // Gateway (Magpie) placeholders are reversible only inside the gateway pipeline; a
+    // placeholder baked into a file can never be restored, so refuse to write it.
+    if (GATEWAY_PLACEHOLDER_RE.test(text)) {
+      return '写入内容包含疑似网关脱敏占位符，写入会把不可还原的占位符固化进文件，已阻断。'
+    }
     const hit = findFixedSecret(text, pack)
     if (hit) return `写入内容包含疑似敏感凭据（${hit}），已阻断。`
   }

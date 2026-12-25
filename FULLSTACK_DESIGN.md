@@ -142,6 +142,8 @@ DSH-Pure/
 └── tests/                          # Node 回归测试（Python 测试位于 guards/ 与 skills/*/tests/）
 ```
 
+**脱敏分工边界（本地 / 网关 / Web）**：本地侧是不可逆的 `[REDACTED:<Rule>]` 脱敏 —— `read`/`grep`/`glob`/`write`/`edit` 拦截 + bash 护栏 + 工具结果收口，覆盖 PEM 块、固定前缀、上下文键名与 `.env` 赋值，统一输出 `[REDACTED:<Rule>]` 且 fail-closed；网关侧（Magpie）负责可逆占位符代换（形状 `/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与出网 PII/NER/图片 OCR/流式还原，本地守卫绝不仿造该形状，并拦截把该形状写进文件（`checkWritePayload`）；Web 侧（`web_search`/`web_fetch`）同样执行 PEM 块与固定前缀脱敏，但不跑本地上下文规则；残余边界是键名非闭集，未知字段名或非模式化随机值的密钥无法保证被本地规则识别。
+
 ### 3.2 端到端架构与控制流图
 
 ```mermaid
@@ -287,4 +289,6 @@ flowchart TB
 - **无运行时熔断上限（v3.5 已接受）**：删除步数/工具调用/连续同错熔断后，失控子代理由主代理 `interrupt_agent` 或 `pureagy_cancel` 终止；DSH 自带预设同样没有此类上限。
 - **CUA 只读穿透**：高敏任务需手动关闭 `ui-cua` 或切独立 profile。
 - **Commands 日志副作用**：会话侧栏经 commands 调用会向 Session 日志写入 `command/run` / `command/done`（`command/done` 含 `result.text`）；已通过不轮询、最小化/限长结果与优先 `@Remote` 缓解，但这是 commands 方案必须显式接受的代价。
+- **脱敏分工与残余边界**：本地守卫是不可逆的 `[REDACTED:<Rule>]` 脱敏（PEM 块、固定前缀、上下文键名、`.env` 赋值，fail-closed），网关（Magpie）侧才是可逆占位符代换（形状 `/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与出网 PII/NER/图片 OCR/流式还原；本地守卫绝不仿造该形状，`checkWritePayload` 直接拦截把该形状写进文件；Web 侧（`web_search`/`web_fetch`）只做 PEM 块与固定前缀脱敏，不跑本地上下文规则。残余边界：键名非闭集，未知字段名或非模式化随机值的密钥不保证被本地规则识别。
+- **Magpie 侧联动配置建议**：保持 `Redact: true`；关闭 `RedactShape`（避免同形假值跨 SSE 分片未还原、以及假值落入 `tool_calls` 参数）；启用 `RedactPersonal` 或本地守卫模型时，把 DSH-Pure 角色委派使用的 `custom/<provider>/<model>` 写入 `RedactAllow`；`knownSpans` 在跨请求场景可能污染文件路径与工具参数，写文件密集链路少依赖；`SkipsRedaction` 只给可信本机/内网模型。
 - **刻意省略项**：不做 `agy` OpenAI 兼容代理；不另起独立 `ui/server.mjs` 本地 Web 服务；不复制内置 Skills 到 `~/.agents/skills/`；不迁入 `bench/`；不支持 OpenCode / Antigravity 宿主分发。

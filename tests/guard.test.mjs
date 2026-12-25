@@ -1,8 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   apply as applyGuard,
@@ -13,8 +14,16 @@ import {
   loadRulePack,
   redactText,
 } from '../plugin/guard.js'
+import { GATEWAY_PLACEHOLDER_RE, findFixedSecret } from '../plugin/guard/rules.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+// Every secret-shaped literal is assembled at runtime so this file never stores one.
+const ph = (kind, suffix) => '{{' + kind + '_' + suffix + '}}'
+const pemBegin = kind => '-----' + 'BEGIN ' + kind + '-----'
+const pemEnd = kind => '-----' + 'END ' + kind + '-----'
+const pemBody = ['MIIE' + 'A'.repeat(60), 'Q0FB'.repeat(16)]
+const envRedacted = '[REDACTED:env-secret-assignment]'
 
 test('bundled redaction-rules.json passes sha256 verification and all golden redaction cases', () => {
   const pack = loadRulePack()
@@ -25,16 +34,16 @@ test('bundled redaction-rules.json passes sha256 verification and all golden red
   assert.ok(Array.isArray(golden.cases) && golden.cases.length > 0, 'golden.cases must be a non-empty array')
 
   for (const sample of golden.cases) {
-    const localOut = redactText(sample.input, pack.local)
-    const webOut = redactText(sample.input, pack.web)
+    // Guard against the fixture file being rewritten with an already-redacted view.
+    assert.ok(!sample.input.includes('[REDACTED:'), `golden input must not be a pre-redacted fixture: ${sample.name}`)
     assert.equal(
-      localOut.includes('[REDACTED:'),
-      Boolean(sample.local),
+      redactText(sample.input, pack.local),
+      sample.localOutput,
       `local redaction mismatch for golden case "${sample.name}"`,
     )
     assert.equal(
-      webOut.includes('[REDACTED:'),
-      Boolean(sample.web),
+      redactText(sample.input, pack.web),
+      sample.webOutput,
       `web redaction mismatch for golden case "${sample.name}"`,
     )
   }
@@ -551,4 +560,1139 @@ test('pure-JS checkCommand denies a bare relative credential file when cwd is a 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('redactText replaces complete PEM private-key blocks for local and web packs', () => {
+  const pack = loadRulePack()
+  const kinds = ['RSA PRIVATE KEY', 'EC PRIVATE KEY', 'OPENSSH PRIVATE KEY', 'SSH2 ENCRYPTED PRIVATE KEY']
+  for (const kind of kinds) {
+    const block = [pemBegin(kind), ...pemBody, pemEnd(kind)].join('\n')
+    for (const patterns of [pack.local, pack.web]) {
+      const output = redactText(`before\n${block}\nafter`, patterns)
+      assert.equal(output, 'before\n[REDACTED:Private Key]\nafter', `block leaked for ${kind}`)
+    }
+  }
+
+  // PGP armored block: armor headers, blank line, Base64 body and CRC line.
+  const pgp = [
+    pemBegin('PGP PRIVATE KEY BLOCK'),
+    'Version: GnuPG v2',
+    'Comment: dsh-pure test',
+    '',
+    ...pemBody,
+    '=AbCd',
+    pemEnd('PGP PRIVATE KEY BLOCK'),
+  ].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(`before\n${pgp}\nafter`, patterns), 'before\n[REDACTED:Private Key]\nafter')
+  }
+
+  // Single-line JSON: the block's newlines are the two-character `\n` escape.
+  const jsonInput = JSON.stringify({
+    key: `before\n${[pemBegin('RSA PRIVATE KEY'), ...pemBody, pemEnd('RSA PRIVATE KEY')].join('\n')}\nafter`,
+  })
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(jsonInput, patterns)
+    assert.equal(output, JSON.stringify({ key: 'before\n[REDACTED:Private Key]\nafter' }))
+    assert.ok(!output.includes('MIIE'))
+    assert.ok(!output.includes(pemEnd('RSA PRIVATE KEY')))
+  }
+})
+
+test('redactText replaces a private-key block larger than the 32 KiB chunk window', () => {
+  const pack = loadRulePack()
+  const body = []
+  for (let i = 0; i < 700; i++) body.push(('Q0FB' + String(i).padStart(4, '0') + 'A'.repeat(56)).slice(0, 64))
+  const input = `before\n${[pemBegin('RSA PRIVATE KEY'), ...body, pemEnd('RSA PRIVATE KEY')].join('\n')}\nafter`
+  assert.ok(input.length > 40000, 'fixture must exceed the 36,864-byte chunk window')
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(input, patterns)
+    assert.equal(output, 'before\n[REDACTED:Private Key]\nafter')
+    assert.ok(!output.includes('Q0FB'))
+  }
+})
+
+test('redactText swallows unclosed PEM and PGP blocks and keeps trailing text', () => {
+  const pack = loadRulePack()
+  const unclosedRsa = [pemBegin('RSA PRIVATE KEY'), ...pemBody, 'plain trailing text'].join('\n')
+  const unclosedPgp = [
+    pemBegin('PGP PRIVATE KEY BLOCK'),
+    'Version: GnuPG v2',
+    '',
+    ...pemBody,
+    '=AbCd',
+    'plain trailing text',
+  ].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(unclosedRsa, patterns), '[REDACTED:Private Key]\nplain trailing text')
+    assert.equal(redactText(unclosedPgp, patterns), '[REDACTED:Private Key]\nplain trailing text')
+  }
+})
+
+test('env assignment crossing the 32 KiB chunk boundary is still fully redacted', () => {
+  const pack = loadRulePack()
+  const value = 'abcdefghijklmnopqrstuvwx'
+  // The `\nAPI_KEY=` prefix straddles the 32,768-byte chunk boundary.
+  const input = 'x'.repeat(32768 - 4) + '\n' + 'API_KEY=' + value
+  const output = redactText(input, pack.local)
+  assert.ok(output.endsWith('API_KEY=' + envRedacted), 'assignment must keep its key name and be redacted')
+  assert.ok(!output.includes(value), 'value must not survive')
+  assert.equal(redactText(output, pack.local), output)
+})
+
+test('fixed-prefix rules win over contextual rules and redaction is idempotent', () => {
+  const pack = loadRulePack()
+  const stripe = 'STRIPE_API_KEY=' + 'sk_' + 'live_' + 'q'.repeat(24)
+  assert.equal(redactText(stripe, pack.local), 'STRIPE_API_KEY=[REDACTED:Stripe Key]')
+
+  const samples = [
+    stripe,
+    'API_KEY=notARealSecret123',
+    '{"client_secret": "Qw3rTyU1oP2aS3dF4gH5jK6l"}',
+    'token=' + 'ghp_' + 'a'.repeat(36),
+    [pemBegin('RSA PRIVATE KEY'), ...pemBody, pemEnd('RSA PRIVATE KEY')].join('\n'),
+    'api_key=' + ph('SECRET', 'abcdefgh'),
+  ]
+  for (const sample of samples) {
+    const once = redactText(sample, pack.local)
+    assert.equal(redactText(once, pack.local), once, `redaction is not idempotent for ${sample.slice(0, 24)}`)
+  }
+})
+
+test('findFixedSecret scans globally and skips protected ranges', () => {
+  const pack = loadRulePack()
+  const placeholder = ph('SECRET', 'abcdefgh')
+  assert.equal(findFixedSecret(placeholder + ' ' + 'ghp_' + 'a'.repeat(36), pack), 'GitHub Token')
+  assert.equal(findFixedSecret(placeholder, pack), undefined)
+  assert.equal(findFixedSecret('token=[REDACTED:GitHub Token]', pack), undefined)
+
+  // Only a hit lying entirely inside a protected range is considered already redacted; a
+  // real secret that merely touches or overlaps one is still live (no fail-open).
+  const connectionString = 'postgres' + '://' + 'u:p@host/db'
+  assert.equal(findFixedSecret(connectionString + placeholder, pack), '数据库连接串')
+  assert.equal(findFixedSecret(connectionString + '[REDACTED:ok]', pack), '数据库连接串')
+  assert.equal(findFixedSecret('ghp_' + 'a'.repeat(36) + placeholder, pack), 'GitHub Token')
+})
+
+test('new fixed-prefix rules match their shapes and reject lookalikes', () => {
+  const pack = loadRulePack()
+  const positives = [
+    ['ya29.' + 'A1'.repeat(16), 'Google OAuth Access Token'],
+    ['1//0' + 'Ab1'.repeat(8), 'Google OAuth Refresh Token'],
+    ['aoa' + 'AAAA' + 'Bb1'.repeat(14), 'AWS SSO Token'],
+    ['glpat-' + 'Ab1'.repeat(7), 'GitLab Token'],
+    ['npm_' + 'a1B2'.repeat(9), 'npm Token'],
+    ['GOCSPX-' + 'Ab1'.repeat(7), 'Google OAuth Client Secret'],
+  ]
+  for (const [value, name] of positives) {
+    assert.equal(findFixedSecret(value, pack), name, `should match ${name}`)
+  }
+  const negatives = [
+    'ya29X' + 'A1'.repeat(16),
+    'a' + '1//0' + 'Ab1'.repeat(8),
+    'aoa' + 'AAA' + 'Bb1'.repeat(14),
+    'x' + 'glpat-' + 'Ab1'.repeat(7),
+    'npm_' + 'a1B2'.repeat(8),
+    'GOCSPX-' + 'Ab1'.repeat(5),
+  ]
+  for (const value of negatives) {
+    assert.equal(findFixedSecret(value, pack), undefined, `should not match ${value.slice(0, 8)}…`)
+  }
+})
+
+test('contextual-secret replaces values for known key names and keeps key, quotes and separator', () => {
+  const pack = loadRulePack()
+  assert.equal(redactText('api_key=' + 'AbCdEf1234567890XyZwVu', pack.local), 'api_key=[REDACTED:contextual-secret]')
+  assert.equal(
+    redactText('{"client_secret": "' + 'Qw3rTyU1oP2aS3dF4gH5jK6l' + '"}', pack.local),
+    '{"client_secret": "[REDACTED:contextual-secret]"}',
+  )
+  const keyName = 'password'
+  assert.equal(
+    redactText('{"' + keyName + '": "' + '8kD9fJ2mQx7Lp4Rt6Vw8Yz' + '"}', pack.local),
+    '{"' + keyName + '": "[REDACTED:contextual-secret]"}',
+  )
+  // 24 chars with digits or mixed case are secret-shaped; 24 lowercase letters are not.
+  assert.equal(redactText('api_key=' + 'AbCdEfGhIjKlMnOpQrSt1234', pack.local), 'api_key=[REDACTED:contextual-secret]')
+  assert.equal(redactText('api_key=' + 'OaVhUjUoReNcGbLgNoCbAbCd', pack.local), 'api_key=[REDACTED:contextual-secret]')
+  // Only the four pack placeholders are ignored: a human-chosen secret that merely starts
+  // with another placeholder-looking word is still redacted.
+  assert.equal(
+    redactText('api_key=' + 'sample' + '-api-key-prod-9f2a8b7c', pack.local),
+    'api_key=[REDACTED:contextual-secret]',
+  )
+
+  const untouched = [
+    'api_key=abcdefghijklmnopqrstuvwx',
+    'api_key: https://example.com/some/long/path/abc123',
+    'api_key=123e4567-e89b-12d3-a456-426614174000',
+    'api_key=${SOME_LONG_VARIABLE_NAME}',
+    'api_key=src/components/MyComponent.tsx',
+    'api_key=changeme' + 'X1y2Z3w4V5u6T7s8R9q0',
+    'api_key=' + ph('SECRET', 'abcdefgh'),
+  ]
+  for (const input of untouched) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+
+  // The web pack carries fixed-prefix rules only.
+  const plain = 'api_key=' + 'AbCdEf1234567890XyZwVu'
+  assert.equal(redactText(plain, pack.web), plain)
+})
+
+test('env-secret-assignment keeps the key name and skips empty, template and placeholder values', () => {
+  const pack = loadRulePack()
+  assert.equal(redactText('API_KEY=realvalue', pack.local), 'API_KEY=' + envRedacted)
+  assert.equal(redactText('export API_KEY=realvalue', pack.local), 'export API_KEY=' + envRedacted)
+  assert.equal(redactText('declare -x API_KEY=realvalue', pack.local), 'declare -x API_KEY=' + envRedacted)
+  assert.equal(redactText('  API_KEY=realvalue', pack.local), '  API_KEY=' + envRedacted)
+  // The name prefix is optional: the bare rule words are covered on their own.
+  for (const name of ['PASSWORD', 'TOKEN', 'SECRET', 'KEY', 'PASSWD', 'CREDENTIAL']) {
+    assert.equal(redactText(name + '=realvalue', pack.local), name + '=' + envRedacted, `bare ${name} must be redacted`)
+  }
+  // Only the four pack placeholders are excluded, so a value starting with e.g. `dummy`
+  // or `xxx` is still treated as a live secret.
+  assert.equal(redactText('API_KEY=' + 'dummy' + 'abcdefghijklmnop', pack.local), 'API_KEY=' + envRedacted)
+
+  const untouched = [
+    'API_KEY=',
+    'API_KEY=""',
+    'API_KEY=${FOO}',
+    'API_KEY="$FOO"',
+    'API_KEY="${FOO}"',
+    'API_KEY=changeme',
+    'API_KEY="changeme"',
+    "API_KEY='your_api_key_here'",
+    'API_KEY=your_api_key_here',
+    'token=lowercase',
+    'const x = 1',
+    'API_KEY=' + ph('SECRET', 'abcdefgh'),
+  ]
+  for (const input of untouched) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+  assert.equal(redactText('API_KEY=realvalue', pack.web), 'API_KEY=realvalue')
+})
+
+test('checkWritePayload blocks gateway placeholder shapes but allows template variables', () => {
+  const pack = loadRulePack()
+  const placeholder = ph('SECRET', 'abcdefgh')
+  const contentReason = checkWritePayload({ name: 'write', arguments: { content: 'const token = "' + placeholder + '"\n' } }, pack)
+  assert.equal(typeof contentReason, 'string')
+  assert.match(contentReason, /占位符/)
+  assert.ok(checkWritePayload({ name: 'edit', arguments: { edits: [{ lines: ['value: ' + placeholder] }] } }, pack))
+  assert.ok(checkWritePayload({ name: 'edit', arguments: { new_string: placeholder } }, pack))
+
+  for (const allowed of ['const name = "{{user_name}}"\n', 'value = "{{ENV_VAR}}"\n']) {
+    assert.equal(checkWritePayload({ name: 'write', arguments: { content: allowed } }, pack), undefined)
+  }
+})
+
+test('repository files never contain a literal gateway placeholder shape', () => {
+  const placeholderShape = new RegExp(GATEWAY_PLACEHOLDER_RE.source, 'gu')
+  const hits = []
+  const walk = dir => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue
+      const path = join(dir, entry.name)
+      if (entry.isDirectory()) {
+        walk(path)
+        continue
+      }
+      // Symlinks and other non-regular entries are not readable files.
+      if (!entry.isFile()) continue
+      const found = readFileSync(path, 'utf8').match(placeholderShape)
+      if (found) hits.push(`${relative(ROOT, path)} x${found.length}`)
+    }
+  }
+  walk(ROOT)
+  assert.deepEqual(hits, [])
+})
+
+test('fixed-prefix rules win over contextual-secret for quoted JSON keys', () => {
+  const pack = loadRulePack()
+  const cases = [
+    ['{"token": "' + 'ghp_' + 'a'.repeat(36) + '"}', '{"token": "[REDACTED:GitHub Token]"}'],
+    ['{"client_secret": "' + 'sk_' + 'live_' + 'q'.repeat(24) + '"}', '{"client_secret": "[REDACTED:Stripe Key]"}'],
+    ['{"access_token": "' + 'npm_' + 'a1B2'.repeat(9) + '"}', '{"access_token": "[REDACTED:npm Token]"}'],
+  ]
+  for (const [input, expected] of cases) {
+    assert.equal(redactText(input, pack.local), expected, `fixed-prefix rule must win for ${input.slice(0, 20)}…`)
+  }
+})
+
+test('single-line PEM blocks are replaced without losing trailing lines', () => {
+  const pack = loadRulePack()
+  const closed = pemBegin('RSA PRIVATE KEY') + ' ' + pemBody.join('') + ' ' + pemEnd('RSA PRIVATE KEY')
+  const unclosed = pemBegin('RSA PRIVATE KEY') + ' ' + pemBody.join('')
+  for (const patterns of [pack.local, pack.web]) {
+    for (const block of [closed, unclosed]) {
+      const output = redactText(block + '\nnext line', patterns)
+      assert.equal(output, '[REDACTED:Private Key]\nnext line')
+      assert.ok(!output.includes('MIIE'))
+      assert.ok(!output.includes('Q0FB'))
+    }
+  }
+})
+
+test('a JSON-stringified unclosed CRLF block leaks no body text', () => {
+  const pack = loadRulePack()
+  const block = [pemBegin('RSA PRIVATE KEY'), ...pemBody, 'trailing text'].join('\r\n')
+  const input = JSON.stringify({ key: block })
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(input, patterns)
+    assert.ok(!output.includes('MIIE'), 'body line must not survive')
+    assert.ok(!output.includes('Q0FB'), 'body line must not survive')
+    assert.ok(output.includes('trailing text'), 'ordinary trailing text stays')
+  }
+})
+
+test('contextual-secret does not mistake a slash-bearing secret for a file path', () => {
+  const pack = loadRulePack()
+  const slashy = 'Ab1/' + 'Cd2'.repeat(10) + 'Ab1' + 'Xy9'
+  assert.equal(slashy.length, 40)
+  assert.equal(redactText('secret=' + slashy, pack.local), 'secret=[REDACTED:contextual-secret]')
+  assert.equal(redactText('access_key=' + slashy, pack.local), 'access_key=[REDACTED:contextual-secret]')
+  // Real source paths still read as paths and stay untouched.
+  for (const path of ['src/components/MyComponent.tsx', 'hooks/useAuth.ts', 'src/app/routes/index.tsx']) {
+    assert.equal(redactText('api_key=' + path, pack.local), 'api_key=' + path, `path must stay untouched: ${path}`)
+  }
+})
+
+test('unclosed PEM swallows a padded final base64 line but keeps ordinary short words', () => {
+  const pack = loadRulePack()
+  const input = [pemBegin('RSA PRIVATE KEY'), pemBody[0], 'AbC=', 'done'].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(input, patterns), '[REDACTED:Private Key]\ndone')
+  }
+})
+
+test('flattened single-line unclosed PEM consumes space-separated body runs', () => {
+  const pack = loadRulePack()
+  const flattened = pemBegin('RSA PRIVATE KEY') + ' ' + pemBody.join(' ') + '\nnext line'
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(flattened, patterns), '[REDACTED:Private Key]\nnext line')
+  }
+  // A three-letter ordinary word after the body is not a Base64 run and must survive.
+  const withWord = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n') + '\nEOD'
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(withWord, patterns), '[REDACTED:Private Key]\nEOD')
+  }
+})
+
+test('JSON-stringified CRLF unclosed PEM consumes a body run glued to the closing quote', () => {
+  const pack = loadRulePack()
+  const input = JSON.stringify({ key: [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\r\n') })
+  const expected = JSON.stringify({ key: '[REDACTED:Private Key]' })
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(input, patterns)
+    assert.equal(output, expected)
+    assert.ok(!output.includes('MIIE'))
+    assert.ok(!output.includes('Q0FB'))
+  }
+})
+
+test('JSON-stringified unclosed PEM keeps the closing punctuation after a glued body run', () => {
+  const pack = loadRulePack()
+  const input = JSON.stringify({ key: [pemBegin('RSA PRIVATE KEY'), ...pemBody, 'Q0FB'.repeat(4)].join('\n') })
+  const expected = JSON.stringify({ key: '[REDACTED:Private Key]' })
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(input, patterns)
+    assert.equal(output, expected)
+    assert.ok(!output.includes('MIIE'))
+    assert.ok(!output.includes('Q0FB'))
+  }
+})
+
+test('JSON-stringified CRLF unclosed PGP and RSA blocks leak nothing', () => {
+  const pack = loadRulePack()
+  const pgp = JSON.stringify({
+    key: [pemBegin('PGP PRIVATE KEY BLOCK'), 'Version: GnuPG v2', 'Comment: x', '', ...pemBody, '=AbCd'].join('\r\n'),
+  })
+  const rsa = JSON.stringify({ key: [pemBegin('RSA PRIVATE KEY'), '', ...pemBody].join('\r\n') })
+  const expected = JSON.stringify({ key: '[REDACTED:Private Key]' })
+  for (const patterns of [pack.local, pack.web]) {
+    for (const input of [pgp, rsa]) {
+      const output = redactText(input, patterns)
+      assert.equal(output, expected)
+      assert.ok(!output.includes('MIIE'))
+      assert.ok(!output.includes('Q0FB'))
+      assert.ok(!output.includes('=AbCd'))
+    }
+  }
+})
+
+test('ordinary identifiers and log lines after an unclosed body are preserved', () => {
+  const pack = loadRulePack()
+  const block = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(
+      redactText(block + '\nUnrecoverableError occurred during startup', patterns),
+      '[REDACTED:Private Key]\nUnrecoverableError occurred during startup',
+    )
+    assert.equal(
+      redactText(block + '\nsomeVeryLongVariableName = foo', patterns),
+      '[REDACTED:Private Key]\nsomeVeryLongVariableName = foo',
+    )
+  }
+  // Base64-signal control: a pure-letter 64-char line, a digit-bearing line and a long
+  // alphanumeric line all still count as body and are swallowed.
+  for (const line of ['MIIE' + 'A'.repeat(60), 'Q0FB'.repeat(16), 'AbCdEfGh1'.repeat(7).slice(0, 63)]) {
+    for (const patterns of [pack.local, pack.web]) {
+      assert.equal(redactText([pemBegin('RSA PRIVATE KEY'), line].join('\n'), patterns), '[REDACTED:Private Key]')
+    }
+  }
+})
+
+test('splitting around protected ranges does not create fake line starts', () => {
+  const pack = loadRulePack()
+  const token = 'ghp_' + 'a'.repeat(36)
+  assert.equal(redactText('echo ' + token + ' KEY=value', pack.local), 'echo [REDACTED:GitHub Token] KEY=value')
+  assert.equal(
+    redactText(token + '\nAPI_KEY=realvalue', pack.local),
+    '[REDACTED:GitHub Token]\nAPI_KEY=' + envRedacted,
+  )
+  // A real line start after the newline is still redacted, while template values right
+  // after a protected range stay untouched.
+  assert.equal(
+    redactText(token + ' API_KEY=${FOO}', pack.local),
+    '[REDACTED:GitHub Token] API_KEY=${FOO}',
+  )
+})
+
+test('loadRulePack rejects an empty contextualSecret ignoreValues entry', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-ignore-'))
+  try {
+    const packFile = join(dir, 'pack.json')
+    const hashFile = join(dir, 'pack.sha256')
+    const data = JSON.parse(readFileSync(join(ROOT, 'guards', 'redaction-rules.json'), 'utf8'))
+    data.contextualSecret.ignoreValues = ['']
+    const raw = JSON.stringify(data, null, 2)
+    writeFileSync(packFile, raw)
+    writeFileSync(hashFile, createHash('sha256').update(raw).digest('hex') + '  pack.json\n')
+    assert.throws(() => loadRulePack({ packFile, hashFile }), /ignoreValues/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('real credentials are redacted while existing redaction markers stay verbatim', () => {
+  const pack = loadRulePack()
+  const cases = [
+    ['token=' + 'ghp_' + 'a'.repeat(36), 'token=[REDACTED:GitHub Token]'],
+    ['key=' + 'AKIA' + 'A'.repeat(16), 'key=[REDACTED:AWS Access Key]'],
+    [pemBegin('RSA PRIVATE KEY'), '[REDACTED:Private Key]'],
+  ]
+  for (const patterns of [pack.local, pack.web]) {
+    for (const [input, expected] of cases) {
+      assert.equal(redactText(input, patterns), expected, `must redact: ${input.slice(0, 12)}…`)
+      assert.equal(redactText(expected, patterns), expected, `marker must stay verbatim: ${expected}`)
+    }
+  }
+})
+
+test('forged [REDACTED: ...] wrappers do not exempt real secrets', () => {
+  const pack = loadRulePack()
+  const token = 'ghp_' + 'a'.repeat(36)
+  const forged = '[REDACTED: ' + token + ']'
+  assert.equal(findFixedSecret(forged, pack), 'GitHub Token')
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(forged, patterns)
+    assert.ok(output.includes('[REDACTED:GitHub Token]'))
+    assert.ok(!output.includes('a'.repeat(36)), 'the wrapped key must not survive')
+  }
+  // Multi-line forgery is not a protected range either.
+  const multiLine = '[REDACTED:\n' + pemBegin('RSA PRIVATE KEY') + '\n'
+  assert.equal(findFixedSecret(multiLine, pack), 'Private Key')
+  // An unknown rule name is not a protected range, but plain text stays plain text.
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText('[REDACTED:Foo]', patterns), '[REDACTED:Foo]')
+  }
+})
+
+test('contextual-secret covers member and compound key names', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const value = 'AbCdEfGhIjKlMnOpQrSt1234'
+  const cases = [
+    ['config.' + keyName + ' = "' + value + '"', 'config.' + keyName + ' = "[REDACTED:contextual-secret]"'],
+    ['this.api_key = "' + value + '"', 'this.api_key = "[REDACTED:contextual-secret]"'],
+    ['{"auth_token": "' + value + '"}', '{"auth_token": "[REDACTED:contextual-secret]"}'],
+    ['{"db_' + keyName + '": "' + value + '"}', '{"db_' + keyName + '": "[REDACTED:contextual-secret]"}'],
+    ['{"x-api-key": "' + value + '"}', '{"x-api-key": "[REDACTED:contextual-secret]"}'],
+    ['{"aws_secret_access_key": "' + value + '"}', '{"aws_secret_access_key": "[REDACTED:contextual-secret]"}'],
+    // A closing paren is not part of a bare value.
+    ['foo(token=' + value + ')', 'foo(token=[REDACTED:contextual-secret])'],
+  ]
+  for (const [input, expected] of cases) {
+    assert.equal(redactText(input, pack.local), expected, `contextual miss: ${input.slice(0, 24)}…`)
+  }
+  const untouched = [
+    '{"tokenizer": "' + value + '"}',
+    '{"tokens": "' + value + '"}',
+    'api_key: https://example.com/some/long/path/abc123',
+    'api_key=123e4567-e89b-12d3-a456-426614174000',
+    'api_key=src/components/MyComponent.tsx',
+  ]
+  for (const input of untouched) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+})
+
+test('an unclosed block does not swallow text up to a later closed block', () => {
+  const pack = loadRulePack()
+  const ecBlock = [pemBegin('EC PRIVATE KEY'), ...pemBody, pemEnd('EC PRIVATE KEY')].join('\n')
+  const input = [pemBegin('RSA PRIVATE KEY'), 'log line one', 'log line two', ecBlock].join('\n')
+  const expected = '[REDACTED:Private Key]\nlog line one\nlog line two\n[REDACTED:Private Key]'
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(input, patterns), expected)
+  }
+})
+
+test('env-secret-assignment redacts dollar-prefixed hashes and in-line hash tails', () => {
+  const pack = loadRulePack()
+  const bcrypt = '$2b$12$' + 'AbCdEfGhIjKlMnOpQrStUvWxYz012345'
+  assert.equal(redactText('KEY="' + bcrypt + '"', pack.local), 'KEY=' + envRedacted)
+  assert.equal(redactText('KEY=' + 'q1w2e3r4t5' + '#secret123', pack.local), 'KEY=' + envRedacted)
+  assert.equal(redactText('KEY=abc # comment', pack.local), 'KEY=' + envRedacted + ' # comment')
+  // Real variable references and placeholder words are still left alone.
+  const untouched = [
+    'KEY=${FOO}',
+    'KEY=$FOO',
+    'KEY=$FOO/bar',
+    'KEY="$FOO"',
+    'KEY="${FOO}"',
+    'KEY=$HOME/config/key',
+    'KEY=${VAR:-default}',
+    'KEY=changeme',
+  ]
+  for (const input of untouched) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+  // Same dollar rule inside a JSON-ish contextual key.
+  assert.equal(
+    redactText('{"api_key": "' + bcrypt + '"}', pack.local),
+    '{"api_key": "[REDACTED:contextual-secret]"}',
+  )
+})
+
+test('dollar-prefixed password hashes are redacted, not mistaken for variable references', () => {
+  const pack = loadRulePack()
+  const hashes = [
+    '$argon2id$v=19$m=65536$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG',
+    '$y$j9T$' + 'abcdefghijklmnop1234567890',
+    '$2b$12$' + 'AbCdEfGhIjKlMnOpQrStUvWxYz012345',
+    '$pbkdf2-sha256$' + 'q1w2e3r4t5abc9032',
+    '$P@ss' + 'w0rd1234567890abcd',
+  ]
+  for (const hash of hashes) {
+    assert.equal(redactText('KEY=' + hash, pack.local), 'KEY=' + envRedacted, `env miss: ${hash.slice(0, 12)}…`)
+    assert.equal(
+      redactText('api_key=' + hash, pack.local),
+      'api_key=[REDACTED:contextual-secret]',
+      `contextual miss: ${hash.slice(0, 12)}…`,
+    )
+    // The web pack carries fixed-prefix rules only.
+    assert.equal(redactText('KEY=' + hash, pack.web), 'KEY=' + hash)
+  }
+})
+
+test('a marker-shaped env value is redacted while a real marker stays verbatim', () => {
+  const pack = loadRulePack()
+  const forged = '[REDACTED:' + 'real_secret_1234567890' + ']'
+  const shortForged = '[REDACTED:' + 's3cr3t' + ']'
+  const signing = redactText('SIGNING_KEY=' + forged, pack.local)
+  assert.ok(signing.includes('[REDACTED:'), 'marker-shaped value must be redacted')
+  assert.ok(!signing.includes('real_secret'), 'the wrapped value must not survive')
+  const api = redactText('API_KEY=' + shortForged, pack.local)
+  assert.ok(api.includes('[REDACTED:'))
+  assert.ok(!api.includes('s3cr3t'))
+  // A genuine marker produced by this pack is a protected range and stays verbatim.
+  assert.equal(redactText('API_KEY=' + envRedacted, pack.local), 'API_KEY=' + envRedacted)
+  assert.equal(redactText('API_KEY=' + envRedacted, pack.web), 'API_KEY=' + envRedacted)
+  assert.equal(redactText('token=[REDACTED:GitHub Token]', pack.local), 'token=[REDACTED:GitHub Token]')
+  assert.equal(redactText('token=[REDACTED:GitHub Token]', pack.web), 'token=[REDACTED:GitHub Token]')
+})
+
+test('env bare values keep trailing bracket characters and comment-only assignments', () => {
+  const pack = loadRulePack()
+  assert.equal(redactText('PASSWORD=' + 'abc' + ']' + 'def123', pack.local), 'PASSWORD=' + envRedacted)
+  assert.equal(redactText('PASSWORD=' + 'abc' + ')' + 'def123', pack.local), 'PASSWORD=' + envRedacted)
+  assert.equal(redactText('PASSWORD=' + 'q1w2e3r4t5' + 'x9q8w7e6', pack.local), 'PASSWORD=' + envRedacted)
+  assert.equal(redactText('API_KEY= # todo', pack.local), 'API_KEY= # todo')
+  assert.equal(redactText('API_KEY=abc # comment', pack.local), 'API_KEY=' + envRedacted + ' # comment')
+})
+
+test('contextual-secret stays linear on long dash and underscore runs', () => {
+  const pack = loadRulePack()
+  for (const input of ['-'.repeat(60000), '_'.repeat(60000)]) {
+    const started = performance.now()
+    const output = redactText(input, pack.local)
+    const elapsed = performance.now() - started
+    assert.equal(output, input)
+    assert.ok(elapsed < 2000, `scan took ${elapsed.toFixed(0)}ms on a 60k run`)
+  }
+})
+
+test('contextual-secret keeps ${…} variable references whole', () => {
+  const pack = loadRulePack()
+  const untouched = [
+    'api_key=${OAUTH2_CLIENT_SECRET}',
+    'api_key=${FOO:-defaultValue123456}',
+    'api_key=${V2_TOKEN_PATH_VALUE}/key',
+    '{"api_key": "${OAUTH2_CLIENT_SECRET}"}',
+    'API_KEY=${OAUTH2_CLIENT_SECRET}',
+  ]
+  for (const input of untouched) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+    assert.equal(redactText(input, pack.web), input, `web must stay untouched: ${input}`)
+  }
+  // Ordinary values are still redacted and their closing brace/paren is preserved.
+  assert.equal(
+    redactText('{api_key: ' + 'AbCdEf1234567890XyZwVu}', pack.local),
+    '{api_key: [REDACTED:contextual-secret]}',
+  )
+  assert.equal(
+    redactText('foo(token=' + 'AbCdEfGhIjKlMnOpQrSt1234)', pack.local),
+    'foo(token=[REDACTED:contextual-secret])',
+  )
+})
+
+test('env-secret-assignment keeps hash-bearing dollar values redacted and command references intact', () => {
+  const pack = loadRulePack()
+  // A `#` inside a $-prefixed value is part of the value, not a trailing comment.
+  assert.equal(redactText('API_KEY=' + '"$foo' + '#bar"', pack.local), 'API_KEY=' + envRedacted)
+  assert.equal(redactText('API_KEY=' + '$foo' + '#bar', pack.local), 'API_KEY=' + envRedacted)
+  // An unterminated `${…}` must not be excused by a `}` on a later line.
+  assert.equal(redactText('API_KEY=${FOO:-s3cr3t' + '\n}', pack.local), 'API_KEY=' + envRedacted + '\n}')
+  // Command-shaped assignments keep a real variable reference untouched.
+  for (const input of ['API_KEY=$MY_KEY node app.js', 'export API_KEY=$MY_KEY REGION=us-east-1']) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+  // The web pack carries no env rule.
+  assert.equal(redactText('API_KEY=' + '"$foo' + '#bar"', pack.web), 'API_KEY=' + '"$foo' + '#bar"')
+})
+
+test('contextual-secret redacts unquoted dollar and PHC values whole', () => {
+  const pack = loadRulePack()
+  const argon = '$argon2id$v=19$m=65536,t=3,p=4$' + 'Q0FB'.repeat(4)
+  const whole = [
+    ['api_key: ' + '$2b$12$' + 'Q0FB'.repeat(6), 'api_key: [REDACTED:contextual-secret]'],
+    ['api_key: ' + '$P@ss' + 'w0rd!' + 'Q0FB'.repeat(5), 'api_key: [REDACTED:contextual-secret]'],
+    ['api_key: ' + argon, 'api_key: [REDACTED:contextual-secret]'],
+    ['api_key: ' + argon + ', next: 1', 'api_key: [REDACTED:contextual-secret], next: 1'],
+    ['api_key=' + 'password' + '$salt$hash999', 'api_key=[REDACTED:contextual-secret]'],
+  ]
+  for (const [input, expected] of whole) {
+    assert.equal(redactText(input, pack.local), expected, `dollar value must be redacted whole: ${input.slice(0, 24)}…`)
+    assert.equal(redactText(input, pack.web), input, 'the web pack carries no contextual rules')
+  }
+  // Variable references (with their closing brace) stay verbatim.
+  for (const input of ['{api_key: $FOO}', 'api_key=$FOO', 'api_key=$FOO/bar']) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+})
+
+test('a dollar value never swallows the following key=value pair', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const value = 'AbCdEf1234567890XyZwVu'
+  for (const prefix of ['api_key=$1,', 'api_key=$foo-bar,']) {
+    const output = redactText(prefix + keyName + '="' + value + '"', pack.local)
+    assert.ok(output.includes(','), 'the comma must survive')
+    assert.ok(output.includes(keyName + '="'), 'the following key name must survive')
+    assert.ok(!output.includes(value), 'the following value must be redacted')
+    assert.ok(output.includes('[REDACTED:contextual-secret]'))
+  }
+  assert.equal(redactText('api_key=$a,,b', pack.local), 'api_key=$a,,b')
+  // A real variable reference keeps its comma/semicolon and the rest of the line.
+  for (const input of ['{api_key: $OAUTH2_CLIENT_SECRET, other: 1}', 'api_key=$OAUTH2_CLIENT_SECRET; echo 1', '{api_key: $FOO}', 'api_key=$FOO', 'api_key=$FOO/bar', '{api_key: $secret,}']) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+})
+
+test('contextual-secret does not let an unterminated ${…} borrow a later closing brace', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const value = 'AbCdEf1234567890XyZwVu'
+  const object = '{api_key: ${FOO:-unclosedLongValue123456, ' + keyName + ': "' + value + '"}'
+  assert.equal(
+    redactText(object, pack.local),
+    '{api_key: [REDACTED:contextual-secret], ' + keyName + ': "[REDACTED:contextual-secret]"}',
+  )
+  assert.equal(redactText('api_key=${FOO:-s3cr3t1234567890 # {note}', pack.local), 'api_key=[REDACTED:contextual-secret] # {note}')
+  // A quoted reference may contain spaces and stays verbatim.
+  assert.equal(
+    redactText('{"api_key": "${FOO:-default with space}"}', pack.local),
+    '{"api_key": "${FOO:-default with space}"}',
+  )
+  // The env side redacts the same unterminated form and keeps the trailing comment.
+  assert.equal(redactText('API_KEY=${FOO:-s3cr3t12345 # {note}', pack.local), 'API_KEY=' + envRedacted + ' # {note}')
+  // A short unterminated value is still not a variable reference: the following pair is
+  // redacted instead of the whole text being exempted.
+  const short = '{api_key: ${FOO:-unclosed, ' + keyName + ': "' + value + '"}'
+  const shortOut = redactText(short, pack.local)
+  assert.ok(shortOut.includes(keyName + ': "[REDACTED:contextual-secret]"'))
+  assert.ok(!shortOut.includes(value))
+})
+
+test('an unclosed PEM block does not swallow following assignment lines', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const block = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  const input = [
+    block,
+    'TOKEN="' + 'supersecret123' + '"',
+    'host="example.com"',
+    "PASSWORD='x'",
+    keyName + '="' + 'AbCdEf1234567890XyZwVu' + '"',
+  ].join('\n')
+  const local = redactText(input, pack.local)
+  assert.ok(local.includes('host="example.com"'), 'a plain assignment line must survive intact')
+  assert.ok(local.includes('TOKEN='), 'the key name must survive')
+  assert.ok(!local.includes('supersecret123'), 'the token value must still be redacted')
+  assert.ok(local.includes(keyName + '='), 'the contextual key name must survive')
+  assert.ok(!local.includes('AbCdEf1234567890XyZwVu'), 'the contextual value must still be redacted')
+  assert.equal(redactText(input, pack.web), '[REDACTED:Private Key]\nTOKEN="supersecret123"\nhost="example.com"\nPASSWORD=\'x\'\n' + keyName + '="AbCdEf1234567890XyZwVu"')
+
+  // Only a real Base64 quantum counts as a padded final line.
+  for (const line of ['AbC=', '  AbC=', 'QQ==']) {
+    assert.equal(redactText([pemBegin('RSA PRIVATE KEY'), ...pemBody, line].join('\n'), pack.web), '[REDACTED:Private Key]')
+  }
+  assert.equal(redactText([pemBegin('RSA PRIVATE KEY'), ...pemBody, 'AbC="}'].join('\n'), pack.web), '[REDACTED:Private Key]"}')
+  for (const line of ['=====', 'done', 'Q0FB', 'AbQu=', 'SECRET=', 'KEY=x', 'host="example.com"']) {
+    const output = redactText([pemBegin('RSA PRIVATE KEY'), ...pemBody, line].join('\n'), pack.web)
+    assert.ok(output.includes(line), `must not be swallowed: ${line}`)
+  }
+})
+
+test('an unterminated ${…} default value cannot cross a comma or semicolon to borrow a brace', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const value = 'AbCdEf1234567890XyZwVu'
+  for (const separator of [',', ';']) {
+    const input = '{api_key:${FOO:-a' + separator + keyName + '=' + value + '}}'
+    const output = redactText(input, pack.local)
+    assert.ok(!output.includes(value), 'the following value must be redacted')
+    assert.ok(output.includes(keyName + '=[REDACTED:contextual-secret]'), 'the following pair must be redacted')
+  }
+  assert.equal(redactText('api_key=${FOO:-defaultValue123456}', pack.local), 'api_key=${FOO:-defaultValue123456}')
+})
+
+test('a quoted unterminated ${…} cannot borrow a closing brace across its own quote', () => {
+  const pack = loadRulePack()
+  const secret = '${FOO:-alllowercaseverysecret'
+  // `KEY=` is not a contextual key name, so this exercises the env rule directly.
+  const dq = redactText('KEY="' + secret + '" other="}"', pack.local)
+  assert.ok(dq.includes('other="}"'), 'the following assignment must survive')
+  assert.ok(!dq.includes('alllowercaseverysecret'), 'the value must be redacted')
+  assert.ok(dq.includes('[REDACTED:'))
+  const sq = redactText("KEY='" + secret + "' other='}'", pack.local)
+  assert.ok(sq.includes("other='}'"), 'the following assignment must survive')
+  assert.ok(!sq.includes('alllowercaseverysecret'), 'the value must be redacted')
+  // The contextual key name variant is redacted too and keeps the trailing assignment.
+  const contextual = redactText('API_KEY="' + secret + '" other="}"', pack.local)
+  assert.ok(contextual.includes('other="}"'))
+  assert.ok(!contextual.includes('alllowercaseverysecret'))
+  for (const input of ['KEY="${FOO:-default with space}"', "KEY='${FOO:-default with space}'", 'API_KEY="${FOO:-default with space}"']) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+})
+
+test('an unclosed PEM body heuristic does not swallow assignment key names', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const value = 'AbCdEf1234567890XyZwVu'
+  const block = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  const db = redactText(block + '\nDATABASEPASSWORD="' + value + '"', pack.local)
+  assert.ok(db.includes('DATABASEPASSWORD='), 'the key name must survive')
+  assert.ok(!db.includes(value), 'the value must still be redacted')
+  const pw = redactText(block + '\nPASSWORD=' + 'abc1234' + '!RealSecret99', pack.local)
+  assert.ok(pw.includes('PASSWORD='), 'the key name must survive')
+  assert.ok(!pw.includes('RealSecret99'), 'the whole value must be redacted')
+  const contextual = redactText(block + '\n' + keyName + '="' + value + '"', pack.local)
+  assert.ok(contextual.includes(keyName + '='), 'the contextual key name must survive')
+  assert.ok(!contextual.includes(value), 'the contextual value must still be redacted')
+  // Real Base64 body lines are still swallowed.
+  for (const line of ['MIIE' + 'A'.repeat(60), 'AbCdEfGh1'.repeat(7).slice(0, 63)]) {
+    assert.equal(redactText([pemBegin('RSA PRIVATE KEY'), line].join('\n'), pack.web), '[REDACTED:Private Key]')
+  }
+})
+
+test('a padded PEM tail glued to multi-field JSON is still consumed', () => {
+  const pack = loadRulePack()
+  const input = JSON.stringify({ key: [pemBegin('RSA PRIVATE KEY'), ...pemBody, 'AbCdEfGhIjK='].join('\n'), host: 'example.com' })
+  const expected = JSON.stringify({ key: '[REDACTED:Private Key]', host: 'example.com' })
+  for (const patterns of [pack.local, pack.web]) {
+    const output = redactText(input, patterns)
+    assert.equal(output, expected)
+    assert.ok(!output.includes('AbC='))
+  }
+})
+
+test('an unquoted PHC hash is redacted whole without reaching the next key=value pair', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  const value = 'AbCdEf1234567890XyZwVu'
+  // Standard argon2id PHC layout: $argon2id$v=19$m=…,t=…,p=…$salt$hash
+  const argon = '$argon2id$v=19$m=65536,t=3,p=4$' + 'Q0FB'.repeat(4)
+  const phc = [
+    ['api_key: ' + argon, 'api_key: [REDACTED:contextual-secret]'],
+    ['api_key: ' + argon + ', next: 1', 'api_key: [REDACTED:contextual-secret], next: 1'],
+    ['api_key: ' + '$2b$12$' + 'Q0FB'.repeat(6), 'api_key: [REDACTED:contextual-secret]'],
+    ['api_key: ' + '$y$j9T$' + 'abcdefghijklmnop1234567890', 'api_key: [REDACTED:contextual-secret]'],
+    ['api_key: ' + '$pbkdf2-sha256$i=1000,l=32$' + 'Q0FB'.repeat(4), 'api_key: [REDACTED:contextual-secret]'],
+  ]
+  for (const [input, expected] of phc) {
+    assert.equal(redactText(input, pack.local), expected, `PHC value must be redacted whole: ${input.slice(0, 24)}…`)
+    assert.equal(redactText(input, pack.web), input, 'the web pack carries no contextual rules')
+  }
+  // Neighbouring assignments are never swallowed: the comma and the next key survive and
+  // the next value is still redacted.
+  const neighbours = [
+    'api_key=$foo,' + keyName + '="' + value + '"',
+    'api_key=' + argon + ',' + keyName + '="' + value + '"',
+    'api_key=$(' + 'cmd' + '),' + keyName + '="' + value + '"',
+    'api_key=$a,,b,' + keyName + '="' + value + '"',
+    'api_key=$1,2,' + keyName + '="' + value + '"',
+  ]
+  for (const input of neighbours) {
+    const output = redactText(input, pack.local)
+    assert.ok(output.includes(','), 'the comma must survive')
+    assert.ok(output.includes(keyName + '='), 'the following key name must survive')
+    assert.ok(!output.includes(value), 'the following value must be redacted')
+    assert.ok(output.includes('[REDACTED:contextual-secret]'))
+  }
+  // Variable references stay verbatim.
+  for (const input of ['api_key=${OAUTH2_CLIENT_SECRET}', 'api_key=$FOO', 'api_key=$FOO/bar', '{api_key: $FOO}']) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+})
+
+test('an unclosed PEM block does not swallow key names that contain digits', () => {
+  const pack = loadRulePack()
+  const value = 'AbCdEf1234567890XyZwVu'
+  const block = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  const cases = [
+    [block + '\noauth2AccessToken: "' + value + '"', '[REDACTED:Private Key]\noauth2AccessToken: "[REDACTED:contextual-secret]"'],
+    [block + '\nOAUTH2CLIENTSECRET=' + 'realSecretValue123456', '[REDACTED:Private Key]\nOAUTH2CLIENTSECRET=[REDACTED:contextual-secret]'],
+    [block + '\ns3SecretAccessKey = "' + value + '"', '[REDACTED:Private Key]\ns3SecretAccessKey = "[REDACTED:contextual-secret]"'],
+  ]
+  for (const [input, expected] of cases) {
+    const output = redactText(input, pack.local)
+    assert.equal(output, expected)
+    assert.ok(!output.includes(value), 'the plaintext value must not survive')
+    assert.ok(!output.includes('realSecretValue123456'), 'the plaintext value must not survive')
+    assert.equal(redactText(input, pack.web), '[REDACTED:Private Key]' + input.slice(block.length))
+  }
+})
+
+test('a padded Base64 last line is consumed whole and its CRC line is not left behind', () => {
+  const pack = loadRulePack()
+  const head = pemBegin('RSA PRIVATE KEY')
+  const pad24 = 'Q0FB'.repeat(5) + 'Q0E='
+  const pad64 = 'Q0FB'.repeat(15) + 'Q0E='
+  const cases = [
+    [head, ...pemBody, pad24],
+    [head, ...pemBody, pad64],
+    [head, pad64],
+    [pemBegin('PGP PRIVATE KEY BLOCK'), ...pemBody, '=AbCd'],
+  ]
+  for (const lines of cases) {
+    for (const patterns of [pack.local, pack.web]) {
+      const output = redactText(lines.join('\n'), patterns)
+      assert.equal(output, '[REDACTED:Private Key]', `padded tail leaked: ${lines[lines.length - 1].slice(0, 8)}…`)
+    }
+  }
+})
+
+test('CRLF variable references in .env form stay verbatim', () => {
+  const pack = loadRulePack()
+  for (const input of ['API_KEY=${FOO}\r\n', 'API_KEY=$FOO\r\n', 'API_KEY=${FOO}\n', 'API_KEY=$FOO\n']) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${JSON.stringify(input)}`)
+  }
+  // A real value on a CRLF line is still redacted.
+  assert.equal(redactText('API_KEY=' + 'q1w2e3r4t5' + '\r\n', pack.local), 'API_KEY=' + envRedacted + '\r\n')
+})
+
+test('flattened and long padded unclosed tails are consumed whole', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  const flattened = pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + 'Q0FB'.repeat(15) + 'Q0E=' + '\nnext line'
+  const longTail = [pemBegin('RSA PRIVATE KEY'), body64, 'Q0FB'.repeat(15) + 'Q0E' + '=' + ' [truncated]'].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(flattened, patterns), '[REDACTED:Private Key]\nnext line')
+    assert.equal(redactText(longTail, patterns), '[REDACTED:Private Key] [truncated]')
+  }
+})
+
+test('a single padded body line ends the body scan and still allows one CRC line', () => {
+  const pack = loadRulePack()
+  const padded = 'Q0FB'.repeat(15) + 'Q0E='
+  const pgp = [pemBegin('PGP PRIVATE KEY BLOCK'), 'Version: GnuPG v2', '', padded, '=AbCd', 'tail'].join('\n')
+  const withHost = [pemBegin('RSA PRIVATE KEY'), padded, 'host: example.com'].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(pgp, patterns), '[REDACTED:Private Key]\ntail')
+    assert.equal(redactText(withHost, patterns), '[REDACTED:Private Key]\nhost: example.com')
+  }
+})
+
+test('empty assignments before any body line are not eaten as padding', () => {
+  const pack = loadRulePack()
+  const withKey = [pemBegin('RSA PRIVATE KEY'), 'KEY=', 'host: example.com'].join('\n')
+  const withQuoted = [pemBegin('RSA PRIVATE KEY'), 'key=""'].join('\n')
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(withKey, patterns), '[REDACTED:Private Key]\nKEY=\nhost: example.com')
+    assert.equal(redactText(withQuoted, patterns), '[REDACTED:Private Key]\nkey=""')
+  }
+})
+
+test('assignment keys after an unclosed PEM block keep their key name', () => {
+  const pack = loadRulePack()
+  const secret = 'AbCdEf1234567890XyZwVu'
+  const unclosed = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  const cases = [
+    [`  EC2INSTANCEPASSWORD="${secret}"`, `  EC2INSTANCEPASSWORD="[REDACTED:contextual-secret]"`],
+    [`  oauth2ServiceSecret="${secret}"`, `  oauth2ServiceSecret="[REDACTED:contextual-secret]"`],
+    [`productionServiceOAuthClientSecretAccessKey="${secret}"`,
+      `productionServiceOAuthClientSecretAccessKey="[REDACTED:contextual-secret]"`],
+    ['OAUTH2CLIENTSECRET=' + 'realSecretValue123456', 'OAUTH2CLIENTSECRET=[REDACTED:contextual-secret]'],
+    [`s3SecretAccessKey = "${secret}"`, `s3SecretAccessKey = "[REDACTED:contextual-secret]"`],
+    [`oauth2AccessToken: "${secret}"`, `oauth2AccessToken: "[REDACTED:contextual-secret]"`],
+    // a gateway placeholder value is already redacted and stays as it is
+    ['  PASSWORD=' + ph('SECRET', 'hz26qplb'), '  PASSWORD=' + ph('SECRET', 'hz26qplb')],
+  ]
+  for (const [line, expected] of cases) {
+    const local = redactText(unclosed + '\n' + line, pack.local)
+    assert.equal(local, '[REDACTED:Private Key]\n' + expected, `key name lost for: ${line}`)
+    assert.ok(!local.includes(secret), `plaintext secret leaked for: ${line}`)
+    // The web pack runs fixed-prefix rules only: the PEM block is redacted, the rest stays.
+    assert.equal(redactText(unclosed + '\n' + line, pack.web), '[REDACTED:Private Key]\n' + line,
+      `web pack must only redact the PEM block: ${line}`)
+  }
+})
+
+test('a flattened unclosed PEM consumes a short padded final segment', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  for (const tail of ['AbC=', 'QQ==', 'Q0FB' + 'Q0E' + '=', 'Q0FB' + 'QQ' + '==']) {
+    const input = pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + tail + '\nnext line'
+    for (const patterns of [pack.local, pack.web]) {
+      assert.equal(redactText(input, patterns), '[REDACTED:Private Key]\nnext line', `tail leaked: ${tail}`)
+    }
+  }
+})
+
+test('a flattened padded PEM ends the body scan for following lines', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  const sha = '0123456789abcdef0123456789abcdef01234567'
+  // Only a *padded* final segment ends the body scan; without padding the Base64 heuristic
+  // keeps consuming lines (documented trade-off) and a 40-char hex line is treated as body.
+  const input = pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + 'Q0FB'.repeat(15) + 'Q0E=' + '\n' + sha
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(redactText(input, patterns), '[REDACTED:Private Key]\n' + sha)
+  }
+})
+
+test('an empty quoted assignment after a body line is not swallowed as padding', () => {
+  const pack = loadRulePack()
+  for (const patterns of [pack.local, pack.web]) {
+    assert.equal(
+      redactText([pemBegin('RSA PRIVATE KEY'), ...pemBody, 'key=""'].join('\n'), patterns),
+      '[REDACTED:Private Key]\nkey=""',
+    )
+  }
+})
+
+test('a flattened PEM line keeps trailing logfmt fields and leaks no key body', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  const flat = pemBegin('RSA PRIVATE KEY') + ' ' + body64
+  const fields = ['timestamp=2026', 'requestId=abc123', 'duration=12ms', 'component="auth"', 'hostname: prod-1']
+  for (const patterns of [pack.local, pack.web]) {
+    for (const field of fields) {
+      const output = redactText(flat + ' ' + field + '\ntail line', patterns)
+      assert.ok(!output.includes('MIIE'), `key body leaked for field: ${field}`)
+      assert.ok(output.startsWith('[REDACTED:Private Key]'), `PEM block not redacted for field: ${field}`)
+      assert.ok(output.includes(field.split('=')[0].split(':')[0]), `log field lost for: ${field}`)
+    }
+  }
+  // a secret field keeps its key name and has its value redacted on the local pack
+  const secretField = flat + ' ' + 'myToken="' + 'AbCdEf1234567890XyZwVu' + '"'
+  assert.equal(redactText(secretField, pack.local), '[REDACTED:Private Key] myToken="[REDACTED:contextual-secret]"')
+})
+
+test('a spaced assignment value is not mistaken for a padded tail', () => {
+  const pack = loadRulePack()
+  const secret = 'AbCdEf1234567890XyZwVu'
+  const unclosed = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  assert.equal(
+    redactText(unclosed + `\nproductionServiceOAuthClientSecretAccessKey= "${secret}"`, pack.local),
+    '[REDACTED:Private Key]\nproductionServiceOAuthClientSecretAccessKey= "[REDACTED:contextual-secret]"',
+  )
+  const flat = pemBegin('RSA PRIVATE KEY') + ' ' + 'MIIE' + 'A'.repeat(60)
+  assert.equal(redactText(flat + ' ' + 'myToken= "' + secret + '"', pack.local),
+    '[REDACTED:Private Key] myToken= "[REDACTED:contextual-secret]"')
+})
+
+test('a padded unclosed tail keeps following logfmt fields and truncation markers', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  const pad64 = 'Q0FB'.repeat(15) + 'Q0E='
+  const cases = [
+    pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + ' timestamp=2026',
+    pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + '...',
+    [pemBegin('RSA PRIVATE KEY'), body64, pad64, 'host: prod-1'].join('\n'),
+    [pemBegin('RSA PRIVATE KEY'), body64, 'Q0FB' + 'Q0E='].join('\n'),
+  ]
+  for (const patterns of [pack.local, pack.web]) {
+    for (const input of cases) {
+      const output = redactText(input, patterns)
+      assert.ok(!output.includes('Q0FB'), `padded tail leaked for: ${input.slice(0, 40)}`)
+      assert.ok(output.startsWith('[REDACTED:Private Key]'))
+    }
+  }
+  // multiline 8- and 24-char padded tails with a truncation marker are consumed too
+  for (const tail of ['Q0FBQ0E=', 'Q0FB'.repeat(5) + 'Q0E=']) {
+    const input = [pemBegin('RSA PRIVATE KEY'), body64, tail + ' [truncated]'].join('\n')
+    for (const patterns of [pack.local, pack.web]) {
+      assert.equal(redactText(input, patterns), '[REDACTED:Private Key] [truncated]', `tail leaked: ${tail}`)
+    }
+  }
+  // an assignment value is still not a padded-tail boundary
+  assert.equal(
+    redactText([pemBegin('RSA PRIVATE KEY'), body64, 'key="value"'].join('\n'), pack.local),
+    '[REDACTED:Private Key]\nkey="value"',
+  )
+})
+
+test('a compound env key after an unclosed PEM is not truncated', () => {
+  const pack = loadRulePack()
+  const unclosed = [pemBegin('RSA PRIVATE KEY'), ...pemBody].join('\n')
+  const line = 'OAUTH2PRODUCTION_PASSWORD=shortsecret'
+  assert.equal(redactText(unclosed + '\n' + line, pack.local), '[REDACTED:Private Key]\nOAUTH2PRODUCTION_PASSWORD=' + envRedacted)
+})
+
+test('a padded tail keeps closing-quote trailers, dotted logfmt keys and truncation markers', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  const pad64 = 'Q0FB'.repeat(15) + 'Q0E='
+  const cases = [
+    JSON.stringify({ key: [pemBegin('RSA PRIVATE KEY'), body64, pad64].join('\n'), ts: 2026 }),
+    pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + '" ts=2026',
+    pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + '" [truncated]',
+    pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + '"...',
+    pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + ' service.name=auth',
+  ]
+  for (const patterns of [pack.local, pack.web]) {
+    for (const input of cases) {
+      const output = redactText(input, patterns)
+      assert.ok(!output.includes('Q0FB'), `padded tail leaked for: ${input.slice(0, 48)}`)
+    }
+  }
+  // a 4k+3 key name must not be eaten as a padded tail, even with a logfmt tail: the web pack
+  // (fixed-prefix rules only) leaves the line verbatim, the local pack keeps the key name and
+  // lets the env / contextual rules redact the value.
+  for (const key of ['KEY', 'PASSKEY', 'myToken', 'accessToken']) {
+    const line = key + '= ts=2026'
+    const input = [pemBegin('RSA PRIVATE KEY'), body64, line].join('\n')
+    assert.equal(redactText(input, pack.web), '[REDACTED:Private Key]\n' + line, `key name eaten for: ${key}`)
+    assert.ok(redactText(input, pack.local).startsWith('[REDACTED:Private Key]\n' + key + '='),
+      `key name eaten for: ${key}`)
+  }
+  // quoted assignment values stay untouched
+  for (const line of ['key="secret"', 'token= "secret"', 'password=""']) {
+    const output = redactText([pemBegin('RSA PRIVATE KEY'), body64, line].join('\n'), pack.web)
+    assert.equal(output, '[REDACTED:Private Key]\n' + line, `assignment swallowed: ${line}`)
+  }
+})
+
+test('a padded PEM tail inside an array keeps non-string followers and leaks nothing', () => {
+  const pack = loadRulePack()
+  const unclosedPad = [pemBegin('RSA PRIVATE KEY'), 'MIIE' + 'A'.repeat(60), 'Q0FB'.repeat(15) + 'Q0E='].join('\n')
+  for (const value of [2026, true, null, { ok: true }, [1, 2]]) {
+    const input = JSON.stringify([unclosedPad, value])
+    for (const patterns of [pack.local, pack.web]) {
+      assert.equal(redactText(input, patterns), JSON.stringify(['[REDACTED:Private Key]', value]),
+        `array follower leaked: ${JSON.stringify(value)}`)
+    }
+  }
+})
+
+test('unicode ellipsis and delimiter-prefixed values after a padded PEM tail', () => {
+  const pack = loadRulePack()
+  const body64 = 'MIIE' + 'A'.repeat(60)
+  const pad64 = 'Q0FB'.repeat(15) + 'Q0E='
+  for (const tail of ['\u2026', ' \u2026', '"\u2026']) {
+    const input = pemBegin('RSA PRIVATE KEY') + ' ' + body64 + ' ' + pad64 + tail
+    for (const patterns of [pack.local, pack.web]) {
+      assert.ok(!redactText(input, patterns).includes('Q0FB'), `unicode ellipsis leaked: ${JSON.stringify(tail)}`)
+    }
+  }
+  const secret = 'AbCdEf1234567890XyZwVu'
+  const line = 'KEY="},' + secret + '"'
+  assert.equal(redactText([pemBegin('RSA PRIVATE KEY'), body64, line].join('\n'), pack.web),
+    '[REDACTED:Private Key]\n' + line)
+  assert.equal(redactText([pemBegin('RSA PRIVATE KEY'), body64, 'KEY="},' + secret + '"'].join('\n'), pack.local),
+    '[REDACTED:Private Key]\nKEY=' + envRedacted)
+})
+
+test('inspect-style braces after a padded PEM tail are consumed', () => {
+  const pack = loadRulePack()
+  const unclosedPad = [pemBegin('RSA PRIVATE KEY'), 'MIIE' + 'A'.repeat(60), 'Q0FB'.repeat(15) + 'Q0E='].join('\n')
+  const cases = [
+    [`{ key: '${unclosedPad}' }`, `{ key: '[REDACTED:Private Key]' }`],
+    [`[ '${unclosedPad}' ]`, `[ '[REDACTED:Private Key]' ]`],
+  ]
+  for (const patterns of [pack.local, pack.web]) {
+    for (const [input, expected] of cases) {
+      assert.equal(redactText(input, patterns), expected)
+      assert.ok(!redactText(input, patterns).includes('Q0FB'))
+    }
+  }
+})
+
+test('a flattened PEM line does not lend its Base64 signal to a trailing key name', () => {
+  const pack = loadRulePack()
+  const flat = pemBegin('RSA PRIVATE KEY') + ' ' + 'MIIE' + 'A'.repeat(60)
+  for (const line of ['accessToken= ts=2026', 'myToken= ts=2026']) {
+    const input = flat + ' ' + line
+    assert.equal(redactText(input, pack.web), '[REDACTED:Private Key] ' + line, `key name eaten: ${line}`)
+    assert.ok(redactText(input, pack.local).startsWith('[REDACTED:Private Key] ' + line.split('=')[0] + '='),
+      `key name eaten (local): ${line}`)
+  }
+})
+
+test('env-secret-assignment ignores case-insensitive placeholders and stays linear on wide whitespace', () => {
+  const pack = loadRulePack()
+  for (const input of [
+    'API_KEY=CHANGEME',
+    'API_KEY="Example_val"',
+    'API_KEY=YOUR_API_KEY',
+    'API_KEY=Placeholder123',
+    'token=lowercase',
+  ]) {
+    assert.equal(redactText(input, pack.local), input, `must stay untouched: ${input}`)
+  }
+  const wide = ' '.repeat(10000) + 'API_KEY=' + ' '.repeat(10000) + '${' + 'A'.repeat(20000) + '}'
+  const started = performance.now()
+  assert.equal(redactText(wide, pack.local), wide)
+  const elapsed = performance.now() - started
+  assert.ok(elapsed < 500, `env-secret-assignment took ${elapsed.toFixed(0)}ms on wide whitespace`)
+})
+
+test('double-quoted values with escaped quotes are redacted whole', () => {
+  const pack = loadRulePack()
+  const keyName = 'password'
+  assert.equal(
+    redactText('API_KEY="abc\\"defSecret123"', pack.local),
+    'API_KEY=' + envRedacted,
+  )
+  assert.equal(
+    redactText('{"' + keyName + '": "abc\\"defSecret1234567890"}', pack.local),
+    '{"' + keyName + '": "[REDACTED:contextual-secret]"}',
+  )
+  // Empty double quotes stay untouched.
+  assert.equal(redactText('API_KEY=""', pack.local), 'API_KEY=""')
 })

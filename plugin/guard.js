@@ -10,6 +10,22 @@
  *  - `command-guard.js` anti-hang / dangerous-op / secret bash + write guardrails
  *  - `result-guard.js`  tool result redaction decision core
  *
+ * Redaction boundary (three layers, never blurred):
+ *  - Local side (this guard): **irreversible** `[REDACTED:<Rule>]` redaction —
+ *    `read`/`grep`/`glob`/`write`/`edit` interception, the bash guardrail and tool-result
+ *    sanitizing all emit the same `[REDACTED:<Rule>]` marker, covering PEM blocks,
+ *    fixed-prefix keys, contextual key names and `.env` assignments, and failing closed
+ *    when the rule pack cannot load.
+ *  - Gateway side (Magpie): **reversible** placeholder substitution in the shape
+ *    `/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`, plus outbound PII/NER/image OCR and
+ *    streaming restore. The local guard never mints that shape and refuses to write it
+ *    into a file.
+ *  - Web tools (`web_search`/`web_fetch`): the same PEM-block and fixed-prefix
+ *    redaction, but no local contextual rules.
+ *  - Residual boundary: key names are not a closed set — a secret stored under an
+ *    unknown field name, or a non-patterned random value, is not guaranteed to be
+ *    recognised by the local rules.
+ *
  * This file only wires the four `tools/*` hooks and adapts their envelopes.
  */
 import { basename } from 'node:path'
