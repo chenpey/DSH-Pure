@@ -36,7 +36,7 @@ dsh plugin --profile desktop exec dsh-pure-uninstall --apply
 
 ```mermaid
 mindmap
-  root((DSH-Pure v0.11.0))
+  root((DSH-Pure v0.11.1))
     1. 宿主装配与根服务
       单一可见预设 dsh-pure (plugin/preset.js, 禁通用 subagent)
       官方工具基座 (bash-sandbox / fs / fs-search / web / skill / subagent-control)
