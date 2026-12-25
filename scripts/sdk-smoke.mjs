@@ -29,7 +29,7 @@ const node = process.env.DSH_NODE_EXECUTABLE
 const cliEntry = process.env.DSH_CLI_ENTRY ?? (dsh ? join(dsh, 'lib', 'bin.js') : null)
 
 if (!node || !cliEntry) {
-  console.error('DSH_INSTALL_DIR (+ lib/bin.js) or DSH_CLI_ENTRY and DSH_NODE_EXECUTABLE are required (run from a DSH ^0.3.0-rc.5 environment)')
+  console.error('DSH_INSTALL_DIR (+ lib/bin.js) or DSH_CLI_ENTRY and DSH_NODE_EXECUTABLE are required (run from a DSH >=0.3.0-rc.5 environment)')
   process.exit(2)
 }
 if (!existsSync(cliEntry) && !process.env.DSH_CLI_ENTRY) {

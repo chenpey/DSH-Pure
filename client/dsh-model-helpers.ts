@@ -133,9 +133,11 @@ export function filterEquivalentDrafts(
       ? config?.workflow?.defaultDesignRounds
       : key === 'workflow.defaultReviewRounds'
         ? config?.workflow?.defaultReviewRounds
-        : timeoutMatch
-          ? config?.roles?.[timeoutMatch[1]]?.totalTimeoutSec
-          : undefined
+        : key === 'workflow.maxActiveShards'
+          ? config?.workflow?.maxActiveShards
+          : timeoutMatch
+            ? config?.roles?.[timeoutMatch[1]]?.totalTimeoutSec
+            : undefined
     if (
       isValidNumericText(raw, rule) && value !== undefined && Number(raw) === value
     ) continue

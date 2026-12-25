@@ -14,7 +14,11 @@ const PUREAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u
  * @returns {NumericRule | null}
  */
 export function numericRuleFor(key) {
-  if (key === 'workflow.defaultDesignRounds' || key === 'workflow.defaultReviewRounds') {
+  if (
+    key === 'workflow.defaultDesignRounds'
+    || key === 'workflow.defaultReviewRounds'
+    || key === 'workflow.maxActiveShards'
+  ) {
     return { min: 1, max: 20 }
   }
   if (PUREAGY_TIMEOUT_KEY_RE.test(key)) return { min: 30, max: 7200 }

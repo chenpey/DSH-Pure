@@ -1,10 +1,10 @@
 # DSH-Pure 全栈开发模式详细设计文档（v0.12.0 · 基于 v3.5 三场景设置校准）
 
-> **核心定位**：将原旧版插件与 `easy_ai` 的核心能力融合为单一项目 **`DSH-Pure`**（`@local/dsh-pure`），仅面向 DeepSeek Harness（`engines.dsh: "^0.3.0-rc.5"`），在 DSH 模式选择器中**仅暴露 1 个单纯模式 `dsh-pure`**。
-> 本版在 v3.5（三场景设置、去熔断预算、`pureagy` 固定 `inherit`）之上同步校准至 `v0.12.0` 现行实现：统一 6 分片在途并发上限（缺 `parentSessionId` fail-closed + 非终态 `hardDeadlineAt` 先查 `final.json` 再惰性 `timed_out`）、`specRef` 注入 brief 头部、`settings-rpc` 独立 512 KiB 通道与全量模型目录、`catalog_fallback` 预览未授权、`pure-audit` 优先 `ctx.sessionProjections`、以及纯 JS 启发式防呆/防卡死护栏边界（不维护完整 Bash 解析器，对抗隔离交由 DSH OS 沙箱）。
+> **核心定位**：将原旧版插件与 `easy_ai` 的核心能力融合为单一项目 **`DSH-Pure`**（`@local/dsh-pure`），仅面向 DeepSeek Harness（`engines.dsh: ">=0.3.0-rc.5"`），在 DSH 模式选择器中**仅暴露 1 个单纯模式 `dsh-pure`**。
+> 本版在 v3.5（三场景设置、去熔断预算、`pureagy` 固定 `inherit`）之上同步校准至 `v0.12.0` 现行实现：统一在途分片并发上限（默认 6，可配置项 `workflow.maxActiveShards`；缺 `parentSessionId` fail-closed + 非终态 `hardDeadlineAt` 先查 `final.json` 再惰性 `timed_out`）、`engines.dsh` 仅设下界 `>=0.3.0-rc.5`、`specRef` 注入 brief 头部、`settings-rpc` 独立 512 KiB 通道与全量模型目录、`catalog_fallback` 预览未授权、`pure-audit` 优先 `ctx.sessionProjections`、以及纯 JS 启发式防呆/防卡死护栏边界（不维护完整 Bash 解析器，对抗隔离交由 DSH OS 沙箱）。
 > v3.4 历史说明（除 §2 表第 2、5 项被 v3.5 取代外仍有效）：基于 v3.3 的接口级校准，修正第五轮审阅发现的剩余问题：Commands 结果日志副作用与输入协议、归档 Session 的角色记录生命周期、`pureagy` run 先预留后启动、`delegate_*` 的 delivery/返回语义、fork 后 `subagent/descriptor` 判定，以及 `agy_run.py` 直启护栏。
 
-- **运行底座**：`engines.dsh: "^0.3.0-rc.5"`（有上界紧耦合约束），Node `>=22.19.0`
+- **运行底座**：`engines.dsh: ">=0.3.0-rc.5"`（只设下界、不设上界），Node `>=22.19.0`
 - **单一仓库 / 包名 / 唯一可见模式**：`DSH-Pure` / `@local/dsh-pure` / **`dsh-pure`**
 - **文档版本**：v0.12.0（基于 v3.5 三场景设置与去熔断预算校准，2026-12-25）
 
@@ -20,7 +20,7 @@ flowchart LR
     M1 --> M1a["DSH 内只暴露 1 个模式 dsh-pure"]
     M1 --> M1b["移除通用 subagent 工具防绕过"]
     M1 --> M1c["暴露 5 角色委派 + subagent-control + pureagy_wait/cancel"]
-    M1 --> M1d["engines.dsh 锁定 ^0.3.0-rc.5"]
+    M1 --> M1d["engines.dsh 下界 >=0.3.0-rc.5"]
 
     Root --> M2["状态持久化与强隔离"]
     M2 --> M2a["DSH storage/storage-domain 持久化"]
@@ -29,10 +29,10 @@ flowchart LR
     M2 --> M2d["归档不清理角色记录; 仅 GC 7 天前 aborted/真实删除会话"]
     M2 --> M2e["Config 声明 .volatile() 原地更新不撤限制"]
 
-    Root --> M3["统一 6 分片在途并发上限"]
+    Root --> M3["统一在途分片并发上限 (默认 6)"]
     M3 --> M3a["已移除运行时熔断预算与会话级审查硬闸"]
-    M3 --> M3b["单会话在途硬上限 6 (全角色共享; 缺 parentSessionId fail-closed)"]
-    M3 --> M3c["超限返回 CONCURRENCY_LIMIT_REACHED; 模型自主选 1-6 分片"]
+    M3 --> M3b["单会话在途硬上限 workflow.maxActiveShards (默认 6, 全角色共享; 缺 parentSessionId fail-closed)"]
+    M3 --> M3c["超限返回 CONCURRENCY_LIMIT_REACHED; 模型自主选 1-N 分片"]
     M3 --> M3d["非终态 pureagy 带 hardDeadlineAt; 超期先查 final.json 再惰性 timed_out"]
 
     Root --> M4["原生 UI 与真实接口契约"]
@@ -76,7 +76,7 @@ flowchart LR
 ```text
 DSH-Pure/
 ├── cordis.patch.yml                # 仅声明唯一可见预设 dsh-pure + bundledSkillDir + 不暴露通用 subagent
-├── package.json                    # @local/dsh-pure，engines.dsh: "^0.3.0-rc.5"
+├── package.json                    # @local/dsh-pure，engines.dsh: ">=0.3.0-rc.5"
 ├── index.js                        # 包入口占位（插件经 exports 子路径加载）
 ├── icon.svg                        # 包图标
 ├── locale/                         # 包级中英文文案（en.json / zh.json）
@@ -164,7 +164,7 @@ flowchart LR
 
     Dev --> Pure["DSH 唯一模式: dsh-pure (5 角色委派 + subagent-control + pureagy_wait/cancel)"]
     Pure -->|"单点局部改动"| Direct["主会话直出 (read/write/edit/bash + 启发式护栏)"]
-    Pure -->|"delegate_scout / dev / design / review / research"| RoleDel["角色委派层 (role-delegation.js, 6 分片在途上限)"]
+    Pure -->|"delegate_scout / dev / design / review / research"| RoleDel["角色委派层 (role-delegation.js, 在途分片上限默认 6 可配置)"]
 
     RoleDel -->|"runner = dsh_subagent"| PreAlloc["1. 预留 childId + 预检 allowlist + 落盘 storage"]
     PreAlloc --> StartAct["2. startActivation (delivery=parent) 立即返回"]
@@ -214,9 +214,9 @@ flowchart LR
 
 - **结论**：不再存在 `budgets` 配置、`liveness-governor.js`、`modelStep/toolCall/连续同错` 计数、`tripped` 锁存、熔断时的 `dispose()`/`subagents.interrupt()`、以及子 Agent `tools/pre-execute` 全拒。DSH 自带预设（`chat` / `standard` / `minimal` / `cordis` / `ptc`）同样没有这类上限，DSH 只有子代理递归深度 `maxDepth`、单次工具调用超时与上下文压缩阈值。
 - **保留的隔离能力**：`agent/created` fail-closed（缺记录 / storage 故障 / `aborted`）+ 角色白名单 `tools.restrict`；`pureStateStore.activeHandles: Map<childId, SubagentActivation>` 继续供 role-delegation 与 GC 判定在线句柄。
-- **统一 6 分片在途并发上限（替代旧会话级审查硬闸）**：已彻底移除旧的会话级审查硬闸（`dsh_subagent` 3 次派发上限、`pureagy` 连续 2 次 `revise`/`block` 上限、`/pure-review-unlock` 命令与 `review-gate-*` 存储）。现由 `plugin/role-delegation.js` 对每个父会话实施统一的**在途并发上限**（`DEFAULT_MAX_ACTIVE_SHARDS = 6`）：开发、审查与全部委派角色共用 6 个在途槽位（统计活跃 `dsh_subagent` handle + 未终态 `pureagy` run + 正在派发的占位），子任务完成或取消后立即释放槽位，超限时返回 `CONCURRENCY_LIMIT_REACHED`。派发前先要求 `parentSessionId` 非空，缺失即返回 `MISSING_PARENT_SESSION` fail-closed（不再跳过并发检查）；`pureagy` 派发在 run 记录落库后即撤掉 `pending` 占位以避免双计数；启动失败且无 supervisor identity / `final.json` 时直接落 `aborted`（有 artifacts 则保留 `starting` 自愈并在错误消息中返回 `runId`），`cancel` 确认 runner 已死且无 `final.json`、或 `wait` 超过宽限期后仍找不到 `runDir` / identity 时落终态释放槽位。模型应根据任务规模与文件耦合度自主决定派发 1–6 个分片，不强制打满。
+- **统一在途分片并发上限（默认 6，配置项 `workflow.maxActiveShards`，替代旧会话级审查硬闸）**：已彻底移除旧的会话级审查硬闸（`dsh_subagent` 3 次派发上限、`pureagy` 连续 2 次 `revise`/`block` 上限、`/pure-review-unlock` 命令与 `review-gate-*` 存储）。现由 `plugin/role-delegation.js` 对每个父会话实施统一的**在途并发上限**：配置项 `workflow.maxActiveShards`（整数 `1..20`，默认 `DEFAULT_MAX_ACTIVE_SHARDS = 6`，Plugins 配置卡「单会话并发分片上限」可改，`.volatile()` 热更新后下一次派发生效）——开发、审查与全部委派角色共用该数量的在途槽位（统计活跃 `dsh_subagent` handle + 未终态 `pureagy` run + 正在派发的占位），子任务完成或取消后立即释放槽位，超限时返回 `CONCURRENCY_LIMIT_REACHED`（错误文案带当前上限值）。`createRoleDelegation(ctx, { maxActiveShards })` 的内部覆盖值仅供测试/嵌入方使用，优先于配置（同样限 1..20 整数）；配置值非 1..20 整数时以 `INVALID_CONFIG` fail-closed。派发前先要求 `parentSessionId` 非空，缺失即返回 `MISSING_PARENT_SESSION` fail-closed（不再跳过并发检查）；`pureagy` 派发在 run 记录落库后即撤掉 `pending` 占位以避免双计数；启动失败且无 supervisor identity / `final.json` 时直接落 `aborted`（有 artifacts 则保留 `starting` 自愈并在错误消息中返回 `runId`），`cancel` 确认 runner 已死且无 `final.json`、或 `wait` 超过宽限期后仍找不到 `runDir` / identity 时落终态释放槽位。模型应根据任务规模与文件耦合度自主决定派发 1–N 个分片（N 为当前配置上限，默认 6），不强制打满。
 - **失控处置**：主代理用 `interrupt_agent` 终止子代理；`pureagy` 运行用 `pureagy_cancel`（超时仍由 `totalTimeoutSec` + 30s grace 约束）。
-- **热更新与工作流软预算**：角色 Config 全量声明 `.volatile()` 原地更新不撤限制；`workflow.defaultReviewRounds: 2` / `defaultDesignRounds: 2` 仍为 `puredev` 可覆盖的工作流软预算。
+- **热更新与工作流软预算**：角色 Config 全量声明 `.volatile()` 原地更新不撤限制；`workflow.defaultReviewRounds: 2` / `defaultDesignRounds: 2` 仍为 `puredev` 可覆盖的工作流软预算；`workflow.maxActiveShards`（默认 6，范围 `1..20`）是硬上限，同样随 `.volatile()` 热更新，由 `role-delegation.js` 在每次派发时读取。
 
 ### 4.3 `pureagy` 受信任 Host 执行与接口契约
 
@@ -233,7 +233,7 @@ flowchart LR
   - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `pureagy_wait` / `pureagy_cancel` 幂等查询，之后清理。
   - **非终态 `progress` 上限**：`pureagy_wait` 仍在运行时回显的 `progress`（runner stdout 前 4 行）截断到 `1024` 字符（按码点裁剪并加 `…`），防止单行输出把结果顶过 pruner 阈值。
   - **所有权与路径强校验**：`pureagy_wait(runId, timeoutSec=120)` 与 `pureagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
-  - **`pureagy_wait` 模型可见结果上限与非终态 TTL**：`final.json` 单文件读取上限 `8 MiB`；压缩后的 `final.json` 投影必须低于 tool-result-pruner 的 `8192` 字符阈值（`cordis.patch.yml` `thresholdChars: 8192`），当前收紧为 `6 KiB` UTF-8 bytes。是否省略重复的 `response` 由唯一谓词 `isValidStructuredSuccess` 决定（`runner_exit_code !== 0` 不算有效结论，仍保留 response 摘录）；`pureagy` 块先投影为标量白名单再测字节数（仅在 `!structuredValid` 时额外保留最多 3 条 ≤200 码点的 `warnings` 辅助诊断）；非结构化 `response` 取 `min(4 * 1024 字符, 剩余字节预算)`（按 UTF-8 字节裁剪且不切半个多字节字符）；仍超限时回退为元数据摘要（保留 `verdict`/`summary`/`final_file` 及读取提示 `hint`），完整产物留在磁盘 `final_file`。预留记录持久化 `hardDeadlineAt = now + (totalTimeoutSec + 30 + 60)s`（旧记录回退 `7290s`），计入 6 分片在途前对超期非终态记录先检查 `final.json` 结算真实终态，无产物才以 `onlyIfNonTerminal` 惰性置 `timed_out`；`defaultSpawnRunner` 超时 `SIGKILL` 后若后代进程占用 stdio 管道，`500ms` 后强制销毁管道并 settle 防止槽位泄漏。
+  - **`pureagy_wait` 模型可见结果上限与非终态 TTL**：`final.json` 单文件读取上限 `8 MiB`；压缩后的 `final.json` 投影必须低于 tool-result-pruner 的 `8192` 字符阈值（`cordis.patch.yml` `thresholdChars: 8192`），当前收紧为 `6 KiB` UTF-8 bytes。是否省略重复的 `response` 由唯一谓词 `isValidStructuredSuccess` 决定（`runner_exit_code !== 0` 不算有效结论，仍保留 response 摘录）；`pureagy` 块先投影为标量白名单再测字节数（仅在 `!structuredValid` 时额外保留最多 3 条 ≤200 码点的 `warnings` 辅助诊断）；非结构化 `response` 取 `min(4 * 1024 字符, 剩余字节预算)`（按 UTF-8 字节裁剪且不切半个多字节字符）；仍超限时回退为元数据摘要（保留 `verdict`/`summary`/`final_file` 及读取提示 `hint`），完整产物留在磁盘 `final_file`。预留记录持久化 `hardDeadlineAt = now + (totalTimeoutSec + 30 + 60)s`（旧记录回退 `7290s`），计入在途分片（上限 `workflow.maxActiveShards`，默认 6）前对超期非终态记录先检查 `final.json` 结算真实终态，无产物才以 `onlyIfNonTerminal` 惰性置 `timed_out`；`defaultSpawnRunner` 超时 `SIGKILL` 后若后代进程占用 stdio 管道，`500ms` 后强制销毁管道并 settle 防止槽位泄漏。
   - **收口 `skills/pureagy/SKILL.md` 与运行护栏**：明确在 `DSH-Pure` 中设计/审查必须通过 `delegate_design`/`delegate_review` + `pureagy_wait`/`pureagy_cancel` 调用。除了技能文本约束，`plugin/guard.js` 的 bash `tools/pre-execute` 还要拒绝模型命令中直接执行包内 `agy_run.py`（含等价绝对路径/脚本名）的调用，使该收口成为 DSH-Pure 内的可执行护栏；Host 角色工具直接启动 runner 的路径不受此 bash guard 影响。
 
 ### 4.4 runner 判别校验 Config Schema 与 UI 通信协议
@@ -242,7 +242,7 @@ flowchart LR
   - 配置页注册到 DSH `plugins.bundle.config` slot（`key: '@local/dsh-pure'`，仅 `view: 'page'`），显示在「插件 → 已安装插件 → DSH-Pure」详情页描述与组件行之间；宿主侧对应 `package.json.dsh.client.inject` 增加 `@deepseek-ai/dsh-client-connection`、`@deepseek-ai/dsh-client-ui-plugin-manager`。
   - 全局配置不走 Session Commands：`plugin/settings-rpc.js` 在 `ctx.inject(['connection', 'webServer'], ...)` 作用域内通过 DSH 通用认证通道 `connection.rpc.handle('/dsh-pure', ...)` 注册物理路由（只注入 `connection` 会因作用域缺 `webServer` 抛出 `RPC channels require a WebServer`，表现为 POST 落入静态回退返回 405）并暴露 `config/get`、`config/save`（`{ config }`）、`models/list`；仅 `peer.principal.kind === 'owner'` 可调用，请求上限 64 KiB、响应上限 512 KiB（超限返回 `dsh-pure/response-too-large`），失败返回 `{ ok:false, error:{ code, message, details } }`；设置页走独立通道不写 Session 日志，因此 `models/list` 完整返回模型目录不做截断（`pureagyCli.error` 另截断至 1024 字符）。`dshAuthorizedSource === "catalog_fallback"` 只是未校验预览：客户端一律按未授权渲染（不可选），派发仍由 allowlist fail-closed 拒绝。该通道不写任何 Session 日志，也不要求活动会话。
   - 配置卡挂载后立即 `config/get` 渲染表单，`models/list` 独立并行加载（`agy models` 慢或不可用不阻塞表单/保存），支持显式「重新加载」与「保存更改」；不轮询。保存结果经 `pureConfig.updateWithMeta(..., { persist: true })` 热更新并返回 `persisted`。
-  - `RoleModelSettings.tsx` 使用 `--dsw-*` 主题 token 与 CSS 状态样式（加载骨架、未保存/已同步状态、内联错误），按三个核心场景分区：**设计**（`design` + `designReview`）、**开发**（`dev` + `review`）、**独立审查**（`standaloneReview`），另有「工作流软预算」与「辅助角色」（`scout` / `research`）。`pureagy` 卡片只读展示 `reasoningEffort: inherit`（随模型名后缀），`dsh_subagent` 卡片保留推理深度下拉；`dsh_subagent` 的模型选择改为与官方「子智能体」设置页同源的下拉：`models/list` 返回 `dshCatalog`（Host `modelController.catalog()` 的提供方分组、显示名；缺服务时回退 `llm` 注册表或兼容 `modelCatalog`）、`dshAuthorized`/`dshSelectionEnabled`/`dshDefaultRoute`（Host `subagentModelSelection` 实时授权），下拉固定含「与父 Agent 相同（inherit，继承主代理）」，仅已授权路由可选，未授权模型置灰并标注，官方开关关闭或授权列表为空时给出提示并只允许 `inherit`；推理深度下拉取所选模型目录的 `reasoningEfforts` 并按 `DSH_EFFORTS` 裁剪，`off` 在 Host 归一化与客户端双重剔除，未设置、切换模型后不支持或无法识别的值回落 `high`（已保存但不支持的值仍显示并标注「当前模型不支持」）；保存 payload 只有 `{ roles, workflow }`。
+  - `RoleModelSettings.tsx` 使用 `--dsw-*` 主题 token 与 CSS 状态样式（加载骨架、未保存/已同步状态、内联错误），按三个核心场景分区：**设计**（`design` + `designReview`）、**开发**（`dev` + `review`）、**独立审查**（`standaloneReview`），另有「工作流软预算与并发上限」（`defaultDesignRounds` / `defaultReviewRounds` 与 `maxActiveShards`）与「辅助角色」（`scout` / `research`）。`pureagy` 卡片只读展示 `reasoningEffort: inherit`（随模型名后缀），`dsh_subagent` 卡片保留推理深度下拉；`dsh_subagent` 的模型选择改为与官方「子智能体」设置页同源的下拉：`models/list` 返回 `dshCatalog`（Host `modelController.catalog()` 的提供方分组、显示名；缺服务时回退 `llm` 注册表或兼容 `modelCatalog`）、`dshAuthorized`/`dshSelectionEnabled`/`dshDefaultRoute`（Host `subagentModelSelection` 实时授权），下拉固定含「与父 Agent 相同（inherit，继承主代理）」，仅已授权路由可选，未授权模型置灰并标注，官方开关关闭或授权列表为空时给出提示并只允许 `inherit`；推理深度下拉取所选模型目录的 `reasoningEfforts` 并按 `DSH_EFFORTS` 裁剪，`off` 在 Host 归一化与客户端双重剔除，未设置、切换模型后不支持或无法识别的值回落 `high`（已保存但不支持的值仍显示并标注「当前模型不支持」）；保存 payload 只有 `{ roles, workflow }`。
 - **通信协议（会话面板审计 Commands Remote）**：
   - `plugin/lib/model-catalog.js` 承载配置读写与 Host/agy 模型目录（不依赖隔离态 `pureStateStore`，根层 `settings-rpc.js` 直接复用，避免实例化第二份 pureService）；`plugin/lib/audit-aggregator.js` 承载审计聚合；`plugin/pure-service.js` 只做两者组合并提供 `pureService` 服务。
   - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**（前两者保留给工作流/兼容调用；会话面板只使用 **`pure-audit`**）。
@@ -262,7 +262,7 @@ flowchart LR
 - **runner 判别校验 Config（`.volatile()`；先套 runner 默认值，再经共享的 `migrateLegacyRoleConfig` 迁移旧字段，最后由 `validateRoleConfig` 校验并补全 runner 对应字段，避免联合分支默认值串字段，也避免 Loader 在 `apply()` 前拒绝旧持久化配置）**：
   - `runner: "dsh_subagent"` → `{ runner, provider, model, reasoningEffort }`（参与 Host `subagentModelSelection` 白名单预检；`reasoningEffort` 可选 `inherit|none|minimal|low|medium|high|xhigh|max`，**默认 `high`**；`off` 已移除，旧值迁移为 `high`）；
   - `runner: "pureagy"` → `{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不参与 Host allowlist 预检；`reasoningEffort` 只允许 `inherit`，Host 不传 `--effort`，档位由模型名后缀决定）；
-  - 5 个委派工具角色（`scout` / `design` / `dev` / `review` / `research`）加 `designReview` 设计审查与 `standaloneReview` 独立审查两个审查模型档，共 **7 个配置角色**（`scout` / `design` / `designReview` / `dev` / `review` / `standaloneReview` / `research`）；`dev` / `scout` / `research` 仅允许 `runner: "dsh_subagent"`，`design` / `designReview` / `review` / `standaloneReview` 可选 `pureagy` 或 `dsh_subagent`。顶层字段只有 `roles` 与 `workflow`，`budgets` 已移除（旧配置的 `budgets` 在读取/热更新路径由 `migrateLegacyConfig` 剥离，写入路径严格拒绝）。
+  - 5 个委派工具角色（`scout` / `design` / `dev` / `review` / `research`）加 `designReview` 设计审查与 `standaloneReview` 独立审查两个审查模型档，共 **7 个配置角色**（`scout` / `design` / `designReview` / `dev` / `review` / `standaloneReview` / `research`）；`dev` / `scout` / `research` 仅允许 `runner: "dsh_subagent"`，`design` / `designReview` / `review` / `standaloneReview` 可选 `pureagy` 或 `dsh_subagent`。顶层字段只有 `roles` 与 `workflow`（`workflow` 含 `defaultReviewRounds`、`defaultDesignRounds` 与 `maxActiveShards`，均为 `1..20` 整数，`maxActiveShards` 默认 6），`budgets` 已移除（旧配置的 `budgets` 在读取/热更新路径由 `migrateLegacyConfig` 剥离，写入路径严格拒绝）。
   - `delegate_review` 可选 `stage: "design" | "dev" | "standalone"`：`stage: "design"` → `designReview`（设计/架构评审），`stage: "dev"` → `review`（实现/代码终审），**省略或 `"standalone"` → `standaloneReview`（独立审查）**；三者 `pureagy` 模式仍为 `review`，`dsh_subagent` 的 childId 前缀分别为 `pure-design-review-` / `pure-review-` / `pure-standalone-review-`，记录与工具白名单按所选档独立保存。旧持久化配置缺少 `designReview` / `standaloneReview` 时由默认值补齐，`roles.review` 语义保持为开发审查。
 
 ### 4.5 运行期护栏与 preset 配置快照（v0.12.0 校准）
@@ -290,7 +290,7 @@ flowchart LR
 5. **探针 4（`pureagy` Host Runner 与重启恢复）**：验证 `${totalTimeoutSec}s` 参数、**启动前写入 `starting` 的 `runId → runDir`** 后调用 `start`、归属与受控路径校验、重启后的 `wait(120s)`/`cancel` 及 `--timeout` 进程清理；验证 `starting` 崩溃后由 wait/cancel 根据 runner 锁与 `meta.json`/`final.json` 自愈为 running/终态/aborted，以及终态记录 7 天保留与清理。
 
 ### Phase 1：单仓融合、旧技能清理与安全迁移器（1–2 天）
-1. 更名 `@local/dsh-pure`，`engines.dsh` 锁定 `^0.3.0-rc.5`；迁入 `easy_ai` 的 `rules/`、`guards/`、`skills/{puredev,pureagy,easyresearch}`（更新 `pureagy/SKILL.md` 收口调用路径，舍弃 `bench/` 与多宿主脚本）。
+1. 更名 `@local/dsh-pure`，`engines.dsh` 设下界 `>=0.3.0-rc.5`；迁入 `easy_ai` 的 `rules/`、`guards/`、`skills/{puredev,pureagy,easyresearch}`（更新 `pureagy/SKILL.md` 收口调用路径，舍弃 `bench/` 与多宿主脚本）。
 2. `dsh-skill-filesystem` 配置 `bundledSkillDir` 挂载包内 `skills/`；`plugin/guard.js` 在 Host 进程内纯 JS 执行命令/写入/路径守卫，并加载同仓 `guards/redaction-rules.json`。
 3. 实现 `plugin/lib/rules-sync-core.js`（归属校验、冲突阻断、备份、`--check`、`--rollback`）与薄 CLI `scripts/dsh-pure-sync.mjs`：接管 `~/.dsh/AGENTS.md`（含旧软链），并安全清理 `~/.agents/skills/{puredev,pureagy,easyresearch}` 受管遮蔽副本。`plugin/rules-sync.js`（行 `pure-rules-sync`）在每次 profile 加载时以 `auto` 模式调用同一套 `planSync/applySync`：只写带托管标记的 `AGENTS.md`（缺失或过期才写，原子替换），符号链接、未托管文件与遮蔽技能副本留给显式 `dsh-pure-sync --apply`；`dsh-pure-update` 更新成功后以新装包里的 `dsh-pure-sync --apply` 子进程跑一次完整同步，因此安装与更新无需手工 sync。
 4. 在 `plugin/guard.js` 的 bash pre-execute 增加 DSH-Pure 专属规则：拒绝模型直接经 `bash` 执行包内 `agy_run.py`（含等价绝对路径/脚本名）；Host 角色工具直启 runner 不受影响，并补充回归测试。

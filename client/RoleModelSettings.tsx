@@ -8,8 +8,9 @@
  * blocks editing or saving.
  *
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
- * review), 独立审查 (standaloneReview) — plus the workflow rounds card and the
- * read-only support roles (scout, research).
+ * review), 独立审查 (standaloneReview) — plus the workflow card (review rounds +
+ * per-session active shard cap `workflow.maxActiveShards`) and the read-only
+ * support roles (scout, research).
  *
  * Runner constraints stay enforced here and on the Host:
  *  - `dev` / `scout` / `research`: `dsh_subagent` only.
@@ -187,7 +188,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     })
   }
 
-  const updateWorkflowField = (field: 'defaultDesignRounds' | 'defaultReviewRounds', value: number) => {
+  const updateWorkflowField = (field: 'defaultDesignRounds' | 'defaultReviewRounds' | 'maxActiveShards', value: number) => {
     setNotice(null)
     setError(null)
     setConfig((prev: any) => {
@@ -195,7 +196,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       return {
         ...prev,
         workflow: {
-          ...(prev.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 }),
+          ...(prev.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 }),
           [field]: value,
         },
       }
@@ -284,7 +285,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const dshAuthorizedSelectable = dshAuthorizedSource === 'catalog_fallback' ? [] : dshAuthorized
   const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorizedSelectable)
 
-  const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 }
+  const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 }
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline
   const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
   const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0
@@ -387,8 +388,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
           <article className="dsh-pure-workflow">
             <div className="dsh-pure-workflow-copy">
-              <div className="dsh-pure-section-title">工作流软预算</div>
-              <p className="dsh-pure-section-hint">puredev 的默认审查轮次上限，可由任务或用户显式覆盖。</p>
+              <div className="dsh-pure-section-title">工作流软预算与并发上限</div>
+              <p className="dsh-pure-section-hint">审查轮次是 puredev 的默认上限，可由任务或用户显式覆盖；单会话并发分片上限是硬上限，开发、审查与全部委派角色共用。</p>
             </div>
             <div className="dsh-pure-workflow-fields">
               <label className="dsh-pure-field">
@@ -413,6 +414,18 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
                   aria-invalid={numericInvalid('workflow.defaultReviewRounds')}
                   value={numericDrafts['workflow.defaultReviewRounds'] ?? String(workflow.defaultReviewRounds)}
                   onChange={e => updateNumericDraft('workflow.defaultReviewRounds', e.target.value, value => updateWorkflowField('defaultReviewRounds', value))}
+                />
+              </label>
+              <label className="dsh-pure-field">
+                <span className="dsh-pure-label">单会话并发分片上限</span>
+                <input
+                  className="dsh-pure-input"
+                  type="number"
+                  min={1}
+                  max={20}
+                  aria-invalid={numericInvalid('workflow.maxActiveShards')}
+                  value={numericDrafts['workflow.maxActiveShards'] ?? String(workflow.maxActiveShards ?? 6)}
+                  onChange={e => updateNumericDraft('workflow.maxActiveShards', e.target.value, value => updateWorkflowField('maxActiveShards', value))}
                 />
               </label>
             </div>

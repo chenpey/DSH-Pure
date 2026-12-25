@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_CONFIG,
+  DEFAULT_MAX_ACTIVE_SHARDS,
   DEFAULT_ROLE_EFFORT,
   EFFORTS,
   normalizePureConfig,
@@ -17,10 +18,10 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('package.json locks engines.dsh to ^0.3.0-rc.5 and names @local/dsh-pure', () => {
+test('package.json pins engines.dsh to a >=0.3.0-rc.5 lower bound and names @local/dsh-pure', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, '@local/dsh-pure')
-  assert.equal(pkg.engines.dsh, '^0.3.0-rc.5')
+  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.5')
   assert.equal(pkg.engines.node, '>=22.19.0')
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(pkg.exports['./settings-rpc'], './plugin/settings-rpc.js')
@@ -68,6 +69,7 @@ test('discriminated union config enforces runner rules and separates DSH provide
   assert.throws(() => validateRoleConfig('dev', { runner: 'pureagy', model: 'x', reasoningEffort: 'inherit' }), /not allowed/)
   assert.equal(defaults.workflow.defaultReviewRounds, 2)
   assert.equal(defaults.workflow.defaultDesignRounds, 2)
+  assert.equal(defaults.workflow.maxActiveShards, 6)
 
   // dev, scout, research MUST NOT allow pureagy
   for (const role of ['dev', 'scout', 'research']) {
@@ -122,6 +124,20 @@ test('pureConfig supports volatile in-place updates and persists via configEdito
   assert.equal(edits[0].id, 'pure-config')
 })
 
+
+test('workflow.maxActiveShards defaults to 6 and only accepts integers in 1..20', () => {
+  assert.equal(DEFAULT_MAX_ACTIVE_SHARDS, 6)
+  assert.equal(normalizePureConfig({}).workflow.maxActiveShards, 6)
+  assert.equal(normalizePureConfig({ workflow: { maxActiveShards: 1 } }).workflow.maxActiveShards, 1)
+  assert.equal(normalizePureConfig({ workflow: { maxActiveShards: 20 } }).workflow.maxActiveShards, 20)
+  for (const bad of [0, 21, -1, 1.5, '6']) {
+    assert.throws(
+      () => normalizePureConfig({ workflow: { maxActiveShards: bad } }),
+      /workflow\.maxActiveShards must be an integer in 1\.\.20/,
+      `maxActiveShards=${String(bad)} must be rejected`,
+    )
+  }
+})
 
 test('config rejects unknown fields, unknown roles, and typo keys instead of silently dropping them', () => {
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, extra: 1 }), /unknown top-level field "extra"/)
@@ -245,6 +261,7 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
   assert.deepEqual(schema._default, {})
   assert.ok(schema._fields.roles._default && typeof schema._fields.roles._default === 'object')
   assert.ok(schema._fields.workflow._default)
+  assert.equal(schema._fields.workflow._default.maxActiveShards, 6)
   for (const role of ['scout', 'design', 'designReview', 'dev', 'review', 'standaloneReview', 'research']) {
     const roleNode = schema._fields.roles._fields[role]
     assert.ok(roleNode._default && typeof roleNode._default.runner === 'string', `role ${role} needs a default object`)
@@ -349,6 +366,8 @@ test('pureConfig reads a Cordis root-volatile config ref and reacts to loader/vo
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(svc.get().workflow.defaultDesignRounds, 5)
   assert.equal(svc.get().workflow.defaultReviewRounds, 6)
+  // Legacy persisted `workflow` blocks without the cap are filled with the default 6.
+  assert.equal(svc.get().workflow.maxActiveShards, 6)
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
   assert.equal(svc.getRole('design').reasoningEffort, 'inherit')
   assert.equal(Object.hasOwn(svc.getRole('design'), 'provider'), false)

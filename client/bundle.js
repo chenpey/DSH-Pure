@@ -68,7 +68,7 @@ window.__ModuleLoader__.load({
     // client/numeric-drafts.js
     var PUREAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u;
     function numericRuleFor(key) {
-      if (key === "workflow.defaultDesignRounds" || key === "workflow.defaultReviewRounds") {
+      if (key === "workflow.defaultDesignRounds" || key === "workflow.defaultReviewRounds" || key === "workflow.maxActiveShards") {
         return { min: 1, max: 20 };
       }
       if (PUREAGY_TIMEOUT_KEY_RE.test(key)) return { min: 30, max: 7200 };
@@ -180,7 +180,7 @@ window.__ModuleLoader__.load({
         const rule = numericRuleFor(key);
         if (!rule || !isActiveNumericDraft(key, config)) continue;
         const timeoutMatch = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u.exec(key);
-        const value = key === "workflow.defaultDesignRounds" ? config?.workflow?.defaultDesignRounds : key === "workflow.defaultReviewRounds" ? config?.workflow?.defaultReviewRounds : timeoutMatch ? config?.roles?.[timeoutMatch[1]]?.totalTimeoutSec : void 0;
+        const value = key === "workflow.defaultDesignRounds" ? config?.workflow?.defaultDesignRounds : key === "workflow.defaultReviewRounds" ? config?.workflow?.defaultReviewRounds : key === "workflow.maxActiveShards" ? config?.workflow?.maxActiveShards : timeoutMatch ? config?.roles?.[timeoutMatch[1]]?.totalTimeoutSec : void 0;
         if (isValidNumericText(raw, rule) && value !== void 0 && Number(raw) === value) continue;
         next[key] = raw;
       }
@@ -462,7 +462,7 @@ window.__ModuleLoader__.load({
           return {
             ...prev,
             workflow: {
-              ...prev.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 },
+              ...prev.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 },
               [field]: value
             }
           };
@@ -534,7 +534,7 @@ window.__ModuleLoader__.load({
       const agyError = models?.pureagyCli?.error ?? null;
       const dshAuthorizedSelectable = dshAuthorizedSource === "catalog_fallback" ? [] : dshAuthorized;
       const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorizedSelectable);
-      const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 };
+      const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 };
       const dirty = Boolean(config) && snapshotConfig(config) !== baseline;
       const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : [];
       const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0;
@@ -573,7 +573,7 @@ window.__ModuleLoader__.load({
           dshAuthorizedSource,
           onRetry: refreshAll
         }
-      ), !config && loading && /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "正在读取 Host 配置…")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid", "aria-hidden": "true" }, ROLE_META.filter((meta) => meta.core).map((meta) => /* @__PURE__ */ import_react3.default.createElement("div", { key: meta.key, className: "dsh-pure-skeleton" })))), !config && !loading && !error && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "未能读取 DSH-Pure 配置。请确认 Host 插件已启用，或点击「重试」。"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--link", onClick: refreshAll }, "重试")), config && /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react3.default.createElement("section", { key: scenario.key, className: "dsh-pure-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, scenario.title), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react3.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-title" }, "工作流软预算"), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-section-hint" }, "puredev 的默认审查轮次上限，可由任务或用户显式覆盖。")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-workflow-fields" }, /* @__PURE__ */ import_react3.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-label" }, "默认设计审查轮次"), /* @__PURE__ */ import_react3.default.createElement(
+      ), !config && loading && /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "正在读取 Host 配置…")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid", "aria-hidden": "true" }, ROLE_META.filter((meta) => meta.core).map((meta) => /* @__PURE__ */ import_react3.default.createElement("div", { key: meta.key, className: "dsh-pure-skeleton" })))), !config && !loading && !error && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "未能读取 DSH-Pure 配置。请确认 Host 插件已启用，或点击「重试」。"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--link", onClick: refreshAll }, "重试")), config && /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react3.default.createElement("section", { key: scenario.key, className: "dsh-pure-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, scenario.title), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react3.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-title" }, "工作流软预算与并发上限"), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-section-hint" }, "审查轮次是 puredev 的默认上限，可由任务或用户显式覆盖；单会话并发分片上限是硬上限，开发、审查与全部委派角色共用。")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-workflow-fields" }, /* @__PURE__ */ import_react3.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-label" }, "默认设计审查轮次"), /* @__PURE__ */ import_react3.default.createElement(
         "input",
         {
           className: "dsh-pure-input",
@@ -594,6 +594,17 @@ window.__ModuleLoader__.load({
           "aria-invalid": numericInvalid("workflow.defaultReviewRounds"),
           value: numericDrafts["workflow.defaultReviewRounds"] ?? String(workflow.defaultReviewRounds),
           onChange: (e) => updateNumericDraft("workflow.defaultReviewRounds", e.target.value, (value) => updateWorkflowField("defaultReviewRounds", value))
+        }
+      )), /* @__PURE__ */ import_react3.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-label" }, "单会话并发分片上限"), /* @__PURE__ */ import_react3.default.createElement(
+        "input",
+        {
+          className: "dsh-pure-input",
+          type: "number",
+          min: 1,
+          max: 20,
+          "aria-invalid": numericInvalid("workflow.maxActiveShards"),
+          value: numericDrafts["workflow.maxActiveShards"] ?? String(workflow.maxActiveShards ?? 6),
+          onChange: (e) => updateNumericDraft("workflow.maxActiveShards", e.target.value, (value) => updateWorkflowField("maxActiveShards", value))
         }
       )))), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "辅助角色"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-footnote" }, 'Runner 说明：PureAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 pureagy_wait / pureagy_cancel 管理；PureAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')));
     }

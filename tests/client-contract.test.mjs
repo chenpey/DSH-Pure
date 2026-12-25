@@ -459,6 +459,11 @@ test('the per-field invalid flag and the Save gate share one predicate', () => {
   // A key with no draft, or no numeric rule at all, is never invalid.
   assert.equal(isInvalidNumericDraft({}, 'roles.design.totalTimeoutSec', config), false)
   assert.equal(isInvalidNumericDraft({ 'budgets.design.maxToolCalls': 'x' }, 'budgets.design.maxToolCalls', config), false)
+  // The shard cap shares the 1..20 rule with the workflow rounds.
+  assert.deepEqual(numericRuleFor('workflow.maxActiveShards'), { min: 1, max: 20 })
+  assert.equal(isInvalidNumericDraft({ 'workflow.maxActiveShards': '0' }, 'workflow.maxActiveShards', config), true)
+  assert.equal(isInvalidNumericDraft({ 'workflow.maxActiveShards': '21' }, 'workflow.maxActiveShards', config), true)
+  assert.equal(isInvalidNumericDraft({ 'workflow.maxActiveShards': '8' }, 'workflow.maxActiveShards', config), false)
   assert.deepEqual(listInvalidNumericDrafts(drafts, config), [
     'roles.design.totalTimeoutSec',
     'workflow.defaultDesignRounds',
@@ -616,10 +621,15 @@ test('client model helpers are unit-tested directly', async () => {
   // leaving phantom unsaved changes, while invalid or differing drafts stay.
   const numericCfg = {
     roles: { design: { runner: 'pureagy', model: 'gemini-pro-high', totalTimeoutSec: 1200 } },
-    workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2 },
+    workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 },
   }
   assert.deepEqual(helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '01200' }, numericCfg), {})
   assert.deepEqual(helpers.filterEquivalentDrafts({ 'workflow.defaultDesignRounds': '2' }, numericCfg), {})
+  assert.deepEqual(helpers.filterEquivalentDrafts({ 'workflow.maxActiveShards': '6' }, numericCfg), {})
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'workflow.maxActiveShards': '8' }, numericCfg),
+    { 'workflow.maxActiveShards': '8' },
+  )
   assert.deepEqual(
     helpers.filterEquivalentDrafts({
       'roles.design.totalTimeoutSec': '',
@@ -652,6 +662,16 @@ test('client model helpers are unit-tested directly', async () => {
   assert.match(loadSlice, /lastDshRef\.current = memory\.dsh/u)
   const draftFnSlice = settings.slice(settings.indexOf('const updateNumericDraft ='), settings.indexOf('const handleSave ='))
   assert.match(draftFnSlice, /setError\(null\)/u)
+})
+
+test('workflow.maxActiveShards is rendered and bound on the settings page', () => {
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  assert.match(settings, /aria-invalid=\{numericInvalid\('workflow\.maxActiveShards'\)\}/u)
+  assert.match(settings, /numericDrafts\['workflow\.maxActiveShards'\] \?\? String\(workflow\.maxActiveShards \?\? 6\)/u)
+  assert.match(settings, /updateNumericDraft\('workflow\.maxActiveShards', e\.target\.value, value => updateWorkflowField\('maxActiveShards', value\)\)/u)
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  assert.ok(bundle.includes('workflow.maxActiveShards'), 'the built bundle must carry the new numeric field')
+  assert.ok(bundle.includes('单会话并发分片上限'), 'the built bundle must render the shard-cap label')
 })
 
 test('RoleCard gates unauthorized-model warning on modelsReady', () => {

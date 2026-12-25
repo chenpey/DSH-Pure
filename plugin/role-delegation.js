@@ -7,7 +7,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
-import { CONFIG_ROLES, REVIEW_STAGE_ROLES, ROLES } from './config.js'
+import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS, REVIEW_STAGE_ROLES, ROLES } from './config.js'
 import { getService } from './ctx-service.js'
 import { TERMINAL_PUREAGY_STATUSES } from './state-store.js'
 import { isStrictlyInside, resolveRealWithTail } from './lib/shared.js'
@@ -37,7 +37,7 @@ export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService']
 
 const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill'])
 const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
-export const DEFAULT_MAX_ACTIVE_SHARDS = 6
+export { DEFAULT_MAX_ACTIVE_SHARDS }
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   scout: Object.freeze(['read', 'glob', 'grep']),
@@ -183,9 +183,10 @@ export function createRoleDelegation(ctx, internals = {}) {
   let handles = internals.activeHandles ?? null
   const now = internals.now ?? (() => Date.now())
   const presetId = internals.presetId ?? 'dsh-pure'
-  const maxActiveShards = internals.maxActiveShards ?? DEFAULT_MAX_ACTIVE_SHARDS
-  if (!Number.isInteger(maxActiveShards) || maxActiveShards < 1) {
-    throw new Error(`dsh-pure role-delegation: maxActiveShards must be a positive integer, got ${String(maxActiveShards)}`)
+  const maxActiveShardsOverride = internals.maxActiveShards ?? null
+  if (maxActiveShardsOverride !== null
+    && (!Number.isInteger(maxActiveShardsOverride) || maxActiveShardsOverride < 1 || maxActiveShardsOverride > 20)) {
+    throw new Error(`dsh-pure role-delegation: maxActiveShards must be an integer in 1..20, got ${String(maxActiveShardsOverride)}`)
   }
   const handleParents = new Map()
   const pendingDispatches = new Map()
@@ -546,13 +547,37 @@ export function createRoleDelegation(ctx, internals = {}) {
     return activeDsh + activePureagy + pending
   }
 
+  // `workflow.maxActiveShards` (config default 6) is read on every dispatch so a
+  // `.volatile()` config edit takes effect without re-mounting the preset. The
+  // `internals.maxActiveShards` override stays for tests/embedders and wins over
+  // config; a config value that is not a positive integer fails closed.
+  const resolveMaxActiveShards = () => {
+    if (maxActiveShardsOverride !== null) return maxActiveShardsOverride
+    const cfg = getConfig()
+    const configured = typeof cfg.get === 'function' ? cfg.get()?.workflow?.maxActiveShards : undefined
+    const value = configured ?? DEFAULT_MAX_ACTIVE_SHARDS
+    // Same 1..20 range as `normalizePureConfig`; only embedder/test fakes can
+    // reach an out-of-range value here, and that fails closed instead of
+    // silently falling back to the default cap.
+    if (!Number.isInteger(value) || value < 1 || value > 20) {
+      throw new Error(`dsh-pure role-delegation: workflow.maxActiveShards must be an integer in 1..20, got ${String(value)}`)
+    }
+    return value
+  }
+
   const dispatchRole = async (agent, role, args, signal = null) => {
     const resolved = resolveRoleForArgs(role, args)
     if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
     const effectiveRole = resolved.role
     const roleCfg = getConfig().getRole(effectiveRole)
+    let maxActiveShards
+    try {
+      maxActiveShards = resolveMaxActiveShards()
+    } catch (error) {
+      return makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_CONFIG')
+    }
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
-    // Fail-closed: the 6-shard cap is per parent session, so a dispatch without a
+    // Fail-closed: the active-shard cap is per parent session, so a dispatch without a
     // parent session id has no attribution and is refused instead of skipping the cap.
     if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
       return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')

@@ -30,6 +30,10 @@ export const EFFORTS = Object.freeze(['inherit', 'none', 'minimal', 'low', 'medi
 const LEGACY_EFFORTS = Object.freeze(['off'])
 const SCHEMA_EFFORTS = Object.freeze([...EFFORTS, ...LEGACY_EFFORTS])
 export const DEFAULT_ROLE_EFFORT = 'high'
+// Per-parent-session in-flight shard cap shared by every delegated role
+// (dev, review and all auxiliary roles). Config default + upper bound; the
+// live value is read from `workflow.maxActiveShards` on every dispatch.
+export const DEFAULT_MAX_ACTIVE_SHARDS = 6
 // pureagy couples model and reasoning effort: the agy model slug carries its
 // tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
 const PUREAGY_EFFORT = 'inherit'
@@ -37,7 +41,7 @@ const ROLE_FIELDS = Object.freeze({
   dsh_subagent: Object.freeze(['runner', 'provider', 'model', 'reasoningEffort']),
   pureagy: Object.freeze(['runner', 'model', 'reasoningEffort', 'totalTimeoutSec']),
 })
-const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds'])
+const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
 
@@ -107,6 +111,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   workflow: Object.freeze({
     defaultReviewRounds: 2,
     defaultDesignRounds: 2,
+    maxActiveShards: DEFAULT_MAX_ACTIVE_SHARDS,
   }),
 })
 
@@ -214,10 +219,14 @@ export function normalizePureConfig(raw = {}) {
   if (!Number.isInteger(defaultDesignRounds) || defaultDesignRounds < 1 || defaultDesignRounds > 20) {
     throw new TypeError('dsh-pure config workflow.defaultDesignRounds must be an integer in 1..20')
   }
+  const maxActiveShards = workflowInput.maxActiveShards ?? DEFAULT_CONFIG.workflow.maxActiveShards
+  if (!Number.isInteger(maxActiveShards) || maxActiveShards < 1 || maxActiveShards > 20) {
+    throw new TypeError('dsh-pure config workflow.maxActiveShards must be an integer in 1..20')
+  }
 
   return Object.freeze({
     roles: Object.freeze(roles),
-    workflow: Object.freeze({ defaultReviewRounds, defaultDesignRounds }),
+    workflow: Object.freeze({ defaultReviewRounds, defaultDesignRounds, maxActiveShards }),
   })
 }
 
@@ -316,6 +325,7 @@ export function buildCordisConfigSchema(Schema) {
     workflow: def(Schema.object({
       defaultReviewRounds: Schema.natural().min(1).max(20).default(2),
       defaultDesignRounds: Schema.natural().min(1).max(20).default(2),
+      maxActiveShards: Schema.natural().min(1).max(20).default(DEFAULT_MAX_ACTIVE_SHARDS),
     }), { ...DEFAULT_CONFIG.workflow }),
   }), {}))
 }

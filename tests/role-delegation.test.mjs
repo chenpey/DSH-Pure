@@ -841,10 +841,10 @@ test('delegation fails closed without a parentSessionId and validates maxActiveS
     assert.equal(res.isError, true)
     assert.equal(res.error.info.code, 'MISSING_PARENT_SESSION')
   }
-  for (const badCap of [0, -1, 1.5, Number.NaN]) {
+  for (const badCap of [0, -1, 1.5, Number.NaN, 21]) {
     assert.throws(
       () => createRoleDelegation(ctx, { activeHandles: store.activeHandles, maxActiveShards: badCap }),
-      /maxActiveShards must be a positive integer/u,
+      /maxActiveShards must be an integer in 1\.\.20/u,
     )
   }
 })
@@ -1254,6 +1254,80 @@ test('shared 6-shard active concurrency cap spans dev + review + pureagy and fre
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
   }
+})
+
+test('workflow.maxActiveShards caps dispatches and a volatile config edit raises it for the next dispatch', async () => {
+  const storage = createMemoryStorage()
+  const services = new Map([
+    ['storage', storage],
+    ['subagents', {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  const roles = { dev: { runner: 'dsh_subagent', provider: 'p', model: 'm' } }
+  applyConfig(ctx, normalizePureConfig({ roles, workflow: { maxActiveShards: 1 } }))
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  services.set('pureService', createPureService(ctx))
+  const delegation = createRoleDelegation(ctx)
+  const agent = { id: 'cap-sess', session: { id: 'cap-sess', header: { cwd: process.cwd() }, events: [] } }
+
+  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 1' })
+  assert.equal(first.isError, false)
+  const blocked = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2' })
+  assert.equal(blocked.isError, true)
+  assert.equal(blocked.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+  assert.match(blocked.error.message, /1 个在途分片/u)
+
+  // A `.volatile()` edit is re-read on the next dispatch (no preset re-mount).
+  await ctx.get('pureConfig').update(normalizePureConfig({ roles, workflow: { maxActiveShards: 2 } }), { persist: false })
+  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2 after raise' })
+  assert.equal(second.isError, false)
+  const blockedAgain = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 3' })
+  assert.equal(blockedAgain.isError, true)
+  assert.equal(blockedAgain.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+  assert.match(blockedAgain.error.message, /2 个在途分片/u)
+})
+
+test('workflow.maxActiveShards fails closed with INVALID_CONFIG and the internals override wins over config', async () => {
+  const makeHarness = (maxActiveShards, override) => {
+    const storage = createMemoryStorage()
+    const services = new Map([
+      ['storage', storage],
+      ['pureConfig', {
+        get: () => ({ workflow: { maxActiveShards } }),
+        getRole: () => ({ runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'high' }),
+      }],
+      ['subagents', {
+        listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+        startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+      }],
+    ])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    return createRoleDelegation(ctx, override)
+  }
+  const agent = id => ({ id, session: { id, header: { cwd: process.cwd() }, events: [] } })
+
+  for (const bad of [0, 21, 1.5, '6']) {
+    const delegation = makeHarness(bad)
+    const res = await delegation.dispatchRole(agent(`bad-${String(bad)}`), 'dev', { prompt: 'Dev' })
+    assert.equal(res.isError, true, `maxActiveShards=${String(bad)} must be rejected`)
+    assert.equal(res.error.info.code, 'INVALID_CONFIG')
+  }
+
+  // Tests/embedders can pin a tighter cap via internals; it wins over config.
+  const delegation = makeHarness(3, { maxActiveShards: 1 })
+  const parent = agent('override-sess')
+  assert.equal((await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev 1' })).isError, false)
+  const blocked = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev 2' })
+  assert.equal(blocked.isError, true)
+  assert.equal(blocked.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+  assert.match(blocked.error.message, /1 个在途分片/u)
 })
 
 test('concurrent Promise.all fan-out enforces the 6-shard ceiling without race conditions', async () => {
