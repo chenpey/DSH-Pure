@@ -39,6 +39,10 @@ export const name = 'dsh-pure-role-delegation'
 export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService']
 
 const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill'])
+const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
+const DEFAULT_MAX_CONSECUTIVE_REVISE = 2
+const DEFAULT_MAX_DSH_REVIEW_DISPATCHES = 3
+const WAIT_DEDUP_WINDOW_MS = 15_000
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   scout: Object.freeze(['read', 'glob', 'grep']),
@@ -506,6 +510,9 @@ export function createRoleDelegation(ctx, internals = {}) {
   const now = internals.now ?? (() => Date.now())
   const startingGraceMs = internals.startingGraceMs ?? STARTING_GRACE_MS
   const presetId = internals.presetId ?? 'dsh-pure'
+  const maxConsecutiveRevise = internals.maxConsecutiveRevise ?? DEFAULT_MAX_CONSECUTIVE_REVISE
+  const maxDshReviewDispatches = internals.maxDshReviewDispatches ?? DEFAULT_MAX_DSH_REVIEW_DISPATCHES
+  const waitDedup = new Map()
 
   const getStore = () => {
     const store = getService(ctx, 'pureStateStore')
@@ -779,6 +786,17 @@ export function createRoleDelegation(ctx, internals = {}) {
       )
     }
 
+    // Count dsh_subagent review dispatches after startActivation succeeded (best-effort write-back).
+    if (REVIEW_ROLES.has(role) && typeof parentSessionId === 'string' && parentSessionId.length > 0) {
+      try {
+        await store.updateReviewGate(parentSessionId, current => ({
+          dshReviewDispatches: (current.dshReviewDispatches ?? 0) + 1,
+        }))
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure role-delegation: failed to update review gate counter: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
     // Trigger lazy GC in background (non-blocking)
     store.runLazyGc().catch(() => {})
 
@@ -852,6 +870,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         parentSessionId,
         role,
         model,
+        hasSpecRef: Boolean(typeof args?.specRef === 'string' && args.specRef.trim()),
       })
     } catch (error) {
       return makeToolError(
@@ -1014,24 +1033,63 @@ export function createRoleDelegation(ctx, internals = {}) {
       record = await healStartingRun(record, signal)
     }
 
+    const settleReviewGate = async finalJson => {
+      if (!REVIEW_ROLES.has(record.role)
+        || finalJson?.pureagy?.structured_output_valid !== true
+        || record.gateSettled === true
+        || typeof record.parentSessionId !== 'string'
+        || !record.parentSessionId) {
+        return
+      }
+      try {
+        const latest = await store.getPureagyRun(record.runId)
+        if (!latest || latest.gateSettled === true) return
+        await store.updatePureagyRun(record.runId, { gateSettled: true })
+        const verdict = finalJson?.structured_output?.verdict
+        if (verdict === 'approve') {
+          await store.updateReviewGate(record.parentSessionId, () => ({ consecutiveRevise: 0, dshReviewDispatches: 0 }))
+        } else if (verdict === 'revise' || verdict === 'block') {
+          await store.updateReviewGate(record.parentSessionId, current => ({
+            consecutiveRevise: (current.consecutiveRevise ?? 0) + 1,
+          }))
+        }
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure role-delegation: review gate settlement failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+
     // Terminal payload shared by both final.json paths: report the model the run
     // was dispatched with and, for a design run, the pairing review reminder.
     // The reminder only applies to a `completed` design run: failed/canceled/
     // timed_out/aborted runs produced no design to review.
-    const terminalPayload = (status, finalPath, finalJson) => ({
-      runId: record.runId,
-      status,
-      terminal: true,
-      model: record.model ?? null,
-      result: compactPureagyFinalJson(finalJson, finalPath),
-      ...(status === 'completed' && record.role === 'design'
-        ? { nextRequiredStep: 'delegate_review(stage:"design")' }
-        : {}),
-    })
+    const terminalPayload = (status, finalPath, finalJson) => {
+      let outOfSpecCount = 0
+      if (REVIEW_ROLES.has(record.role) && record.hasSpecRef === true && Array.isArray(finalJson?.structured_output?.findings)) {
+        outOfSpecCount = finalJson.structured_output.findings.filter(f => f?.specScope === 'out-of-spec').length
+      }
+      return {
+        runId: record.runId,
+        status,
+        terminal: true,
+        model: record.model ?? null,
+        result: compactPureagyFinalJson(finalJson, finalPath),
+        ...(status === 'completed' && record.role === 'design'
+          ? { nextRequiredStep: 'delegate_review(stage:"design")' }
+          : {}),
+        ...(outOfSpecCount > 0
+          ? {
+              outOfSpecCount,
+              outOfSpecNotice: `${outOfSpecCount} 条 out-of-spec：禁止直接扩写分支，只能记入残余边界或上呈用户二选一`,
+            }
+          : {}),
+      }
+    }
 
     if (TERMINAL_PUREAGY_STATUSES.has(record.status)) {
+      waitDedup.delete(record.runId)
       const finalPath = join(record.runDir, 'final.json')
       const finalJson = readJsonSafe(finalPath)
+      await settleReviewGate(finalJson)
       return makeJsonToolResult(terminalPayload(record.status, finalPath, finalJson))
     }
 
@@ -1048,6 +1106,14 @@ export function createRoleDelegation(ctx, internals = {}) {
     const timeoutSec = Number.isInteger(args?.timeoutSec) && args.timeoutSec >= 1 && args.timeoutSec <= 300
       ? args.timeoutSec
       : PUREAGY_DEFAULT_WAIT_SEC
+    const lastWait = waitDedup.get(record.runId)
+    if (lastWait && lastWait.timeoutSec === timeoutSec && now() - lastWait.at < WAIT_DEDUP_WINDOW_MS) {
+      return makeJsonToolResult({
+        ...lastWait.payload,
+        deduped: true,
+        hint: '15 秒内重复等待相同参数，已返回上次状态，请稍后再查。',
+      })
+    }
     const res = await spawnRunner(
       pythonBin,
       agyRunnerPath,
@@ -1058,8 +1124,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     const finalPath = join(record.runDir, 'final.json')
     const finalJson = readJsonSafe(finalPath)
     if (finalJson) {
+      waitDedup.delete(record.runId)
       const nextStatus = mapFinalStatusToRunStatus(finalJson)
       await store.updatePureagyRun(record.runId, { status: nextStatus })
+      await settleReviewGate(finalJson)
       return makeJsonToolResult(terminalPayload(nextStatus, finalPath, finalJson))
     }
 
@@ -1068,12 +1136,14 @@ export function createRoleDelegation(ctx, internals = {}) {
       if (record.status === 'starting') {
         await store.updatePureagyRun(record.runId, { status: 'running' })
       }
-      return makeJsonToolResult({
+      const payload = {
         runId: record.runId,
         status: 'running',
         terminal: false,
         progress: stdout.split('\n').slice(0, 4).join('\n'),
-      })
+      }
+      waitDedup.set(record.runId, { timeoutSec, at: now(), payload })
+      return makeJsonToolResult(payload)
     }
 
     if (res.error) {
@@ -1170,6 +1240,28 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
     const effectiveRole = resolved.role
     const roleCfg = getConfig().getRole(effectiveRole)
+    if (REVIEW_ROLES.has(effectiveRole)) {
+      const parentSessionId = agent?.session?.id ?? agent?.id ?? null
+      if (typeof parentSessionId === 'string' && parentSessionId.length > 0) {
+        let gate
+        try {
+          gate = await getStore().getReviewGate(parentSessionId)
+        } catch (error) {
+          return makeToolError(
+            `Storage unavailable while reading review gate: ${error instanceof Error ? error.message : String(error)}`,
+            'STORAGE_ERROR',
+          )
+        }
+        const tripped = (roleCfg.runner === 'pureagy' && (gate?.consecutiveRevise ?? 0) >= maxConsecutiveRevise)
+          || (roleCfg.runner === 'dsh_subagent' && (gate?.dshReviewDispatches ?? 0) >= maxDshReviewDispatches)
+        if (tripped) {
+          return makeToolError(
+            '当前会话连续审查未通过已达上限（请暂停修改，向用户汇报根因并给出二选一方案：退回规格简单实现 vs 扩规格继续收窄；待用户裁决并执行 /pure-review-unlock 解锁后再派审）。',
+            'REVIEW_GATE_TRIPPED',
+          )
+        }
+      }
+    }
     if (roleCfg.runner === 'pureagy') {
       return dispatchPureagy(agent, effectiveRole, roleCfg, args, signal)
     }
@@ -1222,11 +1314,15 @@ export function apply(ctx) {
           enum: ['design', 'dev', 'standalone'],
           description: 'Optional review scenario selecting its configured model: "design" for design/architecture review, "dev" for implementation/code review, omit or "standalone" for a standalone review.',
         }
+        properties.specRef = {
+          type: 'string',
+          description: '可选：本次送审依据的冻结规格路径或标识，用于规格外形态冻结闸；不传时按 in-spec 处理。',
+        }
       }
       disposers.push(tools.register({
         name: toolName,
         description: role === 'review'
-          ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Pass stage:"design" for design/architecture review, stage:"dev" for implementation/code review, or omit (or stage:"standalone") for a standalone review.`
+          ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Pass stage:"design" for design/architecture review, stage:"dev" for implementation/code review, or omit (or stage:"standalone") for a standalone review. Optionally pass specRef to enable out-of-spec finding counting.`
           : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
         parameters: {
           type: 'object',

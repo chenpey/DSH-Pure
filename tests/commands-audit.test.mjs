@@ -37,7 +37,7 @@ test('commands register legal names, set recordInput=false on all three, and enf
   }))
   applyCommands(ctx)
 
-  assert.deepEqual([...registered.keys()].sort(), ['pure-audit', 'pure-config', 'pure-models'])
+  assert.deepEqual([...registered.keys()].sort(), ['pure-audit', 'pure-config', 'pure-models', 'pure-review-unlock'])
   for (const [cmdName, def] of registered) {
     assert.match(cmdName, COMMAND_NAME_RE)
     assert.equal(def.recordInput, false, `${cmdName} must set recordInput: false`)
@@ -1058,4 +1058,33 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
   assert.equal(Object.keys(trimmed.mainTools.byTool).length, 20, 'aggregate tool stats survive detail trimming')
   assert.equal(trimmed.hasDevWithoutReview, false, 'the pairing flag is computed before trimming')
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= AUDIT_TARGET_BYTES)
+})
+
+test('pure-review-unlock accepts empty input, resets session review gate, and rejects other ops or missing session', async () => {
+  const registered = new Map()
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  await store.updateReviewGate('unlock-sess', () => ({ consecutiveRevise: 2, dshReviewDispatches: 3 }))
+  const agent = { id: 'unlock-sess', session: { id: 'unlock-sess' } }
+  const res = JSON.parse((await registered.get('pure-review-unlock').execute(agent, '')).text)
+  assert.equal(res.ok, true)
+  assert.equal(res.data.unlocked, true)
+  assert.equal(res.data.sessionId, 'unlock-sess')
+  const gate = await store.getReviewGate('unlock-sess')
+  assert.equal(gate.consecutiveRevise, 0)
+  assert.equal(gate.dshReviewDispatches, 0)
+
+  const badOp = JSON.parse((await registered.get('pure-review-unlock').execute(agent, JSON.stringify({ schemaVersion: 1, op: 'lock' }))).text)
+  assert.equal(badOp.ok, false)
+  const noSession = JSON.parse((await registered.get('pure-review-unlock').execute(null, '')).text)
+  assert.equal(noSession.ok, false)
 })

@@ -31,7 +31,8 @@
           "evidence": { "type": "string" },
           "impact": { "type": "string" },
           "recommendation": { "type": "string" },
-          "confidence": { "type": "string", "enum": ["high", "medium", "low"] }
+          "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
+          "specScope": { "type": "string", "enum": ["in-spec", "out-of-spec"] }
         }
       }
     },

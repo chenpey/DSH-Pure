@@ -565,3 +565,19 @@ test('client service lookups and role labels are single-sourced helpers', () => 
     'roleLabel must live only in role-meta.ts',
   )
 })
+
+test('puredev full.md documents spec-out-of-form freeze gate and evidence/doc calibration rules', () => {
+  const full = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'full.md'), 'utf8')
+  for (const phrase of [
+    '规格外形态冻结闸',
+    'out-of-spec',
+    '退回规格简单实现',
+    '同一函数连续 2 轮',
+    '改前失败用例名/报错摘要 → 改后通过',
+    '仅事后补测',
+    'git diff --stat',
+    '最后一次文档编辑之后新增的行为/规则变化',
+  ]) {
+    assert.ok(full.includes(phrase), `full.md must include "${phrase}"`)
+  }
+})

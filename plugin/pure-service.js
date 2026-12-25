@@ -17,6 +17,7 @@
  *  - Returns ONLY counts, latencies, and token summaries — NEVER prompts,
  *    model outputs, tool outputs, or credentials.
  */
+import { getService } from './ctx-service.js'
 import { createAuditAggregator, AUDIT_TARGET_BYTES } from './lib/audit-aggregator.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 
@@ -30,6 +31,18 @@ export function createPureService(ctx, internals = {}) {
   return {
     ...createModelCatalog(ctx, internals),
     ...createAuditAggregator(ctx, internals),
+    async unlockReviewGate(agent) {
+      const sessionId = agent?.session?.id ?? agent?.id
+      if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+        return { unlocked: false, error: '无法解锁：缺少有效的会话 ID' }
+      }
+      const store = getService(ctx, 'pureStateStore')
+      if (!store || typeof store.resetReviewGate !== 'function') {
+        return { unlocked: false, error: '无法解锁：审查闸状态存储不可用' }
+      }
+      await store.resetReviewGate(sessionId)
+      return { unlocked: true, sessionId, message: '已解锁，下次派审重新计数' }
+    },
   }
 }
 

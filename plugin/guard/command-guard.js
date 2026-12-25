@@ -11,11 +11,12 @@
  *  3. Secret & `.env` protection across `bash` and `write`/`edit` payloads.
  *  4. DSH-Pure contract: blocks direct `bash` invocations of the bundled runner.
  */
+import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, relative, resolve } from 'node:path'
 import { AGY_RUNNER_REL_DIR, BUNDLED_AGY_RUNNER, isPlainObject } from '../lib/shared.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, loadRulePack, testRegex } from './rules.js'
-import { isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
+import { cwdOf, isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
 
 const MAX_CMD_DEPTH = 4
 
@@ -705,8 +706,46 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
   return undefined
 }
 
+const REDACTED_MARKER_RE = /\[REDACTED:([^\]\n]+)\]/gu
+
+/**
+ * 已知边界：`bash` 重定向 / heredoc 覆写不经过 `checkWritePayload`。
+ */
 export function checkWritePayload(exec, pack) {
   const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
+  // Skip-only branch: disk stat/read failures or files >2MB never short-circuit the checks below.
+  if (exec?.name === 'write'
+    && typeof args.content === 'string'
+    && typeof args.file_path === 'string'
+    && args.file_path.trim().length > 0) {
+    try {
+      const targetPath = resolve(cwdOf(exec), args.file_path)
+      const st = statSync(targetPath)
+      if (st.isFile() && st.size <= 2 * 1024 * 1024) {
+        const diskText = readFileSync(targetPath, 'utf8')
+        const knownNames = new Set(
+          [...(pack?.fixed ?? []), ...(pack?.contextual ?? []), pack?.contextualSecret]
+            .filter(Boolean)
+            .map(r => r.name),
+        )
+        const countKnown = text => {
+          const counts = new Map()
+          for (const m of text.matchAll(REDACTED_MARKER_RE)) {
+            if (knownNames.has(m[1])) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
+          }
+          return counts
+        }
+        const payloadCounts = countKnown(args.content)
+        const diskCounts = countKnown(diskText)
+        for (const [name, count] of payloadCounts) {
+          if (count > (diskCounts.get(name) ?? 0)) {
+            return '整文件写入会让脱敏标记计数增加，疑似把脱敏视图写回磁盘；请重新读取原始文件，或改用 edit 增量修改。'
+          }
+        }
+      }
+    } catch { /* skip disk comparison only; keep original payload checks below */ }
+  }
+
   const texts = []
   for (const key of ['content', 'new_string', 'newText', 'ReplacementContent']) {
     if (typeof args[key] === 'string') texts.push(args[key])

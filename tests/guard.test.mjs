@@ -1696,3 +1696,59 @@ test('double-quoted values with escaped quotes are redacted whole', () => {
   // Empty double quotes stay untouched.
   assert.equal(redactText('API_KEY=""', pack.local), 'API_KEY=""')
 })
+
+test('checkWritePayload blocks write payloads that increase known redaction marker counts', () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-guard-redacted-write-'))
+  try {
+    const agent = { session: { header: { cwd: dir } } }
+    const exec = (name, file_path, extra) => ({ name, arguments: { file_path, ...extra }, agent })
+
+    // New file with known marker is allowed.
+    const fresh = join(dir, 'fresh.md')
+    assert.equal(checkWritePayload(exec('write', fresh, { content: 'token: [REDACTED:GitHub Token]\n' }), pack), undefined)
+
+    // edit increment on existing file is allowed.
+    const existing = join(dir, 'existing.md')
+    writeFileSync(existing, 'token: [REDACTED:GitHub Token]\n')
+    assert.equal(checkWritePayload(exec('edit', existing, { new_string: '[REDACTED:GitHub Token]' }), pack), undefined)
+
+    // Same multiset count on whole-file write is allowed.
+    assert.equal(checkWritePayload(exec('write', existing, { content: 'rewritten [REDACTED:GitHub Token]\n' }), pack), undefined)
+
+    // Increased count (1 -> 2 or 0 -> 1) on whole-file write is denied.
+    const deny12 = checkWritePayload(exec('write', existing, { content: '[REDACTED:GitHub Token]\n[REDACTED:GitHub Token]\n' }), pack)
+    assert.match(deny12 ?? '', /脱敏标记计数增加/u)
+    const zeroFile = join(dir, 'zero.md')
+    writeFileSync(zeroFile, 'clean\n')
+    const deny01 = checkWritePayload(exec('write', zeroFile, { content: '[REDACTED:GitHub Token]\n' }), pack)
+    assert.match(deny01 ?? '', /脱敏标记计数增加/u)
+
+    // Unknown rule names (documentation examples) are ignored.
+    assert.equal(checkWritePayload(exec('write', zeroFile, { content: '[REDACTED:<Rule>]\n' }), pack), undefined)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('checkWritePayload skips >2MB/non-existent disk comparison without short-circuiting secret checks', () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-guard-big-write-'))
+  try {
+    const bigPath = join(dir, 'big.md')
+    writeFileSync(bigPath, 'x'.repeat(2 * 1024 * 1024 + 1))
+    const agent = { session: { header: { cwd: dir } } }
+    const gatewayPlaceholder = ph('API_KEY', 'abcdefgh')
+    assert.match(gatewayPlaceholder, GATEWAY_PLACEHOLDER_RE)
+    const ghToken = 'ghp_' + 'A'.repeat(36)
+
+    for (const file_path of [bigPath, join(dir, 'missing.md')]) {
+      const gwReason = checkWritePayload({ name: 'write', arguments: { file_path, content: gatewayPlaceholder }, agent }, pack)
+      assert.ok(gwReason, 'gateway placeholder must still be blocked')
+      const secretReason = checkWritePayload({ name: 'write', arguments: { file_path, content: ghToken }, agent }, pack)
+      assert.ok(secretReason && secretReason.includes('敏感凭据'), 'fixed secret must still be blocked')
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

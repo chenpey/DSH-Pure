@@ -35,6 +35,9 @@ export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 // no colon (or other separator outside that set) may appear in the prefix.
 const SUBAGENT_PREFIX = 'subagent-'
 const PUREAGY_PREFIX = 'pureagy-'
+const REVIEW_GATE_PREFIX = 'review-gate-'
+
+const reviewGateKey = sessionId => `${REVIEW_GATE_PREFIX}${String(sessionId).replace(/[^a-zA-Z0-9_-]/gu, '_')}`
 
 export const TERMINAL_PUREAGY_STATUSES = Object.freeze(new Set([
   'completed', 'failed', 'canceled', 'timed_out', 'aborted',
@@ -350,6 +353,46 @@ export function createStateStore(ctx, options = {}) {
       return records.filter(rec => rec && (!parentSessionId || rec.parentSessionId === parentSessionId))
     },
 
+    // --- Session Review Gate Records ---
+
+    async getReviewGate(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+      return readJson(reviewGateKey(sessionId))
+    },
+
+    async updateReviewGate(sessionId, mutator) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new TypeError('updateReviewGate requires a non-empty sessionId')
+      }
+      const key = reviewGateKey(sessionId)
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        const current = existing ?? { sessionId, consecutiveRevise: 0, dshReviewDispatches: 0, updatedAt: now() }
+        const patch = await mutator(current)
+        if (!patch) return current
+        const next = { ...current, ...patch, sessionId, updatedAt: now() }
+        return writeJson(key, next)
+      })
+    },
+
+    async resetReviewGate(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new TypeError('resetReviewGate requires a non-empty sessionId')
+      }
+      const key = reviewGateKey(sessionId)
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        const next = {
+          ...existing,
+          sessionId,
+          consecutiveRevise: 0,
+          dshReviewDispatches: 0,
+          updatedAt: now(),
+        }
+        return writeJson(key, next)
+      })
+    },
+
     // --- pureagy Run Records ---
 
     async reservePureagyRun(record) {
@@ -371,6 +414,8 @@ export function createStateStore(ctx, options = {}) {
           runner: 'pureagy',
           model: record.model ?? null,
           status: 'starting',
+          hasSpecRef: Boolean(record.hasSpecRef),
+          gateSettled: false,
           createdAt: ts,
           updatedAt: ts,
           endedAt: null,
@@ -417,9 +462,10 @@ export function createStateStore(ctx, options = {}) {
 
     async runLazyGc({ force = false } = {}) {
       const ts = now()
-      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, pureagyRemoved: 0 }
+      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, pureagyRemoved: 0, reviewGatesRemoved: 0 }
       let subagentsRemoved = 0
       let pureagyRemoved = 0
+      let reviewGatesRemoved = 0
 
       // 1. Subagent records: NEVER delete active/completed records for live or
       // archived sessions. Only delete `aborted` records, or records whose session
@@ -469,8 +515,26 @@ export function createStateStore(ctx, options = {}) {
         }
       }
 
+      // 3. Review gate records: delete after 7 days since last update.
+      const gateKeys = await listKeys(REVIEW_GATE_PREFIX)
+      for (const key of gateKeys) {
+        try {
+          await withKeyLock(key, async () => {
+            const rec = await readJson(key)
+            if (!rec) return
+            const age = ts - (rec.updatedAt ?? rec.createdAt ?? 0)
+            if (age >= SEVEN_DAYS_MS) {
+              await deleteKey(key)
+              reviewGatesRemoved++
+            }
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-pure state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
       lastGcAt = ts
-      return { subagentsRemoved, pureagyRemoved }
+      return { subagentsRemoved, pureagyRemoved, reviewGatesRemoved }
     },
 
     /** Release the opened DSH domain (if any). Idempotent. */

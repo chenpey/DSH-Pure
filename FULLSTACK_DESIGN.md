@@ -34,10 +34,10 @@ mindmap
       失控子代理由 interrupt_agent 终止；工具面仍按角色白名单 restrict
     原生 UI 与真实接口契约
       共享核心服务 pure-service.js
-      会话侧栏 Slot + 合法命令 pure-config / pure-models / pure-audit
+      会话侧栏 Slot + 合法命令 pure-config / pure-models / pure-audit / pure-review-unlock
       CommandResult.text 传版本化 JSON 信封 + 输入协议
       命令结果会写入日志 限长/不轮询/优先 @Remote
-      三个命令 recordInput=false（结果日志仍限长/不轮询）
+      四个命令 recordInput=false（结果日志仍限长/不轮询）
       pure-audit 从 tokenMeter/tool events 聚合 不返回原文
       可选升级路径 正式 @Remote 描述符装配
     pureagy 精准契约与边界
@@ -61,7 +61,7 @@ mindmap
 
 | 校准项 | 旧稿偏差 | v3.4 修订后契约 |
 |---|---|---|
-| **1. Commands Remote 与日志/输入契约** | `pure/config` 含 `/` 不合法；只返回文本；只对写操作 `recordInput:false`；未说明 `command/done` 也会持久化 `result.text`；未定义输入 JSON | 会话侧栏 Slot 使用合法命令名 `pure-config` / `pure-models` / `pure-audit`；输入 `rawInput` 与输出 `result.text` 都使用版本化 JSON 信封；三个命令都设 `recordInput:false`；不接受轮询、结果最小化并限长 32 KiB；读密集查询优先正式 `@Remote`；命令的 `command/run` / `command/done` 日志副作用显式接受 |
+| **1. Commands Remote 与日志/输入契约** | `pure/config` 含 `/` 不合法；只返回文本；只对写操作 `recordInput:false`；未说明 `command/done` 也会持久化 `result.text`；未定义输入 JSON | 会话侧栏 Slot 使用合法命令名 `pure-config` / `pure-models` / `pure-audit` / `pure-review-unlock`（审查熔断后由用户执行 `/pure-review-unlock` 解锁）；输入 `rawInput` 与输出 `result.text` 都使用版本化 JSON 信封；四个命令都设 `recordInput:false`；不接受轮询、结果最小化并限长 32 KiB；读密集查询优先正式 `@Remote`；命令的 `command/run` / `command/done` 日志副作用显式接受 |
 | **2. 角色状态 TTL / 归档** | 7 天删除 `completed` 记录；把归档与删除并列，DSH 归档可通过 `unarchiveSession` 恢复 | 有效子会话的角色记录（`active` / `completed` / `failed`）随 Session 存续与可恢复期保留；归档与自动归档不触发 GC；7 天惰性 GC 仅清理 `aborted` 记录，以及真实持久化删除、不可恢复的 Session（未发布记录同样需 `isSessionPermanentlyDeleted` 证成且无在线 handle）；写回时机为 active → aborted/completed/failed（v3.5 去掉 `tripped`） |
 | **3. 主/子会话判定与 fork** | 依赖晚于 `agent/created` 的父 catalog，后改为只凭 `subagent/descriptor`，又因增加额外条件留下漏判边界 | 有 `subagent/descriptor` 即**默认按受管子会话** fail-closed 检查；唯一豁免是明确匹配到已验证的用户 fork 独立根会话元数据；不再把“角色记录/live tree”作为前置条件；无可靠 fork 信号则拒绝子会话 fork，仍不依赖父 catalog |
 | **4. pureagy Host Runner 契约** | 裸 `1200` 非法 duration；`start` 后才写 `runId → runDir`；缺所有权；SKILL 禁止只是软约束；`starting` 崩溃可能永久卡住 | `${totalTimeoutSec}s`（实际硬截止含 30s grace）；启动前写 `runId/runDir` 为 `starting`，成功 `running`、失败 `aborted`；`wait/cancel` 接受 `starting` 并通过 runner 锁/终态产物自愈，超时转 `aborted` 纳入 7 天 GC；终态记录保留 7 天；`wait/cancel` 校验归属与受控路径；`guard.js` 拒绝 bash 直接执行 `agy_run.py`；SKILL 收口到角色工具 |
@@ -89,7 +89,7 @@ DSH-Pure/
 │   ├── config.js                   # Cordis Config (.volatile() runner 判别校验 Schema) + configEditor 持久化
 │   ├── rules-sync.js               # profile 加载时自动写入/刷新托管 $DSH_HOME/AGENTS.md（auto 模式，核心在 lib/rules-sync-core.js）
 │   ├── pure-service.js             # Host 共享核心服务（组合 lib/model-catalog.js + lib/audit-aggregator.js）
-│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长；前两者为兼容兜底）
+│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit · pure-review-unlock（JSON 输入输出、日志限长；前两者为兼容兜底）
 │   ├── settings-rpc.js             # Plugins 页配置 Host RPC（/dsh-pure owner-only config/get · config/save · models/list；复用 lib/model-catalog.js）
 │   ├── state-store.js              # 基于 DSH storage/storage-domain 的会话角色/工具白名单 + pureagy run 映射库
 │   ├── role-delegation.js          # 5 角色委派工具（parent delivery 立即返回） + pureagy_wait/cancel + 共享 activeHandles + agent/created 裁剪
@@ -233,10 +233,10 @@ flowchart TB
   - `RoleModelSettings.tsx` 使用 `--dsw-*` 主题 token 与 CSS 状态样式（加载骨架、未保存/已同步状态、内联错误），按三个核心场景分区：**设计**（`design` + `designReview`）、**开发**（`dev` + `review`）、**独立审查**（`standaloneReview`），另有「工作流软预算」与「辅助角色」（`scout` / `research`）。`pureagy` 卡片只读展示 `reasoningEffort: inherit`（随模型名后缀），`dsh_subagent` 卡片保留推理深度下拉；`dsh_subagent` 的模型选择改为与官方「子智能体」设置页同源的下拉：`models/list` 返回 `dshCatalog`（Host `modelController.catalog()` 的提供方分组、显示名；缺服务时回退 `llm` 注册表或兼容 `modelCatalog`）、`dshAuthorized`/`dshSelectionEnabled`/`dshDefaultRoute`（Host `subagentModelSelection` 实时授权），下拉固定含「与父 Agent 相同（inherit，继承主代理）」，仅已授权路由可选，未授权模型置灰并标注，官方开关关闭或授权列表为空时给出提示并只允许 `inherit`；推理深度下拉取所选模型目录的 `reasoningEfforts` 并按 `DSH_EFFORTS` 裁剪，`off` 在 Host 归一化与客户端双重剔除，未设置、切换模型后不支持或无法识别的值回落 `high`（已保存但不支持的值仍显示并标注「当前模型不支持」）；保存 payload 只有 `{ roles, workflow }`。
 - **通信协议（会话面板审计 Commands Remote）**：
   - `plugin/lib/model-catalog.js` 承载配置读写与 Host/agy 模型目录（不依赖隔离态 `pureStateStore`，根层 `settings-rpc.js` 直接复用，避免实例化第二份 pureService）；`plugin/lib/audit-aggregator.js` 承载审计聚合；`plugin/pure-service.js` 只做两者组合并提供 `pureService` 服务。
-  - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**（保留给工作流/兼容调用；会话面板只使用 **`pure-audit`**）。
-  - **输入协议**：`commands.execute(agent, line, ...)` 的 `line` 使用 `/pure-config <JSON>` 形式；`rawInput` 必须是版本化 JSON 信封。`pure-config` 支持 `{"schemaVersion":1,"op":"get"}` 与 `{"schemaVersion":1,"op":"save","config":{...}}`；`pure-models` / `pure-audit` 的 `op` 可省略（默认分别为 `list` / `audit`）。解析失败返回结构化错误，不修改配置。
+  - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**（保留给工作流/兼容调用；会话面板只使用 **`pure-audit`**）、**`pure-review-unlock`**（`op: "unlock"`，用户执行 `/pure-review-unlock` 清零会话审查熔断计数）。
+  - **输入协议**：`commands.execute(agent, line, ...)` 的 `line` 使用 `/pure-config <JSON>` 形式；`rawInput` 必须是版本化 JSON 信封。`pure-config` 支持 `{"schemaVersion":1,"op":"get"}` 与 `{"schemaVersion":1,"op":"save","config":{...}}`；`pure-models` / `pure-audit` / `pure-review-unlock` 的 `op` 可省略（默认分别为 `list` / `audit` / `unlock`）。解析失败返回结构化错误，不修改配置。
   - **输出协议**：`CommandResult.text` 固定输出 `{"schemaVersion":1,"ok":true,"data":...}`（失败为 `{"schemaVersion":1,"ok":false,"error":"..."}`）；UI 必须校验 `schemaVersion` 并解析 JSON。
-  - **Commands 日志副作用与限流**：DSH 每次执行都会追加 `command/run` 与 `command/done`，且 `command/done` 会原样持久化 `result.text`；`recordInput:false` 只避免把 `rawInput` 写入 `command/run`，**不能避免结果写入会话日志**。因此三个命令都设 `recordInput:false`；返回值必须是最小必要数据、不得包含密钥/凭据，并设硬上限（32 KiB，超出返回明确错误）。会话面板审计只在用户点击生成/刷新时调用，禁止轮询渲染。
+  - **Commands 日志副作用与限流**：DSH 每次执行都会追加 `command/run` 与 `command/done`，且 `command/done` 会原样持久化 `result.text`；`recordInput:false` 只避免把 `rawInput` 写入 `command/run`，**不能避免结果写入会话日志**。因此四个命令都设 `recordInput:false`；返回值必须是最小必要数据、不得包含密钥/凭据，并设硬上限（32 KiB，超出返回明确错误）。会话面板审计只在用户点击生成/刷新时调用，禁止轮询渲染。
   - 会话面板 `conversation.session.panel.section`（`id: dsh-pure`）只保留会话级「上下文审计」；模型与运行配置已迁至 Plugins 页配置卡。审计的 `byRole` 桶不再含 `tripped` 与 `modelSteps`（计数随熔断器移除），面板表格相应去掉「步数」「熔断」两列。
 - **`pure-audit` 数据源与聚合口径**：
   - **不要从 `turn/end` 取用量**：DSH 的 `turn/end` 只有 `{turn, reason}`；token 用量在 `assistant/message.usage`。应复用 DSH 的 `ctx.tokenMeter`：`tokenUsage`（uncached input/output/cache）、`contextBreakdown`（system/tools/message 的启发式组成）、`deriveTurnTokenUsage(events)`（按 turn 的精确/可用汇总）。[DSH token-meter](</Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-token-meter/README.md#L49-L55>) 不重新实现 tokenizer 或用 `turn/end` 猜用量。

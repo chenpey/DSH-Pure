@@ -3,13 +3,14 @@ import { COMMAND_NAME_RE, MAX_PAYLOAD_BYTES, isPlainObject } from './lib/shared.
 /**
  * DSH-Pure Session Commands Remote interface (`commands.js`).
  *
- * Registers three legal command names matching `/^[a-z][a-z0-9_-]*$/`:
+ * Registers four legal command names matching `/^[a-z][a-z0-9_-]*$/`:
  *  - `pure-config` (`op: "get" | "save"`)
  *  - `pure-models` (`op: "list"`, optional)
  *  - `pure-audit`  (`op: "audit"`, optional)
+ *  - `pure-review-unlock` (`op: "unlock"`, optional)
  *
  * Contract (§4.4):
- *  - ALL three commands set `recordInput: false` (still acknowledging that DSH
+ *  - ALL four commands set `recordInput: false` (still acknowledging that DSH
  *    logs `command/done` with `result.text`), so outputs are minimized, never
  *    carry secrets/credentials, and are hard-capped at 32 KiB.
  *  - `pure-config` / `pure-models` are kept as a Session-command fallback (the
@@ -33,6 +34,7 @@ const COMMAND_NAMES = Object.freeze({
   CONFIG: 'pure-config',
   MODELS: 'pure-models',
   AUDIT: 'pure-audit',
+  REVIEW_UNLOCK: 'pure-review-unlock',
 })
 
 function encodeEnvelope(envelope) {
@@ -187,6 +189,26 @@ export function apply(ctx) {
       }
       try {
         return okResult(await service.getAudit(agent))
+      } catch (error) {
+        return errorResult(error instanceof Error ? error.message : String(error))
+      }
+    },
+  })
+
+  register({
+    name: COMMAND_NAMES.REVIEW_UNLOCK,
+    description: 'DSH-Pure review gate unlock RPC (JSON envelope)',
+    async run(agent, rawInput) {
+      const parsed = parseCommandEnvelope(rawInput, { allowEmpty: true, defaultOp: 'unlock' })
+      if (!parsed.ok) return errorResult(parsed.error)
+      if (parsed.envelope.op !== 'unlock') {
+        return errorResult(`Unsupported pure-review-unlock op: ${parsed.envelope.op}`)
+      }
+      try {
+        const result = await service.unlockReviewGate(agent)
+        return result?.unlocked === true
+          ? okResult(result)
+          : errorResult(result?.error ?? '审查闸解锁失败')
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }
