@@ -4,7 +4,7 @@
 
 ## 全仓审计（`audit`）
 
-按模块/信任边界分片，按 [模型配置](environment.md#模型与运行配置) 取 `reviewer`（独立全仓审计调 `delegate_review` 省略 `stage` 或传 `stage: "standalone"` → `roles.standaloneReview`，stage 路由表见 [roles.md](roles.md)）；核文档对能力、路径与全局规则声明是否漂移（漂移计确定缺陷）；正文 ≤30 条按严重度排，全量存 `findings.md`，超正文 P0/P1 在摘要明示数量与影响。
+按模块/信任边界分片，按 [roles.md](roles.md) 调 `delegate_review`（独立审计省略 `stage` 或传 `"standalone"`）；核文档对能力、路径与全局规则声明是否漂移（漂移计确定缺陷）；正文 ≤30 条按严重度排，全量存 `findings.md`，超正文 P0/P1 在摘要明示数量与影响。
 
 ## 瘦身审计（`audit lean` / `review lean`）
 

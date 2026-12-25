@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClientBundle } from '../scripts/build-client.mjs'
 import { composeRulesText } from '../scripts/compose-rules.mjs'
+import { ROLE_TOOL_ALLOWLISTS } from '../plugin/role-delegation.js'
 import {
   numericRuleFor,
   isActiveNumericDraft,
@@ -546,6 +547,44 @@ test('persona, base rules and puredev skill require an independent review before
     skill.includes('外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。'),
     'skills/puredev/SKILL.md must state that pasted reviews never replace delegate_review',
   )
+})
+
+test('persona, rules, puredev references and allowlists enforce research-before-design and web tool containment', () => {
+  const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  assert.match(yaml, /Research-before-design & proactive web lookup/u)
+  assert.match(yaml, /proactively dispatch `delegate_research` first \(do not wait for 3 failed fix attempts\)/u)
+
+  // Main session policy allowlist must keep web tools off the main agent.
+  const allowStart = yaml.indexOf('              allow:\n')
+  assert.ok(allowStart >= 0, 'tool-policy allowlist must exist in cordis.patch.yml')
+  const allowBlock = yaml.slice(allowStart, yaml.indexOf('\n\n', allowStart))
+  assert.doesNotMatch(allowBlock, /^\s*-\s*web_(?:search|fetch)\s*$/mu, 'main session allowlist must not expose web tools')
+
+  // Only the dedicated research role may hold web_search / web_fetch.
+  for (const [role, tools] of Object.entries(ROLE_TOOL_ALLOWLISTS)) {
+    const hasWeb = tools.includes('web_search') || tools.includes('web_fetch')
+    if (role === 'research') {
+      assert.ok(tools.includes('web_search') && tools.includes('web_fetch'), 'research role must retain web_search and web_fetch')
+      assert.ok(!tools.includes('write') && !tools.includes('edit') && !tools.includes('bash'), 'research role must stay read-only')
+    } else {
+      assert.equal(hasWeb, false, `role ${role} must not expose web tools`)
+    }
+  }
+
+  // Base rules stay tool-agnostic and propagate into rules/AGENTS.md.
+  const base = readFileSync(join(ROOT, 'rules', 'base.md'), 'utf8')
+  const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
+  assert.ok(base.includes('主动先委派只读联网调研查一手依据，不必等到连续修复 3 次失败才触发'))
+  assert.ok(composed.includes('主动先委派只读联网调研查一手依据，不必等到连续修复 3 次失败才触发'))
+  assert.ok(!base.includes('delegate_research'), 'rules/base.md must stay tool-agnostic')
+
+  const designRef = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'design.md'), 'utf8')
+  assert.ok(designRef.includes('## 设计前外部调研（先查再设计）'))
+  assert.ok(designRef.includes('delegate_research'))
+
+  const debugRef = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'debug.md'), 'utf8')
+  assert.ok(debugRef.includes('不必等到累计修复 3 次失败才触发'))
+  assert.ok(debugRef.includes('delegate_research'))
 })
 
 test('client service lookups and role labels are single-sourced helpers', () => {

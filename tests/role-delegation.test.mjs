@@ -492,7 +492,8 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   services.set('pureService', createPureService(ctx))
   applyRoleDelegation(ctx)
 
-  assert.equal(registered.size, 7)
+  assert.equal(registered.size, 8)
+  assert.ok(registered.has('pure_get_config'), 'pure_get_config must be registered alongside delegation tools')
   for (const [name, def] of registered) {
     assert.ok(def.output && typeof def.output.render === 'function', `${name} must declare DSH output render`)
     assert.equal(typeof def.output.schema, 'object', `${name} must declare DSH output schema`)
@@ -2003,4 +2004,86 @@ test('wait missing runDir releases immediately; permanent probe errors past grac
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
   }
+})
+
+test('pure_get_config tool exposes active sanitized { roles, workflow } config to the main agent', async () => {
+  const registered = new Map()
+  const services = new Map()
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+  services.set('storage', createMemoryStorage())
+  services.set('tools', {
+    register(def) {
+      registered.set(def.name, def)
+      return () => registered.delete(def.name)
+    },
+  })
+  applyConfig(ctx, normalizePureConfig({
+    workflow: { defaultDesignRounds: 3, defaultReviewRounds: 4, maxActiveShards: 8 },
+  }))
+  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('pureService', createPureService(ctx))
+  applyRoleDelegation(ctx)
+
+  const tool = registered.get('pure_get_config')
+  assert.ok(tool, 'pure_get_config must be registered on ctx.tools')
+  const value = await tool.execute({}, {})
+  assert.deepEqual(Object.keys(value).sort(), ['roles', 'workflow'])
+  assert.equal(value.workflow.defaultDesignRounds, 3)
+  assert.equal(value.workflow.defaultReviewRounds, 4)
+  assert.equal(value.workflow.maxActiveShards, 8)
+  assert.equal(value.roles.dev.runner, 'dsh_subagent')
+  assert.equal(value.roles.dev.reasoningEffort, 'high')
+  // Live config updates propagate immediately on the next pure_get_config call.
+  await ctx.get('pureConfig').update({
+    ...value,
+    workflow: { defaultDesignRounds: 2, defaultReviewRounds: 5, maxActiveShards: 4 },
+  })
+  const updated = await tool.execute({}, {})
+  assert.equal(updated.workflow.defaultReviewRounds, 5)
+  assert.equal(updated.workflow.maxActiveShards, 4)
+})
+
+test('dsh_subagent review injects normalized specRef header into prompt without specRefIgnored', async () => {
+  const capturedPrompts = []
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+    startActivation: async opts => {
+      capturedPrompts.push(opts.prompt?.[0]?.text ?? '')
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const { ctx, delegation } = makeHarness({ subagents })
+  await ctx.get('pureConfig').update({
+    ...ctx.get('pureConfig').get(),
+    roles: {
+      ...ctx.get('pureConfig').get().roles,
+      review: { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit', reasoningEffort: 'high' },
+    },
+  })
+  const agent = { id: 'parent-specref', session: { id: 'parent-specref', header: { cwd: '/tmp' }, events: [] } }
+
+  const res = await delegation.dispatchRole(agent, 'review', {
+    stage: 'dev',
+    prompt: 'Check diff',
+    specRef: '  docs/frozen\nSPEC.md\n',
+  })
+  assert.equal(res.isError, false)
+  assert.equal(res.value.runner, 'dsh_subagent')
+  assert.equal(Object.hasOwn(res.value, 'specRefIgnored'), false)
+  assert.match(capturedPrompts[0], /^冻结规格（specRef）：docs\/frozen SPEC\.md\n/u)
+  assert.match(capturedPrompts[0], /specScope 标 "out-of-spec"/u)
+  assert.ok(capturedPrompts[0].endsWith('\n\nCheck diff'))
+
+  const resPlain = await delegation.dispatchRole(agent, 'review', {
+    stage: 'dev',
+    prompt: 'Check plain diff',
+  })
+  assert.equal(resPlain.isError, false)
+  assert.equal(capturedPrompts[1], 'Check plain diff')
 })

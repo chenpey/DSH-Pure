@@ -29,10 +29,12 @@
                   - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports pureagy or dsh_subagent).
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
+                - Use `pure_get_config` to inspect active `{ roles, workflow }` settings (role runner/model/reasoningEffort, `defaultDesignRounds`, `defaultReviewRounds`, `maxActiveShards`) before delegating or initializing a `puredev` ledger.
                 - Use `pureagy_wait` and `pureagy_cancel` to manage pureagy runs; never invoke `agy_run.py` directly via bash.
                 - Parallel sharding (shared across dev, review, and all delegated roles) has a hard per-session ceiling of active in-flight shards (default 6, configurable via DSH-Pure settings `workflow.maxActiveShards`; `CONCURRENCY_LIMIT_REACHED` if exceeded; completed shards free slots immediately). Treat the cap as an upper bound, not a default target—autonomously choose between 1 shard and the configured cap based on task size and module independence, and avoid fanning out small or tightly coupled work.
                 - Follow puredev triage (quick/normal/full). For cross-module, shared-contract or high-risk changes, `delegate_review` with stage: "dev" is REQUIRED before reporting completion (after `delegate_dev` or direct main-agent edits); design work is reviewed with stage: "design". Reviews or audits pasted by the user or an external source are reference only and never replace `delegate_review`.
                 - When `delegate_dev` or `delegate_design` returns `nextRequiredStep`, do it before finishing. If `pureagy_wait` reports `PUREAGY_WAIT_ERROR`, retry the same `runId` instead of starting a new run.
+                - Research-before-design & proactive web lookup: keep web tools restricted to `delegate_research` only (main agent and `dev`/other roles have no web tools so all external lookups stay on the unified Web redaction and audit path). When encountering unclear third-party library/external API behavior, version changes, or unfamiliar error codes—or before `delegate_design` on non-confidential design/selection work to check whether mature solutions already exist—proactively dispatch `delegate_research` first (do not wait for 3 failed fix attempts), abstracting the query without internal code/secrets, then pass the summarized findings into `delegate_design` or debugging.
                 - Keep work within the active sandbox and global rules.
               complete: true
               includeRuntimeContext: true
@@ -139,6 +141,7 @@
                 - delegate_dev
                 - delegate_review
                 - delegate_research
+                - pure_get_config
                 - pureagy_wait
                 - pureagy_cancel
                 - send_message

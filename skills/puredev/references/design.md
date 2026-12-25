@@ -16,6 +16,14 @@
 - **多阶段施工 / 多方案**：≥2 独立验收阶段，或 ≥2 实质不同方案/要求候选对比。
 - **高风险边界**：触 [高风险边界](triage.md#高风险边界) 且改行为/决策/数据流（注释/文案不触发）。
 
+## 设计前外部调研（先查再设计）
+
+涉新能力、外部协议/第三方集成或技术选型且仓内无现成方案时（非涉密/禁外发仓），主代理在派发 `delegate_design` 前应主动先派 1 轨轻量 `delegate_research`（3–5 次检索；宽主题走 `easyresearch` 多轨）核验是否已有成熟开源方案、标准库能力、维护状态与已知坑。
+
+- **脱敏与边界**：仅提炼通用技术问题发往 `delegate_research`，严禁带入私有代码、内部路径、业务机密或凭据；全部外网查询统一走 `delegate_research`，不为设计/开发角色放开 web 工具。
+- **衔接落盘**：将调研证据摘要（结论、来源 URL、置信度与缺口）传入 `delegate_design` brief（必要时存任务目录 `research.md`），并在 `design.md` 的「复用/排除」写清采纳或排除成熟方案的理由、在「验证与风险」标注外部结论来源与置信度。
+- **豁免**：涉密/禁外发仓、纯仓内既有模式局部调整或外部终审设计直接跳过，在报告中一句话说明跳过原因。
+
 ## 设计者与隔离
 
 按 [模型配置](environment.md#模型与运行配置) 核 `designer`（`roles.design`，默认 `runner: "pureagy"` Host Runner；`dsh_subagent` 且 `provider`/`model` 为 `inherit` 时走主代理路由）；不可用按 [能力降级](workspace.md#能力降级与审查包) 停闸。前序 `design`/`demo` 落 `design.md` v1（已独立审计 `d=1`，否则补审）。走 [pureagy](pureagy.md) 只按模板落盘不改写。隔离见 [role-review](role-review.md#审查角色)；`designer` 为 `runner: "dsh_subagent"`、`reasoningEffort` 为 `inherit` 且 `provider`/`model` 均 `inherit`（同主代理路由与深度；深度默认 `high`，不显式配 `inherit` 即不算同路由）时主代理可续施工（标「设计者=主代理」）。

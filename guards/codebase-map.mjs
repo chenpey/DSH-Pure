@@ -81,7 +81,7 @@ function runGit(root, timeoutMs, args) {
   })
 }
 
-export function isCandidate(relPath) {
+function isCandidate(relPath) {
   const ext = extname(relPath).replace(/^\./, '').toLowerCase()
   if (!Object.hasOwn(LANG, ext)) return false
   const parts = relPath.split('/')
@@ -175,7 +175,7 @@ function listFiles(root, deadline, limitMs) {
   return walkFiles(root, Math.min(limitMs - READ_MIN_BUDGET_MS, nowMs() + WALK_FALLBACK_BUDGET_MS))
 }
 
-export function namesIn(relPath, text) {
+function namesIn(relPath, text) {
   const ext = extname(relPath).replace(/^\./, '').toLowerCase()
   const patterns = PATTERNS[LANG[ext]] ?? []
   const names = []

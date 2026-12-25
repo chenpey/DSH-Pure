@@ -18,7 +18,9 @@ import {
   formatGoTimeoutSeconds,
   isValidStructuredSuccess,
   mapFinalStatusToRunStatus,
+  normalizeSpecRef,
   readPureagyFinalStatus,
+  specRefBriefHeader,
   validateControlledRunDir,
 } from './lib/pureagy-runner.js'
 
@@ -381,10 +383,14 @@ export function createRoleDelegation(ctx, internals = {}) {
     const label = typeof args?.description === 'string' && args.description.trim()
       ? args.description.trim()
       : `DSH-Pure ${role}`
-    const promptText = typeof args?.prompt === 'string' ? args.prompt : ''
-    if (!promptText.trim()) {
+    const rawPromptText = typeof args?.prompt === 'string' ? args.prompt : ''
+    if (!rawPromptText.trim()) {
       return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
     }
+    const specRef = REVIEW_ROLES.has(role) ? normalizeSpecRef(args?.specRef) : ''
+    const promptText = specRef === ''
+      ? rawPromptText
+      : `${specRefBriefHeader(specRef, 'review')}${rawPromptText}`
 
     const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
     if (!cwdResolution.ok) {
@@ -502,7 +508,6 @@ export function createRoleDelegation(ctx, internals = {}) {
       role,
       runner: 'dsh_subagent',
       model,
-      ...(typeof args?.specRef === 'string' && args.specRef.trim() ? { specRefIgnored: true } : {}),
       ...(role === 'dev'
         ? { nextRequiredStep: 'delegate_review(stage:"dev")' }
         : (role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {})),
@@ -629,10 +634,26 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
   }
 
+  const handleGetConfig = () => {
+    try {
+      const config = getPureService().getConfig()
+      return makeJsonToolResult({
+        roles: config.roles,
+        workflow: config.workflow,
+      })
+    } catch (error) {
+      return makeToolError(
+        `Failed to read DSH-Pure config: ${error instanceof Error ? error.message : String(error)}`,
+        'CONFIG_UNAVAILABLE',
+      )
+    }
+  }
+
   return {
     get activeHandles() { return getHandles() },
     onAgentCreated,
     dispatchRole,
+    handleGetConfig,
     handlePureagyWait: pureagy.handlePureagyWait,
     handlePureagyCancel: pureagy.handlePureagyCancel,
     healStartingRun: pureagy.healStartingRun,
@@ -673,7 +694,7 @@ export function apply(ctx) {
         }
         properties.specRef = {
           type: 'string',
-          description: 'Optional frozen-spec path/identifier: the pureagy runner prepends it to the brief and reports outOfSpecCount (dsh_subagent returns specRefIgnored).',
+          description: 'Optional frozen-spec path/identifier: prepended to the review prompt on both runners; the pureagy runner also reports machine-counted outOfSpecCount.',
         }
       }
       disposers.push(tools.register({
@@ -695,6 +716,20 @@ export function apply(ctx) {
         ),
       }))
     }
+
+    disposers.push(tools.register({
+      name: 'pure_get_config',
+      description: 'Read the active sanitized DSH-Pure configuration ({ roles, workflow }) including role runners/models/reasoningEffort, defaultDesignRounds, defaultReviewRounds, and maxActiveShards.',
+      parameters: {
+        type: 'object',
+        properties: {},
+      },
+      output: {
+        schema: PURE_TOOL_OUTPUT_SCHEMA,
+        render: renderPureToolOutput,
+      },
+      execute: async () => canonicalToolValue(delegation.handleGetConfig()),
+    }))
 
     disposers.push(tools.register({
       name: 'pureagy_wait',

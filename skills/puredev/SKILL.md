@@ -30,7 +30,8 @@ metadata:
 按 `AGENTS.md` §1/§2/§6 读约定、基线、调用方与测试；高代价歧义走 [clarify](references/clarify.md#选项式澄清)。单模块 `quick` 仅读 `AGENTS.md` 与本页；`M≥2`/`Q≥2` 补读 [parallel](references/parallel.md#并行执行)、[environment](references/environment.md#模型与运行配置)、[roles](references/roles.md)；涉性能或未知外部能力补读 [engineering](references/engineering.md#验证调度与证据)。
 
 1. **实施**：遵 `AGENTS.md` §1/§5，同步调用方、契约与文档，列刻意省略项。
-2. **验证与交付**：遵 `AGENTS.md` §6/§8，改后快查、交前全查，明示仅自查、未独立审查。
+2. **中途升级闸**：实施中途一旦发现波及第二模块、共享契约、高风险边界或触发任一第二视角信号，立即停写，按 [分流判定](references/triage.md#分流判定) 升级 `normal`/`full`（不得继续按 `quick` 自查收尾）。
+3. **验证与交付**：遵 `AGENTS.md` §6/§8，改后快查、交前全查，明示仅自查、未独立审查。
 
 ## 全程约束
 

@@ -25,11 +25,11 @@
 
 ## 角色与写入者
 
-开工核 [模型配置](environment.md#模型与运行配置)。审查者须与设计者、实现者为不同实例；设计者可兼实现者。写入者取首项：① 获授权自查（[能力降级](workspace.md#能力降级与审查包)）→ 主代理写，标「自查（非独立）」交审查包；② `W=1` 且 `developer` 模型深度均 `inherit`（`developer` 默认深度为 `high`，只有显式配 `reasoningEffort: "inherit"` 且 `provider`/`model` 为 `inherit` 才命中 ②，默认配置走 ③）→ 主代理写、委派独立审，标「实现=主代理」；③ `W≥2` 或非 `inherit` → 委派 `developer`（[roles.md](roles.md)）。同写集同刻仅一写入者，并行见 [parallel.md](parallel.md#并行执行)。
+开工先调用 `pure_get_config` 核 [模型配置](environment.md#模型与运行配置)。审查者须与设计者、实现者为不同实例；设计者可兼实现者。写入者取首项：① 获授权自查（[能力降级](workspace.md#能力降级与审查包)）→ 主代理写，标「自查（非独立）」交审查包；② `W=1` 且 `roles.dev` 模型与深度均 `inherit`（`dev` 默认深度为 `high`，只有显式配 `reasoningEffort: "inherit"` 且 `provider`/`model` 为 `inherit` 才命中 ②，默认配置走 ③）→ 主代理写、委派独立审，标「实现=主代理」；③ `W≥2` 或非 `inherit` → 委派 `developer`（[roles.md](roles.md)）。同写集同刻仅一写入者，并行见 [parallel.md](parallel.md#并行执行)。
 
 ## normal 流程
 
-1. 上下文记目标、[基线](workspace.md#基线与敏感快照)、影响依据、尝试与审查数（不建账本）。按 [parallel.md](parallel.md#并行执行) 判规模：`W≥2` 过质量闸并发写留片边界摘要，否则单写；实现验证遵 [engineering.md](engineering.md)。
+1. 上下文记目标、[基线](workspace.md#基线与敏感快照)、影响依据、尝试与审查数（不建账本；若触发上下文压缩或跨轮交接，必须在摘要显式保留当前尝试数与已用审查轮次，以便升 `full` 时准确传入 `ledger.py init`）。按 [parallel.md](parallel.md#并行执行) 判规模：`W≥2` 过质量闸并发写留片边界摘要，否则单写；实现验证遵 [engineering.md](engineering.md)。
 2. 派独立实例按 [role-review](role-review.md#审查角色) 审完整 diff、直接调用方、相关测试与验收（`M≥2`/`F≥6` 分片并发审，同快照 1 次）。
 3. 首轮无必关项、验收满足且含「未改使用方：…（或无）」与发现方式即交付，注“一次独立定向审查”，不称 `full` 闭环；P3 列建议。
 4. 首轮**仅报局部 P2** 许一次修复加定向复审（上限 2 次；尝试满或无复审机会即停）。**局部 P2 须全满足**：不触公共契约、不改数据/状态语义、不引新依赖、不越已改文件及直接调用方、非验收缺口且无未排除潜在 P0/P1；任一无法确证转 `full`。复审核修复 diff、关闭证据、调用方及前提变化。

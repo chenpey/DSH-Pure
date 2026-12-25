@@ -18,9 +18,9 @@ import { TERMINAL_PUREAGY_STATUSES } from '../state-store.js'
 import { BUNDLED_AGY_RUNNER, isStrictlyInside, resolveRealWithTail } from './shared.js'
 
 // Based on the bundled runner's 15s supervisor start timeout + 45s safety margin.
-export const STARTING_GRACE_MS = 60_000
-export const PUREAGY_DEFAULT_WAIT_SEC = 120
-export const PUREAGY_GRACE_SEC = 30
+const STARTING_GRACE_MS = 60_000
+const PUREAGY_DEFAULT_WAIT_SEC = 120
+const PUREAGY_GRACE_SEC = 30
 const WAIT_DEDUP_WINDOW_MS = 15_000
 const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
 const MAX_JSON_ARTIFACT_BYTES = 8 * 1024 * 1024
@@ -59,7 +59,7 @@ const PUREAGY_WAIT_SUMMARY_KEYS = Object.freeze([
 ])
 const PUREAGY_WAIT_SCALAR_MAX_CHARS = 256
 
-export function defaultPureagyRoot() {
+function defaultPureagyRoot() {
   return join(tmpdir(), 'dsh-pure-pureagy')
 }
 
@@ -67,7 +67,7 @@ export function defaultPureagyRoot() {
 // and bound it before it is persisted or prepended to the runner brief.
 const SPEC_REF_MAX_CHARS = 512
 
-function normalizeSpecRef(raw) {
+export function normalizeSpecRef(raw) {
   if (typeof raw !== 'string') return ''
   const collapsed = raw.replace(/[\r\n\t\v\f\u0085\u2028\u2029]+/gu, ' ').trim()
   if (collapsed.length <= SPEC_REF_MAX_CHARS) return collapsed
@@ -76,10 +76,10 @@ function normalizeSpecRef(raw) {
 
 /**
  * Brief header carrying the frozen-spec pointer. Without it `specRef` would only
- * flip a boolean in the run record and Antigravity would never learn where the
+ * flip a boolean in the run record and the reviewer would never learn where the
  * frozen spec lives.
  */
-function specRefBriefHeader(specRef, mode) {
+export function specRefBriefHeader(specRef, mode) {
   const lines = [`冻结规格（specRef）：${specRef}`]
   if (mode === 'review') {
     lines.push('审查以该冻结规格为唯一形态基准：凡该规格或本简报未定义的输入形态，findings[].specScope 标 "out-of-spec"，只记入残余边界或上呈用户决策，不要求扩写实现分支。')
@@ -104,7 +104,7 @@ function boundProgress(stdout) {
 /**
  * Verify that `controlledRoot` is a real directory owned by the current user (not a symlink).
  */
-export function ensureControlledRoot(controlledRoot) {
+function ensureControlledRoot(controlledRoot) {
   let st
   try {
     st = lstatSync(controlledRoot)
@@ -396,7 +396,7 @@ export function compactPureagyFinalJson(finalJson, finalPath = null) {
  * Async runner spawn (never blocks Host event loop) with hard timeout SIGKILL,
  * bounded stdout/stderr, and optional AbortSignal support.
  */
-export function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60_000, signal = null } = {}) {
+function defaultSpawnRunner(pythonBin, runnerPath, args, { timeoutMs = 60_000, signal = null } = {}) {
   return new Promise(resolvePromise => {
     let settled = false
     let timedOut = false

@@ -387,7 +387,7 @@ export function createAuditAggregator(ctx, internals = {}) {
           .slice(0, AUDIT_DELEGATION_LIMIT)
           .map(({ id, role, runner, model, status }) => ({ id, role, runner, model, status }))
 
-        // Pairing check — contract text for FULLSTACK_DESIGN.md:
+        // Pairing check — contract text for SpecDesign.md:
         //  1. Ignored delegations never need a review: any `aborted` record (any
         //     role/runner) — a dispatch that failed or rolled back produced nothing —
         //     and a `pureagy` `design` run that ended `failed`/`canceled`/`timed_out`,

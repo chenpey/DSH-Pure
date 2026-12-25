@@ -16,7 +16,7 @@ export const inject = ['tools', 'agentPresets']
 export const OWN_TOOLS = Object.freeze([
   'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill',
   'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-  'pureagy_wait', 'pureagy_cancel',
+  'pure_get_config', 'pureagy_wait', 'pureagy_cancel',
   'send_message', 'list_agents', 'interrupt_agent', 'wait_agent',
 ])
 
@@ -155,7 +155,7 @@ export function apply(ctx, config) {
   const installPreExecuteFallback = (agent, entry) => {
     if (typeof agent.ctx?.on !== 'function') return false
     // `cua_run_code` is a host-level CUA tool that is permitted in the main allowlist
-    // (see FULLSTACK_DESIGN.md §6: CUA read-through is closed by disabling ui-cua or a
+    // (see SpecDesign.md §4: CUA read-through is closed by disabling ui-cua or a
     // separate profile). It is intentionally allowed here to match the deny path.
     const allowedSet = new Set(allow)
     const disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {

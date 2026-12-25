@@ -13,6 +13,7 @@ test('policy normalizeConfig forbids generic subagent and run_code', () => {
   )
   assert.ok(!OWN_TOOLS.includes('subagent'))
   assert.ok(OWN_TOOLS.includes('delegate_dev'))
+  assert.ok(OWN_TOOLS.includes('pure_get_config'))
 })
 
 test('policy restricts main sessions and user fork roots, but skips managed subagents', () => {
