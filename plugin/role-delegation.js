@@ -205,15 +205,24 @@ function readJsonSafe(filePath) {
   }
 }
 
+/**
+ * The single trusted "structured review succeeded" predicate (pureagy SKILL.md:
+ * `status === 'SUCCESS' && structured_output_valid === true && runner_exit_code === 0`).
+ * Run-status mapping, review-gate settlement and out-of-spec counting all call it,
+ * so a non-zero runner exit code is never treated as a valid review verdict.
+ */
+export function isValidStructuredSuccess(finalJson) {
+  const status = String(finalJson?.status ?? '').toUpperCase()
+  const agy = finalJson?.pureagy
+  return status === 'SUCCESS'
+    && typeof agy === 'object' && agy !== null
+    && agy.structured_output_valid === true
+    && agy.runner_exit_code === 0
+}
+
 export function mapFinalStatusToRunStatus(finalJson) {
   const status = String(finalJson?.status ?? '').toUpperCase()
-  if (status === 'SUCCESS') {
-    const agy = finalJson?.pureagy
-    const valid = agy && typeof agy === 'object'
-      && agy.structured_output_valid === true
-      && agy.runner_exit_code === 0
-    return valid ? 'completed' : 'failed'
-  }
+  if (status === 'SUCCESS') return isValidStructuredSuccess(finalJson) ? 'completed' : 'failed'
   if (status === 'CANCELED') return 'canceled'
   if (status === 'TIMED_OUT') return 'timed_out'
   return 'failed'
@@ -1035,7 +1044,7 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     const settleReviewGate = async finalJson => {
       if (!REVIEW_ROLES.has(record.role)
-        || finalJson?.pureagy?.structured_output_valid !== true
+        || !isValidStructuredSuccess(finalJson)
         || record.gateSettled === true
         || typeof record.parentSessionId !== 'string'
         || !record.parentSessionId) {
@@ -1065,7 +1074,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const terminalPayload = (status, finalPath, finalJson) => {
       let outOfSpecCount = 0
       if (REVIEW_ROLES.has(record.role) && record.hasSpecRef === true
-        && finalJson?.pureagy?.structured_output_valid === true
+        && isValidStructuredSuccess(finalJson)
         && Array.isArray(finalJson?.structured_output?.findings)) {
         outOfSpecCount = finalJson.structured_output.findings.filter(f => f?.specScope === 'out-of-spec').length
       }
@@ -1105,14 +1114,24 @@ export function createRoleDelegation(ctx, internals = {}) {
       })
     }
 
+    // The run may already have written `final.json` before this wait: settle from
+    // the artifact directly instead of spawning a wait probe (which would also
+    // hide a good terminal result behind a probe error) or hitting the 15s dedup.
+    const finalPath = join(record.runDir, 'final.json')
+    const existingFinal = readJsonSafe(finalPath)
+    if (existingFinal) {
+      waitDedup.delete(record.runId)
+      const nextStatus = mapFinalStatusToRunStatus(existingFinal)
+      await store.updatePureagyRun(record.runId, { status: nextStatus })
+      await settleReviewGate(existingFinal)
+      return makeJsonToolResult(terminalPayload(nextStatus, finalPath, existingFinal))
+    }
+
     const timeoutSec = Number.isInteger(args?.timeoutSec) && args.timeoutSec >= 1 && args.timeoutSec <= 300
       ? args.timeoutSec
       : PUREAGY_DEFAULT_WAIT_SEC
     const lastWait = waitDedup.get(record.runId)
-    // Never dedupe once the run already produced `final.json`: a stale "running"
-    // reply would hide the terminal state for up to 15s.
-    if (lastWait && lastWait.timeoutSec === timeoutSec && now() - lastWait.at < WAIT_DEDUP_WINDOW_MS
-      && !readJsonSafe(join(record.runDir, 'final.json'))) {
+    if (lastWait && lastWait.timeoutSec === timeoutSec && now() - lastWait.at < WAIT_DEDUP_WINDOW_MS) {
       return makeJsonToolResult({
         ...lastWait.payload,
         deduped: true,
@@ -1126,7 +1145,6 @@ export function createRoleDelegation(ctx, internals = {}) {
       { timeoutMs: (timeoutSec + 15) * 1000, signal },
     )
 
-    const finalPath = join(record.runDir, 'final.json')
     const finalJson = readJsonSafe(finalPath)
     if (finalJson) {
       waitDedup.delete(record.runId)

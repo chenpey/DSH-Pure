@@ -1131,11 +1131,74 @@ test('concurrent pureagy_wait on the same terminal review run settles the verdic
       pureagy: { structured_output_valid: true, runner_exit_code: 0 },
       structured_output: { verdict: 'revise', summary: 's', findings: [], coverage: [], unknowns: [] },
     }))
-    await Promise.all([
+    const [wA, wB] = await Promise.all([
       h.delegation.handlePureagyWait(agent, { runId }),
       h.delegation.handlePureagyWait(agent, { runId }),
     ])
+    assert.equal(wA.isError, false)
+    assert.equal(wB.isError, false)
+    assert.equal(wA.value.status, 'completed')
+    assert.equal(wB.value.status, 'completed')
     assert.equal((await h.store.getReviewGate('s-race')).consecutiveRevise, 1)
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy_wait settles from an existing final.json without spawning a wait probe', async () => {
+  let waitSpawns = 0
+  const h = makeReviewHarness({
+    spawnRunner: (_py, _runner, args) => {
+      if (args[0] === 'start') {
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+        return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+      }
+      waitSpawns++
+      return { status: null, stdout: '', stderr: 'probe failed', error: new Error('wait probe failed') }
+    },
+  })
+  try {
+    const agent = { id: 's-no-probe', session: { id: 's-no-probe', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
+    const { runId } = started.value
+    writeFileSync(join(h.pureagyRoot, runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+      structured_output: { verdict: 'approve', summary: 'ok', findings: [], coverage: [], unknowns: [] },
+    }))
+    const w = await h.delegation.handlePureagyWait(agent, { runId })
+    assert.equal(w.isError, false)
+    assert.equal(w.value.status, 'completed')
+    assert.equal(waitSpawns, 0, 'an existing final.json must be read directly instead of spawning a wait probe')
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('non-zero runner exit code is never settled as a review verdict or counted as out-of-spec', async () => {
+  const h = makeReviewHarness()
+  try {
+    const agent = { id: 's-exit', session: { id: 's-exit', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev', specRef: 'SPEC.md' })
+    const { runId } = started.value
+    writeFileSync(join(h.pureagyRoot, runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: true, runner_exit_code: 1 },
+      structured_output: {
+        verdict: 'revise',
+        summary: 's',
+        findings: [{ title: 'a', specScope: 'out-of-spec' }],
+        coverage: [],
+        unknowns: [],
+      },
+    }))
+    const w = await h.delegation.handlePureagyWait(agent, { runId })
+    assert.equal(w.isError, false)
+    assert.equal(w.value.status, 'failed')
+    assert.equal(Object.hasOwn(w.value, 'outOfSpecCount'), false)
+    assert.equal((await h.store.getReviewGate('s-exit'))?.consecutiveRevise ?? 0, 0)
   } finally {
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
