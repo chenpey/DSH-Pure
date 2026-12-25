@@ -4,11 +4,11 @@
 
 ## 2.51.0 更新说明（2026-12-23）
 
-命令守卫接入最小宿主能力画像，按宿主事实精准跳过已由执行器保证的字面 `</dev/null` 要求；pureagy 无 job 工具的 detached `wait` 轮询窗口收口为单一常量，原生 job 等待预算保持独立口径，并校准 pureagy/puredev 在 DSH-Pi 下的协作口径。按中版本升级：PureDev 2.50.0→2.51.0、Pureagy 0.11.0→0.12.0；EasyResearch 未变。
+命令守卫接入最小宿主能力画像，按宿主事实精准跳过已由执行器保证的字面 `</dev/null` 要求；pureagy 无 job 工具的 detached `wait` 轮询窗口收口为单一常量，原生 job 等待预算保持独立口径，并校准 pureagy/puredev 在旧版插件宿主下的协作口径。按中版本升级：PureDev 2.50.0→2.51.0、Pureagy 0.11.0→0.12.0；EasyResearch 未变。
 
 - **宿主能力画像**（`agent-hooks/check_command.py`、`test_check_command.py`、`agent-hooks/README.md`）：顶层可选对象 `hostCapabilities`（仅宿主静态配置，禁止模型工具参数注入；缺失/非对象/非布尔 `true` 一律按 false）。`stdinDevnull: true` 时在 `_EvalContext` 记录能力位并令 `evaluate_command(check_stdin=False)`，只跳过字面 `</dev/null` 的 `stdin.missing`（含嵌套 `bash -c`）；`stdin.pipe_truncated`、`interactive.blocked`/`interactive.top`、`network.timeout`、凭据/secret/不可逆业务确认与 D0 全部保留。请求结束恢复能力位，复用的上下文不泄漏；旧版 checker 忽略未知字段。
-- **Pureagy 0.12.0**（`pureagy/scripts/agy_run.py`、`pureagy/tests/test_pureagy.py`、`pureagy/SKILL.md`、`pureagy/README.md`）：无 job 工具的 detached `wait` 轮询窗口收口为 `DEFAULT_WAIT_TIMEOUT = "45s"`——`wait --timeout` 缺省值（原 30s）与 `start` 输出的 `poll:` 提示共用该常量，低于 DSH-Pi 前台默认 60 秒超时；宿主更短时调低 `--timeout` 或提高 bash `timeoutMs`。原生 job 工具的 `job_output(wait=true, timeout_ms=120000)` 保持独立：它是一次可由结算/steer 提前结束的阻塞等待预算，不受 bash 前台 60 秒限制，不套用 45s。明确区分原生 DSH 后台工具与 DSH-Pi 固定工具模式（无 `job_*`，走 `start` + `wait`）；新增默认窗口常量与 `start` 提示回归。
-- **PureDev 2.51.0**（`puredev/references/environment.md`、`puredev/SKILL.md`）：DSH-Pi 固定预设映射写死：`developer → dsh-pi-worker`、`reviewer`/`designer → dsh-pi-reviewer`、联网调研轨 `→ dsh-pi-researcher`；原生 DSH 仍按宿主可写/只读约定选预设。
+- **Pureagy 0.12.0**（`pureagy/scripts/agy_run.py`、`pureagy/tests/test_pureagy.py`、`pureagy/SKILL.md`、`pureagy/README.md`）：无 job 工具的 detached `wait` 轮询窗口收口为 `DEFAULT_WAIT_TIMEOUT = "45s"`——`wait --timeout` 缺省值（原 30s）与 `start` 输出的 `poll:` 提示共用该常量，低于旧版插件宿主前台默认 60 秒超时；宿主更短时调低 `--timeout` 或提高 bash `timeoutMs`。原生 job 工具的 `job_output(wait=true, timeout_ms=120000)` 保持独立：它是一次可由结算/steer 提前结束的阻塞等待预算，不受 bash 前台 60 秒限制，不套用 45s。明确区分原生 DSH 后台工具与旧版插件固定工具模式（无 `job_*`，走 `start` + `wait`）；新增默认窗口常量与 `start` 提示回归。
+- **PureDev 2.51.0**（`puredev/references/environment.md`、`puredev/SKILL.md`）：旧版插件固定预设映射写死：`developer → worker`、`reviewer`/`designer → reviewer`、联网调研轨 `→ researcher`；原生 DSH 仍按宿主可写/只读约定选预设。
 - **验证**：`bash scripts/check.sh` 全项通过（pytest **1253 项**）。
 - **版本串**：PureDev 2.51.0 与 Pureagy 0.12.0 同步各自 `SKILL.md`、README 与根 `README.md`。
 ## 2.50.0 更新说明（2026-12-23）
@@ -24,11 +24,11 @@
 
 ## 2.49.0 更新说明（2026-12-23）
 
-完成 `easy_ai` 与 `DSH-Pi` 解耦：收回命令守卫豁免策略到 `check_command.py`、将 DSH 守卫桥接插件与 DSH-Pi 角色规则基线迁回 `DSH-Pi`（0.8.0）、将各技能中的 DSH-Pi 方言改写为通用能力降级，并修复 2 处守卫边界绕过。按中版本升级：PureDev 2.48.0→2.49.0、Pureagy 0.10.0→0.11.0、EasyResearch 1.4.0→1.5.0。
+完成 `easy_ai` 与旧版插件的解耦：收回命令守卫豁免策略到 `check_command.py`、将 DSH 守卫桥接插件与旧版插件角色规则基线迁回旧版插件（0.8.0）、将各技能中的旧版插件方言改写为通用能力降级，并修复 2 处守卫边界绕过。按中版本升级：PureDev 2.48.0→2.49.0、Pureagy 0.10.0→0.11.0、EasyResearch 1.4.0→1.5.0。
 
 - **命令守卫与最小契约**（`agent-hooks/check_command.py`、`test_check_command.py`、`agent-hooks/README.md`）：新增顶层可选 stdin `exemptRules`（仅宿主静态配置，与 `allow.json` 合并并走同一套受保护规则与延迟审计）；修复 `$DSH_NODE_EXECUTABLE` 归类绕过并收紧为结构性信任：仅当整条命令（含所有嵌套层）没有其他可能改写该变量的文本（字面/引号反斜杠拆分赋值、`printf -v`/`export`/`read`/`declare` 动态变量名、`env "$A$B=..."` 以及 `bash -c`/命令组/子 shell/命令与进程替换继承的外层污点）且命令词前无变量展开时才按 `node` 检查，否则 `force_ask wrapper.dynamic_command`；修复 `edits[].lines` 非 `list[str]` 时漏检，改为 fail-closed `hook.invalid_payload`。
-- **迁出 DSH-Pi 专有内容与退役清理**（`scripts/sync-manifest.json`、`scripts/install.py`、`scripts/test_install.py`、`scripts/check_repo.py`、`scripts/check.sh`）：移除 `dsh-plugins/easyai-command-guard/`（迁入 `DSH-Pi/plugins/easyai-command-guard/`）、`agent-rules/dsh-pi/`（由 `DSH-Pi` 0.8.0 内置两档基线）与 `puredev/references/dsh-pi.md`；`install.py` 新增按历史 SHA-256 精确匹配的旧文件退役清理（走 backup/`--rollback` 管道，保护用户手改文件；仅 `--rules`/`--all` 或默认 rules 组件的 `--apply` 触发，`--skills` 不触发，`--check` 只报 DIFF 不删除；删除前在锁内二次校验哈希，不匹配时用 `link(2)` 排他放回原路径、不覆盖并发重建的文件/软链，并记录 skipped 使自动/手动回滚不恢复未实际变更的目标）。
-- **通用能力降级与文档精简**：`puredev`、`easyresearch`、`pureagy` 去除 DSH-Pi 专有绑定改为按能力特征降级；全仓 README 精简并梳理顺序。迁移提示：应先将 `DSH-Pi` 升至 `0.8.0` 并重启，再运行 `install.py --all --apply`（否则旧版 DSH-Pi 会静默丢失已挂载的角色规则）；曾从本仓本地 link 安装 `dsh-plugins/easyai-command-guard` 的 DSH profile 需先移除旧依赖并改为安装 `DSH-Pi/plugins/easyai-command-guard`。
+- **迁出旧版插件专有内容与退役清理**（`scripts/sync-manifest.json`、`scripts/install.py`、`scripts/test_install.py`、`scripts/check_repo.py`、`scripts/check.sh`）：移除 `dsh-plugins/easyai-command-guard/`（迁入旧版插件仓库的 `plugins/easyai-command-guard/`）、旧版插件的 `agent-rules/` 规则片段（由旧版插件 0.8.0 内置两档基线）与 `puredev/references/` 中的旧版插件文档；`install.py` 新增按历史 SHA-256 精确匹配的旧文件退役清理（走 backup/`--rollback` 管道，保护用户手改文件；仅 `--rules`/`--all` 或默认 rules 组件的 `--apply` 触发，`--skills` 不触发，`--check` 只报 DIFF 不删除；删除前在锁内二次校验哈希，不匹配时用 `link(2)` 排他放回原路径、不覆盖并发重建的文件/软链，并记录 skipped 使自动/手动回滚不恢复未实际变更的目标）。
+- **通用能力降级与文档精简**：`puredev`、`easyresearch`、`pureagy` 去除旧版插件专有绑定改为按能力特征降级；全仓 README 精简并梳理顺序。迁移提示：应先将旧版插件升至 `0.8.0` 并重启，再运行 `install.py --all --apply`（否则旧版插件会静默丢失已挂载的角色规则）；曾从本仓本地 link 安装 `dsh-plugins/easyai-command-guard` 的 DSH profile 需先移除旧依赖并改为安装旧版插件仓库的 `plugins/easyai-command-guard`。
 - **版本串**：PureDev 2.49.0、Pureagy 0.11.0、EasyResearch 1.5.0 同步各自 `SKILL.md`、根 `README.md`、`pureagy/README.md` 与本段。
 
 ## 2.48.0 更新说明（2026-12-23）
@@ -53,28 +53,28 @@
 
 ## 2.46.0 更新说明（2026-12-22）
 
-新增 DSH-Pi 分层规则片段与安装部署；按中版本升级：PureDev 2.45.1→2.46.0（Pureagy 运行时未变，不升版）。规则总账不含新片段，既有上限不变。
+新增旧版插件分层规则片段与安装部署；按中版本升级：PureDev 2.45.1→2.46.0（Pureagy 运行时未变，不升版）。规则总账不含新片段，既有上限不变。
 
-- **DSH-Pi 规则片段**（`agent-rules/dsh-pi/core.md`、`engineering.md`、`scripts/sync-manifest.json`、`scripts/test_install.py`）：`core.md` 为全角色安全红线，`engineering.md` 为可写角色工程红线；安装器作为共享文件复制到 `~/.config/agent-rules/dsh-pi/`，不改 Desktop profile、不默认启用。`rules.json` 部署为 `~/.dsh/dsh-pi-rules.json`：DSH-Pi ≥ 0.4.0 的 persona 在显式 `extraRulesFiles` 未配置时自动读取，按 mode 给 orchestrator/worker 挂 core+engineering、reviewer/researcher 只挂 `core.md`（批 B 探针确认 profile 不能深改嵌套 preset 行，故改走通用顶层文件）。
-- **验证**：定向 `pytest scripts/test_install.py -k 'all_install_and_check or manifest'` 31 项通过；交付前跑全量门禁。需 DSH-Pi ≥ 0.4.0 的 `extraRulesFiles`/顶层规则文件能力，未推送/未更新线上插件前不生效。
+- **旧版插件规则片段**（旧版插件仓库的 `agent-rules/` 下 `core.md`、`engineering.md`、`scripts/sync-manifest.json`、`scripts/test_install.py`）：`core.md` 为全角色安全红线，`engineering.md` 为可写角色工程红线；安装器作为共享文件复制到 `~/.config/agent-rules/` 的旧版插件规则目录，不改 Desktop profile、不默认启用。`rules.json` 部署为 `~/.dsh/` 下的旧版插件规则文件：旧版插件 ≥ 0.4.0 的 persona 在显式 `extraRulesFiles` 未配置时自动读取，按 mode 给 orchestrator/worker 挂 core+engineering、reviewer/researcher 只挂 `core.md`（批 B 探针确认 profile 不能深改嵌套 preset 行，故改走通用顶层文件）。
+- **验证**：定向 `pytest scripts/test_install.py -k 'all_install_and_check or manifest'` 31 项通过；交付前跑全量门禁。需旧版插件 ≥ 0.4.0 的 `extraRulesFiles`/顶层规则文件能力，未推送/未更新线上插件前不生效。
 - **Pureagy 0.8.0**（独立计版，`pureagy/scripts/agy_run.py`、`pureagy/SKILL.md`、`pureagy/README.md`）：新增无 `job_*` 宿主可用的 `start`/`wait`/`cancel` 进程托管。`start` 复用原 runner 的 run-dir 排他 flock 与信号处理，detach 后同步交接身份与 pid；`wait` 以锁判活并给 RUNNING/STALL/FINISHED；`cancel` 仅对持有锁且 PID 匹配进程组发 SIGTERM 并等单终态。新增 3 项回归（成功轮询/超时运行/取消单终态、启动失败同步返回与缺身份报错）；`SKILL_MAX_BYTES.pureagy` 调至 `6500 B`。Linux bwrap detached 存活未实测，文档明确降级口径。
-- **可选 DSH 守卫桥接**（独立 `@local/easyai-command-guard@0.1.0`，`dsh-plugins/easyai-command-guard/`）：Host-only bundle，通过 `tools/pre-execute` 拦截 `bash`/`write`/`edit` 并调用 `check_command.py`；`force_ask` 映射原生 `ask`，`deny`/`fix` 附 `fixed_command` 时降级为带修复命令的拒绝（DSH 不允许改写已记录参数），超时/取消/非法输出/启动失败均显式处理。默认 `command: ''` 不注册监听、零工具增量；不塞进 DSH-Pi 核心。11 项 Node 回归通过（真实 checker 的 ask/fix/密钥写入/Hashline、非法输出、超时、输出超限、abort）。真实 Desktop 插件安装/弹窗渲染未在会话内验证，需 Plugins → Add plugin 本地目录安装。
+- **可选 DSH 守卫桥接**（独立 `@local/easyai-command-guard@0.1.0`，`dsh-plugins/easyai-command-guard/`）：Host-only bundle，通过 `tools/pre-execute` 拦截 `bash`/`write`/`edit` 并调用 `check_command.py`；`force_ask` 映射原生 `ask`，`deny`/`fix` 附 `fixed_command` 时降级为带修复命令的拒绝（DSH 不允许改写已记录参数），超时/取消/非法输出/启动失败均显式处理。默认 `command: ''` 不注册监听、零工具增量；不塞进旧版插件核心。11 项 Node 回归通过（真实 checker 的 ask/fix/密钥写入/Hashline、非法输出、超时、输出超限、abort）。真实 Desktop 插件安装/弹窗渲染未在会话内验证，需 Plugins → Add plugin 本地目录安装。
 - **版本串**：PureDev 2.46.0 同步 `puredev/SKILL.md`、根 `README.md` 与本段；Pureagy 0.8.0 同步 `pureagy/SKILL.md`、`pureagy/README.md` 与根 `README.md`。
 
 ## 2.45.1 更新说明（2026-12-22）
 
-修复共享命令守卫对 DSH-Pi Hashline 编辑载荷的密钥漏扫；按小版本升级：PureDev 2.45.0→2.45.1（Pureagy 运行时未变，不升版）。规则文档未变，预算不扩容。
+修复共享命令守卫对旧版插件 Hashline 编辑载荷的密钥漏扫；按小版本升级：PureDev 2.45.0→2.45.1（Pureagy 运行时未变，不升版）。规则文档未变，预算不扩容。
 
 - **写入扫描**（`agent-hooks/check_command.py`、`agent-hooks/test_check_command.py`）：`edits[].lines`（`list[str]`）纳入写入文本提取，覆盖 `at`/`from..to`/`after`/`before` 四种 Hashline 编辑；新增密钥拒写与普通编辑/删除放行回归。`agent-hooks/README.md` 补充载荷说明。
 - **验证**：定向 `pytest agent-hooks/test_check_command.py -k 'hashline or write_edit_tools_scan'` 6 项通过；交付前跑全量门禁。
 - **版本串**：2.45.1 同步 `puredev/SKILL.md`、根 `README.md` 与本段。
-- **EasyResearch 1.4.0**（独立计版，`easyresearch/SKILL.md`、README）：补 DSH-Pi 只读联网口径：主会话无 web 工具时跳过直搜、所有联网与核查轨显式 `agent_preset: "dsh-pi-researcher"`，子代理只回压缩证据由主代理综合落盘；`scripts/check_repo.py` 将该技能文本上限调至 `5500 B`，PureDev 规则账不变。
+- **EasyResearch 1.4.0**（独立计版，`easyresearch/SKILL.md`、README）：补旧版插件只读联网口径：主会话无 web 工具时跳过直搜、所有联网与核查轨显式指定旧版联网调研预设，子代理只回压缩证据由主代理综合落盘；`scripts/check_repo.py` 将该技能文本上限调至 `5500 B`，PureDev 规则账不变。
 
 ## 2.45.0 更新说明（2026-12-22）
 
-补齐 PureDev 在 DSH-Pi 模式下的派发与交接契约；按中版本升级：PureDev 2.44.1→2.45.0（Pureagy 运行时未变，不升版）。新增冷页 `references/dsh-pi.md`，规则总账上限由 `45000 B` 调至 `47000 B`，其余场景上限不变。
+补齐 PureDev 在旧版插件模式下的派发与交接契约；按中版本升级：PureDev 2.44.1→2.45.0（Pureagy 运行时未变，不升版）。新增旧版插件冷页文档，规则总账上限由 `45000 B` 调至 `47000 B`，其余场景上限不变。
 
-- **DSH-Pi 方言**（`puredev/references/dsh-pi.md`、`environment.md`、`full.md`、`puredev/README.md`）：无 `list_subagent_models` 且 `subagent` 支持 `dsh-pi-*` 预设时，开发显式派 `dsh-pi-worker`，审查与非 pureagy 设计派只读 `dsh-pi-reviewer`，pureagy 角色仍走原驱动；按 `models.json` 直传路由字段，回执只核受理，实际模型取子会话记录或标未知，拒绝/报错零重试停派。交接首段要求子代理先读 `role-*.md`，reviewer 缺 bash 时由主代理落盘完整 diff 并传可读路径；designer 只交正文、主代理原样落盘，转实现切回 worker。
+- **旧版插件方言**（旧版插件冷页文档、`environment.md`、`full.md`、`puredev/README.md`）：无 `list_subagent_models` 且 `subagent` 支持旧版插件预设时，开发显式派 worker 预设，审查与非 pureagy 设计派只读 reviewer 预设，pureagy 角色仍走原驱动；按 `models.json` 直传路由字段，回执只核受理，实际模型取子会话记录或标未知，拒绝/报错零重试停派。交接首段要求子代理先读 `role-*.md`，reviewer 缺 bash 时由主代理落盘完整 diff 并传可读路径；designer 只交正文、主代理原样落盘，转实现切回 worker。
 - **版本串**：2.45.0 同步 `puredev/SKILL.md`、根 `README.md`、`puredev/README.md` 与 `puredev/CHANGELOG.md`；`scripts/check_repo.py` 登记冷页并更新总账上限。
 
 ## 2.44.1 更新说明（2026-12-22）

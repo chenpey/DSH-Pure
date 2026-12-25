@@ -1,6 +1,6 @@
 # DSH-Pure 全栈开发模式详细设计文档（v3.5 · 三场景设置与去熔断预算）
 
-> **核心定位**：将原 `DSH-Pi` 与 `easy_ai` 融合为单一项目 **`DSH-Pure`**（`@local/dsh-pure`），仅面向 DeepSeek Harness（`engines.dsh: "^0.3.0-rc.5"`），在 DSH 模式选择器中**仅暴露 1 个单纯模式 `dsh-pure`**。
+> **核心定位**：将原旧版插件与 `easy_ai` 的核心能力融合为单一项目 **`DSH-Pure`**（`@local/dsh-pure`），仅面向 DeepSeek Harness（`engines.dsh: "^0.3.0-rc.5"`），在 DSH 模式选择器中**仅暴露 1 个单纯模式 `dsh-pure`**。
 > 本版（v3.5）在 v3.4 之上做三项行为变更：① 设置页「核心场景」重排为**设计 / 开发 / 独立审查**三组，新增配置档 `standaloneReview`，`delegate_review` 不带 stage 时改用它（`review` 仍为开发审查）；② 删除「熔断预算」整条链路（`budgets` 配置、`liveness-governor.js`、子代理记录 `budget/counts/tripReason/tripped`），不再有步数/工具调用/连续同错上限；③ `pureagy` 角色模型与推理深度合一：`reasoningEffort` 固定 `inherit`（模型名后缀即档位），Host 不再传 `--effort`，推理深度选择器只留给 `dsh_subagent` 角色。
 > v3.4 历史说明（除 §2 表第 2、5 项被本次变更取代外仍有效）：基于 v3.3 的接口级校准，修正第五轮审阅发现的剩余问题：Commands 结果日志副作用与输入协议、归档 Session 的角色记录生命周期、`pureagy` run 先预留后启动、`delegate_*` 的 delivery/返回语义、fork 后 `subagent/descriptor` 判定，以及 `agy_run.py` 直启护栏。
 
@@ -258,7 +258,7 @@ flowchart TB
 ## 5. Phase 0 实机探针与分阶段实施计划
 
 ### Phase 0：冻结基线 + 3 项活跃实机探针（探针 2 已随 v3.5 移除；半天）
-1. **冻结工作区基线**：提交/整理当前 `DSH-Pi` 未提交修改与删除。
+1. **冻结工作区基线**：提交/整理原旧版插件仓库的未提交修改与删除。
 2. **探针 1（`subagent/descriptor` 判定 + `agent/created` 强裁剪 + `storage`）**：验证“无 descriptor 放行、descriptor 默认进入子会话检查、仅已验证用户 fork root 豁免”的单一真理表，并验证 storage 丢失/父会话离线时仍 fail-closed；实测**用户从子会话 fork 出的独立根会话**是否继承 descriptor，并确认可可靠识别的 fork 信号（若无则明确拒绝子会话 fork）；强制断言**冷恢复受管子代理始终保留 `header.origin === "subagent"`**，**普通用户 fork 的 `inheritedEventCount` 必然 > 0**，且 `isSeeded` 但无正向继承计数或带 `origin: "subagent"` 的会话绝不被豁免为 user fork root；验证 `tools.restrict` 早于首步读取工具面；验证 `.volatile()` 编辑不撤限制；验证归档/取消归档不会触发角色记录 GC。
 3. **探针 2（已随 v3.5 移除）**：原「冷恢复 + 插件重启后的三层硬熔断」探针作废；`scripts/phase0-probes.mjs` 已删除该条目。剩余探针 1/3/4 继续覆盖 descriptor 判定、命令协议与 pureagy Runner。探针输出以 `manualGates` 列出仍需人工核验的探针 id，退出码语义不变（无 live DSH 为 2、smoke 失败为 1、smoke 通过但人工门未清为 3）。
 4. **探针 3（Commands Remote JSON-in-text / 正式 `@Remote` 可行性）**：验证会话侧栏 Slot 调用 `pure-config` / `pure-models` / `pure-audit`、输入 JSON 信封与 `configEditor.edit()`；确认 `command/run`、`command/done`（含 `result.text`）被写入会话日志的副作用，并验证不轮询、结果上限与最小化策略；验证 `pure-audit` 从 `tokenMeter`/tool events/子 Session 聚合且不返回原文、目标 ≤4 KiB；确认是否具备正式 `@Remote` 装配条件。
@@ -279,7 +279,7 @@ flowchart TB
 ### Phase 3：工作流对齐、门禁验证与旧仓退役（1–2 天）
 1. 升级 `skills/puredev/` 与 `skills/easyresearch/` 对接 5 角色委派、`pureagy_wait/cancel` 与默认 `2` 轮审修软预算。
 2. 跑通全量测试：`npm test`（零通用 `subagent`、主会话不误杀、用户 fork 根会话不误杀、descriptor-bearing 缺记录/父离线 fail-closed、归档/取消归档不清角色记录、子会话冷恢复 fail-closed、`delegate_*` parent delivery 立即返回、`delegate_review` 三档 stage 路由、`pureagy` 先预留后启动/`starting` 自愈与归属校验且不传 `--effort`、bash 直启 `agy_run.py` 拒绝、`pure-audit` 数据源/4 KiB 限长/日志副作用单测）+ `npm run smoke` + Python `pytest` + 3 个真实全栈任务回归。
-3. 卸载旧 `@local/dsh-pi`、启用 `@local/dsh-pure`，归档退役原 `easy_ai` 仓库（保留回滚窗口）。
+3. 卸载旧版远程插件依赖、启用 `@local/dsh-pure`，归档退役原 `easy_ai` 仓库（保留回滚窗口）。
 
 ---
 

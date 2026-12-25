@@ -15,9 +15,9 @@
     },
     {
       "name": "long-url",
-      "input": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret",
-      "localOutput": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret",
-      "webOutput": "https://example.com/projects/dsh-pi/releases/2026/12/23/a-very-long-path-without-a-secret"
+      "input": "https://example.com/projects/example-app/releases/2026/12/23/a-very-long-path-without-a-secret",
+      "localOutput": "https://example.com/projects/example-app/releases/2026/12/23/a-very-long-path-without-a-secret",
+      "webOutput": "https://example.com/projects/example-app/releases/2026/12/23/a-very-long-path-without-a-secret"
     },
     {
       "name": "stack-trace",
