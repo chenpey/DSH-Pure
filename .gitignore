@@ -165,5 +165,5 @@ vite.config.ts.timestamp-*
 __pycache__/
 *.py[cod]
 
-# Local test HOME created by guards/test_check_command.py
+# Legacy local test HOME (historical command-guard test runs)
 agent-hooks-test-home/

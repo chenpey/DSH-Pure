@@ -174,6 +174,42 @@ window.__ModuleLoader__.load({
         return "";
       }
     }
+    function filterEquivalentDrafts(drafts, config) {
+      const next = {};
+      for (const [key, raw] of Object.entries(drafts ?? {})) {
+        const rule = numericRuleFor(key);
+        if (!rule || !isActiveNumericDraft(key, config)) continue;
+        const timeoutMatch = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u.exec(key);
+        const value = key === "workflow.defaultDesignRounds" ? config?.workflow?.defaultDesignRounds : key === "workflow.defaultReviewRounds" ? config?.workflow?.defaultReviewRounds : timeoutMatch ? config?.roles?.[timeoutMatch[1]]?.totalTimeoutSec : void 0;
+        if (isValidNumericText(raw, rule) && value !== void 0 && Number(raw) === value) continue;
+        next[key] = raw;
+      }
+      return next;
+    }
+    function collectRunnerMemory(config) {
+      const entries = Object.entries(config?.roles ?? {});
+      return {
+        pureagy: Object.fromEntries(
+          entries.filter(([, r]) => r?.runner === "pureagy").map(([k, r]) => [k, { model: String(r.model ?? ""), totalTimeoutSec: r.totalTimeoutSec ?? 1200 }])
+        ),
+        dsh: Object.fromEntries(
+          entries.filter(([, r]) => r?.runner === "dsh_subagent").map(([k, r]) => [k, {
+            provider: String(r.provider ?? "inherit"),
+            model: String(r.model ?? "inherit"),
+            reasoningEffort: r.reasoningEffort ? String(r.reasoningEffort) : "high"
+          }])
+        )
+      };
+    }
+    function resolveDshEffort(value) {
+      return value != null && String(value).trim() !== "" ? String(value).trim() : "high";
+    }
+    function effortForRouteOptions(options, value) {
+      const effort = value ? String(value) : "";
+      if (options.includes(effort)) return effort;
+      if (options.includes("high")) return "high";
+      return options.includes("inherit") ? "inherit" : options[0] ?? "high";
+    }
 
     // client/RoleCard.tsx
     var import_react = __toESM(require("react"), 1);
@@ -186,6 +222,7 @@ window.__ModuleLoader__.load({
       agyModels,
       agyError,
       numericDrafts,
+      modelsReady,
       numericInvalid,
       onUpdateRoleField,
       onUpdateNumericDraft
@@ -199,8 +236,9 @@ window.__ModuleLoader__.load({
       const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey);
       const dshCurrentRouteInGroups = dshGroups.some((group) => group.provider === rc.provider && group.models.some((item) => item.model === rc.model));
       const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ""), String(rc.model ?? ""));
-      const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort) ? dshEffortOptions : [...dshEffortOptions, rc.reasoningEffort];
-      const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : "high";
+      const currentEffort = resolveDshEffort(rc.reasoningEffort);
+      const dshEffortChoices = dshEffortOptions.includes(currentEffort) ? dshEffortOptions : [...dshEffortOptions, currentEffort];
+      const dshEffortValue = currentEffort;
       return /* @__PURE__ */ import_react.default.createElement("article", { className: `dsh-pure-card dsh-pure-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "dsh-pure-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-role-desc" }, meta.desc), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label", id: `dsh-pure-runner-${meta.key}` }, "执行器"), allowPureagy ? /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-segmented", role: "group", "aria-labelledby": `dsh-pure-runner-${meta.key}` }, /* @__PURE__ */ import_react.default.createElement(
         "button",
         {
@@ -228,7 +266,7 @@ window.__ModuleLoader__.load({
             const route = decodeDshRoute(e.target.value);
             if (!route) return;
             const nextOptions = dshReasoningOptions(dshCatalog, route.provider, route.model);
-            const nextEffort = nextOptions.includes(String(rc.reasoningEffort)) ? rc.reasoningEffort : "high";
+            const nextEffort = effortForRouteOptions(nextOptions, rc.reasoningEffort);
             onUpdateRoleField(meta.key, { provider: route.provider, model: route.model, reasoningEffort: nextEffort });
           }
         },
@@ -239,7 +277,7 @@ window.__ModuleLoader__.load({
           return /* @__PURE__ */ import_react.default.createElement("option", { key: item.model, value: routeKey, disabled: !item.authorized && !isCurrent }, `${item.modelName} · ${group.providerName}${item.authorized || isCurrent ? "" : "（未授权）"}`);
         }))),
         isDshInherit || dshCurrentRouteInGroups ? null : /* @__PURE__ */ import_react.default.createElement("option", { value: dshCurrentRouteKey }, `${rc.provider}/${rc.model}（当前配置）`)
-      ), !isDshInherit && !dshCurrentRouteAuthorized && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。")), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
+      ), !isDshInherit && modelsReady && !dshCurrentRouteAuthorized && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。")), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
         "select",
         {
           className: "dsh-pure-input",
@@ -315,12 +353,21 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = (0, import_react3.useState)(null);
       const [baseline, setBaseline] = (0, import_react3.useState)("");
       const [numericDrafts, setNumericDrafts] = (0, import_react3.useState)({});
+      const latestConfigRef = (0, import_react3.useRef)(null);
+      latestConfigRef.current = config;
+      const latestDraftsRef = (0, import_react3.useRef)({});
+      latestDraftsRef.current = numericDrafts;
+      const lastPureagyRef = (0, import_react3.useRef)({});
+      const lastDshRef = (0, import_react3.useRef)({});
       const loadConfig = (0, import_react3.useCallback)(async () => {
         setLoading(true);
         setError(null);
         setNotice(null);
         try {
           const cfg = await rpc.getConfig();
+          const memory = collectRunnerMemory(cfg);
+          lastPureagyRef.current = memory.pureagy;
+          lastDshRef.current = memory.dsh;
           setConfig(cfg);
           setBaseline(snapshotConfig(cfg));
           setNumericDrafts({});
@@ -361,25 +408,47 @@ window.__ModuleLoader__.load({
           });
         }
         setNotice(null);
+        setError(null);
         setConfig((prev) => {
           if (!prev) return prev;
           const current = prev.roles[role];
           const nextRunner = patch.runner ?? current.runner;
           let nextRole;
           if (nextRunner === "pureagy") {
+            if (current.runner === "dsh_subagent") {
+              lastDshRef.current[role] = {
+                provider: String(current.provider ?? "inherit"),
+                model: String(current.model ?? "inherit"),
+                reasoningEffort: resolveDshEffort(current.reasoningEffort)
+              };
+            }
+            const remembered = current.runner === "pureagy" ? null : lastPureagyRef.current[role];
             nextRole = {
               runner: "pureagy",
-              model: patch.model !== void 0 ? patch.model : current.runner === "pureagy" ? current.model : "",
+              model: patch.model !== void 0 ? patch.model : current.runner === "pureagy" ? current.model : remembered?.model ?? "",
               reasoningEffort: "inherit",
-              totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === "pureagy" ? current.totalTimeoutSec : 1200)
+              totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === "pureagy" ? current.totalTimeoutSec : remembered?.totalTimeoutSec ?? 1200)
             };
+            lastPureagyRef.current[role] = { model: nextRole.model, totalTimeoutSec: nextRole.totalTimeoutSec };
           } else {
-            const rawEffort = String(patch.reasoningEffort ?? (current.runner === "dsh_subagent" ? current.reasoningEffort : "high"));
+            if (current.runner === "pureagy") {
+              lastPureagyRef.current[role] = {
+                model: String(current.model ?? ""),
+                totalTimeoutSec: current.totalTimeoutSec ?? 1200
+              };
+            }
+            const rememberedDsh = current.runner === "dsh_subagent" ? current : lastDshRef.current[role];
+            const rawEffort = String(patch.reasoningEffort ?? (rememberedDsh ? rememberedDsh.reasoningEffort : "high"));
             nextRole = {
               runner: "dsh_subagent",
-              provider: patch.provider !== void 0 ? patch.provider : current.runner === "dsh_subagent" ? current.provider : "inherit",
-              model: patch.model !== void 0 ? patch.model : current.runner === "dsh_subagent" ? current.model : "inherit",
+              provider: patch.provider !== void 0 ? patch.provider : rememberedDsh ? rememberedDsh.provider : "inherit",
+              model: patch.model !== void 0 ? patch.model : rememberedDsh ? rememberedDsh.model : "inherit",
               reasoningEffort: DSH_EFFORTS.includes(rawEffort) ? rawEffort : "high"
+            };
+            lastDshRef.current[role] = {
+              provider: String(nextRole.provider),
+              model: String(nextRole.model),
+              reasoningEffort: String(nextRole.reasoningEffort)
             };
           }
           return { ...prev, roles: { ...prev.roles, [role]: nextRole } };
@@ -387,6 +456,7 @@ window.__ModuleLoader__.load({
       };
       const updateWorkflowField = (field, value) => {
         setNotice(null);
+        setError(null);
         setConfig((prev) => {
           if (!prev) return prev;
           return {
@@ -399,6 +469,8 @@ window.__ModuleLoader__.load({
         });
       };
       const updateNumericDraft = (key, raw, commit) => {
+        setError(null);
+        setNotice(null);
         setNumericDrafts((prev) => ({ ...prev, [key]: raw }));
         const rule = numericRuleFor(key);
         if (rule && isValidNumericText(raw, rule)) {
@@ -415,23 +487,39 @@ window.__ModuleLoader__.load({
         setSaving(true);
         setError(null);
         setNotice(null);
+        const submittedSnapshot = snapshotConfig(config);
         try {
           const saved = await rpc.saveConfig({
             roles: config.roles,
             workflow: config.workflow
           });
           const persisted = saved?.persisted === true;
+          let nextConfig = null;
           if (saved && typeof saved === "object" && saved.roles && saved.workflow) {
-            const { persisted: _p, ...nextConfig } = saved;
-            setConfig(nextConfig);
-            setBaseline(snapshotConfig(nextConfig));
-          } else if (config) {
-            setBaseline(snapshotConfig(config));
+            const { persisted: _p, ...rest } = saved;
+            nextConfig = rest;
           }
-          setNumericDrafts({});
-          setNotice(
-            persisted ? { kind: "success", text: "配置已保存并热更新，无需重启或重新加载。" } : { kind: "warn", text: "配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。" }
-          );
+          const currentConfig = latestConfigRef.current;
+          const remainingDrafts = filterEquivalentDrafts(latestDraftsRef.current, currentConfig);
+          const remainingInvalid = listInvalidNumericDrafts(remainingDrafts, currentConfig).length > 0;
+          const editedDuringSave = snapshotConfig(currentConfig) !== submittedSnapshot || Object.keys(remainingDrafts).length > 0;
+          const savedBaseline = nextConfig ?? config;
+          if (savedBaseline) setBaseline(snapshotConfig(savedBaseline));
+          if (!editedDuringSave) {
+            if (nextConfig) setConfig(nextConfig);
+            setNumericDrafts({});
+            setNotice(
+              persisted ? { kind: "success", text: "配置已保存并热更新，无需重启或重新加载。" } : { kind: "warn", text: "配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。" }
+            );
+          } else {
+            setNumericDrafts(remainingDrafts);
+            const editorWarn = "Host 未提供 configEditor，重启后不会保留。";
+            const head = remainingInvalid ? "保存期间有未完成的修改，请确认后再保存" : "已保存提交时的配置；保存期间产生的新修改尚未保存，请确认后再保存一次";
+            setNotice({
+              kind: "warn",
+              text: persisted ? `${head}。` : `${head}；${editorWarn}`
+            });
+          }
         } catch (err) {
           setError(err?.message ?? String(err));
         } finally {
@@ -462,6 +550,7 @@ window.__ModuleLoader__.load({
           agyModels,
           agyError,
           numericDrafts,
+          modelsReady: models !== null,
           numericInvalid,
           onUpdateRoleField: updateRoleField,
           onUpdateNumericDraft: updateNumericDraft

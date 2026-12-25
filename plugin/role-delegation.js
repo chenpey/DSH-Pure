@@ -112,8 +112,13 @@ function makeJsonToolResult(payload) {
  * the tool schema and both runners agree on the same boundary.
  */
 function resolveWorkspaceCwd(agent, rawCwd) {
-  const sessionCwd = agent?.session?.header?.cwd ?? process.cwd()
-  if (rawCwd === undefined || rawCwd === null) return { ok: true, cwd: sessionCwd }
+  const sessionCwd = agent?.session?.header?.cwd
+  if (rawCwd === undefined || rawCwd === null) {
+    return { ok: true, cwd: typeof sessionCwd === 'string' && sessionCwd.trim().length > 0 ? sessionCwd : process.cwd() }
+  }
+  if (typeof sessionCwd !== 'string' || sessionCwd.trim().length === 0) {
+    return { ok: false, reason: 'Session workspace cwd is unavailable for an explicit cwd override' }
+  }
   if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
     return { ok: false, reason: 'cwd must be a non-empty workspace-relative path' }
   }
@@ -220,7 +225,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     return svc
   }
 
-  const pureagy = createPureagyRunner({
+  const makePureagyRunner = (onRunReserved = null) => createPureagyRunner({
     ctx,
     getStore,
     pureagyRoot: internals.pureagyRoot,
@@ -235,7 +240,9 @@ export function createRoleDelegation(ctx, internals = {}) {
     makeToolError,
     makeJsonToolResult,
     reviewRoles: REVIEW_ROLES,
+    onRunReserved,
   })
+  const pureagy = makePureagyRunner()
 
   /**
    * Fail-closed lockdown for an unverified or aborted subagent.
@@ -339,7 +346,7 @@ export function createRoleDelegation(ctx, internals = {}) {
   /**
    * Dispatch a `dsh_subagent` role delegation (parent delivery, immediate return).
    */
-  const dispatchDshSubagent = async (agent, role, roleCfg, args, signal = null) => {
+  const dispatchDshSubagent = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null) => {
     if (!CONFIG_ROLES.includes(role)) {
       return makeToolError(`Unknown DSH-Pure role: ${String(role)}`, 'INVALID_ROLE')
     }
@@ -452,6 +459,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (typeof parentSessionId === 'string' && parentSessionId.length > 0) {
       handleParents.set(effectiveChildId, parentSessionId)
     }
+    onHandleRegistered?.()
 
     if (activation?.result && typeof activation.result.then === 'function') {
       activation.result.then(
@@ -472,6 +480,12 @@ export function createRoleDelegation(ctx, internals = {}) {
           try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
         },
       )
+    } else {
+      // Without a settlement promise a handle would occupy a shard slot forever.
+      getHandles().delete(effectiveChildId)
+      handleParents.delete(effectiveChildId)
+      // Settlement unknown: do not count as a completed review in audit views.
+      try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
     }
 
     store.runLazyGc().catch(() => {})
@@ -482,6 +496,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       role,
       runner: 'dsh_subagent',
       model,
+      ...(typeof args?.specRef === 'string' && args.specRef.trim() ? { specRefIgnored: true } : {}),
       ...(role === 'dev'
         ? { nextRequiredStep: 'delegate_review(stage:"dev")' }
         : (role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {})),
@@ -516,6 +531,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const enforceConcurrency = typeof parentSessionId === 'string' && parentSessionId.length > 0
       && Number.isInteger(maxActiveShards) && maxActiveShards > 0
 
+    let releasePending = null
     if (enforceConcurrency) {
       let slotError = null
       await withDispatchLock(parentSessionId, async () => {
@@ -537,21 +553,29 @@ export function createRoleDelegation(ctx, internals = {}) {
           return
         }
         pendingDispatches.set(parentSessionId, (pendingDispatches.get(parentSessionId) ?? 0) + 1)
+        // Release exactly once, either as soon as the dispatch is registered
+        // in handlesMap / pureagy store (so it is not double-counted) or in finally.
+        let released = false
+        releasePending = () => {
+          if (released) return
+          released = true
+          const next = (pendingDispatches.get(parentSessionId) ?? 1) - 1
+          if (next <= 0) pendingDispatches.delete(parentSessionId)
+          else pendingDispatches.set(parentSessionId, next)
+        }
       })
       if (slotError) return slotError
     }
 
     try {
       if (roleCfg.runner === 'pureagy') {
-        return await pureagy.dispatchPureagy(agent, effectiveRole, roleCfg, args, signal)
+        // Fresh runner carries a once-only pending release so the newly written
+        // `starting` record is never double-counted during the start spawn.
+        return await makePureagyRunner(releasePending).dispatchPureagy(agent, effectiveRole, roleCfg, args, signal)
       }
-      return await dispatchDshSubagent(agent, effectiveRole, roleCfg, args, signal)
+      return await dispatchDshSubagent(agent, effectiveRole, roleCfg, args, signal, releasePending)
     } finally {
-      if (enforceConcurrency) {
-        const next = (pendingDispatches.get(parentSessionId) ?? 1) - 1
-        if (next <= 0) pendingDispatches.delete(parentSessionId)
-        else pendingDispatches.set(parentSessionId, next)
-      }
+      releasePending?.()
     }
   }
 
@@ -599,7 +623,7 @@ export function apply(ctx) {
         }
         properties.specRef = {
           type: 'string',
-          description: '可选：本次送审依据的冻结规格路径或标识，用于规格外形态冻结闸；不传时按 in-spec 处理。',
+          description: '可选：本次送审依据的冻结规格路径或标识，用于规格外形态冻结闸（仅 pureagy runner 生效并回报 outOfSpecCount，dsh_subagent 返回 specRefIgnored）；不传时按 in-spec 处理。',
         }
       }
       disposers.push(tools.register({
@@ -630,7 +654,7 @@ export function apply(ctx) {
         required: ['runId'],
         properties: {
           runId: { type: 'string', description: 'Run ID returned by delegate_design or delegate_review.' },
-          timeoutSec: { type: 'integer', description: 'Poll window in seconds (default 120, max 300).' },
+          timeoutSec: { type: 'integer', description: 'Poll window in seconds (default 120, range 1-300; out-of-range values are clamped).' },
         },
       },
       output: {

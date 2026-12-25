@@ -105,12 +105,16 @@ DSH-Pure/
 │   ├── lib/session-classifier.js   # 会话归类与 subagent/descriptor 判定（policy 与 role-delegation 共用）
 │   ├── lib/model-catalog.js        # 配置读写 + Host/agy 模型目录（不依赖隔离态 pureStateStore）
 │   ├── lib/audit-aggregator.js     # 会话审计聚合（依赖 pureStateStore + 只读会话服务）
+│   ├── lib/pureagy-runner.js       # Host pureagy Runner（受控 runDir、start/wait/cancel 子进程与自愈）
 │   ├── lib/rules-sync-core.js      # 规则安全同步核心（plan/apply/rollback + 归属校验/备份/原子写）
 │   ├── lib/rules-compose.js        # rules/AGENTS.md 合成
 │   └── preset-locale/dsh-pure/     # 唯一预设中英文文案
 ├── client/                         # DSH Client Slot 原生 React 组件（Plugins 页配置卡 + 会话上下文审计）
 │   ├── index.tsx                   # Web 客户端入口：plugins.bundle.config 配置卡（/dsh-pure RPC）+ 会话侧栏审计（commands）
 │   ├── RoleModelSettings.tsx       # 三场景（设计/开发/独立审查）+ 辅助角色共 7 个模型配置档与工作流轮次配置
+│   ├── RoleCard.tsx                # 单角色模型/执行器/超时配置卡片
+│   ├── SettingsStatusBanners.tsx   # 配置页状态与告警横幅
+│   ├── dsh-model-helpers.ts        # 模型分组、路由编解码与推理档位纯函数
 │   ├── ContextAuditPanel.tsx       # 零上下文开销审计视图（借鉴 pi-context-view）
 │   ├── role-meta.ts                # 统一角色元数据与中文标签（配置卡与审计面板共用）
 │   ├── ctx-helper.ts               # 客户端可选服务访问器
@@ -137,9 +141,10 @@ DSH-Pure/
 │   ├── dsh-pure-update.mjs         # 包更新封装脚本（更新后以新装包跑 dsh-pure-sync --apply）
 │   ├── dsh-pure-uninstall.mjs      # 完整卸载器（依赖/选择/patch 行/state/备份/AGENTS.md/临时运行）
 │   ├── lib/cli-utils.mjs           # CLI 公共 helper（isMainModule/pnpm 入口正则/共享常量再导出）
+│   ├── lib/uninstall-patch.mjs     # profile cordis.patch.yml 中本包归属行的解析与移除
 │   ├── phase0-probes.mjs           # Phase 0 实机探针清单与就绪检查
 │   └── sdk-smoke.mjs               # 隔离 SDK 冒烟脚本（initialize 校验）
-└── tests/                          # Node 回归测试（Python 测试位于 guards/ 与 skills/*/tests/）
+└── tests/                          # Node 回归测试（Python 测试位于 skills/*/tests/）
 ```
 
 **脱敏分工边界（本地 / 网关 / Web）**：本地侧是不可逆的 `[REDACTED:<Rule>]` 脱敏 —— `read`/`grep`/`glob`/`write`/`edit` 拦截 + bash 护栏 + 工具结果收口，覆盖 PEM 块、固定前缀、上下文键名与 `.env` 赋值，统一输出 `[REDACTED:<Rule>]` 且 fail-closed；网关侧（Magpie）负责可逆占位符代换（形状 `/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与出网 PII/NER/图片 OCR/流式还原，本地守卫绝不仿造该形状，并拦截把该形状写进文件（`checkWritePayload`）；Web 侧（`web_search`/`web_fetch`）同样执行 PEM 块与固定前缀脱敏，但不跑本地上下文规则；残余边界是键名非闭集，未知字段名或非模式化随机值的密钥无法保证被本地规则识别。
@@ -209,7 +214,7 @@ flowchart TB
 
 - **结论**：不再存在 `budgets` 配置、`liveness-governor.js`、`modelStep/toolCall/连续同错` 计数、`tripped` 锁存、熔断时的 `dispose()`/`subagents.interrupt()`、以及子 Agent `tools/pre-execute` 全拒。DSH 自带预设（`chat` / `standard` / `minimal` / `cordis` / `ptc`）同样没有这类上限，DSH 只有子代理递归深度 `maxDepth`、单次工具调用超时与上下文压缩阈值。
 - **保留的隔离能力**：`agent/created` fail-closed（缺记录 / storage 故障 / `aborted`）+ 角色白名单 `tools.restrict`；`pureStateStore.activeHandles: Map<childId, SubagentActivation>` 继续供 role-delegation 与 GC 判定在线句柄。
-- **统一 6 分片在途并发上限（替代旧会话级审查硬闸）**：已彻底移除旧的会话级审查硬闸（`dsh_subagent` 3 次派发上限、`pureagy` 连续 2 次 `revise`/`block` 上限、`/pure-review-unlock` 命令与 `review-gate-*` 存储）。现由 `plugin/role-delegation.js` 对每个父会话实施统一的**在途并发上限**（`DEFAULT_MAX_ACTIVE_SHARDS = 6`）：开发、审查与全部委派角色共用 6 个在途槽位（统计活跃 `dsh_subagent` handle + 未终态 `pureagy` run + 正在派发的占位），子任务完成或取消后立即释放槽位，超限时返回 `CONCURRENCY_LIMIT_REACHED`。模型应根据任务规模与文件耦合度自主决定派发 1–6 个分片，不强制打满。
+- **统一 6 分片在途并发上限（替代旧会话级审查硬闸）**：已彻底移除旧的会话级审查硬闸（`dsh_subagent` 3 次派发上限、`pureagy` 连续 2 次 `revise`/`block` 上限、`/pure-review-unlock` 命令与 `review-gate-*` 存储）。现由 `plugin/role-delegation.js` 对每个父会话实施统一的**在途并发上限**（`DEFAULT_MAX_ACTIVE_SHARDS = 6`）：开发、审查与全部委派角色共用 6 个在途槽位（统计活跃 `dsh_subagent` handle + 未终态 `pureagy` run + 正在派发的占位），子任务完成或取消后立即释放槽位，超限时返回 `CONCURRENCY_LIMIT_REACHED`。`pureagy` 派发在 run 记录落库后即撤掉 `pending` 占位以避免双计数；启动失败且无 supervisor identity / `final.json` 时直接落 `aborted`（有 artifacts 则保留 `starting` 自愈并在错误消息中返回 `runId`），`cancel` 确认 runner 已死且无 `final.json`、或 `wait` 超过宽限期后仍找不到 `runDir` / identity 时落终态释放槽位。模型应根据任务规模与文件耦合度自主决定派发 1–6 个分片，不强制打满。
 - **失控处置**：主代理用 `interrupt_agent` 终止子代理；`pureagy` 运行用 `pureagy_cancel`（超时仍由 `totalTimeoutSec` + 30s grace 约束）。
 - **热更新与工作流软预算**：角色 Config 全量声明 `.volatile()` 原地更新不撤限制；`workflow.defaultReviewRounds: 2` / `defaultDesignRounds: 2` 仍为 `puredev` 可覆盖的工作流软预算。
 

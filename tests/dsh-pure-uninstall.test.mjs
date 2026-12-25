@@ -795,3 +795,13 @@ test('an unreadable AGENTS.md or cordis.patch.yml is reported and left untouched
     fixture.cleanup()
   }
 })
+
+test('rewritePatch covers bare package name rows, no-id module rows, and near-prefix negatives', () => {
+  const bare = '- id: pure-client-host\n  name: "@local/dsh-pure"\n'
+  assert.deepEqual(rewritePatch(bare), { text: '[]\n', removedIds: ['pure-client-host'] })
+  const nearPrefix = '- id: pure-client-host\n  name: "@local/dsh-pure-extra"\n'
+  assert.deepEqual(rewritePatch(nearPrefix).removedIds, [])
+  const noId = '- name: "@local/dsh-pure/config"\n  config:\n    a: 1\n'
+  assert.deepEqual(rewritePatch(noId), { text: '[]\n', removedIds: ['(no id)'] })
+  assert.deepEqual(rewritePatch("- id: 'pure-config'\n  config:\n    a: 1\n").removedIds, ['pure-config'])
+})

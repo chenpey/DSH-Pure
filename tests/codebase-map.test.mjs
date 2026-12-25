@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -229,4 +229,133 @@ test('trailing slash matches, unknown language reports empty, and dot dirs / upp
     assert.equal(emptyProc.status, 1)
     assert.ok(emptyProc.stderr.includes('未识别到源文件导出'))
   })
+}))
+
+test('works when invoked through a symlink path', () => withTmpDir(tmp => {
+  writeFiles(tmp, {
+    'repo/lib/util.js': 'export function symlinkSafeExport() {}\n',
+    'bin-link.mjs': '',
+  })
+  rmSync(join(tmp, 'bin-link.mjs'))
+  symlinkSync(SCRIPT, join(tmp, 'bin-link.mjs'))
+  const proc = spawnSync(process.execPath, [join(tmp, 'bin-link.mjs'), join(tmp, 'repo')], {
+    stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30_000,
+  })
+  assert.equal(proc.status, 0, proc.stderr)
+  assert.ok(proc.stdout.includes('symlinkSafeExport'))
+}))
+
+test('falls back to bounded directory walk with fresh budget when git times out', () => withTmpDir(tmp => {
+  writeFiles(tmp, { 'lib/slow.js': 'export function survivedGitTimeout() {}\n' })
+  git(tmp, ['init', '-q'])
+  const binDir = join(tmp, 'fake-bin')
+  mkdirSync(binDir)
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+  writeFileSync(join(binDir, 'git'), `#!/bin/sh\nsleep 2\nexec '${realGit.replaceAll("'", "'\\''")}' "$@"\n`, { mode: 0o755 })
+  const proc = spawnSync(process.execPath, [SCRIPT, tmp], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+    timeout: 30_000,
+    env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+  })
+  assert.equal(proc.status, 0, proc.stderr)
+  assert.ok(proc.stdout.includes('survivedGitTimeout'))
+}))
+
+test('asserts exact symbol names per directory and TS export variants', () => withTmpDir(tmp => {
+  writeFiles(tmp, {
+    'kt/Models.kt': 'data class User(val id: Int)\n\nsuspend fun loadUser(): User? = null\n',
+    'app/mod.py': 'async def fetch():\n    pass\n',
+    'web/api.ts': 'export abstract class BaseRepo {}\nexport declare function typedFn(): void\nexport { BaseRepo as default, typedFn as aliasFn }\n',
+    'rs/lib.rs': 'pub struct Engine;\npub fn ignite() {}\n',
+    'rb/app.rb': 'class Widget\n  def render\n  end\nend\n',
+  })
+  const proc = runMap(tmp)
+  assert.equal(proc.status, 0, proc.stderr)
+  const namesOf = prefix => new Set((proc.stdout.split('\n').find(l => l.startsWith(`${prefix}/: `)) ?? '').split(': ')[1]?.split(', ') ?? [])
+  assert.ok(namesOf('kt').has('User'))
+  assert.ok(namesOf('app').has('fetch'))
+  const web = namesOf('web')
+  for (const n of ['BaseRepo', 'typedFn', 'aliasFn']) assert.ok(web.has(n), `missing ${n}`)
+  assert.ok(!web.has('default'))
+  assert.ok(namesOf('rs').has('ignite'))
+  assert.ok(namesOf('rb').has('Widget'))
+}))
+
+test('extracts named exports from export type { ... }', () => withTmpDir(tmp => {
+  writeFiles(tmp, {
+    'web/types.ts': 'export type { Foo, Bar as Baz }\n',
+  })
+  const proc = runMap(tmp)
+  assert.equal(proc.status, 0, proc.stderr)
+  const names = new Set((proc.stdout.split('\n').find(l => l.startsWith('web/: ')) ?? '').split(': ')[1]?.split(', ') ?? [])
+  assert.ok(names.has('Foo'), `missing Foo in ${proc.stdout}`)
+  assert.ok(names.has('Baz'), `missing Baz in ${proc.stdout}`)
+  assert.ok(!names.has('type'), `unexpected type in ${proc.stdout}`)
+}))
+
+test('slow but in-budget git rev-parse success completes normally within budget', () => withTmpDir(tmp => {
+  writeFiles(tmp, { 'lib/slow_ok.js': 'export function survivedSlowRevParse() {}\n' })
+  git(tmp, ['init', '-q'])
+  git(tmp, ['add', '-A'])
+  const binDir = join(tmp, 'fake-bin')
+  mkdirSync(binDir)
+  const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+  const quotedGit = `'${realGit.replaceAll("'", "'\\''")}'`
+  writeFileSync(
+    join(binDir, 'git'),
+    `#!/bin/sh\ncase " $* " in\n  *" rev-parse "*) sleep 0.4 ;;\nesac\nexec ${quotedGit} "$@"\n`,
+    { mode: 0o755 },
+  )
+  const started = Date.now()
+  const proc = spawnSync(process.execPath, [SCRIPT, tmp], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    encoding: 'utf8',
+    timeout: 10_000,
+    env: { ...process.env, PATH: `${binDir}:${process.env.PATH}` },
+  })
+  assert.equal(proc.status, 0, proc.stderr)
+  assert.ok(proc.stdout.includes('survivedSlowRevParse'), proc.stdout)
+  assert.ok(Date.now() - started < 2000, `took too long: ${Date.now() - started}ms`)
+}))
+
+test('tight deadline never starts ls-files and still lists exports via walk', () => {
+  withTmpDir(tmp => {
+    const repo = join(tmp, 'repo')
+    writeFiles(repo, { 'lib/tight.js': 'export function tightDeadlineExport() {}\n' })
+    git(repo, ['init', '-q'])
+    const realGit = execFileSync('which', ['git'], { encoding: 'utf8' }).trim().replaceAll("'", "'\\''")
+    const lsMarker = join(tmp, 'ls-files-called')
+    const binDir = join(tmp, 'fake-bin')
+    mkdirSync(binDir)
+    writeFileSync(
+      join(binDir, 'git'),
+      `#!/bin/sh\ncase " $* " in\n  *" ls-files "*) touch '${lsMarker}'; exit 0 ;;\nesac\nexec '${realGit}' "$@"\n`,
+      { mode: 0o755 },
+    )
+    const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}` }
+    const script = `import { buildMap } from ${JSON.stringify(SCRIPT)};`
+      + `process.stdout.write(buildMap(${JSON.stringify(repo)}, 2000, performance.now() + 1));`
+    const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+      env,
+      timeout: 30_000,
+    })
+    assert.equal(proc.status, 0, proc.stderr)
+    assert.ok(proc.stdout.includes('tightDeadlineExport'), proc.stdout)
+    assert.equal(existsSync(lsMarker), false, 'ls-files must not be invoked under an exhausted tight deadline')
+  })
+})
+
+test('export braces without space and export type braces without space are extracted', () => withTmpDir(tmp => {
+  writeFiles(tmp, {
+    'lib/nospace.ts': 'const Foo = 1; const Bar = 2;\nexport{Foo, Bar as Baz}\n',
+    'lib/types.ts': 'export type{Bar}\n',
+  })
+  const proc = runMap(tmp)
+  assert.equal(proc.status, 0, proc.stderr)
+  assert.ok(proc.stdout.includes('Foo'))
+  assert.ok(proc.stdout.includes('Baz'))
+  assert.ok(proc.stdout.includes('Bar'))
 }))

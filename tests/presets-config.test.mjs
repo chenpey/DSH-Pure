@@ -476,3 +476,20 @@ test('preset pure services are isolated from the root realm and plugin inject de
     assert.ok(mod.inject.every(name => typeof name === 'string'), `${spec} inject entries must be strings`)
   }
 })
+
+test('package.json files and non-wildcard exports point to existing paths and redaction checksum matches', async () => {
+  const { existsSync } = await import('node:fs')
+  const { createHash } = await import('node:crypto')
+  const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
+  for (const entry of pkg.files) {
+    if (entry.startsWith('!') || entry.includes('*')) continue
+    assert.ok(existsSync(join(ROOT, entry)), `package.json files entry missing on disk: ${entry}`)
+  }
+  for (const [key, target] of Object.entries(pkg.exports)) {
+    if (key.includes('*') || key === './package.json') continue
+    assert.ok(existsSync(join(ROOT, target)), `package.json export ${key} target missing: ${target}`)
+  }
+  const jsonBytes = readFileSync(join(ROOT, 'guards', 'redaction-rules.json'))
+  const expectedHash = readFileSync(join(ROOT, 'guards', 'redaction-rules.sha256'), 'utf8').trim().split(/\s+/u)[0]
+  assert.equal(createHash('sha256').update(jsonBytes).digest('hex'), expectedHash)
+})

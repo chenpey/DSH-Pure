@@ -2,6 +2,7 @@
  * Pure model-catalog, route-encoding, and reasoning-effort helpers for
  * `RoleModelSettings.tsx` and `RoleCard.tsx`.
  */
+import { numericRuleFor, isValidNumericText, isActiveNumericDraft } from './numeric-drafts.js'
 
 export const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const PUREAGY_EFFORT = 'inherit'
@@ -112,4 +113,93 @@ export function snapshotConfig(config: any): string {
   } catch {
     return ''
   }
+}
+
+/** Serialize drafts with sorted keys so key order never counts as a change. */
+export function normalizeDrafts(drafts: Record<string, string> | null | undefined): string {
+  const sorted: Record<string, string> = {}
+  for (const key of Object.keys(drafts ?? {}).sort()) sorted[key] = (drafts as Record<string, string>)[key]
+  return JSON.stringify(sorted)
+}
+
+/** True when config fields or raw numeric drafts changed after a save was submitted. */
+export function hasUnsavedChangesSince(
+  submittedConfigSnapshot: string,
+  submittedDraftsSnapshot: string,
+  latestConfig: any,
+  latestDrafts: Record<string, string>,
+): boolean {
+  let submittedDrafts: Record<string, string> = {}
+  try {
+    const parsed = JSON.parse(submittedDraftsSnapshot || '{}')
+    if (parsed && typeof parsed === 'object') submittedDrafts = parsed
+  } catch {}
+  return snapshotConfig(latestConfig) !== submittedConfigSnapshot
+    || normalizeDrafts(latestDrafts) !== normalizeDrafts(submittedDrafts)
+}
+
+/**
+ * Drop valid numeric drafts whose numeric value already equals the current
+ * config field (e.g. `"02"` committed as 2). Invalid, non-equivalent, or
+ * inactive drafts are kept.
+ */
+export function filterEquivalentDrafts(
+  drafts: Record<string, string> | null | undefined,
+  config: any,
+): Record<string, string> {
+  const next: Record<string, string> = {}
+  for (const [key, raw] of Object.entries(drafts ?? {})) {
+    const rule = numericRuleFor(key)
+    if (!rule || !isActiveNumericDraft(key, config)) continue
+    const timeoutMatch = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u.exec(key)
+    const value = key === 'workflow.defaultDesignRounds'
+      ? config?.workflow?.defaultDesignRounds
+      : key === 'workflow.defaultReviewRounds'
+        ? config?.workflow?.defaultReviewRounds
+        : timeoutMatch
+          ? config?.roles?.[timeoutMatch[1]]?.totalTimeoutSec
+          : undefined
+    if (
+      isValidNumericText(raw, rule) && value !== undefined && Number(raw) === value
+    ) continue
+    next[key] = raw
+  }
+  return next
+}
+
+/** Snapshot the last-seen pureagy and DSH role settings after a Host reload. */
+export function collectRunnerMemory(config: any): {
+  pureagy: Record<string, { model: string; totalTimeoutSec: number }>
+  dsh: Record<string, { provider: string; model: string; reasoningEffort: string }>
+} {
+  const entries = Object.entries(config?.roles ?? {})
+  return {
+    pureagy: Object.fromEntries(
+      entries
+        .filter(([, r]: any) => r?.runner === 'pureagy')
+        .map(([k, r]: any) => [k, { model: String(r.model ?? ''), totalTimeoutSec: r.totalTimeoutSec ?? 1200 }]),
+    ),
+    dsh: Object.fromEntries(
+      entries
+        .filter(([, r]: any) => r?.runner === 'dsh_subagent')
+        .map(([k, r]: any) => [k, {
+          provider: String(r.provider ?? 'inherit'),
+          model: String(r.model ?? 'inherit'),
+          reasoningEffort: r.reasoningEffort ? String(r.reasoningEffort) : 'high',
+        }]),
+    ),
+  }
+}
+
+/** Fallback effort for a DSH role (`''`/nullish → `'high'`). */
+export function resolveDshEffort(value: unknown): string {
+  return value != null && String(value).trim() !== '' ? String(value).trim() : 'high'
+}
+
+/** Pick a reasoning effort supported by the target route's option list. */
+export function effortForRouteOptions(options: string[], value: unknown): string {
+  const effort = value ? String(value) : ''
+  if (options.includes(effort)) return effort
+  if (options.includes('high')) return 'high'
+  return options.includes('inherit') ? 'inherit' : (options[0] ?? 'high')
 }

@@ -337,7 +337,8 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(roleCard, /未授权/u)
   assert.match(modelHelpers, /export function dshReasoningOptions/u)
   assert.match(modelHelpers, /id\.toLowerCase\(\) !== 'off'/u)
-  assert.match(roleCard, /nextOptions\.includes\(String\(rc\.reasoningEffort\)\) \? rc\.reasoningEffort : 'high'/u)
+  assert.match(roleCard, /effortForRouteOptions\(nextOptions, rc\.reasoningEffort\)/u)
+  assert.match(roleCard, /const currentEffort = resolveDshEffort\(rc\.reasoningEffort\)/u)
   assert.ok(!settings.includes('DSH Provider') && !roleCard.includes('DSH Provider'), 'the free-text DSH Provider input is replaced by the official-style model select')
   assert.match(bundle, /dshSelectionEnabled/u)
   assert.match(bundle, /dshCatalog/u)
@@ -362,8 +363,8 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   // Both DSH-effort fallbacks (switching in, and an unrecognized value) must be high.
   assert.match(
     settings,
-    /patch\.reasoningEffort \?\? \(current\.runner === 'dsh_subagent' \? current\.reasoningEffort : 'high'\)/u,
-    'switching to dsh_subagent must start from the high default effort',
+    /patch\.reasoningEffort \?\? \(rememberedDsh \? rememberedDsh\.reasoningEffort : 'high'\)/u,
+    'switching to dsh_subagent must start from the remembered or high default effort',
   )
   assert.match(
     settings,
@@ -596,4 +597,85 @@ test('review prompting tells the reviewer to mark specScope so out-of-spec findi
     assert.ok(roleReview.includes(phrase), `role-review.md must mention ${phrase}`)
   }
   assert.ok(roleReview.includes('不要求扩写实现分支'), 'role-review.md must keep the no-widening rule')
+})
+
+test('client model helpers and unsaved-changes guard are unit-tested directly', async () => {
+  const helpers = await import('../client/dsh-model-helpers.ts')
+  assert.deepEqual(helpers.decodeDshRoute(helpers.encodeDshRoute('prov', 'm"odel')), { provider: 'prov', model: 'm"odel' })
+  assert.equal(helpers.decodeDshRoute('inherit')?.provider, 'inherit')
+  assert.equal(helpers.decodeDshRoute('not-json'), null)
+  const { authorizedKeys, groups } = helpers.buildDshModelGroups(
+    [{ provider: 'p', model: 'm1', reasoningEfforts: [{ id: 'high' }, { id: 'off' }] }],
+    [{ provider: '', model: 'no-prov' }, { provider: 'p', model: 'm1' }],
+  )
+  assert.equal(authorizedKeys.size, 2)
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].models.length, 1)
+
+  const cfg = { roles: { dev: { model: 'a' } }, workflow: { defaultReviewRounds: 2 } }
+  const snap = helpers.snapshotConfig(cfg)
+  assert.equal(helpers.hasUnsavedChangesSince(snap, '{}', cfg, {}), false)
+  assert.equal(helpers.hasUnsavedChangesSince(snap, '{}', { ...cfg, roles: { dev: { model: 'b' } } }, {}), true)
+  assert.equal(helpers.hasUnsavedChangesSince(snap, '{}', cfg, { 'roles.pureagy.totalTimeoutSec': '' }), true, 'draft-only edits during save must not be silently cleared')
+
+  // Draft key order never counts as an edit (both string and JSON snapshots).
+  assert.equal(helpers.hasUnsavedChangesSince(snap, '{"b":"2","a":"1"}', cfg, { a: '1', b: '2' }), false)
+  assert.equal(helpers.hasUnsavedChangesSince(snap, helpers.normalizeDrafts({ b: '2', a: '1' }), cfg, { a: '1', b: '2' }), false)
+  assert.equal(helpers.hasUnsavedChangesSince(snap, '{"a":"1","b":"2"}', cfg, { a: '1', b: '3' }), true)
+
+  // P1-5: equivalent numeric drafts ("1200"/"01200") are cleaned up without
+  // leaving phantom unsaved changes, while invalid or differing drafts stay.
+  const numericCfg = {
+    roles: { design: { runner: 'pureagy', model: 'gemini-pro-high', totalTimeoutSec: 1200 } },
+    workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2 },
+  }
+  assert.deepEqual(helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '01200' }, numericCfg), {})
+  assert.deepEqual(helpers.filterEquivalentDrafts({ 'workflow.defaultDesignRounds': '2' }, numericCfg), {})
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({
+      'roles.design.totalTimeoutSec': '',
+      'workflow.defaultDesignRounds': '3',
+    }, numericCfg),
+    { 'roles.design.totalTimeoutSec': '', 'workflow.defaultDesignRounds': '3' },
+  )
+  const cleaned = helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '1200' }, numericCfg)
+  assert.equal(helpers.hasUnsavedChangesSince(helpers.snapshotConfig(numericCfg), '{}', numericCfg, cleaned), false)
+
+  // Runner memory and effort fallbacks.
+  const memory = helpers.collectRunnerMemory({
+    roles: {
+      design: { runner: 'pureagy', model: 'gemini-pro-high', totalTimeoutSec: 1800 },
+      review: { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: '' },
+    },
+  })
+  assert.deepEqual(memory.pureagy, { design: { model: 'gemini-pro-high', totalTimeoutSec: 1800 } })
+  assert.deepEqual(memory.dsh, { review: { provider: 'p', model: 'm', reasoningEffort: 'high' } })
+  assert.equal(helpers.resolveDshEffort(''), 'high')
+  assert.equal(helpers.resolveDshEffort(null), 'high')
+  assert.equal(helpers.resolveDshEffort('medium'), 'medium')
+  assert.equal(helpers.effortForRouteOptions(['inherit', 'low', 'medium'], ''), 'inherit')
+  assert.equal(helpers.effortForRouteOptions(['inherit', 'low', 'high'], 'medium'), 'high')
+  assert.equal(helpers.effortForRouteOptions(['inherit', 'low', 'high'], 'low'), 'low')
+
+  // Source contracts: loadConfig resets both runner refs and numeric draft edits clear stale banners.
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const loadSlice = settings.slice(settings.indexOf('const loadConfig ='), settings.indexOf('const loadModels ='))
+  assert.match(loadSlice, /lastPureagyRef\.current = memory\.pureagy/u)
+  assert.match(loadSlice, /lastDshRef\.current = memory\.dsh/u)
+  const draftFnSlice = settings.slice(settings.indexOf('const updateNumericDraft ='), settings.indexOf('const handleSave ='))
+  assert.match(draftFnSlice, /setError\(null\)/u)
+})
+
+test('RoleCard gates unauthorized-model warning on modelsReady', () => {
+  const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  assert.match(roleCard, /!isDshInherit && modelsReady && !dshCurrentRouteAuthorized/u)
+})
+
+test('handleSave updates baseline to saved config even when editedDuringSave is true', () => {
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const saveSlice = settings.slice(settings.indexOf('const handleSave ='), settings.indexOf('const dshAuthorized ='))
+  const ifIdx = saveSlice.indexOf('if (!editedDuringSave)')
+  const baselineIdx = saveSlice.indexOf('setBaseline(snapshotConfig(savedBaseline))')
+  assert.ok(baselineIdx !== -1 && baselineIdx < ifIdx, 'savedBaseline must be set before branching on editedDuringSave')
+  assert.equal(saveSlice.slice(ifIdx).includes('setBaseline('), false, 'branch bodies must not overwrite baseline inconsistently')
 })

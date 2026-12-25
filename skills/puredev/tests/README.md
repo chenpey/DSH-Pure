@@ -4,7 +4,7 @@
 
 ```sh
 npm test        # Node 单元与集成回归测试
-npm run test:py # Python guards 与 pureagy 回归测试
+npm run test:py # skills/pureagy/tests 与 puredev/tests/test_ledger.py 回归测试
 ```
 
 版本历史见 [CHANGELOG](../CHANGELOG.md)。

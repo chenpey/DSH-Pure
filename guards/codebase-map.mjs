@@ -17,6 +17,8 @@ const MAX_FILES = 2000
 // shortcut: 候选集上限 10000（5×MAX_FILES），更大仓库需提高上限或改为流式索引
 const MAX_CANDIDATES = MAX_FILES * 5
 const TOTAL_BUDGET_MS = 950
+const WALK_FALLBACK_BUDGET_MS = 400
+const READ_MIN_BUDGET_MS = 250
 const GIT_TIMEOUT_MS = 1000
 const MAX_DEPTH = 4
 const MAX_READ_BYTES = 65536
@@ -30,8 +32,8 @@ const NAME_RE = /^(?:type\s+)?(?:[\w$]+\s+as\s+)?([A-Za-z_$][\w$]*(?:\.[A-Za-z_$
 const PATTERNS = {
   py: [/^(?:async\s+)?def\s+([A-Za-z]\w*)/gm, /^class\s+([A-Za-z]\w*)/gm],
   js: [
-    /^export\s+(?:default\s+)?(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm,
-    /^export\s*\{([^}]*)\}/gm,
+    /^export\s+(?:default\s+)?(?:declare\s+|abstract\s+)*(?:async\s+)?(?:function\*?|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm,
+    /^export(?:\s+type\s*|\s*)\{([^}]{0,4096})\}/gm,
   ],
   go: [/^func\s+(?:\([^)]*\)\s*)?([A-Z]\w*)/gm, /^type\s+([A-Z]\w*)/gm],
   rs: [/^pub\s+(?:async\s+)?(?:fn|struct|enum|trait|type)\s+(\w+)/gm],
@@ -69,7 +71,7 @@ function nowMs() {
 }
 
 function runGit(root, timeoutMs, args) {
-  return execFileSync('git', ['-c', 'core.quotepath=false', ...args], {
+  return execFileSync('git', ['-c', 'core.quotepath=false', '-c', 'core.fsmonitor=false', ...args], {
     cwd: root,
     stdio: ['ignore', 'pipe', 'pipe'],
     encoding: 'utf8',
@@ -147,23 +149,29 @@ function walkFiles(root, deadline) {
   return selectTopCandidates(results)
 }
 
-function listFiles(root, deadline) {
+function listFiles(root, deadline, limitMs) {
   try {
-    const topOut = runGit(root, deadline - nowMs(), ['rev-parse', '--show-toplevel']).trim()
-    if (topOut && isInsideOrSame(realpathSync(topOut), realpathSync(root))) {
-      const listed = runGit(root, deadline - nowMs(), ['ls-files', '--cached', '--others', '--exclude-standard'])
-      const candidates = []
-      const lines = listed.split(/\r?\n/)
-      for (const line of lines) {
-        if (nowMs() > deadline) break
-        if (line && isCandidate(line)) candidates.push(line)
+    const remaining = deadline - nowMs()
+    if (remaining > 0) {
+      const topOut = runGit(root, Math.min(GIT_TIMEOUT_MS, remaining), ['rev-parse', '--show-toplevel']).trim()
+      const lsRemaining = deadline - nowMs()
+      // rev-parse 慢成功耗尽 deadline 时不再发起 ls-files，直接回退目录遍历
+      if (lsRemaining > 0 && topOut && isInsideOrSame(realpathSync(topOut), realpathSync(root))) {
+        const listed = runGit(root, lsRemaining, ['ls-files', '--cached', '--others', '--exclude-standard'])
+        const candidates = []
+        const lines = listed.split(/\r?\n/)
+        const parseDeadline = Math.min(limitMs - READ_MIN_BUDGET_MS, Math.max(deadline, nowMs() + READ_MIN_BUDGET_MS))
+        for (const line of lines) {
+          if (nowMs() > parseDeadline) break
+          if (line && isCandidate(line)) candidates.push(line)
+        }
+        return selectTopCandidates(candidates)
       }
-      return selectTopCandidates(candidates)
     }
   } catch {
-    // 非 git 仓库，或 git 不可用/超时：退回限深目录遍历
+    // 非 git 仓库，或 git 不可用/超时（rev-parse 失败时不再二次调用 ls-files）：退回目录遍历
   }
-  return walkFiles(root, deadline)
+  return walkFiles(root, Math.min(limitMs - READ_MIN_BUDGET_MS, nowMs() + WALK_FALLBACK_BUDGET_MS))
 }
 
 export function namesIn(relPath, text) {
@@ -177,7 +185,7 @@ export function namesIn(relPath, text) {
     while ((match = pattern.exec(text)) !== null) {
       for (const rawPart of match[1].split(',')) {
         const parsed = NAME_RE.exec(rawPart.trim())
-        if (parsed && !parsed[1].startsWith('_') && !seen.has(parsed[1])) {
+        if (parsed && parsed[1] !== 'default' && !parsed[1].startsWith('_') && !seen.has(parsed[1])) {
           seen.add(parsed[1])
           names.push(parsed[1])
         }
@@ -199,8 +207,13 @@ function readHeadUtf8(filePath) {
 }
 
 export function buildMap(root, budget = 2000, deadline = nowMs() + TOTAL_BUDGET_MS) {
+  const startMs = nowMs()
   const absRoot = resolve(root)
-  const listed = listFiles(absRoot, deadline)
+  const effectiveLimit = Math.min(
+    deadline + WALK_FALLBACK_BUDGET_MS + READ_MIN_BUDGET_MS,
+    startMs + TOTAL_BUDGET_MS + WALK_FALLBACK_BUDGET_MS + READ_MIN_BUDGET_MS,
+  )
+  const listed = listFiles(absRoot, Math.min(deadline, effectiveLimit - READ_MIN_BUDGET_MS), effectiveLimit)
   const files = []
   for (const relPath of listed) {
     if (files.length >= MAX_FILES) break
@@ -214,8 +227,11 @@ export function buildMap(root, budget = 2000, deadline = nowMs() + TOTAL_BUDGET_
   }
 
   const perDir = new Map()
+  // listFiles 的 git 超时/目录遍历可能已耗尽原 deadline；在 effectiveLimit 内给读取阶段少量保底，
+  // 避免候选集非空却输出空地图，同时不无视调用方传入的紧 deadline。
+  const readDeadline = Math.min(effectiveLimit, Math.max(deadline, nowMs() + READ_MIN_BUDGET_MS))
   for (const relPath of files) {
-    if (nowMs() > deadline) break
+    if (nowMs() > readDeadline) break
     let text
     try {
       text = readHeadUtf8(join(absRoot, relPath))
@@ -280,7 +296,14 @@ function parseCliArgs(argv) {
   return { root, budget: Math.max(budget, 16) }
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+const isMain = (() => {
+  if (!process.argv[1]) return false
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))
+  } catch {
+    return resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+  }
+})()
 if (isMain) {
   const { root, budget } = parseCliArgs(process.argv.slice(2))
   const text = buildMap(root, budget, nowMs() + TOTAL_BUDGET_MS)

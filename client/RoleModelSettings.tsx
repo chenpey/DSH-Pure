@@ -21,7 +21,7 @@
  *  - `delegate_review` selects `designReview` (stage "design"), `review`
  *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
  */
-import React, { useState, useCallback, useEffect } from 'react'
+import React, { useState, useCallback, useEffect, useRef } from 'react'
 import type { HostSettingsRpcClient } from './index.tsx'
 import { ROLE_META, type RoleMeta } from './role-meta.ts'
 import {
@@ -34,6 +34,9 @@ import {
   DSH_EFFORTS,
   buildDshModelGroups,
   snapshotConfig,
+  filterEquivalentDrafts,
+  collectRunnerMemory,
+  resolveDshEffort,
 } from './dsh-model-helpers.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
@@ -70,6 +73,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // Keep raw numeric text while editing so clearing a field never writes 0/NaN;
   // validity gates Save instead.
   const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({})
+  const latestConfigRef = useRef<any>(null)
+  latestConfigRef.current = config
+  const latestDraftsRef = useRef<Record<string, string>>({})
+  latestDraftsRef.current = numericDrafts
+  const lastPureagyRef = useRef<Record<string, { model: string; totalTimeoutSec: number }>>({})
+  const lastDshRef = useRef<Record<string, { provider: string; model: string; reasoningEffort: string }>>({})
 
   const loadConfig = useCallback(async () => {
     setLoading(true)
@@ -77,6 +86,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     setNotice(null)
     try {
       const cfg = await rpc.getConfig()
+      const memory = collectRunnerMemory(cfg)
+      lastPureagyRef.current = memory.pureagy
+      lastDshRef.current = memory.dsh
       setConfig(cfg)
       setBaseline(snapshotConfig(cfg))
       setNumericDrafts({})
@@ -125,28 +137,50 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       })
     }
     setNotice(null)
+    setError(null)
     setConfig((prev: any) => {
       if (!prev) return prev
       const current = prev.roles[role]
       const nextRunner = (patch.runner ?? current.runner) as string
       let nextRole: Record<string, unknown>
       if (nextRunner === 'pureagy') {
+        if (current.runner === 'dsh_subagent') {
+          lastDshRef.current[role] = {
+            provider: String(current.provider ?? 'inherit'),
+            model: String(current.model ?? 'inherit'),
+            reasoningEffort: resolveDshEffort(current.reasoningEffort),
+          }
+        }
         // pureagy model and reasoning effort travel together (slug suffix).
+        const remembered = current.runner === 'pureagy' ? null : lastPureagyRef.current[role]
         nextRole = {
           runner: 'pureagy',
-          model: patch.model !== undefined ? patch.model : (current.runner === 'pureagy' ? current.model : ''),
+          model: patch.model !== undefined ? patch.model : (current.runner === 'pureagy' ? current.model : (remembered?.model ?? '')),
           reasoningEffort: 'inherit',
-          totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === 'pureagy' ? current.totalTimeoutSec : 1200),
+          totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === 'pureagy' ? current.totalTimeoutSec : (remembered?.totalTimeoutSec ?? 1200)),
         }
+        lastPureagyRef.current[role] = { model: nextRole.model as string, totalTimeoutSec: nextRole.totalTimeoutSec as number }
       } else {
-        // Switching a role onto DSH subagents starts from the default effort
-        // (high); an existing DSH role keeps its own choice unless it is retired.
-        const rawEffort = String(patch.reasoningEffort ?? (current.runner === 'dsh_subagent' ? current.reasoningEffort : 'high'))
+        if (current.runner === 'pureagy') {
+          lastPureagyRef.current[role] = {
+            model: String(current.model ?? ''),
+            totalTimeoutSec: current.totalTimeoutSec ?? 1200,
+          }
+        }
+        // Switching back to a DSH subagent restores its remembered route and
+        // effort (or starts from the default effort high).
+        const rememberedDsh = current.runner === 'dsh_subagent' ? current : lastDshRef.current[role]
+        const rawEffort = String(patch.reasoningEffort ?? (rememberedDsh ? rememberedDsh.reasoningEffort : 'high'))
         nextRole = {
           runner: 'dsh_subagent',
-          provider: patch.provider !== undefined ? patch.provider : (current.runner === 'dsh_subagent' ? current.provider : 'inherit'),
-          model: patch.model !== undefined ? patch.model : (current.runner === 'dsh_subagent' ? current.model : 'inherit'),
+          provider: patch.provider !== undefined ? patch.provider : (rememberedDsh ? rememberedDsh.provider : 'inherit'),
+          model: patch.model !== undefined ? patch.model : (rememberedDsh ? rememberedDsh.model : 'inherit'),
           reasoningEffort: DSH_EFFORTS.includes(rawEffort) ? rawEffort : 'high',
+        }
+        lastDshRef.current[role] = {
+          provider: String(nextRole.provider),
+          model: String(nextRole.model),
+          reasoningEffort: String(nextRole.reasoningEffort),
         }
       }
       return { ...prev, roles: { ...prev.roles, [role]: nextRole } }
@@ -155,6 +189,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
   const updateWorkflowField = (field: 'defaultDesignRounds' | 'defaultReviewRounds', value: number) => {
     setNotice(null)
+    setError(null)
     setConfig((prev: any) => {
       if (!prev) return prev
       return {
@@ -168,6 +203,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   }
 
   const updateNumericDraft = (key: string, raw: string, commit: (value: number) => void) => {
+    setError(null)
+    setNotice(null)
     setNumericDrafts(prev => ({ ...prev, [key]: raw }))
     const rule = numericRuleFor(key)
     if (rule && isValidNumericText(raw, rule)) {
@@ -185,25 +222,49 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     setSaving(true)
     setError(null)
     setNotice(null)
+    const submittedSnapshot = snapshotConfig(config)
     try {
       const saved = await rpc.saveConfig({
         roles: config.roles,
         workflow: config.workflow,
       })
       const persisted = saved?.persisted === true
+      let nextConfig: any = null
       if (saved && typeof saved === 'object' && saved.roles && saved.workflow) {
-        const { persisted: _p, ...nextConfig } = saved
-        setConfig(nextConfig)
-        setBaseline(snapshotConfig(nextConfig))
-      } else if (config) {
-        setBaseline(snapshotConfig(config))
+        const { persisted: _p, ...rest } = saved
+        nextConfig = rest
       }
-      setNumericDrafts({})
-      setNotice(
-        persisted
-          ? { kind: 'success', text: '配置已保存并热更新，无需重启或重新加载。' }
-          : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。' },
-      )
+      const currentConfig = latestConfigRef.current
+      const remainingDrafts = filterEquivalentDrafts(latestDraftsRef.current, currentConfig)
+      const remainingInvalid = listInvalidNumericDrafts(remainingDrafts, currentConfig).length > 0
+      const editedDuringSave = snapshotConfig(currentConfig) !== submittedSnapshot
+        || Object.keys(remainingDrafts).length > 0
+
+      // Baseline always tracks what Host just saved (B), even when local state
+      // diverged during the save (e.g. user reverted to A) — otherwise config
+      // would falsely equal baseline and lock Save while Host runs B.
+      const savedBaseline = nextConfig ?? config
+      if (savedBaseline) setBaseline(snapshotConfig(savedBaseline))
+
+      if (!editedDuringSave) {
+        if (nextConfig) setConfig(nextConfig)
+        setNumericDrafts({})
+        setNotice(
+          persisted
+            ? { kind: 'success', text: '配置已保存并热更新，无需重启或重新加载。' }
+            : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。' },
+        )
+      } else {
+        setNumericDrafts(remainingDrafts)
+        const editorWarn = 'Host 未提供 configEditor，重启后不会保留。'
+        const head = remainingInvalid
+          ? '保存期间有未完成的修改，请确认后再保存'
+          : '已保存提交时的配置；保存期间产生的新修改尚未保存，请确认后再保存一次'
+        setNotice({
+          kind: 'warn',
+          text: persisted ? `${head}。` : `${head}；${editorWarn}`,
+        })
+      }
     } catch (err: any) {
       setError(err?.message ?? String(err))
     } finally {
@@ -238,6 +299,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       agyModels={agyModels}
       agyError={agyError}
       numericDrafts={numericDrafts}
+      modelsReady={models !== null}
       numericInvalid={numericInvalid}
       onUpdateRoleField={updateRoleField}
       onUpdateNumericDraft={updateNumericDraft}

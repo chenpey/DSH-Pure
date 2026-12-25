@@ -1333,3 +1333,388 @@ test('review schema specScope is optional and validates enum; out-of-spec findin
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
 })
+
+test('pureagy start failure without supervisor artifacts frees the concurrency slot (no permanent leak)', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-conc-startfail-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, normalizePureConfig({ roles: { design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 } } }))
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: () => ({ status: null, stdout: '', stderr: '', error: new Error('spawn python3 ENOENT') }),
+    })
+    const agent = { id: 'sess-leak', session: { id: 'sess-leak', header: { cwd: pureagyRoot }, events: [] } }
+    for (let i = 0; i < 6; i++) {
+      const r = await delegation.dispatchRole(agent, 'design', { prompt: `try ${i}` })
+      assert.equal(r.error.info.code, 'PUREAGY_START_FAILED')
+    }
+    const runs = await store.listPureagyRunsByParent('sess-leak')
+    assert.equal(runs.length, 6)
+    for (const run of runs) assert.equal(run.status, 'aborted')
+    // dev (dsh_subagent) dispatch for this session must still be allowed
+    services.set('subagents', { listAuthorizedModels: async () => [], startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}) }) })
+    const dev = await delegation.dispatchRole(agent, 'dev', { prompt: 'still has budget' })
+    assert.equal(dev.isError, false, JSON.stringify(dev.error ?? {}))
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy start timeout with identity returns runId in message and cancel of gone runner settles failed', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-conc-cancel-gone-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, normalizePureConfig({ roles: { design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 } } }))
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    let mode = 'timeout-start'
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: (_py, _r, args) => {
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        if (mode === 'timeout-start') {
+          mkdirSync(runDir, { recursive: true })
+          writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 1, pgid: 1 }))
+          return { status: null, stdout: '', stderr: '', error: new Error('Runner timed out after 30000ms') }
+        }
+        return { status: 1, stdout: '', stderr: '[pureagy] ERROR runner is gone without final.json' }
+      },
+    })
+    const agent = { id: 'sess-gone', session: { id: 'sess-gone', header: { cwd: pureagyRoot }, events: [] } }
+    const failedStart = await delegation.dispatchRole(agent, 'design', { prompt: 'start timeout' })
+    assert.equal(failedStart.error.info.code, 'PUREAGY_START_FAILED')
+    const [rec] = await store.listPureagyRunsByParent('sess-gone')
+    assert.equal(rec.status, 'starting')
+    assert.ok(failedStart.error.message.includes(rec.runId), 'error message must expose runId so caller can wait/cancel')
+    mode = 'gone'
+    const canceled = await delegation.handlePureagyCancel(agent, { runId: rec.runId })
+    assert.equal(canceled.isError, false)
+    assert.equal(canceled.value.status, 'failed')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('in-flight pureagy start is not double-counted between its store reservation and pending placeholder', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-conc-double-'))
+  let releaseStart
+  let signalReserved
+  const reserved = new Promise(r => { signalReserved = r })
+  const startGate = new Promise(r => { releaseStart = r })
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([
+      ['storage', storage],
+      ['subagents', {
+        listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+        startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}) }),
+      }],
+    ])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, normalizePureConfig({
+      roles: {
+        design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 },
+        dev: { runner: 'dsh_subagent', provider: 'p', model: 'm' },
+      },
+    }))
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const origReserve = store.reservePureagyRun.bind(store)
+    store.reservePureagyRun = async rec => {
+      await origReserve(rec)
+      signalReserved()
+    }
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: async (_py, _r, args) => {
+        if (args[0] !== 'start') return { status: 0, stdout: 'WAIT status=running', stderr: '' }
+        await startGate
+        return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+      },
+    })
+    const agent = { id: 'sess-double', session: { id: 'sess-double', header: { cwd: pureagyRoot }, events: [] } }
+    for (let i = 0; i < 4; i++) {
+      assert.equal((await delegation.dispatchRole(agent, 'dev', { prompt: `dev ${i}` })).isError, false)
+    }
+    const inflight = delegation.dispatchRole(agent, 'design', { prompt: 'slow agy start' })
+    await reserved
+    // 4 dev handles + 1 reserved pureagy = 5 actual shards; the 6th must succeed.
+    const sixth = await delegation.dispatchRole(agent, 'dev', { prompt: 'sixth real shard' })
+    assert.equal(sixth.isError, false, JSON.stringify(sixth.error ?? {}))
+    releaseStart()
+    const started = await inflight
+    assert.equal(started.isError, false)
+  } finally {
+    releaseStart?.()
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy cancel/wait release slots on runner-gone or corrupt/missing identity and clamp non-integer timeoutSec', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-conc-recover-'))
+  let clock = 1_000_000
+  const cleanup = []
+  try {
+    const makeRunnerDelegation = spawnImpl => {
+      const storage = createMemoryStorage()
+      const services = new Map([['storage', storage]])
+      const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+      applyConfig(ctx, normalizePureConfig({ roles: { design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 } } }))
+      const store = createStateStore(ctx, { now: () => clock, activeHandles: new Map() })
+      services.set('pureStateStore', store)
+      services.set('pureService', createPureService(ctx))
+      const delegation = createRoleDelegation(ctx, { pureagyRoot, now: () => clock, startingGraceMs: 60_000, spawnRunner: spawnImpl })
+      return { store, delegation }
+    }
+    const makeRunningRun = async (store, suffix, { identity = 'valid' } = {}) => {
+      const runId = `agy-design-${suffix}`
+      const runDir = join(pureagyRoot, runId)
+      mkdirSync(runDir, { recursive: true })
+      if (identity === 'valid') writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 123, pgid: 123 }))
+      else if (identity === 'corrupt') writeFileSync(join(runDir, '.pureagy-supervisor.json'), '{bad')
+      cleanup.push(runDir)
+      await store.reservePureagyRun({ runId, runDir, parentSessionId: 'sess-rec', role: 'design', model: 'des-high' })
+      await store.updatePureagyRun(runId, { status: 'running' })
+      clock = 1_000_000
+      return runId
+    }
+
+    // 1. status 1 with error on stdout + warning noise on stderr -> failed (not PUREAGY_CANCEL_FAILED)
+    {
+      const { store, delegation } = makeRunnerDelegation(() => ({ status: 1, stdout: '[pureagy] ERROR runner is gone without final.json\n', stderr: 'UserWarning: noise\n', error: null }))
+      const runId = await makeRunningRun(store, 'gone-stdout')
+      const res = await delegation.handlePureagyCancel({ id: 'sess-rec' }, { runId })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      assert.equal(res.value.status, 'failed')
+      assert.equal((await store.getPureagyRun(runId)).status, 'failed')
+    }
+
+    // 2. running runDir without identity, cancel exit 2 stderr missing identity -> failed
+    {
+      const { store, delegation } = makeRunnerDelegation(() => ({ status: 2, stdout: '', stderr: 'pureagy: run directory has no readable .pureagy-supervisor.json; was it started with `start`?', error: null }))
+      const runId = await makeRunningRun(store, 'missing-id', { identity: 'missing' })
+      const res = await delegation.handlePureagyCancel({ id: 'sess-rec' }, { runId })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      assert.equal(res.value.status, 'failed')
+    }
+
+    // 2b. cancel exit 2 with supervisor identity is invalid -> failed
+    {
+      const { store, delegation } = makeRunnerDelegation(() => ({ status: 2, stdout: '', stderr: 'pureagy: run directory supervisor identity is invalid', error: null }))
+      const runId = await makeRunningRun(store, 'invalid-id', { identity: 'corrupt' })
+      const res = await delegation.handlePureagyCancel({ id: 'sess-rec' }, { runId })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      assert.equal(res.value.status, 'failed')
+    }
+
+    // 3. wait exit 2 with corrupt identity file present -> failed after grace via createdAt + PUREAGY_RUN_LOST
+    {
+      const { store, delegation } = makeRunnerDelegation(() => ({ status: 2, stderr: 'pureagy: run directory has no readable .pureagy-supervisor.json', stdout: '' }))
+      const runId = await makeRunningRun(store, 'wait-corrupt', { identity: 'corrupt' })
+      // Advance updatedAt by 30s via the store clock while createdAt stays at 1_000_000:
+      // at clock=1_061_000, createdAt age is 61s (past grace) but updatedAt age is 31s.
+      clock = 1_030_000
+      await store.updatePureagyRun(runId, {})
+      clock = 1_061_000
+      const res = await delegation.handlePureagyWait({ id: 'sess-rec' }, { runId })
+      assert.equal(res.isError, true)
+      assert.equal(res.error.info.code, 'PUREAGY_RUN_LOST')
+      assert.equal((await store.getPureagyRun(runId)).status, 'failed')
+    }
+
+    // 4. non-integer and out-of-range timeoutSec clamp to 2s and 300s
+    {
+      const seenTimeouts = []
+      const { store, delegation } = makeRunnerDelegation((_py, _script, cliArgs) => {
+        seenTimeouts.push(cliArgs[cliArgs.indexOf('--timeout') + 1])
+        return { status: 0, stdout: 'WAIT status=running', stderr: '' }
+      })
+      const r1 = await makeRunningRun(store, 'timeout-1')
+      const r2 = await makeRunningRun(store, 'timeout-2')
+      assert.equal((await delegation.handlePureagyWait({ id: 'sess-rec' }, { runId: r1, timeoutSec: 1.5 })).isError, false)
+      assert.equal((await delegation.handlePureagyWait({ id: 'sess-rec' }, { runId: r2, timeoutSec: 600 })).isError, false)
+      assert.deepEqual(seenTimeouts, ['2s', '300s'])
+    }
+
+    // 5. dispatch start failure: final.json present consumes terminal status and frees slot; aborted write failure includes runId
+    {
+      let mode = 'final'
+      const { store, delegation } = makeRunnerDelegation((_py, _script, cliArgs) => {
+        const runDir = cliArgs[cliArgs.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        if (mode === 'final') writeFileSync(join(runDir, 'final.json'), JSON.stringify({ status: 'SUCCESS', pureagy: { structured_output_valid: true, runner_exit_code: 0 } }))
+        else writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 1, pgid: 1 }))
+        return { status: 1, stdout: '', stderr: 'boom with warning' }
+      })
+      const origUpdate = store.updatePureagyRun.bind(store)
+      store.updatePureagyRun = async (id, patch) => {
+        if (mode === 'abort-fail' && patch.status === 'aborted') throw new Error('io down')
+        return origUpdate(id, patch)
+      }
+      const r1 = await delegation.dispatchRole({ id: 'sess-rec', session: { id: 'sess-rec', header: { cwd: pureagyRoot }, events: [] } }, 'design', { prompt: 'x' })
+      assert.equal(r1.error.info.code, 'PUREAGY_START_FAILED')
+      const runs = await store.listPureagyRunsByParent('sess-rec')
+      assert.equal(runs.length, 1)
+      assert.equal(runs[0].status, 'completed')
+      mode = 'abort-fail'
+      const r2 = await delegation.dispatchRole({ id: 'sess-rec', session: { id: 'sess-rec', header: { cwd: pureagyRoot }, events: [] } }, 'design', { prompt: 'y' })
+      assert.equal(r2.error.info.code, 'PUREAGY_START_FAILED')
+      assert.match(r2.error.message, /agy-design-/)
+    }
+  } finally {
+    for (const d of cleanup) rmSync(d, { recursive: true, force: true })
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('dsh_subagent activation without result promise marks store record terminal rather than active forever', async () => {
+  const storage = createMemoryStorage()
+  const services = new Map([
+    ['storage', storage],
+    ['subagents', {
+      listAuthorizedModels: async () => [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+      startActivation: async opts => ({ childId: opts.childId }),
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  services.set('pureService', createPureService(ctx))
+  const delegation = createRoleDelegation(ctx, {})
+  const agent = { id: 'sess-no-promise', session: { id: 'sess-no-promise', header: { cwd: process.cwd() }, events: [] } }
+  const res = await delegation.dispatchRole(agent, 'scout', { prompt: 'recon' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  const subs = await store.listSubagentsByParent('sess-no-promise')
+  assert.equal(subs.length, 1)
+  assert.equal(subs[0].status, 'failed')
+})
+
+test('starting run survives probe process errors and half-written identity cancel inside grace window', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-starting-probe-err-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, normalizePureConfig({ roles: { design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 } } }))
+    let clock = 1_000_000
+    const store = createStateStore(ctx, { activeHandles: new Map(), now: () => clock })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    let mode = 'probe-error'
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      now: () => clock,
+      startingGraceMs: 60_000,
+      spawnRunner: (_py, _s, args) => args.includes('100ms')
+        ? { status: null, stdout: '', stderr: '', error: new Error('probe timed out') }
+        : { status: 1, stdout: '', stderr: '', error: new Error('main wait transport timed out') },
+    })
+    const runId = 'agy-design-probe-err'
+    const runDir = join(pureagyRoot, runId)
+    mkdirSync(runDir, { recursive: true })
+    writeFileSync(join(runDir, '.pureagy-supervisor.json'), '{"runner_pid":1')
+    await store.reservePureagyRun({ runId, runDir, parentSessionId: 'sess-p', role: 'design', model: 'des-high' })
+    // Within grace (30s < 60s), probe process error -> must keep starting (never aborted).
+    clock = 1_030_000
+    const w = await delegation.handlePureagyWait({ id: 'sess-p' }, { runId })
+    assert.equal(w.isError, true)
+    assert.equal(w.error.info.code, 'PUREAGY_WAIT_ERROR')
+    assert.equal((await store.getPureagyRun(runId)).status, 'starting')
+
+    // Within grace window, cancel getting exit 2 (half-written identity) must not settle failed.
+    const youngId = 'agy-design-half-written'
+    const youngDir = join(pureagyRoot, youngId)
+    mkdirSync(youngDir, { recursive: true })
+    writeFileSync(join(youngDir, '.pureagy-supervisor.json'), '{"runner_pid":1')
+    clock = 1_100_000
+    await store.reservePureagyRun({ runId: youngId, runDir: youngDir, parentSessionId: 'sess-p', role: 'design', model: 'des-high' })
+    clock = 1_105_000
+    mode = 'exit2'
+    const c = await delegation.handlePureagyCancel({ id: 'sess-p' }, { runId: youngId })
+    assert.equal(c.isError, true)
+    assert.equal(c.error.info.code, 'PUREAGY_CANCEL_FAILED')
+    assert.equal((await store.getPureagyRun(youngId)).status, 'starting')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('wait missing runDir releases immediately; permanent probe errors past grace release starting slot; hasFinal storage failure is honest', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-wait-lost-align-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, normalizePureConfig({ roles: { design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 } } }))
+    let clock = 1_000_000
+    const store = createStateStore(ctx, { activeHandles: new Map(), now: () => clock })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const spawnMode = { mode: 'exit2' }
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      now: () => clock,
+      startingGraceMs: 60_000,
+      spawnRunner: (_py, _s, args) => {
+        if (args[0] === 'start' && spawnMode.mode === 'hasFinalWriteFail') {
+          const d = args[args.indexOf('--run-dir') + 1]
+          mkdirSync(d, { recursive: true })
+          writeFileSync(join(d, 'final.json'), JSON.stringify({ status: 'CANCELED', pureagy: { runner_exit_code: 0 } }))
+          return { status: 1, stdout: '', stderr: 'late failure' }
+        }
+        if (args[0] === 'wait' && spawnMode.mode === 'runDirMissing') {
+          return { status: 2, stdout: '', stderr: 'pureagy: run directory does not exist' }
+        }
+        return { status: null, stdout: '', stderr: '', error: new Error('spawn python3 ENOENT') }
+      },
+    })
+    const agent = { id: 'sess-align', session: { id: 'sess-align', header: { cwd: pureagyRoot }, events: [] } }
+
+    // 1. running record whose runDir was deleted by OS tmp cleaner -> wait releases immediately (no grace wait)
+    const runDir = join(pureagyRoot, 'gone-dir')
+    await store.reservePureagyRun({ runId: 'agy-design-gonedir', runDir, parentSessionId: 'sess-align', role: 'design', model: 'des-high' })
+    await store.updatePureagyRun('agy-design-gonedir', { status: 'running' })
+    clock += 1_000
+    spawnMode.mode = 'runDirMissing'
+    const wLost = await delegation.handlePureagyWait(agent, { runId: 'agy-design-gonedir' })
+    assert.equal(wLost.error.info.code, 'PUREAGY_RUN_LOST')
+    assert.equal((await store.getPureagyRun('agy-design-gonedir')).status, 'failed')
+
+    // 2. starting record past grace with persistent python3 ENOENT on both probe and wait -> failed
+    spawnMode.mode = 'enoent'
+    const startDir = join(pureagyRoot, 'start-enoent')
+    mkdirSync(startDir, { recursive: true })
+    writeFileSync(join(startDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 123, pgid: 123 }))
+    await store.reservePureagyRun({ runId: 'agy-design-enoent', runDir: startDir, parentSessionId: 'sess-align', role: 'design', model: 'des-high' })
+    clock += 61_000
+    const wEnoent = await delegation.handlePureagyWait(agent, { runId: 'agy-design-enoent' })
+    assert.equal(wEnoent.error.info.code, 'PUREAGY_RUN_LOST')
+    assert.equal((await store.getPureagyRun('agy-design-enoent')).status, 'failed')
+
+    // 3. hasFinal branch: simulate storage write failure on updatePureagyRun
+    spawnMode.mode = 'hasFinalWriteFail'
+    const origUpdate = store.updatePureagyRun.bind(store)
+    store.updatePureagyRun = async (id, patch) => {
+      if (patch?.status === 'canceled') throw new Error('disk full')
+      return origUpdate(id, patch)
+    }
+    const f = await delegation.dispatchRole(agent, 'design', { prompt: 'final exists' })
+    store.updatePureagyRun = origUpdate
+    assert.equal(f.isError, true)
+    assert.ok(f.error.info.runId, 'runId exposed in error info')
+    assert.ok(f.error.message.includes('status persistence failed'), f.error.message)
+    assert.ok(!f.error.message.includes('slot released'), 'must not claim slot released when persistence failed')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})

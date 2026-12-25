@@ -8,6 +8,8 @@ import {
   encodeDshRoute,
   decodeDshRoute,
   dshReasoningOptions,
+  resolveDshEffort,
+  effortForRouteOptions,
   type DshModelGroup,
 } from './dsh-model-helpers.ts'
 
@@ -20,6 +22,7 @@ export interface RoleCardProps {
   agyModels: string[]
   agyError: string | null
   numericDrafts: Record<string, string>
+  modelsReady: boolean
   numericInvalid: (key: string) => boolean
   onUpdateRoleField: (role: string, patch: Record<string, unknown>) => void
   onUpdateNumericDraft: (key: string, raw: string, commit: (value: number) => void) => void
@@ -34,6 +37,7 @@ export function RoleCard({
   agyModels,
   agyError,
   numericDrafts,
+  modelsReady,
   numericInvalid,
   onUpdateRoleField,
   onUpdateNumericDraft,
@@ -63,10 +67,11 @@ export function RoleCard({
   const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ''), String(rc.model ?? ''))
   // `off` is retired on the Host (migrated to `high` before config/get), so an
   // unsupported saved value is simply shown as an extra, labelled option.
-  const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort)
+  const currentEffort = resolveDshEffort(rc.reasoningEffort)
+  const dshEffortChoices = dshEffortOptions.includes(currentEffort)
     ? dshEffortOptions
-    : [...dshEffortOptions, rc.reasoningEffort]
-  const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : 'high'
+    : [...dshEffortOptions, currentEffort]
+  const dshEffortValue = currentEffort
 
   return (
     <article className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
@@ -117,7 +122,7 @@ export function RoleCard({
                 const route = decodeDshRoute(e.target.value)
                 if (!route) return
                 const nextOptions = dshReasoningOptions(dshCatalog, route.provider, route.model)
-                const nextEffort = nextOptions.includes(String(rc.reasoningEffort)) ? rc.reasoningEffort : 'high'
+                const nextEffort = effortForRouteOptions(nextOptions, rc.reasoningEffort)
                 onUpdateRoleField(meta.key, { provider: route.provider, model: route.model, reasoningEffort: nextEffort })
               }}
             >
@@ -139,7 +144,7 @@ export function RoleCard({
                 <option value={dshCurrentRouteKey}>{`${rc.provider}/${rc.model}（当前配置）`}</option>
               )}
             </select>
-            {!isDshInherit && !dshCurrentRouteAuthorized && (
+            {!isDshInherit && modelsReady && !dshCurrentRouteAuthorized && (
               <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
                 当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。
               </span>

@@ -26,6 +26,16 @@ const MAX_RUNNER_OUTPUT_BYTES = 256 * 1024
 const MAX_JSON_ARTIFACT_BYTES = 1024 * 1024
 
 const SUPERVISOR_IDENTITY_FILE = '.pureagy-supervisor.json'
+const IDENTITY_UNAVAILABLE_RE = /no readable \.pureagy-supervisor\.json|supervisor identity is invalid/u
+const RUNNER_GONE_RE = /runner is gone|lock is held but process group \d+ is gone|runner exited without final\.json/u
+
+// Key errors go to stdout while warnings land on stderr; combine both so neither masks the other.
+function combineRunnerOutput(res) {
+  return [res?.stderr, res?.stdout]
+    .map(part => String(part ?? '').trim())
+    .filter(Boolean)
+    .join('\n')
+}
 
 // Cap the model-facing pureagy wait payload well below the compaction pruner's
 // 8192-char threshold (cordis.patch.yml tool-result-pruner.thresholdChars)
@@ -360,6 +370,7 @@ export function createPureagyRunner({
   makeToolError,
   makeJsonToolResult,
   reviewRoles,
+  onRunReserved = null,
 }) {
   const waitDedup = new Map()
   const pruneWaitDedup = nowMs => {
@@ -429,6 +440,7 @@ export function createPureagyRunner({
         'STORAGE_ERROR',
       )
     }
+    onRunReserved?.()
 
     const briefFile = join(canonicalRoot, `.brief-${runId}.md`)
     try {
@@ -459,17 +471,51 @@ export function createPureagyRunner({
     let res
     try {
       res = await spawnRunner(pythonBin, agyRunnerPath, cliArgs, { timeoutMs: 30_000, signal })
+    } catch (error) {
+      res = { status: null, stdout: '', stderr: '', error }
     } finally {
       try { rmSync(briefFile, { force: true }) } catch {}
     }
 
     if (res.error || res.status !== 0) {
-      const hasArtifacts = existsSync(join(dirCheck.path, SUPERVISOR_IDENTITY_FILE)) || existsSync(join(dirCheck.path, 'final.json'))
-      if (!res.error && res.status !== 0 && !hasArtifacts) {
-        try { await store.updatePureagyRun(runId, { status: 'aborted' }) } catch {}
+      const output = combineRunnerOutput(res)
+      const detail = res.error ? `${res.error.message}${output ? `\n${output}` : ''}` : (output || `exit code ${res.status}`)
+      const hasIdentity = existsSync(join(dirCheck.path, SUPERVISOR_IDENTITY_FILE))
+      const hasFinal = existsSync(join(dirCheck.path, 'final.json'))
+      if (hasFinal) {
+        const finalJson = readJsonSafe(join(dirCheck.path, 'final.json'))
+        if (finalJson) {
+          const nextStatus = mapFinalStatusToRunStatus(finalJson)
+          let released = true
+          try { await store.updatePureagyRun(runId, { status: nextStatus }) } catch { released = false }
+          const note = released
+            ? `slot released for runId ${runId}`
+            : `status persistence failed; track with pureagy_wait runId ${runId}`
+          const err = makeToolError(
+            `pureagy start failed: ${detail} (final.json present with status=${finalJson.status ?? 'unknown'} mapped to ${nextStatus}; ${note})`,
+            'PUREAGY_START_FAILED',
+          )
+          if (err.error?.info) err.error.info.runId = runId
+          return err
+        }
+        return makeToolError(
+          `pureagy start failed: ${detail} (unreadable final.json present; track with pureagy_wait runId ${runId})`,
+          'PUREAGY_START_FAILED',
+        )
       }
-      const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit code ${res.status}`).trim()
-      return makeToolError(`pureagy start failed: ${detail}`, 'PUREAGY_START_FAILED')
+      if (!hasIdentity) {
+        // No supervisor or final artifact can self-heal this run: release the slot now.
+        let released = true
+        try { await store.updatePureagyRun(runId, { status: 'aborted' }) } catch { released = false }
+        const note = released ? '' : ` (status persistence failed; reconcile runId ${runId})`
+        const err = makeToolError(`pureagy start failed: ${detail}${note} (runId ${runId})`, 'PUREAGY_START_FAILED')
+        if (err.error?.info) err.error.info.runId = runId
+        return err
+      }
+      return makeToolError(
+        `pureagy start failed: ${detail} (supervisor artifacts exist; track or cancel with pureagy_wait / pureagy_cancel runId ${runId})`,
+        'PUREAGY_START_FAILED',
+      )
     }
 
     // 3. Mark running and immediately return runId
@@ -517,16 +563,19 @@ export function createPureagyRunner({
       if (postFinal) {
         return store.updatePureagyRun(record.runId, { status: mapFinalStatusToRunStatus(postFinal) })
       }
-      if (!probe.error && probe.status === 0 && String(probe.stdout ?? '').includes('WAIT status=running')) {
+      // A failed probe process (abort/timeout/ENOENT) says nothing about the
+      // detached supervisor's health; never mark a healthy run aborted on it.
+      if (probe.error) return record
+      if (probe.status === 0 && String(probe.stdout ?? '').includes('WAIT status=running')) {
         return store.updatePureagyRun(record.runId, { status: 'running' })
       }
-      if (!probe.error && probe.status === 2) {
+      if (probe.status === 2) {
         if (now() - (record.createdAt ?? 0) >= startingGraceMs) {
           return store.updatePureagyRun(record.runId, { status: 'aborted' })
         }
         return record
       }
-      if (!probe.error && probe.status !== 0) {
+      if (probe.status !== 0) {
         return store.updatePureagyRun(record.runId, { status: 'failed' })
       }
     }
@@ -627,8 +676,8 @@ export function createPureagyRunner({
       return makeJsonToolResult(terminalPayload(nextStatus, finalPath, existingFinal))
     }
 
-    const timeoutSec = Number.isInteger(args?.timeoutSec) && args.timeoutSec >= 1 && args.timeoutSec <= 300
-      ? args.timeoutSec
+    const timeoutSec = typeof args?.timeoutSec === 'number' && Number.isFinite(args.timeoutSec)
+      ? Math.min(300, Math.max(1, Math.round(args.timeoutSec)))
       : PUREAGY_DEFAULT_WAIT_SEC
     const nowMs = now()
     pruneWaitDedup(nowMs)
@@ -673,20 +722,49 @@ export function createPureagyRunner({
     }
 
     if (res.error) {
+      // A `starting` run past grace whose runner subprocess cannot even run
+      // (persistent ENOENT/timeout) must not hold a shard slot forever.
+      if (record.status === 'starting' && now() - (record.createdAt ?? record.updatedAt ?? 0) >= startingGraceMs) {
+        await store.updatePureagyRun(record.runId, { status: 'failed' })
+        return makeToolError(
+          `pureagy run ${record.runId} could not be probed past its startup grace window (${res.error.message}); marked failed and released its concurrency slot`,
+          'PUREAGY_RUN_LOST',
+        )
+      }
       return makeToolError(
         `pureagy wait did not complete: ${res.error.message} (the background run is still tracked; retry pureagy_wait with the same runId ${record.runId} — do not start a new run)`,
         'PUREAGY_WAIT_ERROR',
       )
     }
+    const combinedOutput = combineRunnerOutput(res)
     if (res.status === 2) {
       if (record.status === 'starting') {
+        if (now() - (record.createdAt ?? 0) >= startingGraceMs) {
+          await store.updatePureagyRun(record.runId, { status: 'aborted' })
+          return makeJsonToolResult({ runId: record.runId, status: 'aborted', terminal: true, result: null })
+        }
         return makeJsonToolResult({ runId: record.runId, status: 'starting', terminal: false })
       }
-      return makeToolError(`pureagy wait rejected by runner: ${(res.stderr || stdout || 'EXIT_USAGE').trim()}`, 'PUREAGY_WAIT_FAILED')
+      // A missing runDir never self-heals and is released immediately (same as
+      // cancel); missing/corrupt identity inside the runDir waits for grace.
+      const runDirMissing = !existsSync(record.runDir)
+      const identityUnavailable = runDirMissing
+        || !existsSync(join(record.runDir, SUPERVISOR_IDENTITY_FILE))
+        || IDENTITY_UNAVAILABLE_RE.test(combinedOutput)
+      if (identityUnavailable) {
+        if (runDirMissing || now() - (record.createdAt ?? record.updatedAt ?? 0) >= startingGraceMs) {
+          await store.updatePureagyRun(record.runId, { status: 'failed' })
+          return makeToolError(
+            `pureagy run ${record.runId} lost its runDir or supervisor identity (${(combinedOutput || 'EXIT_USAGE').trim()}); marked failed and released its concurrency slot`,
+            'PUREAGY_RUN_LOST',
+          )
+        }
+      }
+      return makeToolError(`pureagy wait rejected by runner: ${(combinedOutput || 'EXIT_USAGE').trim()}`, 'PUREAGY_WAIT_FAILED')
     }
 
     await store.updatePureagyRun(record.runId, { status: 'failed' })
-    return makeToolError(`pureagy wait reported runner failure: ${(res.stderr || stdout || 'no final.json').trim()}`, 'PUREAGY_WAIT_FAILED')
+    return makeToolError(`pureagy wait reported runner failure: ${(combinedOutput || 'no final.json').trim()}`, 'PUREAGY_WAIT_FAILED')
   }
 
   const handlePureagyCancel = async (agent, args, signal = null) => {
@@ -741,7 +819,29 @@ export function createPureagyRunner({
     }
 
     if (res.error || res.status !== 0) {
-      const detail = res.error ? res.error.message : (res.stderr || res.stdout || `exit code ${res.status}`).trim()
+      const output = combineRunnerOutput(res)
+      const detail = res.error ? `${res.error.message}${output ? `\n${output}` : ''}` : (output || `exit code ${res.status}`)
+      // Runner already gone without final.json, or runDir/identity missing/corrupt:
+      // nothing left to cancel — settle to failed so the slot is not leaked.
+      const identityMissing = existsSync(record.runDir) && !existsSync(join(record.runDir, SUPERVISOR_IDENTITY_FILE))
+      const identityUnavailable = (res.status === 2 && identityMissing) || (res.status === 2 && IDENTITY_UNAVAILABLE_RE.test(output))
+      // Exit 2 identity-unavailable can be a half-written identity file right
+      // after start; only release once past startingGraceMs. runDir loss and
+      // confirmed runner-gone (exit 1) release immediately.
+      const pastGrace = now() - (record.createdAt ?? record.updatedAt ?? 0) >= startingGraceMs
+      const runnerGone = !existsSync(record.runDir)
+        || (res.status === 1 && RUNNER_GONE_RE.test(output))
+        || (identityUnavailable && (pastGrace || record.status === 'running'))
+      if (runnerGone) {
+        const settleStatus = record.status === 'aborted' ? 'aborted' : 'failed'
+        await store.updatePureagyRun(record.runId, { status: settleStatus })
+        return makeJsonToolResult({
+          runId: record.runId,
+          status: settleStatus,
+          canceled: false,
+          note: `runner 已退出或 supervisor identity 不可用；marked ${settleStatus} and released its concurrency slot (${detail.slice(0, 300)})`,
+        })
+      }
       return makeToolError(`pureagy cancel failed: ${detail}`, 'PUREAGY_CANCEL_FAILED')
     }
 

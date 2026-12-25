@@ -90,12 +90,11 @@ function isOwnedPatchItem(body) {
   const keys = itemTopKeys(body)
   // `insert:` operations belong to a bundle patch, never to this package's user rows.
   if (keys.has('insert')) return false
+  const name = keys.has('name') ? scalarValue(keys.get('name')) : ''
+  if (name === PACKAGE_NAME || name.startsWith(OWNED_MODULE_PREFIX)) return true
   if (!keys.has('id')) return false
+  if (name) return false
   const id = scalarValue(keys.get('id'))
-  if (keys.has('name')) {
-    const name = scalarValue(keys.get('name'))
-    return name === PACKAGE_NAME || name.startsWith(OWNED_MODULE_PREFIX)
-  }
   return OWNED_ROW_IDS.includes(id)
 }
 
@@ -108,8 +107,11 @@ export function rewritePatch(text) {
   const removedIds = []
   const kept = new Set()
   for (const item of items) {
-    if (isOwnedPatchItem(item.body)) removedIds.push(scalarValue(itemTopKeys(item.body).get('id')))
-    else kept.add(item)
+    if (isOwnedPatchItem(item.body)) {
+      const keys = itemTopKeys(item.body)
+      const id = keys.has('id') ? scalarValue(keys.get('id')) : ''
+      removedIds.push(id || '(no id)')
+    } else kept.add(item)
   }
   if (removedIds.length === 0) return { text, removedIds }
   const out = [...head]
