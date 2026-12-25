@@ -1042,9 +1042,9 @@ export function createRoleDelegation(ctx, internals = {}) {
         return
       }
       try {
-        const latest = await store.getPureagyRun(record.runId)
-        if (!latest || latest.gateSettled === true) return
-        await store.updatePureagyRun(record.runId, { gateSettled: true })
+        // Atomic one-shot claim under the store's per-key lock: concurrent waits
+        // for the same runId can never both settle (and double-count) the verdict.
+        if (!await store.claimPureagyGateSettled(record.runId)) return
         const verdict = finalJson?.structured_output?.verdict
         if (verdict === 'approve') {
           await store.updateReviewGate(record.parentSessionId, () => ({ consecutiveRevise: 0, dshReviewDispatches: 0 }))
@@ -1064,7 +1064,9 @@ export function createRoleDelegation(ctx, internals = {}) {
     // timed_out/aborted runs produced no design to review.
     const terminalPayload = (status, finalPath, finalJson) => {
       let outOfSpecCount = 0
-      if (REVIEW_ROLES.has(record.role) && record.hasSpecRef === true && Array.isArray(finalJson?.structured_output?.findings)) {
+      if (REVIEW_ROLES.has(record.role) && record.hasSpecRef === true
+        && finalJson?.pureagy?.structured_output_valid === true
+        && Array.isArray(finalJson?.structured_output?.findings)) {
         outOfSpecCount = finalJson.structured_output.findings.filter(f => f?.specScope === 'out-of-spec').length
       }
       return {
@@ -1107,7 +1109,10 @@ export function createRoleDelegation(ctx, internals = {}) {
       ? args.timeoutSec
       : PUREAGY_DEFAULT_WAIT_SEC
     const lastWait = waitDedup.get(record.runId)
-    if (lastWait && lastWait.timeoutSec === timeoutSec && now() - lastWait.at < WAIT_DEDUP_WINDOW_MS) {
+    // Never dedupe once the run already produced `final.json`: a stale "running"
+    // reply would hide the terminal state for up to 15s.
+    if (lastWait && lastWait.timeoutSec === timeoutSec && now() - lastWait.at < WAIT_DEDUP_WINDOW_MS
+      && !readJsonSafe(join(record.runDir, 'final.json'))) {
       return makeJsonToolResult({
         ...lastWait.payload,
         deduped: true,

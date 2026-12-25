@@ -1078,6 +1078,69 @@ test('pureagy_wait deduplicates same (runId, timeoutSec) within 15s without re-s
   }
 })
 
+test('pureagy_wait dedup never hides a terminal final.json inside the 15s window', async () => {
+  const nowRef = { value: 20_000_000 }
+  let waitSpawns = 0
+  const h = makeReviewHarness({
+    nowRef,
+    spawnRunner: (_py, _runner, args) => {
+      if (args[0] === 'start') {
+        const runDir = args[args.indexOf('--run-dir') + 1]
+        mkdirSync(runDir, { recursive: true })
+        writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+        return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+      }
+      waitSpawns++
+      return { status: 0, stdout: 'WAIT status=running', stderr: '' }
+    },
+  })
+  try {
+    const agent = { id: 's-dedup-terminal', session: { id: 's-dedup-terminal', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
+    const runId = started.value.runId
+
+    const r1 = await h.delegation.handlePureagyWait(agent, { runId, timeoutSec: 30 })
+    assert.equal(r1.value.status, 'running')
+    assert.equal(waitSpawns, 1)
+
+    // The background run finishes inside the 15s dedup window: the next wait
+    // must report the terminal payload instead of the cached "running".
+    nowRef.value += 5_000
+    writeFileSync(join(h.pureagyRoot, runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+      structured_output: { verdict: 'approve', summary: 'ok', findings: [], coverage: [], unknowns: [] },
+    }))
+    const r2 = await h.delegation.handlePureagyWait(agent, { runId, timeoutSec: 30 })
+    assert.equal(r2.value.deduped, undefined)
+    assert.equal(r2.value.terminal, true)
+    assert.equal(r2.value.status, 'completed')
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('concurrent pureagy_wait on the same terminal review run settles the verdict exactly once', async () => {
+  const h = makeReviewHarness()
+  try {
+    const agent = { id: 's-race', session: { id: 's-race', header: { cwd: h.pureagyRoot }, events: [] } }
+    const started = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
+    const runId = started.value.runId
+    writeFileSync(join(h.pureagyRoot, runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+      structured_output: { verdict: 'revise', summary: 's', findings: [], coverage: [], unknowns: [] },
+    }))
+    await Promise.all([
+      h.delegation.handlePureagyWait(agent, { runId }),
+      h.delegation.handlePureagyWait(agent, { runId }),
+    ])
+    assert.equal((await h.store.getReviewGate('s-race')).consecutiveRevise, 1)
+  } finally {
+    rmSync(h.pureagyRoot, { recursive: true, force: true })
+  }
+})
+
 test('review schema specScope is optional and validates enum; out-of-spec findings reported only with specRef', async () => {
   const schema = JSON.parse(readFileSync(new URL('../skills/pureagy/assets/review.schema.json', import.meta.url), 'utf8'))
   const itemSchema = schema.properties.findings.items
@@ -1131,9 +1194,46 @@ test('review schema specScope is optional and validates enum; out-of-spec findin
     assert.match(w1.value.outOfSpecNotice, /2 条 out-of-spec/u)
     assert.ok(Buffer.byteLength(JSON.stringify(w1.value.result), 'utf8') <= 6 * 1024)
 
-    const w2 = await runPureagyReviewVerdict(h, agent, 'approve')
+    // 未传 specRef：即使 findings 真带 out-of-spec 也必须降级为 in-spec（不附加字段）
+    const r2 = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review without spec', stage: 'dev' })
+    writeFileSync(join(h.pureagyRoot, r2.value.runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+      structured_output: {
+        verdict: 'revise',
+        summary: 's',
+        findings: [
+          { title: 'a', specScope: 'out-of-spec' },
+          { title: 'b', specScope: 'out-of-spec' },
+        ],
+        coverage: [],
+        unknowns: [],
+      },
+    }))
+    const w2 = await h.delegation.handlePureagyWait(agent, { runId: r2.value.runId })
     assert.equal(Object.hasOwn(w2.value, 'outOfSpecCount'), false)
     assert.equal(Object.hasOwn(w2.value, 'outOfSpecNotice'), false)
+
+    // 传了 specRef 但 structured_output 未通过 schema 校验：脏输出里的 findings 不得计数
+    await h.store.resetReviewGate('s-spec')
+    const r3 = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review invalid output', stage: 'dev', specRef: 'SPEC.md' })
+    writeFileSync(join(h.pureagyRoot, r3.value.runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: false, runner_exit_code: 3 },
+      structured_output: {
+        verdict: 'revise',
+        summary: 's',
+        findings: [
+          { title: 'a', specScope: 'out-of-spec' },
+          { title: 'b', specScope: 'out-of-spec' },
+        ],
+        coverage: [],
+        unknowns: [],
+      },
+    }))
+    const w3 = await h.delegation.handlePureagyWait(agent, { runId: r3.value.runId })
+    assert.equal(Object.hasOwn(w3.value, 'outOfSpecCount'), false)
+    assert.equal(Object.hasOwn(w3.value, 'outOfSpecNotice'), false)
   } finally {
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
@@ -1159,4 +1259,14 @@ test('state-store review gate validates sessionId and GC cleans 7-day stale revi
   assert.equal(gc.reviewGatesRemoved, 1)
   assert.equal(await store.getReviewGate('sess/a:b'), undefined)
   assert.ok(await store.getReviewGate('sess-fresh'))
+
+  // claimPureagyGateSettled is an atomic one-shot claim for the verdict write-back.
+  await store.reservePureagyRun({ runId: 'run-claim', runDir: '/tmp/claim', parentSessionId: 'sess-claim', role: 'review' })
+  const claims = await Promise.all([
+    store.claimPureagyGateSettled('run-claim'),
+    store.claimPureagyGateSettled('run-claim'),
+  ])
+  assert.deepEqual(claims.sort(), [false, true])
+  assert.equal(await store.claimPureagyGateSettled('run-claim'), false)
+  assert.equal(await store.claimPureagyGateSettled('missing-run'), false)
 })

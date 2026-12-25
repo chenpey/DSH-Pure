@@ -450,6 +450,23 @@ export function createStateStore(ctx, options = {}) {
       })
     },
 
+    /**
+     * Atomically claim the one-shot review-gate settlement of a pureagy run.
+     * Read-check-write runs under the per-key lock, so concurrent `pureagy_wait`
+     * calls for the same runId cannot double-count the verdict.
+     * Returns true only for the first caller; missing records claim nothing.
+     */
+    async claimPureagyGateSettled(runId) {
+      if (typeof runId !== 'string' || runId.length === 0) return false
+      const key = `${PUREAGY_PREFIX}${runId}`
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        if (!existing || existing.gateSettled === true) return false
+        await writeJson(key, { ...existing, gateSettled: true, updatedAt: now() })
+        return true
+      })
+    },
+
     async listPureagyRunsByParent(parentSessionId) {
       const keys = await listKeys(PUREAGY_PREFIX)
       // shortcut: see listSubagentsByParent — real DSH domain reads are in-memory;
