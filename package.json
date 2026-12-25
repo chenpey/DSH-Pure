@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-pure",
-  "version": "0.10.0",
+  "version": "0.10.1",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "DSH-Pure: single-mode full-stack DeepSeek Harness bundle with 5-role delegation, trusted pureagy Host Runner, bundled rules/guards/skills, and native Plugins-page configuration plus session audit UI.",
