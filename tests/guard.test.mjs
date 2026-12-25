@@ -1726,6 +1726,20 @@ test('checkWritePayload blocks write payloads that increase known redaction mark
 
     // Unknown rule names (documentation examples) are ignored.
     assert.equal(checkWritePayload(exec('write', zeroFile, { content: '[REDACTED:<Rule>]\n' }), pack), undefined)
+
+    // A decreased count is allowed (only *increases* fence the redacted view).
+    const twoMarkers = join(dir, 'decreasing.md')
+    writeFileSync(twoMarkers, '[REDACTED:GitHub Token]\n[REDACTED:GitHub Token]\n')
+    assert.equal(checkWritePayload(exec('write', twoMarkers, { content: '[REDACTED:GitHub Token]\n' }), pack), undefined)
+
+    // Only known rule names count: a known marker alongside unknown/space-padded
+    // markers keeps the known count unchanged and stays allowed.
+    assert.equal(
+      checkWritePayload(exec('write', existing, {
+        content: '[REDACTED:GitHub Token]\n[REDACTED:<Rule>]\n[REDACTED: GitHub Token]\n',
+      }), pack),
+      undefined,
+    )
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

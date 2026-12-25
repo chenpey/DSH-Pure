@@ -581,3 +581,13 @@ test('puredev full.md documents spec-out-of-form freeze gate and evidence/doc ca
     assert.ok(full.includes(phrase), `full.md must include "${phrase}"`)
   }
 })
+
+test('review prompting tells the reviewer to mark specScope so out-of-spec findings are machine-visible', () => {
+  const reviewPrompt = readFileSync(join(ROOT, 'skills', 'pureagy', 'assets', 'review-prompt.md'), 'utf8')
+  const roleReview = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'role-review.md'), 'utf8')
+  for (const phrase of ['specScope', 'out-of-spec', 'in-spec']) {
+    assert.ok(reviewPrompt.includes(phrase), `review-prompt.md must mention ${phrase}`)
+    assert.ok(roleReview.includes(phrase), `role-review.md must mention ${phrase}`)
+  }
+  assert.ok(roleReview.includes('不要求扩写实现分支'), 'role-review.md must keep the no-widening rule')
+})

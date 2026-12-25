@@ -7,6 +7,7 @@ import { createStateStore, SEVEN_DAYS_MS } from '../plugin/state-store.js'
 import {
   createRoleDelegation,
   formatGoTimeoutSeconds,
+  isValidStructuredSuccess,
   mapFinalStatusToRunStatus,
   validateControlledRunDir,
 } from '../plugin/role-delegation.js'
@@ -325,6 +326,13 @@ test('mapFinalStatusToRunStatus rejects invalid structured output even when stat
     mapFinalStatusToRunStatus({ status: 'SUCCESS', pureagy: { structured_output_valid: false, runner_exit_code: 3 } }),
     'failed',
   )
+  // The shared predicate behind run status, review-gate settlement and out-of-spec counting.
+  assert.equal(isValidStructuredSuccess({ status: 'SUCCESS', pureagy: { structured_output_valid: true, runner_exit_code: 0 } }), true)
+  assert.equal(isValidStructuredSuccess({ status: 'SUCCESS', pureagy: { structured_output_valid: true, runner_exit_code: 1 } }), false)
+  assert.equal(isValidStructuredSuccess({ status: 'SUCCESS', pureagy: { structured_output_valid: false, runner_exit_code: 0 } }), false)
+  assert.equal(isValidStructuredSuccess({ status: 'FAILED', pureagy: { structured_output_valid: true, runner_exit_code: 0 } }), false)
+  assert.equal(isValidStructuredSuccess({ status: 'SUCCESS' }), false)
+  assert.equal(isValidStructuredSuccess(null), false)
 })
 
 test('validateControlledRunDir handles macOS symlinked TMPDIR and rejects traversal and dangling symlinks', () => {

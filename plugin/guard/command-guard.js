@@ -706,10 +706,8 @@ export function checkCommand(command, { cwd = process.cwd(), pack = loadRulePack
   return undefined
 }
 
-const REDACTED_MARKER_RE = /\[REDACTED:([^\]\n]+)\]/gu
-
 /**
- * 已知边界：`bash` 重定向 / heredoc 覆写不经过 `checkWritePayload`。
+ * Known boundary: `bash` redirection / heredoc overwrites never reach `checkWritePayload`.
  */
 export function checkWritePayload(exec, pack) {
   const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
@@ -718,32 +716,35 @@ export function checkWritePayload(exec, pack) {
     && typeof args.content === 'string'
     && typeof args.file_path === 'string'
     && args.file_path.trim().length > 0) {
+    const targetPath = resolve(cwdOf(exec), args.file_path)
+    let diskText = null
     try {
-      const targetPath = resolve(cwdOf(exec), args.file_path)
       const st = statSync(targetPath)
-      if (st.isFile() && st.size <= 2 * 1024 * 1024) {
-        const diskText = readFileSync(targetPath, 'utf8')
-        const knownNames = new Set(
-          [...(pack?.fixed ?? []), ...(pack?.contextual ?? []), pack?.contextualSecret]
-            .filter(Boolean)
-            .map(r => r.name),
-        )
-        const countKnown = text => {
-          const counts = new Map()
-          for (const m of text.matchAll(REDACTED_MARKER_RE)) {
-            if (knownNames.has(m[1])) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
-          }
-          return counts
+      if (st.isFile() && st.size <= 2 * 1024 * 1024) diskText = readFileSync(targetPath, 'utf8')
+    } catch { /* skip the disk comparison only; the payload checks below still run */ }
+    if (diskText !== null) {
+      const knownNames = new Set(
+        [...(pack?.fixed ?? []), ...(pack?.contextual ?? []), pack?.contextualSecret]
+          .filter(Boolean)
+          .map(r => r.name),
+      )
+      // `[REDACTED:<Rule>]` multiset per known rule; unknown markers (e.g. doc examples)
+      // are ignored, and the literal regex keeps no shared `lastIndex` state.
+      const countKnown = text => {
+        const counts = new Map()
+        for (const m of text.matchAll(/\[REDACTED:([^\]\n]+)\]/gu)) {
+          if (knownNames.has(m[1])) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
         }
-        const payloadCounts = countKnown(args.content)
-        const diskCounts = countKnown(diskText)
-        for (const [name, count] of payloadCounts) {
-          if (count > (diskCounts.get(name) ?? 0)) {
-            return '整文件写入会让脱敏标记计数增加，疑似把脱敏视图写回磁盘；请重新读取原始文件，或改用 edit 增量修改。'
-          }
+        return counts
+      }
+      const payloadCounts = countKnown(args.content)
+      const diskCounts = countKnown(diskText)
+      for (const [name, count] of payloadCounts) {
+        if (count > (diskCounts.get(name) ?? 0)) {
+          return '整文件写入会让脱敏标记计数增加，疑似把脱敏视图写回磁盘；请重新读取原始文件，或改用 edit 增量修改。'
         }
       }
-    } catch { /* skip disk comparison only; keep original payload checks below */ }
+    }
   }
 
   const texts = []

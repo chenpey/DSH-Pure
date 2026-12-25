@@ -957,6 +957,7 @@ test('review gate trips after 2 consecutive revise (and revise+block) pureagy ve
     const denied = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Again', stage: 'dev' })
     assert.equal(denied.isError, true)
     assert.equal(denied.error.info.code, 'REVIEW_GATE_TRIPPED')
+    assert.match(denied.error.message, /连续审查未通过已达上限/u)
     assert.match(denied.error.message, /根因/u)
     assert.match(denied.error.message, /二选一/u)
     assert.match(denied.error.message, /pure-review-unlock/u)
@@ -1019,6 +1020,11 @@ test('dsh_subagent review dispatch gate rejects the 4th review, while delegate_d
   const fourth = await delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
   assert.equal(fourth.isError, true)
   assert.equal(fourth.error.info.code, 'REVIEW_GATE_TRIPPED')
+  // The dsh side counts dispatches, so its wording must not claim failed reviews.
+  assert.match(fourth.error.message, /审查派发次数已达会话配额上限/u)
+  assert.match(fourth.error.message, /根因/u)
+  assert.match(fourth.error.message, /pure-review-unlock/u)
+  assert.ok(!fourth.error.message.includes('连续审查未通过'), 'dispatch quota must not be reported as failed reviews')
 
   services.set('pureConfig', { getRole: () => ({ runner: 'dsh_subagent', provider: 'p', model: 'm' }) })
   const designDelegation = createRoleDelegation(ctx)

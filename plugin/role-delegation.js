@@ -2,7 +2,7 @@
  * DSH-Pure role delegation, `subagent/descriptor` truth-table enforcement,
  * and trusted Host `pureagy` runner orchestration.
  *
- * Implements v3.5 §4.1 and §4.3 (v3.5: review stage routing incl. standaloneReview, no liveness circuit breaker):
+ * Implements v3.5 §4.1 and §4.3 (v3.5: review stage routing incl. standaloneReview; no liveness budget):
  *  - Zero generic `subagent` tool: exposes ONLY the 5 role tools
  *    (`delegate_scout`, `delegate_design`, `delegate_dev`, `delegate_review`,
  *    `delegate_research`) plus `pureagy_wait` and `pureagy_cancel`.
@@ -18,9 +18,18 @@
  *         fail-closed on missing record, storage error, or `status === "aborted"`.
  *  - `pureagy` Host Runner:
  *      - Formats `--timeout` as `${totalTimeoutSec}s` (hard cutoff = timeout + 30s grace).
- *      - Pre-reserves `runId` / `runDir` with `status: "starting"` BEFORE `start`.
+ *      - Pre-reserves `runId` / `runDir` with `status: "starting"` BEFORE `start`
+ *        (`hasSpecRef` / `gateSettled: false` travel with the record).
  *      - `pureagy_wait` / `pureagy_cancel` enforce ownership & controlled temp root,
  *        and self-heal `starting` runs via runner lock / supervisor identity / artifacts.
+ *      - `pureagy_wait` settles from an existing `final.json` without spawning a probe,
+ *        dedupes same-arg waits within 15s, and reports `outOfSpecCount` for reviews
+ *        dispatched with `specRef`.
+ *  - Session review gate (`REVIEW_ROLES` only, `review-gate-<sessionId>` records):
+ *    consecutive pureagy revise/block (max 2) or dsh_subagent review dispatches
+ *    (max 3) trip `REVIEW_GATE_TRIPPED` until `/pure-review-unlock` resets the gate.
+ *    Settlement uses the single trusted `isValidStructuredSuccess` predicate and is
+ *    claimed atomically per runId (`claimPureagyGateSettled`).
  */
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
@@ -521,6 +530,8 @@ export function createRoleDelegation(ctx, internals = {}) {
   const presetId = internals.presetId ?? 'dsh-pure'
   const maxConsecutiveRevise = internals.maxConsecutiveRevise ?? DEFAULT_MAX_CONSECUTIVE_REVISE
   const maxDshReviewDispatches = internals.maxDshReviewDispatches ?? DEFAULT_MAX_DSH_REVIEW_DISPATCHES
+  // shortcut: unbounded per-runId map (entries are dropped on terminal wait/cancel),
+  // upgrade if a long-lived instance accumulates many never-finished runs.
   const waitDedup = new Map()
 
   const getStore = () => {
@@ -1196,6 +1207,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!owned.ok) return owned.error
     let record = owned.record
     const store = getStore()
+    // A canceled run is never waited again through the cached non-terminal payload.
+    waitDedup.delete(record.runId)
 
     if (record.status === 'starting') {
       record = await healStartingRun(record, signal)
@@ -1275,13 +1288,16 @@ export function createRoleDelegation(ctx, internals = {}) {
             'STORAGE_ERROR',
           )
         }
-        const tripped = (roleCfg.runner === 'pureagy' && (gate?.consecutiveRevise ?? 0) >= maxConsecutiveRevise)
-          || (roleCfg.runner === 'dsh_subagent' && (gate?.dshReviewDispatches ?? 0) >= maxDshReviewDispatches)
-        if (tripped) {
-          return makeToolError(
-            '当前会话连续审查未通过已达上限（请暂停修改，向用户汇报根因并给出二选一方案：退回规格简单实现 vs 扩规格继续收窄；待用户裁决并执行 /pure-review-unlock 解锁后再派审）。',
-            'REVIEW_GATE_TRIPPED',
-          )
+        const pureagyTripped = roleCfg.runner === 'pureagy' && (gate?.consecutiveRevise ?? 0) >= maxConsecutiveRevise
+        const dshTripped = roleCfg.runner === 'dsh_subagent' && (gate?.dshReviewDispatches ?? 0) >= maxDshReviewDispatches
+        if (pureagyTripped || dshTripped) {
+          // The two counters mean different things: pureagy counts consecutive
+          // revise/block verdicts, dsh_subagent counts review dispatches in the
+          // session (a quota that only `/pure-review-unlock` or an approve resets).
+          const reason = pureagyTripped
+            ? `当前会话连续审查未通过已达上限（${maxConsecutiveRevise} 次；请暂停修改，向用户汇报根因并给出二选一方案：退回规格简单实现 vs 扩规格继续收窄；待用户裁决并执行 /pure-review-unlock 解锁后再派审）。`
+            : `当前会话审查派发次数已达会话配额上限（${maxDshReviewDispatches} 次；请暂停修改，向用户汇报根因并给出二选一方案：退回规格简单实现 vs 扩规格继续收窄；待用户裁决并执行 /pure-review-unlock 清零后再派审）。`
+          return makeToolError(reason, 'REVIEW_GATE_TRIPPED')
         }
       }
     }

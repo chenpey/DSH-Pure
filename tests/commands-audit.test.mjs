@@ -16,7 +16,7 @@ function createMemoryStorage() {
   }
 }
 
-test('commands register legal names, set recordInput=false on all three, and enforce JSON envelopes', async () => {
+test('commands register legal names, set recordInput=false on all four, and enforce JSON envelopes', async () => {
   const registered = new Map()
   const services = new Map([
     ['storage', createMemoryStorage()],

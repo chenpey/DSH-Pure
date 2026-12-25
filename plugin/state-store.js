@@ -16,7 +16,11 @@ import { STORAGE_DOMAIN } from './lib/shared.js'
  *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
  *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
  *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
- *  3. Per-instance in-process `activeHandles: Map<childId, SubagentActivation>`
+ *  3. Session review-gate records (`review-gate-<sessionId>` -> counters)
+ *     - `{ sessionId, consecutiveRevise, dshReviewDispatches, updatedAt }`.
+ *     - Read/increment/reset under the per-key lock; zeroed by the user-facing
+ *       `/pure-review-unlock` command; 7-day lazy GC.
+ *  4. Per-instance in-process `activeHandles: Map<childId, SubagentActivation>`
  *     shared between `role-delegation.js` and the state store through
  *     the `pureStateStore` service (never a module-level singleton).
  *
@@ -72,8 +76,9 @@ const STORAGE_DOMAIN_SPEC = Object.freeze({
 
 /**
  * Adapt a DSH `Domain` handle to the small async KV surface used internally.
- * A single `records` table keeps the record key space (`subagent-` / `pureagy-`)
- * and lets the backend use per-record storage for sparse, long-lived records.
+ * A single `records` table keeps the record key space
+ * (`subagent-` / `pureagy-` / `review-gate-`) and lets the backend use
+ * per-record storage for sparse, long-lived records.
  */
 function createDshDomainAdapter(domain) {
   const table = domain.table('records')

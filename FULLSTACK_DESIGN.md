@@ -209,6 +209,7 @@ flowchart TB
 
 - **结论**：不再存在 `budgets` 配置、`liveness-governor.js`、`modelStep/toolCall/连续同错` 计数、`tripped` 锁存、熔断时的 `dispose()`/`subagents.interrupt()`、以及子 Agent `tools/pre-execute` 全拒。DSH 自带预设（`chat` / `standard` / `minimal` / `cordis` / `ptc`）同样没有这类上限，DSH 只有子代理递归深度 `maxDepth`、单次工具调用超时与上下文压缩阈值。
 - **保留的隔离能力**：`agent/created` fail-closed（缺记录 / storage 故障 / `aborted`）+ 角色白名单 `tools.restrict`；`pureStateStore.activeHandles: Map<childId, SubagentActivation>` 继续供 role-delegation 与 GC 判定在线句柄。
+- **与会话级审查闸的区别**：§4.3 的会话级审查闸只约束 3 个审查角色（`review` / `designReview` / `standaloneReview`），计数来源是审查 verdict 与审查派发次数，被 `REVIEW_GATE_TRIPPED` 拦截后由用户 `/pure-review-unlock` 手动解锁；它不属于本节移除的「步数 / 工具调用数 / 连续同错 / `tripped` 锁存」类运行时预算，也不影响 `design` / `dev` / `scout` / `research` 委派。
 - **失控处置**：主代理用 `interrupt_agent` 终止子代理；`pureagy` 运行用 `pureagy_cancel`（超时仍由 `totalTimeoutSec` + 30s grace 约束）。
 - **热更新与工作流软预算**：角色 Config 全量声明 `.volatile()` 原地更新不撤限制；`workflow.defaultReviewRounds: 2` / `defaultDesignRounds: 2` 仍为 `puredev` 可覆盖的工作流软预算。
 
@@ -217,7 +218,16 @@ flowchart TB
 - **安全边界**：明确列为**受信任 Host Runner 路径**（不经过 DSH `dsh-bash-sandbox` 与 bash auto guard），安全防线由 Host 参数预检 + `agy_run.py` 环境白名单 + 临时只读 `settings.json` + `agy --sandbox` + deny 写/命令/URL + JSON Schema 校验组成；无原始模型代理、无 OAuth 复用。
 - **参数与持久映射契约**：
   - **`--timeout` 格式**：配置整数 `totalTimeoutSec`（如 `1200`）必须格式化为 Go-style duration 字符串 **`${totalTimeoutSec}s`**（如 `1200s`），并明确 runner 实际硬截止为 `timeout + grace`（默认 grace `30s`）。
-  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, runner: "pureagy", model, status: "starting", createdAt }`；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
+  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, runner: "pureagy", model, status: "starting", hasSpecRef, gateSettled: false, createdAt, updatedAt, endedAt }`（`hasSpecRef = Boolean(args.specRef.trim())`，`gateSettled` 供 `pureagy_wait` 终态记账一次性认领）；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
+  - **`pureagy_wait` 终态、短窗去重与会话级审查闸**：
+    - 若 `final.json` 已落盘，`pureagy_wait` 直接读产物 → 更新记录状态 → 结算审查闸 → 返回终态，不再 spawn `wait` 探测（也避免探针异常把已落盘的终态挡住）；`wait` 与 `cancel` 进入终态时清掉该 `runId` 的去重记忆。
+    - 同 `(runId, timeoutSec)` 在 `15_000 ms` 内重复调用且当前未进入终态时，不重启 `agy_run.py wait`，直接返回上次非终态结果并附加 `deduped: true` 与 `hint`（实例级内存 Map，非模块级单例）。
+    - 「有效成功」唯一谓词 `isValidStructuredSuccess(finalJson)` = `status === "SUCCESS"` && `pureagy` 为对象 && `structured_output_valid === true` && `runner_exit_code === 0`；`mapFinalStatusToRunStatus`、审查闸结算与 `outOfSpecCount` 统计共用它，`runner_exit_code !== 0` 的产物一律按 `failed` 处理且不结算、不计数。
+    - 会话级审查闸记录：`review-gate-<归一化 sessionId>`（非 `[a-zA-Z0-9_-]` 字符替换为 `_`, path-safe）→ `{ sessionId, consecutiveRevise, dshReviewDispatches, updatedAt }`，读写走 per-key 锁，7 天惰性 GC（`runLazyGc` 返回 `reviewGatesRemoved`）。
+    - 阈值与拦截：仅 `review` / `designReview` / `standaloneReview` 受限。两侧计数语义不同：`pureagy` 侧 `consecutiveRevise` 计**连续 `revise`/`block` 次数**（阈值 2）；`dsh_subagent` 侧 `dshReviewDispatches` 是**会话级审查派发配额**（阈值 3，只由 `/pure-review-unlock` 或 pureagy `approve` 结算清零，不按 dsh 审查结果清零）。命中时 `delegate_review` 直接返回 `REVIEW_GATE_TRIPPED`，文案按侧分别表述（连续未通过 / 派发配额），两者都含根因、二选一与 `/pure-review-unlock`；读闸失败返回 `STORAGE_ERROR`（fail-closed）；无有效 `parentSessionId` 不阻断。
+    - 记账：`dsh_subagent` 审查启动成功后 `dshReviewDispatches + 1`（best-effort）；`pureagy_wait` 终态仅当 `REVIEW_ROLES` + `isValidStructuredSuccess` 时经 `state-store.claimPureagyGateSettled(runId)` 在 per-key 锁内一次性认领（并发 wait 不会重复记账）后按 verdict 结算：`approve` 清零两项、`revise`/`block` 累加 `consecutiveRevise`、`insufficient_evidence` 保持不变。
+    - 解锁：`/pure-review-unlock`（空参可用，`op: "unlock"`）→ `pureService.unlockReviewGate(agent)` → `pureStateStore.resetReviewGate(sessionId)`，返回 `{ unlocked: true, sessionId, message: "已解锁，下次派审重新计数" }`。
+    - 规格外形态信号：`delegate_review` 新增可选 `specRef`（冻结规格路径/标识）落 `hasSpecRef`；终态在 `isValidStructuredSuccess` 且 `hasSpecRef === true`、`findings[].specScope === "out-of-spec"` 条数 `N > 0` 时，在返回对象附加 `outOfSpecCount: N` 与 `outOfSpecNotice: "${N} 条 out-of-spec：禁止直接扩写分支，只能记入残余边界或上呈用户二选一"`；未传 `specRef` 或缺失 `specScope` 一律按 in-spec 不附加。
   - **`starting` 崩溃自愈**：`pureagy_wait` / `pureagy_cancel` 必须同时接受 `starting` 与 `running` 记录。首次访问 `starting` 时，通过 runDir 的 runner 锁/supervisor identity、`meta.json`、`final.json`（或 runner 自身的短 `wait` 探测）纠正状态：进程锁存活则更新为 `running`；已有终态产物则更新为对应终态；若超过宽限期仍无 live lock、无 runner identity、无终态产物，则更新为 `aborted` 并纳入 7 天 GC。宽限期应基于 runner 既有 `SUPERVISOR_START_TIMEOUT`（15 秒）加余量（如 60 秒），不要另造 PID 猜测；`starting` 上的 cancel 也必须幂等并只操作已锁定归属的 runDir。
   - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `pureagy_wait` / `pureagy_cancel` 幂等查询，之后清理。
   - **所有权与路径强校验**：`pureagy_wait(runId, timeoutSec=120)` 与 `pureagy_cancel(runId)` 必须查 `storage` 校验 `runId` 存在、归属当前 `parentSessionId` 且 `runDir` 位于受控临时根目录内，绝不信任模型传入的任意路径。
