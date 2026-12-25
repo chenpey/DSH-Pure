@@ -605,7 +605,6 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
   assert.equal(standaloneRecord.role, 'standaloneReview')
   assert.deepEqual(standaloneRecord.allowedTools, ROLE_TOOL_ALLOWLISTS.standaloneReview)
 
-  await services.get('pureStateStore').resetReviewGate('parent-review')
   const explicitStandalone = await delegation.dispatchRole(agent, 'review', { prompt: 'Standalone review', stage: 'standalone' })
   assert.equal(explicitStandalone.isError, false)
   assert.equal(explicitStandalone.value.role, 'standaloneReview')
@@ -943,105 +942,135 @@ async function runPureagyReviewVerdict(h, agent, verdict, extraArgs = {}) {
   return h.delegation.handlePureagyWait(agent, { runId })
 }
 
-test('review gate trips after 2 consecutive revise (and revise+block) pureagy verdicts and unlocks via reset', async () => {
+test('no session-level review gate: sequential pureagy revise/block reviews are never hard-blocked', async () => {
   const h = makeReviewHarness()
   try {
     const agent = { id: 's1', session: { id: 's1', header: { cwd: h.pureagyRoot }, events: [] } }
-    await runPureagyReviewVerdict(h, agent, 'revise')
-    let gate = await h.store.getReviewGate('s1')
-    assert.equal(gate.consecutiveRevise, 1)
-    await runPureagyReviewVerdict(h, agent, 'block')
-    gate = await h.store.getReviewGate('s1')
-    assert.equal(gate.consecutiveRevise, 2)
-
-    const denied = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Again', stage: 'dev' })
-    assert.equal(denied.isError, true)
-    assert.equal(denied.error.info.code, 'REVIEW_GATE_TRIPPED')
-    assert.match(denied.error.message, /连续审查未通过已达上限/u)
-    assert.match(denied.error.message, /根因/u)
-    assert.match(denied.error.message, /二选一/u)
-    assert.match(denied.error.message, /pure-review-unlock/u)
-
-    await h.store.resetReviewGate('s1')
-    const allowed = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Again after unlock', stage: 'dev' })
-    assert.equal(allowed.isError, false)
+    for (const verdict of ['revise', 'block', 'revise', 'approve']) {
+      const res = await runPureagyReviewVerdict(h, agent, verdict)
+      assert.equal(res.isError, false, `verdict ${verdict} should not trip any session review gate`)
+    }
   } finally {
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
 })
 
-test('review gate settlement is idempotent per runId, ignores insufficient_evidence, and approve resets counters', async () => {
-  const h = makeReviewHarness()
+test('shared 6-shard active concurrency cap spans dev + review + pureagy and frees slots on completion', async () => {
+  const resolvers = new Map()
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-conc-agy-'))
   try {
-    const agent = { id: 's2', session: { id: 's2', header: { cwd: h.pureagyRoot }, events: [] } }
-    const first = await runPureagyReviewVerdict(h, agent, 'revise')
-    assert.equal(first.isError, false)
-    const runId = first.value.runId
-    await h.delegation.handlePureagyWait(agent, { runId })
-    await h.delegation.handlePureagyWait(agent, { runId })
-    assert.equal((await h.store.getReviewGate('s2')).consecutiveRevise, 1)
+    const storage = createMemoryStorage()
+    const services = new Map([
+      ['storage', storage],
+      ['subagents', {
+        listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+        startActivation: async opts => ({
+          childId: opts.childId,
+          result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+          dispose: async () => {},
+        }),
+      }],
+    ])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, normalizePureConfig({
+      roles: {
+        dev: { runner: 'dsh_subagent', provider: 'p', model: 'm' },
+        review: { runner: 'dsh_subagent', provider: 'p', model: 'm' },
+        design: { runner: 'pureagy', model: 'des-high', totalTimeoutSec: 900 },
+      },
+    }))
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: (_py, _runner, args) => {
+        if (args[0] === 'start') {
+          const runDir = args[args.indexOf('--run-dir') + 1]
+          mkdirSync(runDir, { recursive: true })
+          writeFileSync(join(runDir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 99999, pgid: 99999 }))
+          return { status: 0, stdout: '[pureagy] STARTED', stderr: '' }
+        }
+        return { status: 0, stdout: 'WAIT status=running', stderr: '' }
+      },
+    })
 
-    await runPureagyReviewVerdict(h, agent, 'insufficient_evidence')
-    assert.equal((await h.store.getReviewGate('s2')).consecutiveRevise, 1)
+    const agentA = { id: 'sess-a', session: { id: 'sess-a', header: { cwd: pureagyRoot }, events: [] } }
+    const agentB = { id: 'sess-b', session: { id: 'sess-b', header: { cwd: pureagyRoot }, events: [] } }
 
-    await h.store.updateReviewGate('s2', () => ({ dshReviewDispatches: 2 }))
-    await runPureagyReviewVerdict(h, agent, 'approve')
-    const gate = await h.store.getReviewGate('s2')
-    assert.equal(gate.consecutiveRevise, 0)
-    assert.equal(gate.dshReviewDispatches, 0)
-    const allowed = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Next review', stage: 'dev' })
-    assert.equal(allowed.isError, false)
+    // Launch 2 dev + 3 review (dsh_subagent) + 1 design (pureagy) = 6 active shards
+    const dev1 = await delegation.dispatchRole(agentA, 'dev', { prompt: 'Dev 1' })
+    const dev2 = await delegation.dispatchRole(agentA, 'dev', { prompt: 'Dev 2' })
+    const rev1 = await delegation.dispatchRole(agentA, 'review', { prompt: 'Rev 1', stage: 'dev' })
+    const rev2 = await delegation.dispatchRole(agentA, 'review', { prompt: 'Rev 2', stage: 'dev' })
+    const rev3 = await delegation.dispatchRole(agentA, 'review', { prompt: 'Rev 3', stage: 'dev' })
+    const des1 = await delegation.dispatchRole(agentA, 'design', { prompt: 'Design 1' })
+    for (const r of [dev1, dev2, rev1, rev2, rev3, des1]) {
+      assert.equal(r.isError, false)
+    }
+
+    // 7th active shard in sess-a is rejected with CONCURRENCY_LIMIT_REACHED
+    const seventh = await delegation.dispatchRole(agentA, 'review', { prompt: 'Rev 4', stage: 'dev' })
+    assert.equal(seventh.isError, true)
+    assert.equal(seventh.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+    assert.match(seventh.error.message, /6 个在途分片/u)
+
+    // Another session (sess-b) has its own 6-shard concurrency budget
+    const otherSess = await delegation.dispatchRole(agentB, 'dev', { prompt: 'Other session dev' })
+    assert.equal(otherSess.isError, false)
+
+    // Completing one dsh_subagent shard immediately frees a slot in sess-a
+    resolvers.get(dev1.value.childId)({ stopReason: 'completed' })
+    await new Promise(r => setTimeout(r, 10))
+    const afterDshFinish = await delegation.dispatchRole(agentA, 'review', { prompt: 'Rev 4 after slot freed', stage: 'dev' })
+    assert.equal(afterDshFinish.isError, false)
+
+    // Full again -> rejected
+    const fullAgain = await delegation.dispatchRole(agentA, 'dev', { prompt: 'Dev 3' })
+    assert.equal(fullAgain.isError, true)
+    assert.equal(fullAgain.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+
+    // Completing the pureagy run also frees a slot
+    writeFileSync(join(pureagyRoot, des1.value.runId, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+      structured_output: { summary: 'ok' },
+    }))
+    await delegation.handlePureagyWait(agentA, { runId: des1.value.runId })
+    const afterPureagyFinish = await delegation.dispatchRole(agentA, 'dev', { prompt: 'Dev 3 after pureagy done' })
+    assert.equal(afterPureagyFinish.isError, false)
   } finally {
-    rmSync(h.pureagyRoot, { recursive: true, force: true })
+    rmSync(pureagyRoot, { recursive: true, force: true })
   }
 })
 
-test('dsh_subagent review dispatch gate rejects the 4th review, while delegate_design is unaffected', async () => {
+test('concurrent Promise.all fan-out enforces the 6-shard ceiling without race conditions', async () => {
   const storage = createMemoryStorage()
   const services = new Map([
     ['storage', storage],
     ['subagents', {
       listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
-      startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+      startActivation: async opts => {
+        await new Promise(r => setTimeout(r, 15))
+        return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
+      },
     }],
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
-  applyConfig(ctx, normalizePureConfig({ roles: { review: { runner: 'dsh_subagent', provider: 'p', model: 'm' } } }))
+  applyConfig(ctx, normalizePureConfig({ roles: { dev: { runner: 'dsh_subagent', provider: 'p', model: 'm' } } }))
   const store = createStateStore(ctx, { activeHandles: new Map() })
   services.set('pureStateStore', store)
   services.set('pureService', createPureService(ctx))
   const delegation = createRoleDelegation(ctx)
-  const agent = { id: 'dsh-sess', session: { id: 'dsh-sess', header: { cwd: '/tmp' }, events: [] } }
+  const agent = { id: 'sess-race', session: { id: 'sess-race', header: { cwd: '/tmp' }, events: [] } }
 
-  for (let i = 0; i < 3; i++) {
-    const res = await delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
-    assert.equal(res.isError, false, `dispatch ${i + 1} should pass`)
-  }
-  const fourth = await delegation.dispatchRole(agent, 'review', { prompt: 'Review', stage: 'dev' })
-  assert.equal(fourth.isError, true)
-  assert.equal(fourth.error.info.code, 'REVIEW_GATE_TRIPPED')
-  // The dsh side counts dispatches, so its wording must not claim failed reviews.
-  assert.match(fourth.error.message, /审查派发次数已达会话配额上限/u)
-  assert.match(fourth.error.message, /根因/u)
-  assert.match(fourth.error.message, /pure-review-unlock/u)
-  assert.ok(!fourth.error.message.includes('连续审查未通过'), 'dispatch quota must not be reported as failed reviews')
-
-  services.set('pureConfig', { getRole: () => ({ runner: 'dsh_subagent', provider: 'p', model: 'm' }) })
-  const designDelegation = createRoleDelegation(ctx)
-  const designRes = await designDelegation.dispatchRole(agent, 'design', { prompt: 'Design' })
-  assert.equal(designRes.isError, false)
-})
-
-test('pureagy delegate_design is unaffected by tripped review gate', async () => {
-  const h = makeReviewHarness()
-  try {
-    await h.store.updateReviewGate('s-design', () => ({ consecutiveRevise: 5, dshReviewDispatches: 5 }))
-    const agent = { id: 's-design', session: { id: 's-design', header: { cwd: h.pureagyRoot }, events: [] } }
-    const res = await h.delegation.dispatchRole(agent, 'design', { prompt: 'Design feature' })
-    assert.equal(res.isError, false)
-  } finally {
-    rmSync(h.pureagyRoot, { recursive: true, force: true })
-  }
+  const results = await Promise.all(
+    Array.from({ length: 8 }, (_, i) => delegation.dispatchRole(agent, 'dev', { prompt: `Shard ${i}` })),
+  )
+  const ok = results.filter(r => !r.isError)
+  const denied = results.filter(r => r.isError && r.error.info.code === 'CONCURRENCY_LIMIT_REACHED')
+  assert.equal(ok.length, 6)
+  assert.equal(denied.length, 2)
 })
 
 test('pureagy_wait deduplicates same (runId, timeoutSec) within 15s without re-spawning runner', async () => {
@@ -1126,7 +1155,7 @@ test('pureagy_wait dedup never hides a terminal final.json inside the 15s window
   }
 })
 
-test('concurrent pureagy_wait on the same terminal review run settles the verdict exactly once', async () => {
+test('concurrent pureagy_wait on the same terminal review run succeeds idempotently', async () => {
   const h = makeReviewHarness()
   try {
     const agent = { id: 's-race', session: { id: 's-race', header: { cwd: h.pureagyRoot }, events: [] } }
@@ -1145,7 +1174,6 @@ test('concurrent pureagy_wait on the same terminal review run settles the verdic
     assert.equal(wB.isError, false)
     assert.equal(wA.value.status, 'completed')
     assert.equal(wB.value.status, 'completed')
-    assert.equal((await h.store.getReviewGate('s-race')).consecutiveRevise, 1)
   } finally {
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
@@ -1204,7 +1232,6 @@ test('non-zero runner exit code is never settled as a review verdict or counted 
     assert.equal(w.isError, false)
     assert.equal(w.value.status, 'failed')
     assert.equal(Object.hasOwn(w.value, 'outOfSpecCount'), false)
-    assert.equal((await h.store.getReviewGate('s-exit'))?.consecutiveRevise ?? 0, 0)
   } finally {
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
@@ -1284,7 +1311,6 @@ test('review schema specScope is optional and validates enum; out-of-spec findin
     assert.equal(Object.hasOwn(w2.value, 'outOfSpecNotice'), false)
 
     // 传了 specRef 但 structured_output 未通过 schema 校验：脏输出里的 findings 不得计数
-    await h.store.resetReviewGate('s-spec')
     const r3 = await h.delegation.dispatchRole(agent, 'review', { prompt: 'Review invalid output', stage: 'dev', specRef: 'SPEC.md' })
     writeFileSync(join(h.pureagyRoot, r3.value.runId, 'final.json'), JSON.stringify({
       status: 'SUCCESS',
@@ -1306,36 +1332,4 @@ test('review schema specScope is optional and validates enum; out-of-spec findin
   } finally {
     rmSync(h.pureagyRoot, { recursive: true, force: true })
   }
-})
-
-test('state-store review gate validates sessionId and GC cleans 7-day stale review gates', async () => {
-  let clock = 1_000_000
-  const storage = createMemoryStorage()
-  const ctx = { get: k => (k === 'storage' ? storage : undefined), logger: { warn() {} } }
-  const store = createStateStore(ctx, { now: () => clock })
-  assert.equal(await store.getReviewGate(''), undefined)
-  assert.equal(await store.getReviewGate(null), undefined)
-  await assert.rejects(() => store.updateReviewGate('', {}), TypeError)
-  await assert.rejects(() => store.resetReviewGate(''), TypeError)
-
-  await store.updateReviewGate('sess/a:b', rec => ({ consecutiveRevise: rec.consecutiveRevise + 1 }))
-  assert.equal((await store.getReviewGate('sess/a:b')).consecutiveRevise, 1)
-  assert.ok([...storage.map.keys()].every(k => /^[a-zA-Z0-9_-]+$/u.test(k)))
-
-  clock += SEVEN_DAYS_MS + 1
-  await store.updateReviewGate('sess-fresh', () => ({ consecutiveRevise: 1 }))
-  const gc = await store.runLazyGc({ force: true })
-  assert.equal(gc.reviewGatesRemoved, 1)
-  assert.equal(await store.getReviewGate('sess/a:b'), undefined)
-  assert.ok(await store.getReviewGate('sess-fresh'))
-
-  // claimPureagyGateSettled is an atomic one-shot claim for the verdict write-back.
-  await store.reservePureagyRun({ runId: 'run-claim', runDir: '/tmp/claim', parentSessionId: 'sess-claim', role: 'review' })
-  const claims = await Promise.all([
-    store.claimPureagyGateSettled('run-claim'),
-    store.claimPureagyGateSettled('run-claim'),
-  ])
-  assert.deepEqual(claims.sort(), [false, true])
-  assert.equal(await store.claimPureagyGateSettled('run-claim'), false)
-  assert.equal(await store.claimPureagyGateSettled('missing-run'), false)
 })

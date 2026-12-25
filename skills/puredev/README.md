@@ -38,8 +38,8 @@
 
 ## 规则与维护索引
 
-- **入口与主流程**：[SKILL.md](SKILL.md)、[roles.md](references/roles.md)、[triage.md](references/triage.md)、[full.md](references/full.md)
-- **角色规范**：[role-dev.md](references/role-dev.md)、[role-review.md](references/role-review.md)、[role-design.md](references/role-design.md)
-- **专项细则**：[parallel.md](references/parallel.md)、[design.md](references/design.md)、[engineering.md](references/engineering.md)、[review.md](references/review.md)、[audit.md](references/audit.md)、[untrusted-code.md](references/untrusted-code.md)、[debug.md](references/debug.md)、[clarify.md](references/clarify.md)
+- **入口与主流程**：[SKILL.md](SKILL.md)、[roles.md](references/roles.md)（含设计/开发角色规范）、[triage.md](references/triage.md)、[full.md](references/full.md)
+- **独立审查规范**：[role-review.md](references/role-review.md)
+- **专项细则**：[parallel.md](references/parallel.md)、[design.md](references/design.md)、[engineering.md](references/engineering.md)、[review.md](references/review.md)（含不可信代码执行）、[audit.md](references/audit.md)、[debug.md](references/debug.md)、[clarify.md](references/clarify.md)
 - **环境与工具**：[environment.md](references/environment.md)、[workspace.md](references/workspace.md)、[pureagy.md](references/pureagy.md)、[ledger.py](scripts/ledger.py)
 - **维护**：[tests/README.md](tests/README.md)、[CHANGELOG.md](CHANGELOG.md)

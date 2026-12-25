@@ -28,16 +28,17 @@ mindmap
       归档/自动归档不清理角色记录 仅真实删除才 GC
       用户 fork 根会话不因继承 descriptor 误判
       Config 声明 .volatile() 原地更新不撤限制
-    无运行时熔断预算（v3.5 移除）
-      不再计数 maxModelSteps / maxToolCalls / 连续同错
-      无 tripped 锁存、无 dispose/interrupt 熔断、无 pre-execute 全拒
+    统一 6 分片在途并发上限（无运行时熔断 / 无审查硬闸）
+      不再计数 maxModelSteps / maxToolCalls / 连续同错，已移除会话级审查硬闸
+      单会话在途子任务硬上限 6（开发/审查/全部委派角色共享，完成后立即释放）
+      超限返回 CONCURRENCY_LIMIT_REACHED；模型按任务规模自主选择 1-6 分片
       失控子代理由 interrupt_agent 终止；工具面仍按角色白名单 restrict
     原生 UI 与真实接口契约
       共享核心服务 pure-service.js
-      会话侧栏 Slot + 合法命令 pure-config / pure-models / pure-audit / pure-review-unlock
+      会话侧栏 Slot + 合法命令 pure-config / pure-models / pure-audit
       CommandResult.text 传版本化 JSON 信封 + 输入协议
       命令结果会写入日志 限长/不轮询/优先 @Remote
-      四个命令 recordInput=false（结果日志仍限长/不轮询）
+      三个命令 recordInput=false（结果日志仍限长/不轮询）
       pure-audit 从 tokenMeter/tool events 聚合 不返回原文
       可选升级路径 正式 @Remote 描述符装配
     pureagy 精准契约与边界
@@ -49,7 +50,7 @@ mindmap
       starting 由 wait/cancel 对 runner 锁与终态产物自愈，超时转 aborted
       终态 run 记录保留 7 天便于幂等 wait/cancel
     单仓融合与安全迁移
-      纯 JS 进程内 guard.js 与 guards/redaction-rules.json 脱敏规则
+      纯 JS 进程内 guard.js + guards/codebase-map.mjs 与 guards/redaction-rules.json 脱敏规则
       bundledSkillDir 零复制挂载内置 Skills
       迁移器安全清理旧 ~/.agents/skills 遮蔽
       保留备份 / 归属校验 / --check / --rollback
@@ -61,7 +62,7 @@ mindmap
 
 | 校准项 | 旧稿偏差 | v3.4 修订后契约 |
 |---|---|---|
-| **1. Commands Remote 与日志/输入契约** | `pure/config` 含 `/` 不合法；只返回文本；只对写操作 `recordInput:false`；未说明 `command/done` 也会持久化 `result.text`；未定义输入 JSON | 会话侧栏 Slot 使用合法命令名 `pure-config` / `pure-models` / `pure-audit` / `pure-review-unlock`（审查熔断后由用户执行 `/pure-review-unlock` 解锁）；输入 `rawInput` 与输出 `result.text` 都使用版本化 JSON 信封；四个命令都设 `recordInput:false`；不接受轮询、结果最小化并限长 32 KiB；读密集查询优先正式 `@Remote`；命令的 `command/run` / `command/done` 日志副作用显式接受 |
+| **1. Commands Remote 与日志/输入契约** | `pure/config` 含 `/` 不合法；只返回文本；只对写操作 `recordInput:false`；未说明 `command/done` 也会持久化 `result.text`；未定义输入 JSON | 会话侧栏 Slot 使用合法命令名 `pure-config` / `pure-models` / `pure-audit`；输入 `rawInput` 与输出 `result.text` 都使用版本化 JSON 信封；三个命令都设 `recordInput:false`；不接受轮询、结果最小化并限长 32 KiB；读密集查询优先正式 `@Remote`；命令的 `command/run` / `command/done` 日志副作用显式接受 |
 | **2. 角色状态 TTL / 归档** | 7 天删除 `completed` 记录；把归档与删除并列，DSH 归档可通过 `unarchiveSession` 恢复 | 有效子会话的角色记录（`active` / `completed` / `failed`）随 Session 存续与可恢复期保留；归档与自动归档不触发 GC；7 天惰性 GC 仅清理 `aborted` 记录，以及真实持久化删除、不可恢复的 Session（未发布记录同样需 `isSessionPermanentlyDeleted` 证成且无在线 handle）；写回时机为 active → aborted/completed/failed（v3.5 去掉 `tripped`） |
 | **3. 主/子会话判定与 fork** | 依赖晚于 `agent/created` 的父 catalog，后改为只凭 `subagent/descriptor`，又因增加额外条件留下漏判边界 | 有 `subagent/descriptor` 即**默认按受管子会话** fail-closed 检查；唯一豁免是明确匹配到已验证的用户 fork 独立根会话元数据；不再把“角色记录/live tree”作为前置条件；无可靠 fork 信号则拒绝子会话 fork，仍不依赖父 catalog |
 | **4. pureagy Host Runner 契约** | 裸 `1200` 非法 duration；`start` 后才写 `runId → runDir`；缺所有权；SKILL 禁止只是软约束；`starting` 崩溃可能永久卡住 | `${totalTimeoutSec}s`（实际硬截止含 30s grace）；启动前写 `runId/runDir` 为 `starting`，成功 `running`、失败 `aborted`；`wait/cancel` 接受 `starting` 并通过 runner 锁/终态产物自愈，超时转 `aborted` 纳入 7 天 GC；终态记录保留 7 天；`wait/cancel` 校验归属与受控路径；`guard.js` 拒绝 bash 直接执行 `agy_run.py`；SKILL 收口到角色工具 |
@@ -89,7 +90,7 @@ DSH-Pure/
 │   ├── config.js                   # Cordis Config (.volatile() runner 判别校验 Schema) + configEditor 持久化
 │   ├── rules-sync.js               # profile 加载时自动写入/刷新托管 $DSH_HOME/AGENTS.md（auto 模式，核心在 lib/rules-sync-core.js）
 │   ├── pure-service.js             # Host 共享核心服务（组合 lib/model-catalog.js + lib/audit-aggregator.js）
-│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit · pure-review-unlock（JSON 输入输出、日志限长；前两者为兼容兜底）
+│   ├── commands.js                 # 注册 pure-config · pure-models · pure-audit（JSON 输入输出、日志限长；前两者为兼容兜底）
 │   ├── settings-rpc.js             # Plugins 页配置 Host RPC（/dsh-pure owner-only config/get · config/save · models/list；复用 lib/model-catalog.js）
 │   ├── state-store.js              # 基于 DSH storage/storage-domain 的会话角色/工具白名单 + pureagy run 映射库
 │   ├── role-delegation.js          # 5 角色委派工具（parent delivery 立即返回） + pureagy_wait/cancel + 共享 activeHandles + agent/created 裁剪
@@ -120,12 +121,11 @@ DSH-Pure/
 │   ├── base.md                     # 安全与执行底线
 │   ├── profile-fullstack.md        # 工程风格（含 Ponytail 最小实现 + shortcut:）
 │   └── AGENTS.md                   # 自动合成产物（经安全迁移器同步至 ~/.dsh/AGENTS.md）
-├── guards/                         # 脱敏规则源与代码库导出地图（命令守卫已内聚至 plugin/guard.js）
-│   ├── codebase_map.py             # 按需代码库导出地图
+├── guards/                         # 纯 JS 代码库导出地图与脱敏规则源（命令守卫已内聚至 plugin/guard.js）
+│   ├── codebase-map.mjs            # 纯 JS 按需代码库导出地图（零外部依赖）
 │   ├── redaction-rules.json        # 唯一脱敏规则源
 │   ├── redaction-rules.sha256      # 脱敏规则源完整性哈希
-│   ├── redaction-golden.json       # 脱敏回归金样例
-│   └── test_codebase_map.py        # codebase_map pytest 回归
+│   └── redaction-golden.json       # 脱敏回归金样例
 ├── skills/                         # 通过 dsh-skill-filesystem bundledSkillDir 零复制挂载
 │   ├── puredev/                    # 全栈工作流编排（架构契约门禁 + 审修软预算 + 调角色委派工具）
 │   ├── pureagy/                    # 未修改 agy 无头 CLI 只读执行器（agy_run.py + 收口后的 SKILL.md）
@@ -209,7 +209,7 @@ flowchart TB
 
 - **结论**：不再存在 `budgets` 配置、`liveness-governor.js`、`modelStep/toolCall/连续同错` 计数、`tripped` 锁存、熔断时的 `dispose()`/`subagents.interrupt()`、以及子 Agent `tools/pre-execute` 全拒。DSH 自带预设（`chat` / `standard` / `minimal` / `cordis` / `ptc`）同样没有这类上限，DSH 只有子代理递归深度 `maxDepth`、单次工具调用超时与上下文压缩阈值。
 - **保留的隔离能力**：`agent/created` fail-closed（缺记录 / storage 故障 / `aborted`）+ 角色白名单 `tools.restrict`；`pureStateStore.activeHandles: Map<childId, SubagentActivation>` 继续供 role-delegation 与 GC 判定在线句柄。
-- **与会话级审查闸的区别**：§4.3 的会话级审查闸只约束 3 个审查角色（`review` / `designReview` / `standaloneReview`），计数来源是审查 verdict 与审查派发次数，被 `REVIEW_GATE_TRIPPED` 拦截后由用户 `/pure-review-unlock` 手动解锁；它不属于本节移除的「步数 / 工具调用数 / 连续同错 / `tripped` 锁存」类运行时预算，也不影响 `design` / `dev` / `scout` / `research` 委派。
+- **统一 6 分片在途并发上限（替代旧会话级审查硬闸）**：已彻底移除旧的会话级审查硬闸（`dsh_subagent` 3 次派发上限、`pureagy` 连续 2 次 `revise`/`block` 上限、`/pure-review-unlock` 命令与 `review-gate-*` 存储）。现由 `plugin/role-delegation.js` 对每个父会话实施统一的**在途并发上限**（`DEFAULT_MAX_ACTIVE_SHARDS = 6`）：开发、审查与全部委派角色共用 6 个在途槽位（统计活跃 `dsh_subagent` handle + 未终态 `pureagy` run + 正在派发的占位），子任务完成或取消后立即释放槽位，超限时返回 `CONCURRENCY_LIMIT_REACHED`。模型应根据任务规模与文件耦合度自主决定派发 1–6 个分片，不强制打满。
 - **失控处置**：主代理用 `interrupt_agent` 终止子代理；`pureagy` 运行用 `pureagy_cancel`（超时仍由 `totalTimeoutSec` + 30s grace 约束）。
 - **热更新与工作流软预算**：角色 Config 全量声明 `.volatile()` 原地更新不撤限制；`workflow.defaultReviewRounds: 2` / `defaultDesignRounds: 2` 仍为 `puredev` 可覆盖的工作流软预算。
 
@@ -218,15 +218,11 @@ flowchart TB
 - **安全边界**：明确列为**受信任 Host Runner 路径**（不经过 DSH `dsh-bash-sandbox` 与 bash auto guard），安全防线由 Host 参数预检 + `agy_run.py` 环境白名单 + 临时只读 `settings.json` + `agy --sandbox` + deny 写/命令/URL + JSON Schema 校验组成；无原始模型代理、无 OAuth 复用。
 - **参数与持久映射契约**：
   - **`--timeout` 格式**：配置整数 `totalTimeoutSec`（如 `1200`）必须格式化为 Go-style duration 字符串 **`${totalTimeoutSec}s`**（如 `1200s`），并明确 runner 实际硬截止为 `timeout + grace`（默认 grace `30s`）。
-  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, runner: "pureagy", model, status: "starting", hasSpecRef, gateSettled: false, createdAt, updatedAt, endedAt }`（`hasSpecRef = Boolean(args.specRef.trim())`，`gateSettled` 供 `pureagy_wait` 终态记账一次性认领）；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
-  - **`pureagy_wait` 终态、短窗去重与会话级审查闸**：
-    - 若 `final.json` 已落盘，`pureagy_wait` 直接读产物 → 更新记录状态 → 结算审查闸 → 返回终态，不再 spawn `wait` 探测（也避免探针异常把已落盘的终态挡住）；`wait` 与 `cancel` 进入终态时清掉该 `runId` 的去重记忆。
+  - **`runId → runDir` 先预留后启动**：调用 `agy_run.py start` **之前**先生成唯一 `runId` 与受控 `runDir`，在 DSH `storage` 落盘 `{ runId, runDir, parentSessionId, role, runner: "pureagy", model, status: "starting", hasSpecRef, createdAt, updatedAt, endedAt }`（`hasSpecRef = Boolean(args.specRef.trim())`）；`start` 成功后更新 `status: "running"` 并立即返回 `runId`，失败则更新为 `aborted`。这样可消除“runner 已启动、映射尚未落盘时插件崩溃”的窗口，保证重启后后台任务仍可 `wait`/`cancel`。
+  - **`pureagy_wait` 终态、短窗去重与规格外信号**：
+    - 若 `final.json` 已落盘，`pureagy_wait` 直接读产物 → 更新记录状态 → 返回终态，不再 spawn `wait` 探测（也避免探针异常把已落盘的终态挡住）；`wait` 与 `cancel` 进入终态时清掉该 `runId` 的去重记忆。
     - 同 `(runId, timeoutSec)` 在 `15_000 ms` 内重复调用且当前未进入终态时，不重启 `agy_run.py wait`，直接返回上次非终态结果并附加 `deduped: true` 与 `hint`（实例级内存 Map，非模块级单例）。
-    - 「有效成功」唯一谓词 `isValidStructuredSuccess(finalJson)` = `status === "SUCCESS"` && `pureagy` 为对象 && `structured_output_valid === true` && `runner_exit_code === 0`；`mapFinalStatusToRunStatus`、审查闸结算与 `outOfSpecCount` 统计共用它，`runner_exit_code !== 0` 的产物一律按 `failed` 处理且不结算、不计数。
-    - 会话级审查闸记录：`review-gate-<归一化 sessionId>`（非 `[a-zA-Z0-9_-]` 字符替换为 `_`, path-safe）→ `{ sessionId, consecutiveRevise, dshReviewDispatches, updatedAt }`，读写走 per-key 锁，7 天惰性 GC（`runLazyGc` 返回 `reviewGatesRemoved`）。
-    - 阈值与拦截：仅 `review` / `designReview` / `standaloneReview` 受限。两侧计数语义不同：`pureagy` 侧 `consecutiveRevise` 计**连续 `revise`/`block` 次数**（阈值 2）；`dsh_subagent` 侧 `dshReviewDispatches` 是**会话级审查派发配额**（阈值 3，只由 `/pure-review-unlock` 或 pureagy `approve` 结算清零，不按 dsh 审查结果清零）。命中时 `delegate_review` 直接返回 `REVIEW_GATE_TRIPPED`，文案按侧分别表述（连续未通过 / 派发配额），两者都含根因、二选一与 `/pure-review-unlock`；读闸失败返回 `STORAGE_ERROR`（fail-closed）；无有效 `parentSessionId` 不阻断。
-    - 记账：`dsh_subagent` 审查启动成功后 `dshReviewDispatches + 1`（best-effort）；`pureagy_wait` 终态仅当 `REVIEW_ROLES` + `isValidStructuredSuccess` 时经 `state-store.claimPureagyGateSettled(runId)` 在 per-key 锁内一次性认领（并发 wait 不会重复记账）后按 verdict 结算：`approve` 清零两项、`revise`/`block` 累加 `consecutiveRevise`、`insufficient_evidence` 保持不变。
-    - 解锁：`/pure-review-unlock`（空参可用，`op: "unlock"`）→ `pureService.unlockReviewGate(agent)` → `pureStateStore.resetReviewGate(sessionId)`，返回 `{ unlocked: true, sessionId, message: "已解锁，下次派审重新计数" }`。
+    - 「有效成功」唯一谓词 `isValidStructuredSuccess(finalJson)` = `status === "SUCCESS"` && `pureagy` 为对象 && `structured_output_valid === true` && `runner_exit_code === 0`；`mapFinalStatusToRunStatus` 与 `outOfSpecCount` 统计共用它，`runner_exit_code !== 0` 的产物一律按 `failed` 处理且不计数。
     - 规格外形态信号：`delegate_review` 新增可选 `specRef`（冻结规格路径/标识）落 `hasSpecRef`；终态在 `isValidStructuredSuccess` 且 `hasSpecRef === true`、`findings[].specScope === "out-of-spec"` 条数 `N > 0` 时，在返回对象附加 `outOfSpecCount: N` 与 `outOfSpecNotice: "${N} 条 out-of-spec：禁止直接扩写分支，只能记入残余边界或上呈用户二选一"`；未传 `specRef` 或缺失 `specScope` 一律按 in-spec 不附加。
   - **`starting` 崩溃自愈**：`pureagy_wait` / `pureagy_cancel` 必须同时接受 `starting` 与 `running` 记录。首次访问 `starting` 时，通过 runDir 的 runner 锁/supervisor identity、`meta.json`、`final.json`（或 runner 自身的短 `wait` 探测）纠正状态：进程锁存活则更新为 `running`；已有终态产物则更新为对应终态；若超过宽限期仍无 live lock、无 runner identity、无终态产物，则更新为 `aborted` 并纳入 7 天 GC。宽限期应基于 runner 既有 `SUPERVISOR_START_TIMEOUT`（15 秒）加余量（如 60 秒），不要另造 PID 猜测；`starting` 上的 cancel 也必须幂等并只操作已锁定归属的 runDir。
   - **终态 run 记录**：`running` 永不 GC；`starting` 经上述自愈后转为 `running`、终态或 `aborted`；终态/aborted 记录保留 7 天，便于 `pureagy_wait` / `pureagy_cancel` 幂等查询，之后清理。
@@ -243,10 +239,10 @@ flowchart TB
   - `RoleModelSettings.tsx` 使用 `--dsw-*` 主题 token 与 CSS 状态样式（加载骨架、未保存/已同步状态、内联错误），按三个核心场景分区：**设计**（`design` + `designReview`）、**开发**（`dev` + `review`）、**独立审查**（`standaloneReview`），另有「工作流软预算」与「辅助角色」（`scout` / `research`）。`pureagy` 卡片只读展示 `reasoningEffort: inherit`（随模型名后缀），`dsh_subagent` 卡片保留推理深度下拉；`dsh_subagent` 的模型选择改为与官方「子智能体」设置页同源的下拉：`models/list` 返回 `dshCatalog`（Host `modelController.catalog()` 的提供方分组、显示名；缺服务时回退 `llm` 注册表或兼容 `modelCatalog`）、`dshAuthorized`/`dshSelectionEnabled`/`dshDefaultRoute`（Host `subagentModelSelection` 实时授权），下拉固定含「与父 Agent 相同（inherit，继承主代理）」，仅已授权路由可选，未授权模型置灰并标注，官方开关关闭或授权列表为空时给出提示并只允许 `inherit`；推理深度下拉取所选模型目录的 `reasoningEfforts` 并按 `DSH_EFFORTS` 裁剪，`off` 在 Host 归一化与客户端双重剔除，未设置、切换模型后不支持或无法识别的值回落 `high`（已保存但不支持的值仍显示并标注「当前模型不支持」）；保存 payload 只有 `{ roles, workflow }`。
 - **通信协议（会话面板审计 Commands Remote）**：
   - `plugin/lib/model-catalog.js` 承载配置读写与 Host/agy 模型目录（不依赖隔离态 `pureStateStore`，根层 `settings-rpc.js` 直接复用，避免实例化第二份 pureService）；`plugin/lib/audit-aggregator.js` 承载审计聚合；`plugin/pure-service.js` 只做两者组合并提供 `pureService` 服务。
-  - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**（保留给工作流/兼容调用；会话面板只使用 **`pure-audit`**）、**`pure-review-unlock`**（`op: "unlock"`，用户执行 `/pure-review-unlock` 清零会话审查熔断计数）。
-  - **输入协议**：`commands.execute(agent, line, ...)` 的 `line` 使用 `/pure-config <JSON>` 形式；`rawInput` 必须是版本化 JSON 信封。`pure-config` 支持 `{"schemaVersion":1,"op":"get"}` 与 `{"schemaVersion":1,"op":"save","config":{...}}`；`pure-models` / `pure-audit` / `pure-review-unlock` 的 `op` 可省略（默认分别为 `list` / `audit` / `unlock`）。解析失败返回结构化错误，不修改配置。
+  - `plugin/commands.js` 注册合法命令名（匹配 `/^[a-z][a-z0-9_-]*$/`）：**`pure-config`**、**`pure-models`**、**`pure-audit`**（前两者保留给工作流/兼容调用；会话面板只使用 **`pure-audit`**）。
+  - **输入协议**：`commands.execute(agent, line, ...)` 的 `line` 使用 `/pure-config <JSON>` 形式；`rawInput` 必须是版本化 JSON 信封。`pure-config` 支持 `{"schemaVersion":1,"op":"get"}` 与 `{"schemaVersion":1,"op":"save","config":{...}}`；`pure-models` / `pure-audit` 的 `op` 可省略（默认分别为 `list` / `audit`）。解析失败返回结构化错误，不修改配置。
   - **输出协议**：`CommandResult.text` 固定输出 `{"schemaVersion":1,"ok":true,"data":...}`（失败为 `{"schemaVersion":1,"ok":false,"error":"..."}`）；UI 必须校验 `schemaVersion` 并解析 JSON。
-  - **Commands 日志副作用与限流**：DSH 每次执行都会追加 `command/run` 与 `command/done`，且 `command/done` 会原样持久化 `result.text`；`recordInput:false` 只避免把 `rawInput` 写入 `command/run`，**不能避免结果写入会话日志**。因此四个命令都设 `recordInput:false`；返回值必须是最小必要数据、不得包含密钥/凭据，并设硬上限（32 KiB，超出返回明确错误）。会话面板审计只在用户点击生成/刷新时调用，禁止轮询渲染。
+  - **Commands 日志副作用与限流**：DSH 每次执行都会追加 `command/run` 与 `command/done`，且 `command/done` 会原样持久化 `result.text`；`recordInput:false` 只避免把 `rawInput` 写入 `command/run`，**不能避免结果写入会话日志**。因此三个命令都设 `recordInput:false`；返回值必须是最小必要数据、不得包含密钥/凭据，并设硬上限（32 KiB，超出返回明确错误）。会话面板审计只在用户点击生成/刷新时调用，禁止轮询渲染。
   - 会话面板 `conversation.session.panel.section`（`id: dsh-pure`）只保留会话级「上下文审计」；模型与运行配置已迁至 Plugins 页配置卡。审计的 `byRole` 桶不再含 `tripped` 与 `modelSteps`（计数随熔断器移除），面板表格相应去掉「步数」「熔断」两列。
 - **`pure-audit` 数据源与聚合口径**：
   - **不要从 `turn/end` 取用量**：DSH 的 `turn/end` 只有 `{turn, reason}`；token 用量在 `assistant/message.usage`。应复用 DSH 的 `ctx.tokenMeter`：`tokenUsage`（uncached input/output/cache）、`contextBreakdown`（system/tools/message 的启发式组成）、`deriveTurnTokenUsage(events)`（按 turn 的精确/可用汇总）。[DSH token-meter](</Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-token-meter/README.md#L49-L55>) 不重新实现 tokenizer 或用 `turn/end` 猜用量。

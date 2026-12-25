@@ -30,6 +30,13 @@ import {
   isInvalidNumericDraft,
   listInvalidNumericDrafts,
 } from './numeric-drafts.js'
+import {
+  DSH_EFFORTS,
+  buildDshModelGroups,
+  snapshotConfig,
+} from './dsh-model-helpers.ts'
+import { RoleCard } from './RoleCard.tsx'
+import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
 
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
 
@@ -49,64 +56,6 @@ const SCENARIOS: readonly ScenarioMeta[] = [
   { key: 'dev', title: '开发', hint: '开发模型 + 对应的开发审查模型', roles: [roleMeta('dev'), roleMeta('review')] },
   { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查任务（delegate_review 不带 stage）', roles: [roleMeta('standaloneReview')] },
 ]
-const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const PUREAGY_EFFORT = 'inherit'
-
-interface DshModelOption {
-  model: string
-  modelName: string
-  authorized: boolean
-}
-
-interface DshModelGroup {
-  provider: string
-  providerName: string
-  models: DshModelOption[]
-}
-
-/** Encode one exact Host route for a `<select>` value; `inherit` stays literal. */
-function encodeDshRoute(provider: string, model: string): string {
-  return JSON.stringify([provider, model])
-}
-
-function decodeDshRoute(value: string): { provider: string; model: string } | null {
-  if (value === 'inherit') return { provider: 'inherit', model: 'inherit' }
-  try {
-    const parsed = JSON.parse(value)
-    if (Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === 'string' && typeof parsed[1] === 'string') {
-      return { provider: parsed[0], model: parsed[1] }
-    }
-  } catch {}
-  return null
-}
-
-/**
- * Reasoning-effort choices for one DSH route: the live adapter efforts from the
- * Host catalog, minus the retired `off` level. DSH subagent roles default to
- * `high`, so an unrecognized or unsupported saved value falls back to `high`.
- */
-function dshReasoningOptions(catalog: any[], provider: string, model: string): string[] {
-  if (provider === 'inherit' && model === 'inherit') return DSH_EFFORTS
-  const entry = catalog.find((item: any) => String(item?.provider ?? '') === provider && String(item?.model ?? '') === model)
-  const supported = new Set(
-    (Array.isArray(entry?.reasoningEfforts) ? entry.reasoningEfforts : [])
-      .map((effort: any) => String(effort?.id ?? ''))
-      .filter((id: string) => id.length > 0 && id.toLowerCase() !== 'off' && DSH_EFFORTS.includes(id)),
-  )
-  if (supported.size === 0) return DSH_EFFORTS
-  return DSH_EFFORTS.filter(effort => effort === 'inherit' || supported.has(effort))
-}
-
-function snapshotConfig(config: any): string {
-  try {
-    return JSON.stringify({
-      roles: config?.roles ?? {},
-      workflow: config?.workflow ?? {},
-    })
-  } catch {
-    return ''
-  }
-}
 
 export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const [config, setConfig] = useState<any>(null)
@@ -268,47 +217,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const dshSelectionEnabled: boolean | null = typeof models?.dshSelectionEnabled === 'boolean' ? models.dshSelectionEnabled : null
   const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : []
   const agyError = models?.pureagyCli?.error ?? null
-  // DSH subagent model options mirror the official Plugins → 子智能体 page:
-  // the live Host model catalog supplies provider/model display names, while
-  // `subagentModelSelection` decides which exact routes are authorized.
-  const dshAuthorizedKeys = new Set(dshAuthorized.map((entry: any) => encodeDshRoute(String(entry?.provider ?? ''), String(entry?.model ?? ''))))
-  const dshGroupMap = new Map<string, { provider: string; providerName: string; models: Map<string, DshModelOption> }>()
-  const addDshOption = (provider: string, model: string, providerName: string, modelName: string, authorized: boolean) => {
-    if (!provider || !model) return
-    let group = dshGroupMap.get(provider)
-    if (!group) {
-      group = { provider, providerName: providerName || provider, models: new Map() }
-      dshGroupMap.set(provider, group)
-    }
-    const existing = group.models.get(model)
-    if (existing) {
-      if (existing.modelName === model && modelName && modelName !== model) existing.modelName = modelName
-      if (authorized) existing.authorized = true
-      return
-    }
-    group.models.set(model, { model, modelName: modelName || model, authorized })
-  }
-  for (const entry of dshCatalog) {
-    const provider = String(entry?.provider ?? '')
-    const model = String(entry?.model ?? '')
-    addDshOption(
-      provider,
-      model,
-      String(entry?.providerName ?? provider),
-      String(entry?.modelName ?? model),
-      dshAuthorizedKeys.has(encodeDshRoute(provider, model)),
-    )
-  }
-  for (const entry of dshAuthorized) {
-    const provider = String(entry?.provider ?? '')
-    const model = String(entry?.model ?? '')
-    addDshOption(provider, model, provider, entry?.label ? String(entry.label) : model, true)
-  }
-  const dshGroups: DshModelGroup[] = [...dshGroupMap.values()].map(group => ({
-    provider: group.provider,
-    providerName: group.providerName,
-    models: [...group.models.values()],
-  }))
+  const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorized)
+
   const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 }
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline
   const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
@@ -317,173 +227,22 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // button can never disagree.
   const numericInvalid = (key: string): boolean => isInvalidNumericDraft(numericDrafts, key, config)
 
-  const renderRoleCard = (meta: RoleMeta) => {
-    const rc = config?.roles?.[meta.key]
-    if (!rc) {
-      return (
-        <article key={meta.key} className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
-          <header className="dsh-pure-card-head">
-            <span className="dsh-pure-role-dot" aria-hidden="true" />
-            <span className="dsh-pure-role-name">{meta.label}</span>
-            <code className="dsh-pure-role-key">{meta.key}</code>
-          </header>
-          <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-            当前配置缺少此角色的字段，请点击「重新加载」；若仍缺失，请检查 Host 插件版本。
-          </div>
-        </article>
-      )
-    }
-    const allowPureagy = meta.pureagy
-    const isDshInherit = rc.provider === 'inherit' && rc.model === 'inherit'
-    const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ''), String(rc.model ?? ''))
-    const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey)
-    const dshCurrentRouteInGroups = dshGroups.some(group => (
-      group.provider === rc.provider && group.models.some(item => item.model === rc.model)
-    ))
-    const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ''), String(rc.model ?? ''))
-    // `off` is retired on the Host (migrated to `high` before config/get), so an
-    // unsupported saved value is simply shown as an extra, labelled option.
-    const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort)
-      ? dshEffortOptions
-      : [...dshEffortOptions, rc.reasoningEffort]
-    const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : 'high'
-    return (
-      <article key={meta.key} className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
-        <header className="dsh-pure-card-head">
-          <span className="dsh-pure-role-dot" aria-hidden="true" />
-          <span className="dsh-pure-role-name">{meta.label}</span>
-          <code className="dsh-pure-role-key">{meta.key}</code>
-        </header>
-        <p className="dsh-pure-role-desc">{meta.desc}</p>
-
-        <div className="dsh-pure-runner-line">
-          <span className="dsh-pure-label" id={`dsh-pure-runner-${meta.key}`}>执行器</span>
-          {allowPureagy ? (
-            <div className="dsh-pure-segmented" role="group" aria-labelledby={`dsh-pure-runner-${meta.key}`}>
-              <button
-                type="button"
-                className="dsh-pure-seg"
-                aria-pressed={rc.runner === 'dsh_subagent'}
-                onClick={() => updateRoleField(meta.key, { runner: 'dsh_subagent' })}
-              >
-                DSH 子代理
-              </button>
-              <button
-                type="button"
-                className="dsh-pure-seg"
-                aria-pressed={rc.runner === 'pureagy'}
-                onClick={() => updateRoleField(meta.key, { runner: 'pureagy' })}
-              >
-                PureAGY
-              </button>
-            </div>
-          ) : (
-            <div>
-              <span className="dsh-pure-static-tag">DSH 子代理</span>
-              <span className="dsh-pure-static-note">固定</span>
-            </div>
-          )}
-        </div>
-
-        {rc.runner === 'dsh_subagent' ? (
-          <>
-            <label className="dsh-pure-field">
-              <span className="dsh-pure-label">模型</span>
-              <select
-                className="dsh-pure-input"
-                value={isDshInherit ? 'inherit' : dshCurrentRouteKey}
-                onChange={e => {
-                  const route = decodeDshRoute(e.target.value)
-                  if (!route) return
-                  const nextOptions = dshReasoningOptions(dshCatalog, route.provider, route.model)
-                  const nextEffort = nextOptions.includes(String(rc.reasoningEffort)) ? rc.reasoningEffort : 'high'
-                  updateRoleField(meta.key, { provider: route.provider, model: route.model, reasoningEffort: nextEffort })
-                }}
-              >
-                <option value="inherit">与父 Agent 相同（inherit，继承主代理）</option>
-                {dshGroups.map(group => (
-                  <optgroup key={group.provider} label={group.providerName}>
-                    {group.models.map(item => {
-                      const routeKey = encodeDshRoute(group.provider, item.model)
-                      const isCurrent = !isDshInherit && routeKey === dshCurrentRouteKey
-                      return (
-                        <option key={item.model} value={routeKey} disabled={!item.authorized && !isCurrent}>
-                          {`${item.modelName} · ${group.providerName}${item.authorized || isCurrent ? '' : '（未授权）'}`}
-                        </option>
-                      )
-                    })}
-                  </optgroup>
-                ))}
-                {isDshInherit || dshCurrentRouteInGroups ? null : (
-                  <option value={dshCurrentRouteKey}>{`${rc.provider}/${rc.model}（当前配置）`}</option>
-                )}
-              </select>
-              {!isDshInherit && !dshCurrentRouteAuthorized && (
-                <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
-                  当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。
-                </span>
-              )}
-            </label>
-            <label className="dsh-pure-field">
-              <span className="dsh-pure-label">推理深度</span>
-              <select
-                className="dsh-pure-input"
-                value={dshEffortValue}
-                onChange={e => updateRoleField(meta.key, { reasoningEffort: e.target.value })}
-              >
-                {dshEffortChoices.map(effort => (
-                  <option key={effort} value={effort}>
-                    {dshEffortOptions.includes(effort) ? effort : `${effort}（当前模型不支持）`}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </>
-        ) : (
-          <>
-            <label className="dsh-pure-field">
-              <span className="dsh-pure-label">PureAGY 模型</span>
-              <input
-                className="dsh-pure-input"
-                type="text"
-                value={rc.model}
-                placeholder="留空使用 agy 默认模型"
-                list={`dsh-pure-agy-models-${meta.key}`}
-                onChange={e => updateRoleField(meta.key, { model: e.target.value })}
-              />
-              <datalist id={`dsh-pure-agy-models-${meta.key}`}>
-                {agyModels.map((slug: string) => <option key={slug} value={slug} />)}
-              </datalist>
-              {agyError && (
-                <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
-                  模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。
-                </span>
-              )}
-            </label>
-            <div className="dsh-pure-runner-line">
-              <span className="dsh-pure-label">推理深度</span>
-              <div>
-                <span className="dsh-pure-static-tag">{PUREAGY_EFFORT}</span>
-                <span className="dsh-pure-static-note">随模型名后缀（如 -high）</span>
-              </div>
-            </div>
-            <label className="dsh-pure-field">
-              <span className="dsh-pure-label">超时（秒）</span>
-              <input
-                className="dsh-pure-input"
-                type="number"
-                min={30}
-                max={7200}
-                aria-invalid={numericInvalid(`roles.${meta.key}.totalTimeoutSec`)}
-                value={numericDrafts[`roles.${meta.key}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec)}
-                onChange={e => updateNumericDraft(`roles.${meta.key}.totalTimeoutSec`, e.target.value, value => updateRoleField(meta.key, { totalTimeoutSec: value }))}
-              />
-            </label>
-          </>
-        )}
-      </article>
-    )
-  }
+  const renderRoleCard = (meta: RoleMeta) => (
+    <RoleCard
+      key={meta.key}
+      meta={meta}
+      rc={config?.roles?.[meta.key]}
+      dshCatalog={dshCatalog}
+      dshAuthorizedKeys={dshAuthorizedKeys}
+      dshGroups={dshGroups}
+      agyModels={agyModels}
+      agyError={agyError}
+      numericDrafts={numericDrafts}
+      numericInvalid={numericInvalid}
+      onUpdateRoleField={updateRoleField}
+      onUpdateNumericDraft={updateNumericDraft}
+    />
+  )
 
   return (
     <div className="dsh-pure-page">
@@ -510,47 +269,20 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         </div>
       </div>
 
-      {error && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
-          <span>{error}</span>
-          {!config && (
-            <button type="button" className="dsh-pure-btn dsh-pure-btn--link" onClick={refreshAll} disabled={loading}>重试</button>
-          )}
-        </div>
-      )}
-      {notice && (
-        <div className={`dsh-pure-alert dsh-pure-alert--${notice.kind}`} role="status">{notice.text}</div>
-      )}
-      {invalidNumericKeys.length > 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
-          存在未完成或非法的数字输入（{invalidNumericKeys.join('、')}），请修正后再保存。
-        </div>
-      )}
-      {modelsError && (config || !error) && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          模型目录加载失败：{modelsError}。PureAGY 模型名仍可在卡片中手动填写。
-        </div>
-      )}
-      {agyError && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          Antigravity CLI（<code>agy models</code>）不可用：{agyError}。PureAGY 角色的模型名可手动填写。
-        </div>
-      )}
-      {models && dshSelectionEnabled === false && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。
-        </div>
-      )}
-      {models && dshSelectionEnabled !== false && dshAuthorized.length === 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。
-        </div>
-      )}
-      {dshAuthorizedSource === 'catalog_fallback' && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝。
-        </div>
-      )}
+      <SettingsStatusBanners
+        error={error}
+        notice={notice}
+        invalidNumericKeys={invalidNumericKeys}
+        modelsError={modelsError}
+        agyError={agyError}
+        hasConfig={Boolean(config)}
+        loading={loading}
+        hasModels={Boolean(models)}
+        dshSelectionEnabled={dshSelectionEnabled}
+        dshAuthorizedCount={dshAuthorized.length}
+        dshAuthorizedSource={dshAuthorizedSource}
+        onRetry={refreshAll}
+      />
 
       {!config && loading && (
         <>

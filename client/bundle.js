@@ -46,10 +46,10 @@ window.__ModuleLoader__.load({
       name: () => name
     });
     module.exports = __toCommonJS(index_exports);
-    var import_react3 = __toESM(require("react"), 1);
+    var import_react5 = __toESM(require("react"), 1);
 
     // client/RoleModelSettings.tsx
-    var import_react = __toESM(require("react"), 1);
+    var import_react3 = __toESM(require("react"), 1);
 
     // client/role-meta.ts
     var ROLE_META = [
@@ -95,16 +95,7 @@ window.__ModuleLoader__.load({
       return Object.keys(drafts).filter((key) => isInvalidNumericDraft(drafts, key, config));
     }
 
-    // client/RoleModelSettings.tsx
-    var AUX_ROLES = ROLE_META.filter((role) => !role.core);
-    function roleMeta(key) {
-      return ROLE_META.find((meta) => meta.key === key);
-    }
-    var SCENARIOS = [
-      { key: "design", title: "设计", hint: "设计模型 + 对应的设计审查模型", roles: [roleMeta("design"), roleMeta("designReview")] },
-      { key: "dev", title: "开发", hint: "开发模型 + 对应的开发审查模型", roles: [roleMeta("dev"), roleMeta("review")] },
-      { key: "standaloneReview", title: "独立审查", hint: "单独发起的审查任务（delegate_review 不带 stage）", roles: [roleMeta("standaloneReview")] }
-    ];
+    // client/dsh-model-helpers.ts
     var DSH_EFFORTS = ["inherit", "none", "minimal", "low", "medium", "high", "xhigh", "max"];
     var PUREAGY_EFFORT = "inherit";
     function encodeDshRoute(provider, model) {
@@ -130,6 +121,49 @@ window.__ModuleLoader__.load({
       if (supported.size === 0) return DSH_EFFORTS;
       return DSH_EFFORTS.filter((effort) => effort === "inherit" || supported.has(effort));
     }
+    function buildDshModelGroups(dshCatalog, dshAuthorized) {
+      const authorizedKeys = new Set(
+        dshAuthorized.map((entry) => encodeDshRoute(String(entry?.provider ?? ""), String(entry?.model ?? "")))
+      );
+      const groupMap = /* @__PURE__ */ new Map();
+      const addOption = (provider, model, providerName, modelName, authorized) => {
+        if (!provider || !model) return;
+        let group = groupMap.get(provider);
+        if (!group) {
+          group = { provider, providerName: providerName || provider, models: /* @__PURE__ */ new Map() };
+          groupMap.set(provider, group);
+        }
+        const existing = group.models.get(model);
+        if (existing) {
+          if (existing.modelName === model && modelName && modelName !== model) existing.modelName = modelName;
+          if (authorized) existing.authorized = true;
+          return;
+        }
+        group.models.set(model, { model, modelName: modelName || model, authorized });
+      };
+      for (const entry of dshCatalog) {
+        const provider = String(entry?.provider ?? "");
+        const model = String(entry?.model ?? "");
+        addOption(
+          provider,
+          model,
+          String(entry?.providerName ?? provider),
+          String(entry?.modelName ?? model),
+          authorizedKeys.has(encodeDshRoute(provider, model))
+        );
+      }
+      for (const entry of dshAuthorized) {
+        const provider = String(entry?.provider ?? "");
+        const model = String(entry?.model ?? "");
+        addOption(provider, model, provider, entry?.label ? String(entry.label) : model, true);
+      }
+      const groups = [...groupMap.values()].map((group) => ({
+        provider: group.provider,
+        providerName: group.providerName,
+        models: [...group.models.values()]
+      }));
+      return { authorizedKeys, groups };
+    }
     function snapshotConfig(config) {
       try {
         return JSON.stringify({
@@ -140,18 +174,148 @@ window.__ModuleLoader__.load({
         return "";
       }
     }
+
+    // client/RoleCard.tsx
+    var import_react = __toESM(require("react"), 1);
+    function RoleCard({
+      meta,
+      rc,
+      dshCatalog,
+      dshAuthorizedKeys,
+      dshGroups,
+      agyModels,
+      agyError,
+      numericDrafts,
+      numericInvalid,
+      onUpdateRoleField,
+      onUpdateNumericDraft
+    }) {
+      if (!rc) {
+        return /* @__PURE__ */ import_react.default.createElement("article", { className: `dsh-pure-card dsh-pure-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "dsh-pure-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "当前配置缺少此角色的字段，请点击「重新加载」；若仍缺失，请检查 Host 插件版本。"));
+      }
+      const allowPureagy = meta.pureagy;
+      const isDshInherit = rc.provider === "inherit" && rc.model === "inherit";
+      const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ""), String(rc.model ?? ""));
+      const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey);
+      const dshCurrentRouteInGroups = dshGroups.some((group) => group.provider === rc.provider && group.models.some((item) => item.model === rc.model));
+      const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ""), String(rc.model ?? ""));
+      const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort) ? dshEffortOptions : [...dshEffortOptions, rc.reasoningEffort];
+      const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : "high";
+      return /* @__PURE__ */ import_react.default.createElement("article", { className: `dsh-pure-card dsh-pure-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "dsh-pure-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-role-desc" }, meta.desc), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label", id: `dsh-pure-runner-${meta.key}` }, "执行器"), allowPureagy ? /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-segmented", role: "group", "aria-labelledby": `dsh-pure-runner-${meta.key}` }, /* @__PURE__ */ import_react.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "dsh-pure-seg",
+          "aria-pressed": rc.runner === "dsh_subagent",
+          onClick: () => onUpdateRoleField(meta.key, { runner: "dsh_subagent" })
+        },
+        "DSH 子代理"
+      ), /* @__PURE__ */ import_react.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "dsh-pure-seg",
+          "aria-pressed": rc.runner === "pureagy",
+          onClick: () => onUpdateRoleField(meta.key, { runner: "pureagy" })
+        },
+        "PureAGY"
+      )) : /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-tag" }, "DSH 子代理"), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-note" }, "固定"))), rc.runner === "dsh_subagent" ? /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "模型"), /* @__PURE__ */ import_react.default.createElement(
+        "select",
+        {
+          className: "dsh-pure-input",
+          value: isDshInherit ? "inherit" : dshCurrentRouteKey,
+          onChange: (e) => {
+            const route = decodeDshRoute(e.target.value);
+            if (!route) return;
+            const nextOptions = dshReasoningOptions(dshCatalog, route.provider, route.model);
+            const nextEffort = nextOptions.includes(String(rc.reasoningEffort)) ? rc.reasoningEffort : "high";
+            onUpdateRoleField(meta.key, { provider: route.provider, model: route.model, reasoningEffort: nextEffort });
+          }
+        },
+        /* @__PURE__ */ import_react.default.createElement("option", { value: "inherit" }, "与父 Agent 相同（inherit，继承主代理）"),
+        dshGroups.map((group) => /* @__PURE__ */ import_react.default.createElement("optgroup", { key: group.provider, label: group.providerName }, group.models.map((item) => {
+          const routeKey = encodeDshRoute(group.provider, item.model);
+          const isCurrent = !isDshInherit && routeKey === dshCurrentRouteKey;
+          return /* @__PURE__ */ import_react.default.createElement("option", { key: item.model, value: routeKey, disabled: !item.authorized && !isCurrent }, `${item.modelName} · ${group.providerName}${item.authorized || isCurrent ? "" : "（未授权）"}`);
+        }))),
+        isDshInherit || dshCurrentRouteInGroups ? null : /* @__PURE__ */ import_react.default.createElement("option", { value: dshCurrentRouteKey }, `${rc.provider}/${rc.model}（当前配置）`)
+      ), !isDshInherit && !dshCurrentRouteAuthorized && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。")), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
+        "select",
+        {
+          className: "dsh-pure-input",
+          value: dshEffortValue,
+          onChange: (e) => onUpdateRoleField(meta.key, { reasoningEffort: e.target.value })
+        },
+        dshEffortChoices.map((effort) => /* @__PURE__ */ import_react.default.createElement("option", { key: effort, value: effort }, dshEffortOptions.includes(effort) ? effort : `${effort}（当前模型不支持）`))
+      ))) : /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "PureAGY 模型"), /* @__PURE__ */ import_react.default.createElement(
+        "input",
+        {
+          className: "dsh-pure-input",
+          type: "text",
+          value: rc.model,
+          placeholder: "留空使用 agy 默认模型",
+          list: `dsh-pure-agy-models-${meta.key}`,
+          onChange: (e) => onUpdateRoleField(meta.key, { model: e.target.value })
+        }
+      ), /* @__PURE__ */ import_react.default.createElement("datalist", { id: `dsh-pure-agy-models-${meta.key}` }, agyModels.map((slug) => /* @__PURE__ */ import_react.default.createElement("option", { key: slug, value: slug }))), agyError && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-tag" }, PUREAGY_EFFORT), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-note" }, "随模型名后缀（如 -high）"))), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "超时（秒）"), /* @__PURE__ */ import_react.default.createElement(
+        "input",
+        {
+          className: "dsh-pure-input",
+          type: "number",
+          min: 30,
+          max: 7200,
+          "aria-invalid": numericInvalid(`roles.${meta.key}.totalTimeoutSec`),
+          value: numericDrafts[`roles.${meta.key}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec),
+          onChange: (e) => onUpdateNumericDraft(
+            `roles.${meta.key}.totalTimeoutSec`,
+            e.target.value,
+            (value) => onUpdateRoleField(meta.key, { totalTimeoutSec: value })
+          )
+        }
+      ))));
+    }
+
+    // client/SettingsStatusBanners.tsx
+    var import_react2 = __toESM(require("react"), 1);
+    function SettingsStatusBanners({
+      error,
+      notice,
+      invalidNumericKeys,
+      modelsError,
+      agyError,
+      hasConfig,
+      loading,
+      hasModels,
+      dshSelectionEnabled,
+      dshAuthorizedCount,
+      dshAuthorizedSource,
+      onRetry
+    }) {
+      return /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, error && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, /* @__PURE__ */ import_react2.default.createElement("span", null, error), !hasConfig && /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--link", onClick: onRetry, disabled: loading }, "重试")), notice && /* @__PURE__ */ import_react2.default.createElement("div", { className: `dsh-pure-alert dsh-pure-alert--${notice.kind}`, role: "status" }, notice.text), invalidNumericKeys.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, "存在未完成或非法的数字输入（", invalidNumericKeys.join("、"), "），请修正后再保存。"), modelsError && (hasConfig || !error) && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "模型目录加载失败：", modelsError, "。PureAGY 模型名仍可在卡片中手动填写。"), agyError && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "Antigravity CLI（", /* @__PURE__ */ import_react2.default.createElement("code", null, "agy models"), "）不可用：", agyError, "。PureAGY 角色的模型名可手动填写。"), hasModels && dshSelectionEnabled === false && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。"), hasModels && dshSelectionEnabled !== false && dshAuthorizedCount === 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。"), dshAuthorizedSource === "catalog_fallback" && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝。"));
+    }
+
+    // client/RoleModelSettings.tsx
+    var AUX_ROLES = ROLE_META.filter((role) => !role.core);
+    function roleMeta(key) {
+      return ROLE_META.find((meta) => meta.key === key);
+    }
+    var SCENARIOS = [
+      { key: "design", title: "设计", hint: "设计模型 + 对应的设计审查模型", roles: [roleMeta("design"), roleMeta("designReview")] },
+      { key: "dev", title: "开发", hint: "开发模型 + 对应的开发审查模型", roles: [roleMeta("dev"), roleMeta("review")] },
+      { key: "standaloneReview", title: "独立审查", hint: "单独发起的审查任务（delegate_review 不带 stage）", roles: [roleMeta("standaloneReview")] }
+    ];
     function RoleModelSettings({ rpc }) {
-      const [config, setConfig] = (0, import_react.useState)(null);
-      const [models, setModels] = (0, import_react.useState)(null);
-      const [loading, setLoading] = (0, import_react.useState)(true);
-      const [modelsLoading, setModelsLoading] = (0, import_react.useState)(true);
-      const [modelsError, setModelsError] = (0, import_react.useState)(null);
-      const [saving, setSaving] = (0, import_react.useState)(false);
-      const [error, setError] = (0, import_react.useState)(null);
-      const [notice, setNotice] = (0, import_react.useState)(null);
-      const [baseline, setBaseline] = (0, import_react.useState)("");
-      const [numericDrafts, setNumericDrafts] = (0, import_react.useState)({});
-      const loadConfig = (0, import_react.useCallback)(async () => {
+      const [config, setConfig] = (0, import_react3.useState)(null);
+      const [models, setModels] = (0, import_react3.useState)(null);
+      const [loading, setLoading] = (0, import_react3.useState)(true);
+      const [modelsLoading, setModelsLoading] = (0, import_react3.useState)(true);
+      const [modelsError, setModelsError] = (0, import_react3.useState)(null);
+      const [saving, setSaving] = (0, import_react3.useState)(false);
+      const [error, setError] = (0, import_react3.useState)(null);
+      const [notice, setNotice] = (0, import_react3.useState)(null);
+      const [baseline, setBaseline] = (0, import_react3.useState)("");
+      const [numericDrafts, setNumericDrafts] = (0, import_react3.useState)({});
+      const loadConfig = (0, import_react3.useCallback)(async () => {
         setLoading(true);
         setError(null);
         setNotice(null);
@@ -166,7 +330,7 @@ window.__ModuleLoader__.load({
           setLoading(false);
         }
       }, [rpc]);
-      const loadModels = (0, import_react.useCallback)(async () => {
+      const loadModels = (0, import_react3.useCallback)(async () => {
         setModelsLoading(true);
         setModelsError(null);
         try {
@@ -178,11 +342,11 @@ window.__ModuleLoader__.load({
           setModelsLoading(false);
         }
       }, [rpc]);
-      const refreshAll = (0, import_react.useCallback)(() => {
+      const refreshAll = (0, import_react3.useCallback)(() => {
         void loadConfig();
         void loadModels();
       }, [loadConfig, loadModels]);
-      (0, import_react.useEffect)(() => {
+      (0, import_react3.useEffect)(() => {
         void loadConfig();
         void loadModels();
       }, [loadConfig, loadModels]);
@@ -280,132 +444,46 @@ window.__ModuleLoader__.load({
       const dshSelectionEnabled = typeof models?.dshSelectionEnabled === "boolean" ? models.dshSelectionEnabled : null;
       const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : [];
       const agyError = models?.pureagyCli?.error ?? null;
-      const dshAuthorizedKeys = new Set(dshAuthorized.map((entry) => encodeDshRoute(String(entry?.provider ?? ""), String(entry?.model ?? ""))));
-      const dshGroupMap = /* @__PURE__ */ new Map();
-      const addDshOption = (provider, model, providerName, modelName, authorized) => {
-        if (!provider || !model) return;
-        let group = dshGroupMap.get(provider);
-        if (!group) {
-          group = { provider, providerName: providerName || provider, models: /* @__PURE__ */ new Map() };
-          dshGroupMap.set(provider, group);
-        }
-        const existing = group.models.get(model);
-        if (existing) {
-          if (existing.modelName === model && modelName && modelName !== model) existing.modelName = modelName;
-          if (authorized) existing.authorized = true;
-          return;
-        }
-        group.models.set(model, { model, modelName: modelName || model, authorized });
-      };
-      for (const entry of dshCatalog) {
-        const provider = String(entry?.provider ?? "");
-        const model = String(entry?.model ?? "");
-        addDshOption(
-          provider,
-          model,
-          String(entry?.providerName ?? provider),
-          String(entry?.modelName ?? model),
-          dshAuthorizedKeys.has(encodeDshRoute(provider, model))
-        );
-      }
-      for (const entry of dshAuthorized) {
-        const provider = String(entry?.provider ?? "");
-        const model = String(entry?.model ?? "");
-        addDshOption(provider, model, provider, entry?.label ? String(entry.label) : model, true);
-      }
-      const dshGroups = [...dshGroupMap.values()].map((group) => ({
-        provider: group.provider,
-        providerName: group.providerName,
-        models: [...group.models.values()]
-      }));
+      const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorized);
       const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2 };
       const dirty = Boolean(config) && snapshotConfig(config) !== baseline;
       const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : [];
       const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0;
       const numericInvalid = (key) => isInvalidNumericDraft(numericDrafts, key, config);
-      const renderRoleCard = (meta) => {
-        const rc = config?.roles?.[meta.key];
-        if (!rc) {
-          return /* @__PURE__ */ import_react.default.createElement("article", { key: meta.key, className: `dsh-pure-card dsh-pure-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "dsh-pure-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "当前配置缺少此角色的字段，请点击「重新加载」；若仍缺失，请检查 Host 插件版本。"));
+      const renderRoleCard = (meta) => /* @__PURE__ */ import_react3.default.createElement(
+        RoleCard,
+        {
+          key: meta.key,
+          meta,
+          rc: config?.roles?.[meta.key],
+          dshCatalog,
+          dshAuthorizedKeys,
+          dshGroups,
+          agyModels,
+          agyError,
+          numericDrafts,
+          numericInvalid,
+          onUpdateRoleField: updateRoleField,
+          onUpdateNumericDraft: updateNumericDraft
         }
-        const allowPureagy = meta.pureagy;
-        const isDshInherit = rc.provider === "inherit" && rc.model === "inherit";
-        const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ""), String(rc.model ?? ""));
-        const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey);
-        const dshCurrentRouteInGroups = dshGroups.some((group) => group.provider === rc.provider && group.models.some((item) => item.model === rc.model));
-        const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ""), String(rc.model ?? ""));
-        const dshEffortChoices = dshEffortOptions.includes(rc.reasoningEffort) ? dshEffortOptions : [...dshEffortOptions, rc.reasoningEffort];
-        const dshEffortValue = dshEffortChoices.includes(rc.reasoningEffort) ? rc.reasoningEffort : "high";
-        return /* @__PURE__ */ import_react.default.createElement("article", { key: meta.key, className: `dsh-pure-card dsh-pure-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "dsh-pure-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-role-desc" }, meta.desc), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label", id: `dsh-pure-runner-${meta.key}` }, "执行器"), allowPureagy ? /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-segmented", role: "group", "aria-labelledby": `dsh-pure-runner-${meta.key}` }, /* @__PURE__ */ import_react.default.createElement(
-          "button",
-          {
-            type: "button",
-            className: "dsh-pure-seg",
-            "aria-pressed": rc.runner === "dsh_subagent",
-            onClick: () => updateRoleField(meta.key, { runner: "dsh_subagent" })
-          },
-          "DSH 子代理"
-        ), /* @__PURE__ */ import_react.default.createElement(
-          "button",
-          {
-            type: "button",
-            className: "dsh-pure-seg",
-            "aria-pressed": rc.runner === "pureagy",
-            onClick: () => updateRoleField(meta.key, { runner: "pureagy" })
-          },
-          "PureAGY"
-        )) : /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-tag" }, "DSH 子代理"), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-note" }, "固定"))), rc.runner === "dsh_subagent" ? /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "模型"), /* @__PURE__ */ import_react.default.createElement(
-          "select",
-          {
-            className: "dsh-pure-input",
-            value: isDshInherit ? "inherit" : dshCurrentRouteKey,
-            onChange: (e) => {
-              const route = decodeDshRoute(e.target.value);
-              if (!route) return;
-              const nextOptions = dshReasoningOptions(dshCatalog, route.provider, route.model);
-              const nextEffort = nextOptions.includes(String(rc.reasoningEffort)) ? rc.reasoningEffort : "high";
-              updateRoleField(meta.key, { provider: route.provider, model: route.model, reasoningEffort: nextEffort });
-            }
-          },
-          /* @__PURE__ */ import_react.default.createElement("option", { value: "inherit" }, "与父 Agent 相同（inherit，继承主代理）"),
-          dshGroups.map((group) => /* @__PURE__ */ import_react.default.createElement("optgroup", { key: group.provider, label: group.providerName }, group.models.map((item) => {
-            const routeKey = encodeDshRoute(group.provider, item.model);
-            const isCurrent = !isDshInherit && routeKey === dshCurrentRouteKey;
-            return /* @__PURE__ */ import_react.default.createElement("option", { key: item.model, value: routeKey, disabled: !item.authorized && !isCurrent }, `${item.modelName} · ${group.providerName}${item.authorized || isCurrent ? "" : "（未授权）"}`);
-          }))),
-          isDshInherit || dshCurrentRouteInGroups ? null : /* @__PURE__ */ import_react.default.createElement("option", { value: dshCurrentRouteKey }, `${rc.provider}/${rc.model}（当前配置）`)
-        ), !isDshInherit && !dshCurrentRouteAuthorized && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。")), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
-          "select",
-          {
-            className: "dsh-pure-input",
-            value: dshEffortValue,
-            onChange: (e) => updateRoleField(meta.key, { reasoningEffort: e.target.value })
-          },
-          dshEffortChoices.map((effort) => /* @__PURE__ */ import_react.default.createElement("option", { key: effort, value: effort }, dshEffortOptions.includes(effort) ? effort : `${effort}（当前模型不支持）`))
-        ))) : /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "PureAGY 模型"), /* @__PURE__ */ import_react.default.createElement(
-          "input",
-          {
-            className: "dsh-pure-input",
-            type: "text",
-            value: rc.model,
-            placeholder: "留空使用 agy 默认模型",
-            list: `dsh-pure-agy-models-${meta.key}`,
-            onChange: (e) => updateRoleField(meta.key, { model: e.target.value })
-          }
-        ), /* @__PURE__ */ import_react.default.createElement("datalist", { id: `dsh-pure-agy-models-${meta.key}` }, agyModels.map((slug) => /* @__PURE__ */ import_react.default.createElement("option", { key: slug, value: slug }))), agyError && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-tag" }, PUREAGY_EFFORT), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-note" }, "随模型名后缀（如 -high）"))), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "超时（秒）"), /* @__PURE__ */ import_react.default.createElement(
-          "input",
-          {
-            className: "dsh-pure-input",
-            type: "number",
-            min: 30,
-            max: 7200,
-            "aria-invalid": numericInvalid(`roles.${meta.key}.totalTimeoutSec`),
-            value: numericDrafts[`roles.${meta.key}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec),
-            onChange: (e) => updateNumericDraft(`roles.${meta.key}.totalTimeoutSec`, e.target.value, (value) => updateRoleField(meta.key, { totalTimeoutSec: value }))
-          }
-        ))));
-      };
-      return /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-page" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-hero" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-hero-main" }, /* @__PURE__ */ import_react.default.createElement("h4", { className: "dsh-pure-title" }, "模型与运行配置"), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-subtitle" }, "按设计、开发、独立审查三个场景指定模型与执行器：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-actions" }, loading && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && dirty && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && notice === null && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "保存更改"))), error && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, /* @__PURE__ */ import_react.default.createElement("span", null, error), !config && /* @__PURE__ */ import_react.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--link", onClick: refreshAll, disabled: loading }, "重试")), notice && /* @__PURE__ */ import_react.default.createElement("div", { className: `dsh-pure-alert dsh-pure-alert--${notice.kind}`, role: "status" }, notice.text), invalidNumericKeys.length > 0 && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, "存在未完成或非法的数字输入（", invalidNumericKeys.join("、"), "），请修正后再保存。"), modelsError && (config || !error) && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "模型目录加载失败：", modelsError, "。PureAGY 模型名仍可在卡片中手动填写。"), agyError && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "Antigravity CLI（", /* @__PURE__ */ import_react.default.createElement("code", null, "agy models"), "）不可用：", agyError, "。PureAGY 角色的模型名可手动填写。"), models && dshSelectionEnabled === false && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。"), models && dshSelectionEnabled !== false && dshAuthorized.length === 0 && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。"), dshAuthorizedSource === "catalog_fallback" && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝。"), !config && loading && /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-hint" }, "正在读取 Host 配置…")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-grid", "aria-hidden": "true" }, ROLE_META.filter((meta) => meta.core).map((meta) => /* @__PURE__ */ import_react.default.createElement("div", { key: meta.key, className: "dsh-pure-skeleton" })))), !config && !loading && !error && /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "status" }, "未能读取 DSH-Pure 配置。请确认 Host 插件已启用并重新加载本页面，然后点击「重试」。"), config && /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react.default.createElement("section", { key: scenario.key, className: "dsh-pure-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-title" }, scenario.title), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-section-title" }, "工作流软预算"), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-section-hint" }, "puredev 的默认审查轮次上限，可由任务或用户显式覆盖。")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-workflow-fields" }, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "默认设计审查轮次"), /* @__PURE__ */ import_react.default.createElement(
+      );
+      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-page" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-hero" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-hero-main" }, /* @__PURE__ */ import_react3.default.createElement("h4", { className: "dsh-pure-title" }, "模型与运行配置"), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-subtitle" }, "按设计、开发、独立审查三个场景指定模型与执行器：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-actions" }, loading && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && dirty && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && notice === null && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react3.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "保存更改"))), /* @__PURE__ */ import_react3.default.createElement(
+        SettingsStatusBanners,
+        {
+          error,
+          notice,
+          invalidNumericKeys,
+          modelsError,
+          agyError,
+          hasConfig: Boolean(config),
+          loading,
+          hasModels: Boolean(models),
+          dshSelectionEnabled,
+          dshAuthorizedCount: dshAuthorized.length,
+          dshAuthorizedSource,
+          onRetry: refreshAll
+        }
+      ), !config && loading && /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "正在读取 Host 配置…")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid", "aria-hidden": "true" }, ROLE_META.filter((meta) => meta.core).map((meta) => /* @__PURE__ */ import_react3.default.createElement("div", { key: meta.key, className: "dsh-pure-skeleton" })))), !config && !loading && !error && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "status" }, "未能读取 DSH-Pure 配置。请确认 Host 插件已启用并重新加载本页面，然后点击「重试」。"), config && /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "核心场景"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react3.default.createElement("section", { key: scenario.key, className: "dsh-pure-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, scenario.title), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react3.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-title" }, "工作流软预算"), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-section-hint" }, "puredev 的默认审查轮次上限，可由任务或用户显式覆盖。")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-workflow-fields" }, /* @__PURE__ */ import_react3.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-label" }, "默认设计审查轮次"), /* @__PURE__ */ import_react3.default.createElement(
         "input",
         {
           className: "dsh-pure-input",
@@ -416,7 +494,7 @@ window.__ModuleLoader__.load({
           value: numericDrafts["workflow.defaultDesignRounds"] ?? String(workflow.defaultDesignRounds),
           onChange: (e) => updateNumericDraft("workflow.defaultDesignRounds", e.target.value, (value) => updateWorkflowField("defaultDesignRounds", value))
         }
-      )), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "默认代码终审轮次"), /* @__PURE__ */ import_react.default.createElement(
+      )), /* @__PURE__ */ import_react3.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-label" }, "默认代码终审轮次"), /* @__PURE__ */ import_react3.default.createElement(
         "input",
         {
           className: "dsh-pure-input",
@@ -427,11 +505,11 @@ window.__ModuleLoader__.load({
           value: numericDrafts["workflow.defaultReviewRounds"] ?? String(workflow.defaultReviewRounds),
           onChange: (e) => updateNumericDraft("workflow.defaultReviewRounds", e.target.value, (value) => updateWorkflowField("defaultReviewRounds", value))
         }
-      )))), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-title" }, "辅助角色"), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react.default.createElement("p", { className: "dsh-pure-footnote" }, 'Runner 说明：PureAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 pureagy_wait / pureagy_cancel 管理；PureAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')));
+      )))), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-title" }, "辅助角色"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-footnote" }, 'Runner 说明：PureAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 pureagy_wait / pureagy_cancel 管理；PureAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')));
     }
 
     // client/ContextAuditPanel.tsx
-    var import_react2 = __toESM(require("react"), 1);
+    var import_react4 = __toESM(require("react"), 1);
     function numberText(value) {
       const n = Number(value ?? 0);
       return Number.isFinite(n) ? n.toLocaleString("en-US") : "0";
@@ -440,9 +518,9 @@ window.__ModuleLoader__.load({
       rpc,
       onError
     }) {
-      const [audit, setAudit] = (0, import_react2.useState)(null);
-      const [busy, setBusy] = (0, import_react2.useState)(false);
-      const refresh = (0, import_react2.useCallback)(async () => {
+      const [audit, setAudit] = (0, import_react4.useState)(null);
+      const [busy, setBusy] = (0, import_react4.useState)(false);
+      const refresh = (0, import_react4.useCallback)(async () => {
         setBusy(true);
         onError(null);
         try {
@@ -455,13 +533,13 @@ window.__ModuleLoader__.load({
         }
       }, [rpc, onError]);
       if (!audit) {
-        return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-toolbar" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-hint" }, "零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。"), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", disabled: busy, onClick: refresh, "aria-busy": busy }, busy && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), busy ? "聚合中..." : "生成审计快照")));
+        return /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-toolbar" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-section-hint" }, "零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。"), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "dsh-pure-btn", disabled: busy, onClick: refresh, "aria-busy": busy }, busy && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), busy ? "聚合中..." : "生成审计快照")));
       }
       const roles = Object.entries(audit.byRole ?? {});
       const missingSessions = roles.filter(([, stats]) => (stats?.missingSessions ?? 0) > 0);
       const pure = audit.pureagy ?? {};
       const delegations = Array.isArray(audit.delegations) ? audit.delegations : [];
-      return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-toolbar" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-hint" }, "数据源：", audit.tokenSource, " · 会话级只读快照"), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", disabled: busy, onClick: refresh, "aria-busy": busy }, busy && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), audit.mainSessionMissing && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "主会话不可读或尚未加载：Token 与主会话工具统计不可用（仅显示已记录的子代理统计）。"), audit.tokenUsage && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "输入 Token"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.inputTokens))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "缓存读取"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.cachedInputTokens))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "缓存写入"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.cacheWriteTokens ?? 0))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "输出 Token"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.outputTokens))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "轮次"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.turnsCount)))), audit.contextBreakdown && /* @__PURE__ */ import_react2.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "上下文组成 ", /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-audit-sub" }, "启发式估算")), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "System"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.contextBreakdown.systemTokens))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "Tools"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.contextBreakdown.toolsTokens))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "Messages"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.contextBreakdown.messagesTokens)))), audit.contextBreakdown.estimationNote && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-empty" }, audit.contextBreakdown.estimationNote)), /* @__PURE__ */ import_react2.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "主会话工具统计"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "调用"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.mainTools?.totalCalls ?? 0))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "错误"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.mainTools?.totalErrors ?? 0))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "总耗时"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.mainTools?.totalDurationMs ?? 0), " ms")))), /* @__PURE__ */ import_react2.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "子代理角色统计"), roles.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-empty" }, "暂无子代理记录") : /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react2.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react2.default.createElement("thead", null, /* @__PURE__ */ import_react2.default.createElement("tr", null, /* @__PURE__ */ import_react2.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react2.default.createElement("th", null, "次数"), /* @__PURE__ */ import_react2.default.createElement("th", null, "工具（错）"), /* @__PURE__ */ import_react2.default.createElement("th", null, "工具/墙钟 ms"), /* @__PURE__ */ import_react2.default.createElement("th", null, "Token 入/出"))), /* @__PURE__ */ import_react2.default.createElement("tbody", null, roles.map(([role, stats]) => /* @__PURE__ */ import_react2.default.createElement("tr", { key: role }, /* @__PURE__ */ import_react2.default.createElement("td", null, roleLabel(role), stats.missingSessions > 0 ? " *" : ""), /* @__PURE__ */ import_react2.default.createElement("td", null, numberText(stats.runs)), /* @__PURE__ */ import_react2.default.createElement("td", null, numberText(stats.toolCalls), "(", numberText(stats.toolErrors ?? 0), ")"), /* @__PURE__ */ import_react2.default.createElement("td", null, numberText(stats.toolDurationMs ?? 0), "/", numberText(stats.wallDurationMs ?? 0)), /* @__PURE__ */ import_react2.default.createElement("td", null, numberText(stats.inputTokens ?? 0), "/", numberText(stats.outputTokens ?? 0))))))), missingSessions.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-empty" }, "* 部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入。")), /* @__PURE__ */ import_react2.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "委派与审查"), audit.hasDevWithoutReview === true && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, '存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。'), delegations.length === 0 && audit.delegationsTruncated !== true && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-empty" }, "暂无委派记录"), delegations.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react2.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react2.default.createElement("thead", null, /* @__PURE__ */ import_react2.default.createElement("tr", null, /* @__PURE__ */ import_react2.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react2.default.createElement("th", null, "执行器"), /* @__PURE__ */ import_react2.default.createElement("th", null, "模型"), /* @__PURE__ */ import_react2.default.createElement("th", null, "状态"))), /* @__PURE__ */ import_react2.default.createElement("tbody", null, delegations.map((item, index) => /* @__PURE__ */ import_react2.default.createElement("tr", { key: item?.id ?? index }, /* @__PURE__ */ import_react2.default.createElement("td", null, roleLabel(String(item?.role ?? ""))), /* @__PURE__ */ import_react2.default.createElement("td", null, item?.runner ?? "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, item?.model || "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, item?.status ?? "—")))))), audit.delegationsTruncated === true && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-empty" }, "（委派明细已截断以控制审计体积）")), /* @__PURE__ */ import_react2.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "PureAGY 运行统计"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "总计"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.total ?? 0))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "运行中"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText((pure.starting ?? 0) + (pure.running ?? 0)))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "完成"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.completed ?? 0))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "取消"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.canceled ?? 0))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-label" }, "失败"), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.failed ?? 0))))));
+      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-toolbar" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-section-hint" }, "数据源：", audit.tokenSource, " · 会话级只读快照"), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "dsh-pure-btn", disabled: busy, onClick: refresh, "aria-busy": busy }, busy && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), audit.mainSessionMissing && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "主会话不可读或尚未加载：Token 与主会话工具统计不可用（仅显示已记录的子代理统计）。"), audit.tokenUsage && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "输入 Token"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.inputTokens))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "缓存读取"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.cachedInputTokens))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "缓存写入"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.cacheWriteTokens ?? 0))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "输出 Token"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.tokenUsage.outputTokens))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "轮次"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.turnsCount)))), audit.contextBreakdown && /* @__PURE__ */ import_react4.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "上下文组成 ", /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-audit-sub" }, "启发式估算")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "System"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.contextBreakdown.systemTokens))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "Tools"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.contextBreakdown.toolsTokens))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "Messages"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.contextBreakdown.messagesTokens)))), audit.contextBreakdown.estimationNote && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-empty" }, audit.contextBreakdown.estimationNote)), /* @__PURE__ */ import_react4.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "主会话工具统计"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "调用"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.mainTools?.totalCalls ?? 0))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "错误"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.mainTools?.totalErrors ?? 0))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "总耗时"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(audit.mainTools?.totalDurationMs ?? 0), " ms")))), /* @__PURE__ */ import_react4.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "子代理角色统计"), roles.length === 0 ? /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-empty" }, "暂无子代理记录") : /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react4.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react4.default.createElement("thead", null, /* @__PURE__ */ import_react4.default.createElement("tr", null, /* @__PURE__ */ import_react4.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react4.default.createElement("th", null, "次数"), /* @__PURE__ */ import_react4.default.createElement("th", null, "工具（错）"), /* @__PURE__ */ import_react4.default.createElement("th", null, "工具/墙钟 ms"), /* @__PURE__ */ import_react4.default.createElement("th", null, "Token 入/出"))), /* @__PURE__ */ import_react4.default.createElement("tbody", null, roles.map(([role, stats]) => /* @__PURE__ */ import_react4.default.createElement("tr", { key: role }, /* @__PURE__ */ import_react4.default.createElement("td", null, roleLabel(role), stats.missingSessions > 0 ? " *" : ""), /* @__PURE__ */ import_react4.default.createElement("td", null, numberText(stats.runs)), /* @__PURE__ */ import_react4.default.createElement("td", null, numberText(stats.toolCalls), "(", numberText(stats.toolErrors ?? 0), ")"), /* @__PURE__ */ import_react4.default.createElement("td", null, numberText(stats.toolDurationMs ?? 0), "/", numberText(stats.wallDurationMs ?? 0)), /* @__PURE__ */ import_react4.default.createElement("td", null, numberText(stats.inputTokens ?? 0), "/", numberText(stats.outputTokens ?? 0))))))), missingSessions.length > 0 && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-empty" }, "* 部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入。")), /* @__PURE__ */ import_react4.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "委派与审查"), audit.hasDevWithoutReview === true && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, '存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。'), delegations.length === 0 && audit.delegationsTruncated !== true && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-empty" }, "暂无委派记录"), delegations.length > 0 && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react4.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react4.default.createElement("thead", null, /* @__PURE__ */ import_react4.default.createElement("tr", null, /* @__PURE__ */ import_react4.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react4.default.createElement("th", null, "执行器"), /* @__PURE__ */ import_react4.default.createElement("th", null, "模型"), /* @__PURE__ */ import_react4.default.createElement("th", null, "状态"))), /* @__PURE__ */ import_react4.default.createElement("tbody", null, delegations.map((item, index) => /* @__PURE__ */ import_react4.default.createElement("tr", { key: item?.id ?? index }, /* @__PURE__ */ import_react4.default.createElement("td", null, roleLabel(String(item?.role ?? ""))), /* @__PURE__ */ import_react4.default.createElement("td", null, item?.runner ?? "—"), /* @__PURE__ */ import_react4.default.createElement("td", null, item?.model || "—"), /* @__PURE__ */ import_react4.default.createElement("td", null, item?.status ?? "—")))))), audit.delegationsTruncated === true && /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-empty" }, "（委派明细已截断以控制审计体积）")), /* @__PURE__ */ import_react4.default.createElement("section", { className: "dsh-pure-audit-section" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-section-title" }, "PureAGY 运行统计"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-audit-grid" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "总计"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.total ?? 0))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "运行中"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText((pure.starting ?? 0) + (pure.running ?? 0)))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "完成"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.completed ?? 0))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "取消"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.canceled ?? 0))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-label" }, "失败"), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-stat-value" }, numberText(pure.failed ?? 0))))));
     }
 
     // client/styles.ts
@@ -979,19 +1057,19 @@ window.__ModuleLoader__.load({
     function createSettingsSection(rpc) {
       return function DshPureSettingsSection(props) {
         if (props?.view === "summary") return null;
-        return /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-root" }, /* @__PURE__ */ import_react3.default.createElement("style", null, PURE_STYLES), /* @__PURE__ */ import_react3.default.createElement(RoleModelSettings, { rpc }));
+        return /* @__PURE__ */ import_react5.default.createElement("div", { className: "dsh-pure-root" }, /* @__PURE__ */ import_react5.default.createElement("style", null, PURE_STYLES), /* @__PURE__ */ import_react5.default.createElement(RoleModelSettings, { rpc }));
       };
     }
     function createAuditSection(ctx) {
       return function DshPureAuditSection(props) {
         const sessionId = props?.sessionId;
-        const [error, setError] = (0, import_react3.useState)(null);
-        const rpc = (0, import_react3.useMemo)(() => createCommandRpcClient(ctx, sessionId), [ctx, sessionId]);
-        (0, import_react3.useEffect)(() => {
+        const [error, setError] = (0, import_react5.useState)(null);
+        const rpc = (0, import_react5.useMemo)(() => createCommandRpcClient(ctx, sessionId), [ctx, sessionId]);
+        (0, import_react5.useEffect)(() => {
           setError(null);
         }, [sessionId]);
-        const handleError = (0, import_react3.useCallback)((message) => setError(message), []);
-        return /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-root dsh-pure-audit" }, /* @__PURE__ */ import_react3.default.createElement("style", null, PURE_STYLES), /* @__PURE__ */ import_react3.default.createElement("header", { className: "dsh-pure-audit-head" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-audit-title" }, "上下文审计"), /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-audit-sub" }, "会话级 · 手动刷新")), error && /* @__PURE__ */ import_react3.default.createElement("div", { role: "alert", className: "dsh-pure-alert dsh-pure-alert--error" }, error), /* @__PURE__ */ import_react3.default.createElement(ContextAuditPanel, { key: `audit:${sessionId ?? "none"}`, rpc, onError: handleError }));
+        const handleError = (0, import_react5.useCallback)((message) => setError(message), []);
+        return /* @__PURE__ */ import_react5.default.createElement("div", { className: "dsh-pure-root dsh-pure-audit" }, /* @__PURE__ */ import_react5.default.createElement("style", null, PURE_STYLES), /* @__PURE__ */ import_react5.default.createElement("header", { className: "dsh-pure-audit-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "dsh-pure-audit-title" }, "上下文审计"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "dsh-pure-audit-sub" }, "会话级 · 手动刷新")), error && /* @__PURE__ */ import_react5.default.createElement("div", { role: "alert", className: "dsh-pure-alert dsh-pure-alert--error" }, error), /* @__PURE__ */ import_react5.default.createElement(ContextAuditPanel, { key: `audit:${sessionId ?? "none"}`, rpc, onError: handleError }));
       };
     }
     var name = "dsh-pure-client";

@@ -146,6 +146,6 @@
     "flags": "i",
     "regex": "(?<![\\w.-])(?:(?:~[^/\\s\\\"']*|\\$\\{?HOME\\}?|/Users/[^/\\s\\\"']+|/home/[^/\\s\\\"']+)/\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))/)"
   },
-  "source": "guards/check_command.py",
+  "source": "plugin/guard/rules.js",
   "version": "1"
 }

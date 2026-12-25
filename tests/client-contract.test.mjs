@@ -299,8 +299,13 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(bundle, /部分子会话当前不可读/u)
 
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  const modelHelpers = readFileSync(join(ROOT, 'client', 'dsh-model-helpers.ts'), 'utf8')
+  const statusBanners = readFileSync(join(ROOT, 'client', 'SettingsStatusBanners.tsx'), 'utf8')
   const roleMetaSource = readFileSync(join(ROOT, 'client', 'role-meta.ts'), 'utf8')
-  assert.ok(!settings.includes('Number(e.target.value)'), 'TSX source must not write 0/NaN on clear')
+  for (const [name, text] of [['RoleModelSettings.tsx', settings], ['RoleCard.tsx', roleCard]]) {
+    assert.ok(!text.includes('Number(e.target.value)'), `${name} must not write 0/NaN on clear`)
+  }
   assert.match(settings, /if \(patch\.runner !== undefined && patch\.runner !== 'pureagy'\)/u)
   // Role labels are shared by the settings page and the audit table, so they
   // live in client/role-meta.ts; the settings page must import them from there.
@@ -325,14 +330,15 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   // DSH subagent model options mirror the official 子智能体 settings page:
   // Host catalog for display names + live subagentModelSelection authorization.
   assert.match(settings, /dshSelectionEnabled/u)
+  assert.match(statusBanners, /dshSelectionEnabled/u)
   assert.match(settings, /dshCatalog/u)
-  assert.match(settings, /<optgroup key=\{group\.provider\} label=\{group\.providerName\}>/u)
-  assert.match(settings, /与父 Agent 相同（inherit，继承主代理）/u)
-  assert.match(settings, /未授权/u)
-  assert.match(settings, /function dshReasoningOptions/u)
-  assert.match(settings, /id\.toLowerCase\(\) !== 'off'/u)
-  assert.match(settings, /nextOptions\.includes\(String\(rc\.reasoningEffort\)\) \? rc\.reasoningEffort : 'high'/u)
-  assert.ok(!settings.includes('DSH Provider'), 'the free-text DSH Provider input is replaced by the official-style model select')
+  assert.match(roleCard, /<optgroup key=\{group\.provider\} label=\{group\.providerName\}>/u)
+  assert.match(roleCard, /与父 Agent 相同（inherit，继承主代理）/u)
+  assert.match(roleCard, /未授权/u)
+  assert.match(modelHelpers, /export function dshReasoningOptions/u)
+  assert.match(modelHelpers, /id\.toLowerCase\(\) !== 'off'/u)
+  assert.match(roleCard, /nextOptions\.includes\(String\(rc\.reasoningEffort\)\) \? rc\.reasoningEffort : 'high'/u)
+  assert.ok(!settings.includes('DSH Provider') && !roleCard.includes('DSH Provider'), 'the free-text DSH Provider input is replaced by the official-style model select')
   assert.match(bundle, /dshSelectionEnabled/u)
   assert.match(bundle, /dshCatalog/u)
   assert.match(bundle, /与父 Agent 相同（inherit，继承主代理）/u)
@@ -348,10 +354,10 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   // `off` is retired (the Host migrates it to `high` before config/get) and
   // DSH roles start from the high default effort.
   assert.ok(
-    !settings.includes("rc.reasoningEffort === 'off'"),
+    !settings.includes("rc.reasoningEffort === 'off'") && !roleCard.includes("rc.reasoningEffort === 'off'"),
     'the client must not special-case the retired off effort',
   )
-  const dshEffortsLine = settings.split('\n').find(line => line.startsWith('const DSH_EFFORTS ='))
+  const dshEffortsLine = modelHelpers.split('\n').find(line => line.startsWith('export const DSH_EFFORTS ='))
   assert.ok(dshEffortsLine && !dshEffortsLine.includes("'off'"), 'DSH_EFFORTS must not offer off')
   // Both DSH-effort fallbacks (switching in, and an unrecognized value) must be high.
   assert.match(

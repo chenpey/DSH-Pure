@@ -326,7 +326,7 @@ test('mapFinalStatusToRunStatus rejects invalid structured output even when stat
     mapFinalStatusToRunStatus({ status: 'SUCCESS', pureagy: { structured_output_valid: false, runner_exit_code: 3 } }),
     'failed',
   )
-  // The shared predicate behind run status, review-gate settlement and out-of-spec counting.
+  // The shared predicate behind run status and out-of-spec counting.
   assert.equal(isValidStructuredSuccess({ status: 'SUCCESS', pureagy: { structured_output_valid: true, runner_exit_code: 0 } }), true)
   assert.equal(isValidStructuredSuccess({ status: 'SUCCESS', pureagy: { structured_output_valid: true, runner_exit_code: 1 } }), false)
   assert.equal(isValidStructuredSuccess({ status: 'SUCCESS', pureagy: { structured_output_valid: false, runner_exit_code: 0 } }), false)

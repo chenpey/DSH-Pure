@@ -103,22 +103,32 @@ function normalizeDshCatalog(result) {
   return entries
 }
 
+const DEFAULT_AGY_MODELS_TTL_MS = 30_000
+// Shared default `agy models` cache across `createModelCatalog` instances
+// (root `settings-rpc` + preset-scoped `pure-service`) so opening the Plugins
+// page and querying models inside a session do not spawn duplicate probes.
+// Callers injecting custom `listAgyModels`/`now`/`agyModelsTtlMs` (tests) keep
+// an isolated per-instance cache.
+const sharedAgyModelsState = { cache: null, inFlight: null }
+
 export function createModelCatalog(ctx, internals = {}) {
   const listAgyModelsFn = internals.listAgyModels ?? defaultListAgyModels
   const now = internals.now ?? (() => Date.now())
-  const agyModelsTtlMs = internals.agyModelsTtlMs ?? 30_000
-  let agyModelsCache = null
-  let agyModelsInFlight = null
+  const agyModelsTtlMs = internals.agyModelsTtlMs ?? DEFAULT_AGY_MODELS_TTL_MS
+  const useSharedCache = internals.listAgyModels === undefined
+    && internals.now === undefined
+    && internals.agyModelsTtlMs === undefined
+  const agyState = useSharedCache ? sharedAgyModelsState : { cache: null, inFlight: null }
 
   // `pure-models` is user-refreshed, never polled. A short TTL plus in-flight
   // de-duplication prevents repeated `agy models` subprocesses when the panel
   // is refreshed or several tabs ask at once.
   const listAgyModelsCached = () => {
-    if (agyModelsTtlMs > 0 && agyModelsCache && now() < agyModelsCache.expiresAt) {
-      return Promise.resolve(agyModelsCache.value)
+    if (agyModelsTtlMs > 0 && agyState.cache && now() < agyState.cache.expiresAt) {
+      return Promise.resolve(agyState.cache.value)
     }
-    if (agyModelsInFlight) return agyModelsInFlight
-    agyModelsInFlight = Promise.resolve()
+    if (agyState.inFlight) return agyState.inFlight
+    agyState.inFlight = Promise.resolve()
       .then(() => listAgyModelsFn())
       .then(result => {
         const value = result && typeof result === 'object'
@@ -127,12 +137,12 @@ export function createModelCatalog(ctx, internals = {}) {
         // Cache only successful catalog reads: a transient `agy` timeout or a
         // just-fixed PATH/login must not keep showing the failure for 30s.
         if (agyModelsTtlMs > 0 && value.available === true) {
-          agyModelsCache = { value, expiresAt: now() + agyModelsTtlMs }
+          agyState.cache = { value, expiresAt: now() + agyModelsTtlMs }
         }
         return value
       })
-      .finally(() => { agyModelsInFlight = null })
-    return agyModelsInFlight
+      .finally(() => { agyState.inFlight = null })
+    return agyState.inFlight
   }
 
   const getDshAuthorizedModels = async ({ allowCatalogFallback = false } = {}) => {
