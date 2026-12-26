@@ -13,6 +13,7 @@ import {
   validateRoleConfig,
   buildCordisConfigSchema,
   migrateLegacyConfig,
+  migrateLegacyModelEntry,
   migrateLegacyRoleConfig,
   apply as applyConfig,
 } from '../plugin/config.js'
@@ -308,16 +309,23 @@ test('buildCordisConfigSchema supplies defaults for every provider shape and nev
   assert.deepEqual(modelsNode._default, {})
   const recoveredModels = modelsNode._transform({
     good: {
-      routes: [
-        { days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] },
-        { candidates: [{ provider: 'magpie', model: 'fb' }] },
+      entries: [
+        { provider: 'magpie', model: 'm1', days: [1] },
+        { provider: 'magpie', model: 'fb' },
       ],
     },
-    noFallback: { routes: [{ days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] }] },
+    noAlwaysAvailable: { entries: [{ provider: 'magpie', model: 'm1', days: [1] }] },
+    outOfOrder: {
+      entries: [
+        { provider: 'magpie', model: 'fb' },
+        { provider: 'magpie', model: 'm1', windows: [['09:00', '12:00']] },
+      ],
+    },
   })
   assert.deepEqual(Object.keys(recoveredModels), ['good'])
-  assert.equal(recoveredModels.good.routes.length, 2)
-  assert.ok(loaderWarnings.some(w => /models\.noFallback dropped/u.test(w)))
+  assert.deepEqual(recoveredModels.good.entries.map(entry => entry.model), ['m1', 'fb'])
+  assert.ok(loaderWarnings.some(w => /models\.noAlwaysAvailable dropped/u.test(w)))
+  assert.ok(loaderWarnings.some(w => /models\.outOfOrder dropped/u.test(w)))
   // Root transform phase 2: a legal `auto` role survives, an unknown logical model falls back.
   const rootTransform = schema._transform
   const routed = rootTransform({
@@ -953,17 +961,14 @@ test('applyConfig load recovery summarizes dropped invalid fields in one warning
 const ROUTED_MODELS = () => ({
   'deepseek-v4.1-flash': {
     timeZone: 'Asia/Shanghai',
-    routes: [
+    entries: [
       {
-        name: 'weekday-peak',
+        provider: 'magpie',
+        model: 'opendesign/deepseek-v4.1-flash-eco-1214',
         days: [1, 2, 3, 4, 5],
         windows: [['09:00', '12:00'], ['22:00', '02:00']],
-        candidates: [
-          { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-eco-1214' },
-          { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 900 },
-        ],
       },
-      { name: 'off-peak', candidates: [{ provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' }] },
+      { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 900 },
     ],
   },
 })
@@ -972,15 +977,17 @@ test('models routing table enforces the frozen schema rules on write', () => {
   const models = normalizePureConfig({ models: ROUTED_MODELS() }).models
   const model = models['deepseek-v4.1-flash']
   assert.equal(model.timeZone, 'Asia/Shanghai')
-  assert.deepEqual([...model.routes[0].days], [1, 2, 3, 4, 5])
-  assert.deepEqual(model.routes[0].windows.map(window => [...window]), [['09:00', '12:00'], ['22:00', '02:00']])
-  assert.deepEqual({ ...model.routes[0].candidates[1] }, {
+  assert.deepEqual([...model.entries[0].days], [1, 2, 3, 4, 5])
+  assert.deepEqual(model.entries[0].windows.map(window => [...window]), [['09:00', '12:00'], ['22:00', '02:00']])
+  assert.equal(model.entries[0].reasoningEffort, DEFAULT_ROLE_EFFORT)
+  assert.deepEqual({ ...model.entries[1] }, {
     provider: 'agy',
     model: 'gemini-helium-high',
     reasoningEffort: 'inherit',
     totalTimeoutSec: 900,
   })
-  assert.equal(model.routes[0].candidates[0].reasoningEffort, DEFAULT_ROLE_EFFORT)
+  assert.deepEqual(Object.keys(model.entries[1]), ['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'], 'entry key order is frozen')
+  assert.deepEqual(Object.keys(model), ['timeZone', 'entries'])
 
   const accept = mutate => {
     const next = ROUTED_MODELS()
@@ -990,38 +997,49 @@ test('models routing table enforces the frozen schema rules on write', () => {
   // timeZone is optional (omitted = host local), days are deduped, and a
   // cross-midnight window (start > end) is legal.
   assert.equal(Object.hasOwn(accept(m => { delete m.timeZone }).models['deepseek-v4.1-flash'], 'timeZone'), false)
-  assert.deepEqual([...accept(m => { m.routes[0].days = [1, 1, 3] }).models['deepseek-v4.1-flash'].routes[0].days], [1, 3])
+  assert.deepEqual([...accept(m => { m.entries[0].days = [1, 1, 3] }).models['deepseek-v4.1-flash'].entries[0].days], [1, 3])
+  assert.deepEqual(
+    accept(m => { m.entries[0].windows = [['22:00', '02:00']] }).models['deepseek-v4.1-flash'].entries[0].windows.map(w => [...w]),
+    [['22:00', '02:00']],
+    'a cross-midnight window (start > end) is legal',
+  )
 
   const reject = (mutate, pattern, label) => {
     assert.throws(() => accept(mutate), pattern, label)
   }
   reject(m => { m.retries = 3 }, /models\.deepseek-v4\.1-flash has unknown field "retries"/u, 'unknown model field')
-  reject(m => { m.routes = [] }, /routes must be a non-empty array/u, 'empty routes')
-  reject(m => { delete m.routes }, /routes must be a non-empty array/u, 'missing routes')
-  reject(m => { m.routes = m.routes.slice(0, 1) }, /exactly one fallback route .* found 0/u, 'missing fallback route')
-  reject(m => { m.routes = [m.routes[1], m.routes[0]] }, /fallback route must be the last route/u, 'fallback not last')
-  reject(m => { m.routes.push({ name: 'second-fallback', candidates: [{ provider: 'magpie', model: 'x' }] }) }, /found 2/u, 'two fallback routes')
-  reject(m => { m.routes[0].days = [0, 1] }, /days must contain integers in 1\.\.7/u, 'day out of range')
-  reject(m => { m.routes[0].days = [] }, /days must be a non-empty array/u, 'empty days')
-  reject(m => { m.routes[0].windows = [['9:00', '12:00']] }, /windows entries must be "HH:MM"/u, 'window format')
-  reject(m => { m.routes[0].windows = [['09:00', '09:00']] }, /windows entries must have different start and end/u, 'equal start/end')
-  reject(m => { m.routes[0].windows = [['09:00']] }, /windows entries must be \[start, end\]/u, 'window arity')
-  reject(m => { m.routes[0].candidates = [] }, /candidates must be a non-empty array/u, 'empty candidates')
-  reject(m => { delete m.routes[0].candidates }, /candidates must be a non-empty array/u, 'missing candidates')
-  reject(m => { m.routes[0].candidates = [{ provider: 'auto', model: 'x' }] }, /provider must be a real provider, not "auto"/u, 'auto candidate')
-  reject(m => { m.routes[0].candidates = [{ provider: 'inherit', model: 'x' }] }, /provider must be a real provider, not "inherit"/u, 'inherit candidate provider')
-  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'inherit' }] }, /candidate.*model must not be "inherit"/u, 'inherit candidate model')
-  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'bad model' }] }, /must not contain whitespace or control characters/u, 'unsafe non-agy candidate model')
-  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'x', totalTimeoutSec: 600 }] }, /must not specify totalTimeoutSec/u, 'non-agy candidate timeout')
-  reject(m => { m.routes[0].candidates = [{ provider: 'agy', model: 'g', totalTimeoutSec: 10 }] }, /totalTimeoutSec must be an integer in 30\.\.7200/u, 'agy candidate timeout range')
-  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'x', extra: 1 }] }, /has unknown field "extra"/u, 'unknown candidate field')
-  reject(m => { m.routes[0].extra = 1 }, /has unknown field "extra"/u, 'unknown route field')
+  reject(m => { m.routes = [] }, /models\.deepseek-v4\.1-flash has unknown field "routes"/u, 'legacy routes field is rejected on write')
+  reject(m => { m.entries = [] }, /entries must be a non-empty array/u, 'empty entries')
+  reject(m => { delete m.entries }, /entries must be a non-empty array/u, 'missing entries')
+  reject(m => { m.entries = m.entries.slice(0, 1) }, /must contain at least one always-available entry \(no days and no windows\)/u, 'no always-available entry')
+  reject(m => { m.entries = [m.entries[1], m.entries[0]] }, /must list all time-windowed entries before the first always-available entry/u, 'always-available entry not last')
+  reject(m => { m.entries.push({ provider: 'magpie', model: 'x', days: [1] }) }, /must list all time-windowed entries before the first always-available entry/u, 'time-windowed entry after an always-available one')
+  reject(m => { m.entries[0] = 'nope' }, /models\.deepseek-v4\.1-flash\.entries\[0\] must be an object/u, 'non-object entry')
+  reject(m => { m.entries[0].days = [0, 1] }, /days must contain integers in 1\.\.7/u, 'day out of range')
+  reject(m => { m.entries[0].days = [] }, /days must be a non-empty array/u, 'empty days')
+  reject(m => { m.entries[0].windows = [['9:00', '12:00']] }, /windows entries must be "HH:MM"/u, 'window format')
+  reject(m => { m.entries[0].windows = [['09:00', '09:00']] }, /windows entries must have different start and end/u, 'equal start/end')
+  reject(m => { m.entries[0].windows = [['09:00']] }, /windows entries must be \[start, end\]/u, 'window arity')
+  reject(m => { m.entries[0].windows = [] }, /windows must be a non-empty array/u, 'empty windows')
+  reject(m => { m.entries[0].provider = 'auto' }, /provider must be a real provider, not "auto"/u, 'auto entry provider')
+  reject(m => { m.entries[0].provider = 'inherit' }, /provider must be a real provider, not "inherit"/u, 'inherit entry provider')
+  reject(m => { m.entries[0].provider = 'bad provider!' }, /is not a valid provider id/u, 'invalid provider id')
+  reject(m => { m.entries[0].model = 'inherit' }, /entries\[0\]\.model must not be "inherit"/u, 'inherit entry model')
+  reject(m => { m.entries[0].model = 'bad model' }, /must not contain whitespace or control characters/u, 'unsafe non-agy entry model')
+  reject(m => { m.entries[0].totalTimeoutSec = 600 }, /must not specify totalTimeoutSec/u, 'non-agy entry timeout')
+  reject(m => { m.entries[0].extra = 1 }, /has unknown field "extra"/u, 'unknown entry field')
+  reject(m => { m.extra = 1 }, /models\.deepseek-v4\.1-flash has unknown field "extra"/u, 'unknown model field')
   reject(m => { m.timeZone = 'Mars/Olympus' }, /timeZone is not a valid IANA time zone/u, 'invalid timeZone')
   reject(m => { m.timeZone = 8 }, /timeZone must be a string/u, 'non-string timeZone')
+  assert.throws(
+    () => normalizePureConfig({ models: { m: { entries: [{ provider: 'agy', model: 'g', totalTimeoutSec: 10 }, { provider: 'magpie', model: 'x' }] } } }),
+    /entries\[0\]\.totalTimeoutSec must be an integer in 30\.\.7200/u,
+    'agy entry timeout out of range',
+  )
   assert.throws(() => normalizePureConfig({ models: { inherit: ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not be "inherit"/u)
   assert.throws(() => normalizePureConfig({ models: { 'bad name': ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not contain whitespace/u)
   assert.throws(() => normalizePureConfig({ models: 'none' }), /models must be an object/u)
-  assert.throws(() => normalizePureConfig({ models: { m: {} } }), /models\.m\.routes must be a non-empty array/u)
+  assert.throws(() => normalizePureConfig({ models: { m: {} } }), /models\.m\.entries must be a non-empty array/u)
 })
 
 test('provider "auto" roles validate syntax in validateRoleConfig and the model reference in normalizePureConfig', () => {
@@ -1084,41 +1102,48 @@ test('apply() recovers models and auto roles in two phases and warns once withou
   applyConfig(ctx, {
     models: {
       good: {
-        routes: [
-          { days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] },
-          { candidates: [{ provider: 'magpie', model: 'fallback' }] },
+        entries: [
+          { provider: 'magpie', model: 'm1', days: [1] },
+          { provider: 'magpie', model: 'fallback' },
         ],
       },
-      // Route-level drop: the cross-midnight window is fine, the bogus one kills only its route.
+      // Entry-level drop: the cross-midnight entry is fine, the bogus window kills only its entry.
       partial: {
-        routes: [
-          { windows: [['22:00', '02:00']], candidates: [{ provider: 'magpie', model: 'night' }] },
-          { windows: [['25:00', '26:00']], candidates: [{ provider: 'magpie', model: 'bad' }] },
-          { candidates: [{ provider: 'magpie', model: 'partial-fallback' }] },
+        entries: [
+          { provider: 'magpie', model: 'night', windows: [['22:00', '02:00']] },
+          { provider: 'magpie', model: 'bad', windows: [['25:00', '26:00']] },
+          { provider: 'magpie', model: 'partial-fallback' },
         ],
       },
-      // Candidate-level drop, then the route is dropped for having none left.
-      candidateDropped: {
-        routes: [
-          { candidates: [{ provider: 'auto', model: 'x' }, { provider: 'magpie', model: 'kept' }] },
+      // Entry-level drop of a bogus provider; the valid entry keeps the route usable.
+      entryDropped: {
+        entries: [
+          { provider: 'auto', model: 'x' },
+          { provider: 'magpie', model: 'kept' },
         ],
       },
-      // Model-level drops: no fallback route / invalid timeZone / candidate-only routes.
-      noFallback: { routes: [{ days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] }] },
-      badZone: { timeZone: 'Mars/Olympus', routes: [{ candidates: [{ provider: 'magpie', model: 'm1' }] }] },
+      // Route-level drops: no always-available entry / invalid timeZone / always-available first.
+      noAlwaysAvailable: { entries: [{ provider: 'magpie', model: 'm1', days: [1] }] },
+      badZone: { timeZone: 'Mars/Olympus', entries: [{ provider: 'magpie', model: 'm1' }] },
+      outOfOrder: {
+        entries: [
+          { provider: 'magpie', model: 'always' },
+          { provider: 'magpie', model: 'night', windows: [['22:00', '02:00']] },
+        ],
+      },
     },
     roles: {
       dev: { provider: 'auto', model: 'good', reasoningEffort: 'high' },
-      review: { provider: 'auto', model: 'noFallback' },
+      review: { provider: 'auto', model: 'noAlwaysAvailable' },
       scout: { provider: 'auto', model: 'never-defined' },
     },
   })
   const config = services.get('pureConfig').get()
-  assert.deepEqual(Object.keys(config.models).sort(), ['candidateDropped', 'good', 'partial'])
-  assert.equal(config.models.good.routes.length, 2)
-  assert.deepEqual(config.models.partial.routes.map(route => route.candidates[0].model), ['night', 'partial-fallback'])
-  assert.deepEqual(config.models.candidateDropped.routes[0].candidates.map(candidate => candidate.model), ['kept'])
-  // Phase 2: only the routed role whose logical model survived recovery keeps its
+  assert.deepEqual(Object.keys(config.models).sort(), ['entryDropped', 'good', 'partial'])
+  assert.deepEqual(config.models.good.entries.map(entry => entry.model), ['m1', 'fallback'])
+  assert.deepEqual(config.models.partial.entries.map(entry => entry.model), ['night', 'partial-fallback'])
+  assert.deepEqual(config.models.entryDropped.entries.map(entry => entry.model), ['kept'])
+  // Phase 2: only the routed role whose route survived recovery keeps its
   // routing; the other two fall back to their default role as a whole.
   assert.equal(config.roles.dev.provider, 'auto')
   assert.equal(config.roles.dev.model, 'good')
@@ -1126,11 +1151,166 @@ test('apply() recovers models and auto roles in two phases and warns once withou
   assert.equal(config.roles.review.provider, DEFAULT_CONFIG.roles.review.provider)
   assert.equal(config.roles.scout.provider, 'inherit')
   assert.equal(warnings.length, 1, 'recovery notes are aggregated into one warning')
-  assert.match(warnings[0], /models\.noFallback dropped/u)
+  assert.match(warnings[0], /models\.noAlwaysAvailable dropped \(needs at least one always-available entry \(no days and no windows\)\)/u)
   assert.match(warnings[0], /models\.badZone dropped/u)
-  assert.match(warnings[0], /models\.partial\.routes\[1\] dropped/u)
-  assert.match(warnings[0], /models\.candidateDropped\.routes\[0\]\.candidates\[0\] dropped/u)
+  assert.match(warnings[0], /models\.outOfOrder dropped \(always-available entries must come after every time-windowed entry\)/u)
+  assert.match(warnings[0], /models\.partial\.entries\[1\] dropped/u)
+  assert.match(warnings[0], /models\.entryDropped\.entries\[0\] dropped/u)
   assert.match(warnings[0], /roles\.review fell back to defaults/u)
   assert.match(warnings[0], /roles\.scout fell back to defaults/u)
   assert.ok(!warnings[0].includes('Mars/Olympus'), 'recovery notes never echo raw config values')
+})
+
+test('legacy models.<route>.routes[].candidates[] config migrates to entries on every read path', () => {
+  const legacyModels = () => ({
+    'deepseek-v4.1-flash': {
+      timeZone: 'Asia/Shanghai',
+      routes: [
+        {
+          name: 'weekday-peak',
+          days: [1, 2, 3, 4, 5],
+          windows: [['09:00', '12:00']],
+          candidates: [
+            { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-eco-1214' },
+            { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 900 },
+          ],
+        },
+        { name: 'off-peak', candidates: [{ provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' }] },
+      ],
+    },
+  })
+
+  // 1) migrateLegacyModelEntry: every candidate inherits its route's days/windows and the
+  // route name is dropped; the always-available candidate lands last, so order stays legal.
+  const migratedEntry = migrateLegacyModelEntry(legacyModels()['deepseek-v4.1-flash'])
+  assert.deepEqual(migratedEntry, {
+    timeZone: 'Asia/Shanghai',
+    entries: [
+      {
+        provider: 'magpie',
+        model: 'opendesign/deepseek-v4.1-flash-eco-1214',
+        days: [1, 2, 3, 4, 5],
+        windows: [['09:00', '12:00']],
+      },
+      {
+        provider: 'agy',
+        model: 'gemini-helium-high',
+        totalTimeoutSec: 900,
+        days: [1, 2, 3, 4, 5],
+        windows: [['09:00', '12:00']],
+      },
+      { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' },
+    ],
+  })
+  // Idempotent, and an already-migrated value is returned untouched.
+  assert.deepEqual(migrateLegacyModelEntry(migratedEntry), migratedEntry)
+  assert.deepEqual(migrateLegacyModelEntry({ entries: [{ provider: 'magpie', model: 'kept' }], routes: [{ candidates: [{ provider: 'magpie', model: 'ignored' }] }] }), {
+    entries: [{ provider: 'magpie', model: 'kept' }],
+  }, 'entries wins, the legacy routes key is only dropped')
+  assert.deepEqual(migrateLegacyModelEntry({ timeZone: 'Asia/Shanghai' }), { timeZone: 'Asia/Shanghai' }, 'neither entries nor routes is left to validation')
+  assert.equal(migrateLegacyModelEntry('nope'), 'nope', 'a non-object value is returned untouched')
+
+  // 2) migrateLegacyConfig migrates the models block and the write path rejects legacy routes.
+  const migrated = migrateLegacyConfig({ models: legacyModels() })
+  assert.deepEqual(migrated.models['deepseek-v4.1-flash'], migratedEntry)
+  assert.equal(Object.hasOwn(migrated.models['deepseek-v4.1-flash'], 'routes'), false)
+  assert.deepEqual(migrateLegacyConfig(migrated).models, migrated.models, 'migration is idempotent')
+  assert.deepEqual(
+    normalizePureConfig(migrated).models['deepseek-v4.1-flash'].entries.map(entry => entry.model),
+    ['opendesign/deepseek-v4.1-flash-eco-1214', 'gemini-helium-high', 'opencode-go/deepseek-v4.1-flash'],
+  )
+  assert.throws(
+    () => normalizePureConfig({ models: legacyModels() }),
+    /models\.deepseek-v4\.1-flash has unknown field "routes"/u,
+    'the write path never accepts or migrates routes',
+  )
+
+  // 3) apply() reads a legacy config: migration runs before normalization, so a fully
+  // valid legacy config loads without any recovery warning.
+  const cleanWarnings = []
+  const cleanServices = new Map()
+  const cleanCtx = { get: k => cleanServices.get(k), provide: (k, v) => cleanServices.set(k, v), on() {}, logger: { warn: msg => cleanWarnings.push(msg) } }
+  applyConfig(cleanCtx, {
+    models: legacyModels(),
+    roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } },
+  })
+  const loaded = cleanServices.get('pureConfig').get()
+  assert.equal(loaded.models['deepseek-v4.1-flash'].entries.length, 3)
+  assert.equal(loaded.roles.dev.provider, 'auto')
+  assert.deepEqual(cleanWarnings, [])
+
+  // 4) recoverConfigOnLoad (the apply() fallback once the migrated config is invalid):
+  // bad entries / no always-available entry / order violation drop the route and warn,
+  // and the auto role that referenced it falls back in phase 2.
+  const warnings = []
+  const services = new Map()
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn: msg => warnings.push(msg) } }
+  applyConfig(ctx, {
+    models: {
+      migrated: legacyModels()['deepseek-v4.1-flash'],
+      // A legacy route whose only candidate is bogus leaves no usable entry.
+      brokenLegacy: { routes: [{ candidates: [{ provider: 'auto', model: 'x' }] }] },
+      // A legacy route whose candidates are all time-windowed has no always-available entry.
+      windowedOnly: { routes: [{ days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] }] },
+      // Legacy routes are always legal in order, so order violation needs a hand-edited mix.
+      outOfOrder: {
+        routes: [{ days: [1], candidates: [{ provider: 'magpie', model: 'peak' }] }],
+        entries: [
+          { provider: 'magpie', model: 'always' },
+          { provider: 'magpie', model: 'night', windows: [['22:00', '02:00']] },
+        ],
+      },
+    },
+    roles: {
+      dev: { provider: 'auto', model: 'migrated', reasoningEffort: 'high' },
+      review: { provider: 'auto', model: 'brokenLegacy' },
+      scout: { provider: 'auto', model: 'windowedOnly' },
+      research: { provider: 'auto', model: 'outOfOrder' },
+    },
+  })
+  const config = services.get('pureConfig').get()
+  assert.deepEqual(Object.keys(config.models), ['migrated'])
+  assert.equal(config.models.migrated.entries.length, 3)
+  assert.equal(config.roles.dev.provider, 'auto')
+  assert.equal(config.roles.dev.model, 'migrated')
+  assert.equal(config.roles.review.provider, DEFAULT_CONFIG.roles.review.provider)
+  assert.equal(config.roles.scout.provider, DEFAULT_CONFIG.roles.scout.provider)
+  assert.equal(config.roles.research.provider, DEFAULT_CONFIG.roles.research.provider)
+  assert.equal(warnings.length, 1, 'recovery notes are aggregated into one warning')
+  assert.match(warnings[0], /models\.brokenLegacy\.entries\[0\] dropped/u)
+  assert.match(warnings[0], /models\.brokenLegacy dropped \(no usable entries\)/u)
+  assert.match(warnings[0], /models\.windowedOnly dropped \(needs at least one always-available entry \(no days and no windows\)\)/u)
+  assert.match(warnings[0], /models\.outOfOrder dropped \(always-available entries must come after every time-windowed entry\)/u)
+  assert.match(warnings[0], /roles\.review fell back to defaults/u)
+  assert.match(warnings[0], /roles\.scout fell back to defaults/u)
+  assert.match(warnings[0], /roles\.research fell back to defaults/u)
+
+  // 5) The Cordis `modelsNode` transform migrates too: that transform never goes
+  // through `migrateLegacyConfig()`.
+  const node = extra => ({
+    _default: undefined,
+    _volatile: false,
+    _fields: {},
+    default(v) { this._default = v; return this },
+    volatile() { this._volatile = true; return this },
+    min() { return this },
+    max() { return this },
+    ...extra,
+  })
+  const fakeSchema = {
+    any: () => node({ _any: true }),
+    object: fields => node({ _fields: fields }),
+    const: v => node({ _const: v }),
+    string: () => node({}),
+    natural: () => node({}),
+    union: list => node({ _union: list }),
+    transform: (inner, callback, preserve) => node({ _inner: inner, _transform: callback, _preserve: preserve }),
+  }
+  const schema = buildCordisConfigSchema(fakeSchema, { warn: () => {} })
+  const transformed = schema._inner._union[0]._fields.models._transform(legacyModels())
+  assert.deepEqual(
+    transformed['deepseek-v4.1-flash'].entries.map(entry => entry.model),
+    ['opendesign/deepseek-v4.1-flash-eco-1214', 'gemini-helium-high', 'opencode-go/deepseek-v4.1-flash'],
+  )
+  assert.equal(Object.hasOwn(transformed['deepseek-v4.1-flash'], 'routes'), false)
 })

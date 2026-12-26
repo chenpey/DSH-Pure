@@ -11,8 +11,8 @@
  *    business-free `plugin/lib/agy-provider.js`.
  *
  * This module routes a role to its provider by `provider` (or, for
- * `provider: 'auto'`, resolves the logical model through
- * `plugin/lib/model-router.js` on every call and fails over between candidates),
+ * `provider: 'auto'`, resolves the route through `plugin/lib/model-router.js`
+ * on every call and fails over between the entries available now),
  * enforces the per-parent-session concurrency cap under a dispatch lock, and
  * registers the tools on the Cordis context.
  */
@@ -180,14 +180,15 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   /**
-   * `provider: 'auto'`: resolve the logical model on this call, then try the
-   * sticky-ordered candidates in order. Each attempt gets its own reservation
-   * and a frozen provider-ready binding; a quota/unavailability failure moves on
-   * to the next candidate, anything else returns immediately. `agy` can only
-   * fail over on startup failures (`AGY_START_FAILED`): once it returns a
-   * success envelope the run settles asynchronously, so later runtime failures
-   * are not switchable within this call. Every call re-resolves, so the next
-   * delegation starts from the preferred (`ordered[0]`) candidate again.
+   * `provider: 'auto'`: resolve the route on this call, then try the entries
+   * available now in configured order (first = preferred, rest = failover).
+   * Each attempt gets its own reservation and a frozen provider-ready binding; a
+   * quota/unavailability failure moves on to the next available entry, anything
+   * else returns immediately. `agy` can only fail over on startup failures
+   * (`AGY_START_FAILED`): once it returns a success envelope the run settles
+   * asynchronously, so later runtime failures are not switchable within this
+   * call. Every call re-resolves, so the next delegation starts from the first
+   * available entry (`ordered[0]`) again.
    */
   const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards) => {
     const cfg = getConfig()
@@ -195,7 +196,6 @@ export function createRoleDelegation(ctx, internals = {}) {
       roleConfig: roleCfg,
       models: cfg.get()?.models ?? {},
       nowMs: now(),
-      sessionId: parentSessionId,
       role: effectiveRole,
     })
     if (!plan.ok) {

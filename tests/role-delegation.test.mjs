@@ -11,7 +11,6 @@ import {
   ROLE_TOOL_ALLOWLISTS,
 } from '../plugin/role-delegation.js'
 import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
-import { orderCandidates } from '../plugin/lib/model-router.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createPureService } from '../plugin/pure-service.js'
 
@@ -1960,18 +1959,13 @@ test('agy state-store records drop legacy fields, abortStaleAgyRuns isolates per
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 const shanghaiMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, minute) - SHANGHAI_OFFSET_MS
 
-const ROUTED_CONFIG = (roles, routes) => normalizePureConfig({
+const ROUTED_CONFIG = (roles, entries) => normalizePureConfig({
   models: {
     logical: {
       timeZone: 'Asia/Shanghai',
-      routes: routes ?? [
-        {
-          name: 'weekday-peak',
-          days: [1, 2, 3, 4, 5],
-          windows: [['09:00', '12:00']],
-          candidates: [{ provider: 'magpie', model: 'peak-model' }],
-        },
-        { name: 'off-peak', candidates: [{ provider: 'deepseek-official', model: 'off-model' }] },
+      entries: entries ?? [
+        { provider: 'magpie', model: 'peak-model', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00']] },
+        { provider: 'deepseek-official', model: 'off-model' },
       ],
     },
   },
@@ -1990,7 +1984,7 @@ test('provider auto resolves the logical model on every dispatch (peak vs off-pe
       return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
     },
   }
-  let clock = shanghaiMs(2024, 3, 4, 10) // Monday 10:00 -> weekday-peak
+  let clock = shanghaiMs(2024, 3, 4, 10) // Monday 10:00 -> peak entry first
   const { delegation } = makeHarness({ subagents, now: () => clock, config: ROUTED_CONFIG() })
   const agent = { id: 'parent-routing-1', session: { id: 'parent-routing-1', header: { cwd: process.cwd() }, events: [] } }
 
@@ -1999,7 +1993,7 @@ test('provider auto resolves the logical model on every dispatch (peak vs off-pe
   assert.equal(peak.value.model, 'magpie/peak-model')
   assert.deepEqual(starts[0].agentOptions, { provider: 'magpie', model: 'peak-model', reasoningEffort: 'high' })
 
-  clock = shanghaiMs(2024, 3, 4, 13) // Monday 13:00 -> off-peak fallback route
+  clock = shanghaiMs(2024, 3, 4, 13) // Monday 13:00 -> only the always-available entry is left
   const off = await delegation.dispatchRole(agent, 'dev', { prompt: 'route off' })
   assert.equal(off.isError, false, JSON.stringify(off.error ?? {}))
   assert.equal(off.value.model, 'deepseek-official/off-model')
@@ -2029,9 +2023,7 @@ test('a quota-class failure fails over to the next candidate and the next call s
   const { delegation, store } = makeHarness({
     subagents,
     maxActiveShards: 2,
-    config: ROUTED_CONFIG(undefined, [{
-      candidates: [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }],
-    }]),
+    config: ROUTED_CONFIG(undefined, [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }]),
   })
   const agent = { id: 'parent-failover', session: { id: 'parent-failover', header: { cwd: process.cwd() }, events: [] } }
 
@@ -2073,9 +2065,7 @@ test('routing does not fail over on a non-quota failure and aggregates when ever
   }
   const { delegation } = makeHarness({
     subagents,
-    config: ROUTED_CONFIG(undefined, [{
-      candidates: [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }],
-    }]),
+    config: ROUTED_CONFIG(undefined, [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }]),
   })
   const agent = { id: 'parent-nofailover', session: { id: 'parent-nofailover', header: { cwd: process.cwd() }, events: [] } }
 
@@ -2095,9 +2085,7 @@ test('routing does not fail over on a non-quota failure and aggregates when ever
   }
   const quotaHarness = makeHarness({
     subagents: quotaSubagents,
-    config: ROUTED_CONFIG(undefined, [{
-      candidates: [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }],
-    }]),
+    config: ROUTED_CONFIG(undefined, [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }]),
   })
   const quotaAgent = { id: 'parent-allfail', session: { id: 'parent-allfail', header: { cwd: process.cwd() }, events: [] } }
   const allFailed = await quotaHarness.delegation.dispatchRole(quotaAgent, 'dev', { prompt: 'all fail' })
@@ -2110,15 +2098,9 @@ test('routing does not fail over on a non-quota failure and aggregates when ever
   assert.match(allFailed.error.message, /503/u)
 })
 
-test('an agy candidate only fails over on AGY_START_FAILED and carries the default totalTimeoutSec', async t => {
-  const candidates = [{ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'magpie', model: 'fallback-model' }]
-  // Pick a session id whose sticky order prefers the agy candidate.
-  let sessionId = null
-  for (let index = 0; index < 100 && sessionId === null; index++) {
-    const key = `parent-agy-route-${index}|dev|logical`
-    if (orderCandidates(candidates, key)[0].provider === 'agy') sessionId = `parent-agy-route-${index}`
-  }
-  assert.ok(sessionId, 'a sticky key preferring the agy candidate must exist')
+test('an agy entry only fails over on AGY_START_FAILED and carries the default totalTimeoutSec', async t => {
+  // Config order puts the agy entry first, so it is the preferred (ordered[0]) attempt.
+  const routedEntries = [{ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'magpie', model: 'fallback-model' }]
 
   const dshStarts = []
   const subagents = {
@@ -2133,16 +2115,16 @@ test('an agy candidate only fails over on AGY_START_FAILED and carries the defau
     subagents,
     agyClientFactory,
     now: () => shanghaiMs(2024, 3, 4, 20),
-    config: ROUTED_CONFIG(undefined, [{ candidates }]),
+    config: ROUTED_CONFIG(undefined, routedEntries),
   })
   t.after(() => delegation.abortAgyRuns())
 
-  const agent = { id: sessionId, session: { id: sessionId, header: { cwd: process.cwd() }, events: [] } }
+  const agent = { id: 'parent-agy-route', session: { id: 'parent-agy-route', header: { cwd: process.cwd() }, events: [] } }
   const res = await delegation.dispatchRole(agent, 'dev', { prompt: 'agy start failure failover' })
   assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
-  assert.equal(clients.length, 1, 'the agy candidate was tried first')
+  assert.equal(clients.length, 1, 'the agy entry is tried first')
   assert.equal(clients[0].calls.start, 1)
-  assert.deepEqual(dshStarts, ['fallback-model'], 'AGY_START_FAILED fails over to the next candidate')
+  assert.deepEqual(dshStarts, ['fallback-model'], 'AGY_START_FAILED fails over to the next available entry')
   assert.equal(res.value.model, 'magpie/fallback-model')
 
   // The default agy timeout from the routing binding is forwarded to the provider.
@@ -2151,25 +2133,20 @@ test('an agy candidate only fails over on AGY_START_FAILED and carries the defau
     subagents,
     agyClientFactory: okAgy.agyClientFactory,
     now: () => shanghaiMs(2024, 3, 4, 20),
-    config: ROUTED_CONFIG(undefined, [{ candidates }]),
+    config: ROUTED_CONFIG(undefined, routedEntries),
   })
   t.after(() => okHarness.delegation.abortAgyRuns())
   const okRes = await okHarness.delegation.dispatchRole(agent, 'dev', { prompt: 'agy success' })
   assert.equal(okRes.isError, false, JSON.stringify(okRes.error ?? {}))
   assert.equal(okRes.value.provider, 'agy')
   assert.equal(okRes.value.model, 'gemini-helium-high')
-  assert.equal(okRes.value.timeoutSec, 1200, 'agy candidates default to totalTimeoutSec 1200')
+  assert.equal(okRes.value.timeoutSec, 1200, 'agy entries default to totalTimeoutSec 1200')
   assert.deepEqual(okAgy.clients[0].calls.setModel, ['gemini-helium-high'])
 })
 
 test('a routed dispatch keeps the per-session concurrency cap after agy start-failure failover', async () => {
-  const candidates = [{ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'magpie', model: 'fallback-model' }]
-  let sessionId = null
-  for (let index = 0; index < 100 && sessionId === null; index++) {
-    const key = `parent-agy-cap-${index}|dev|logical`
-    if (orderCandidates(candidates, key)[0].provider === 'agy') sessionId = `parent-agy-cap-${index}`
-  }
-  assert.ok(sessionId)
+  const routedEntries = [{ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'magpie', model: 'fallback-model' }]
+  const sessionId = 'parent-agy-cap'
   const subagents = {
     listAuthorizedModels: async () => [{ provider: 'magpie', model: 'fallback-model' }],
     startActivation: async opts => ({
@@ -2183,7 +2160,7 @@ test('a routed dispatch keeps the per-session concurrency cap after agy start-fa
     agyClientFactory: makeAgyClientFactory({ startError: new Error('spawn agy ENOENT') }).agyClientFactory,
     now: () => shanghaiMs(2024, 3, 4, 20),
     maxActiveShards: 1,
-    config: ROUTED_CONFIG(undefined, [{ candidates }]),
+    config: ROUTED_CONFIG(undefined, routedEntries),
   })
   const agent = { id: sessionId, session: { id: sessionId, header: { cwd: process.cwd() }, events: [] } }
 
@@ -2218,7 +2195,7 @@ test('direct provider roles are unaffected by a models table', async () => {
 
 test('handleGetConfig reports a read-only routing summary per role and degrades instead of failing', async () => {
   const { delegation } = makeHarness({
-    now: () => shanghaiMs(2024, 3, 4, 10), // Monday 10:00 -> weekday-peak
+    now: () => shanghaiMs(2024, 3, 4, 10), // Monday 10:00 -> peak entry available first
     config: ROUTED_CONFIG(),
   })
   const payload = delegation.handleGetConfig().value
@@ -2229,12 +2206,17 @@ test('handleGetConfig reports a read-only routing summary per role and degrades 
   assert.equal(payload.routing.scout, null)
   assert.equal(payload.routing.review, null)
   const summary = payload.routing.dev
-  assert.equal(summary.logicalModel, 'logical')
-  assert.equal(summary.activeRoute, 'weekday-peak')
-  assert.deepEqual(summary.candidates, [{ provider: 'magpie', model: 'peak-model' }])
-  assert.deepEqual(summary.preferred, { provider: 'magpie', model: 'peak-model' })
+  assert.deepEqual(Object.keys(summary), ['route', 'candidates', 'resolved', 'nextSwitchAt'], 'the summary carries exactly the new fields')
+  assert.equal(summary.route, 'logical')
+  assert.deepEqual(summary.candidates, [
+    { provider: 'magpie', model: 'peak-model' },
+    { provider: 'deepseek-official', model: 'off-model' },
+  ])
   assert.deepEqual({ ...summary.resolved }, { provider: 'magpie', model: 'peak-model', reasoningEffort: 'high' })
   assert.equal(summary.nextSwitchAt, shanghaiMs(2024, 3, 4, 12))
+  for (const removed of ['activeRoute', 'preferred', 'logicalModel']) {
+    assert.equal(Object.hasOwn(summary, removed), false, `${removed} must be gone from the routing summary`)
+  }
 
   // A role whose routing cannot be resolved degrades to { error }; the tool still succeeds.
   const broken = makeHarness({

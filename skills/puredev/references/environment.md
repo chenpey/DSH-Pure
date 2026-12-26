@@ -9,7 +9,7 @@
 - DSH 子代理路径（`provider: 'inherit'` 或 DSH provider id）：`{ provider, model, reasoningEffort }`，不含 `totalTimeoutSec`；非 inherit 模型路由在派发前自动预检 Host `subagentModelSelection` 白名单。
 - `agy` 路径（`provider: 'agy'`）：`{ provider, model, reasoningEffort, totalTimeoutSec }`（`model` 为 `''` 或安全 slug，不能为 `'inherit'`；`reasoningEffort` 固定 `inherit`，模型 slug 后缀即档位；`totalTimeoutSec` 为 `30..7200` 整数、默认 `1200`）。走 `agy acp` ACP 适配器，不走 DSH `subagentModelSelection` allowlist，权限由 ACP `session/request_permission` 策略裁决（详见 [agy.md](agy.md)）。
 - 无步数硬熔断；失控 DSH 子代理由主代理 `interrupt_agent` 终止，`agy` 运行由 `agy_cancel` 终止。旧版 `runner` 字段配置会在加载时迁移为 `provider` 并剥离 `runner`。
-- 工作流默认软预算（`workflow`）：`defaultDesignRounds: 2`、`defaultReviewRounds: 2`（用户或任务显式指定时可覆盖）。主代理在委派前与建账前调用只读工具 `pure_get_config` 读取当前生效的 `{ roles, workflow, models, routing }`（`models` 为逻辑模型路由表；`routing` 是只读的每角色时段路由摘要，按角色 + 逻辑模型计算、非会话级，且不会随 `config/save` 回传），建账时传入 `ledger.py init --d-max <defaultDesignRounds> --r-max <defaultReviewRounds>`（未读取时按默认 2 轮）。
+- 工作流默认软预算（`workflow`）：`defaultDesignRounds: 2`、`defaultReviewRounds: 2`（用户或任务显式指定时可覆盖）。主代理在委派前与建账前调用只读工具 `pure_get_config` 读取当前生效的 `{ roles, workflow, models, routing }`（`models` 为路由表：路由名 → 有序条目 `entries`，条目含 `provider`/`model` 与可选的 `reasoningEffort`/`totalTimeoutSec`/`days`/`windows`，顺序即优先级与同一调用内的 failover 链，每个路由至少一条始终可用条目且排在所有带时间条件的条目之后；`routing` 是只读的每角色摘要 `{ route, candidates, resolved, nextSwitchAt }`，按路由 + 当前时间的可用条目计算，直连角色为 `null`、解析失败降级 `{ error }`，且不会随 `config/save` 回传），建账时传入 `ledger.py init --d-max <defaultDesignRounds> --r-max <defaultReviewRounds>`（未读取时按默认 2 轮）。
 - 单会话在途并发分片硬上限：`workflow.maxActiveShards`（`pure_get_config` 返回，默认 6），编排与退避规程见 [parallel](parallel.md#并行执行)。
 
 ## 分派与监督

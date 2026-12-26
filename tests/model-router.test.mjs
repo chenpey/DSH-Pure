@@ -1,19 +1,19 @@
 /**
  * Regression contract for the pure model router (`plugin/lib/model-router.js`):
- * window matching, zoned time parts, route picking, sticky candidate rotation,
- * routing resolution, next switch calculation and the failover classifier.
+ * window matching, zoned time parts, entry availability, routing resolution,
+ * next switch calculation, the routing summary and the failover classifier.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  availableEntries,
+  buildRoutingSummary,
   getZonedParts,
   isFailoverError,
-  matchRoute,
+  matchEntry,
   matchTimeWindow,
   nextSwitchAt,
-  orderCandidates,
   parseHhMm,
-  pickRoute,
   resolveRouting,
 } from '../plugin/lib/model-router.js'
 import { normalizePureConfig } from '../plugin/config.js'
@@ -22,15 +22,17 @@ const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 // Asia/Shanghai has no DST, so local wall-clock -> epoch ms is plain arithmetic.
 const shanghaiMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, minute) - SHANGHAI_OFFSET_MS
 
-const routes = () => [
+// Ordered entries: every time-windowed entry comes before the always-available
+// one, exactly as `normalizePureConfig` requires.
+const entries = () => [
   {
-    name: 'weekday-peak',
+    provider: 'magpie',
+    model: 'opendesign/deepseek-v4.1-flash-eco-1214',
     days: [1, 2, 3, 4, 5],
     windows: [['09:00', '12:00'], ['14:00', '18:00']],
-    candidates: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-eco-1214' }],
   },
-  { name: 'night', windows: [['22:00', '02:00']], candidates: [{ provider: 'agy', model: 'gemini-helium-high' }] },
-  { name: 'off-peak', candidates: [{ provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' }] },
+  { provider: 'agy', model: 'gemini-helium-high', windows: [['22:00', '02:00']] },
+  { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' },
 ]
 
 test('parseHhMm accepts only 00:00..23:59 "HH:MM" and returns minutes', () => {
@@ -66,39 +68,49 @@ test('matchTimeWindow is left-closed/right-open, spans midnight, and treats omit
   assert.equal(matchTimeWindow([['9:00', '12:00']], parseHhMm('10:00')), false)
 })
 
-test('matchRoute requires days AND windows to match, and a route without either matches everything', () => {
-  const [weekdayPeak, night, offPeak] = routes()
+test('matchEntry requires days AND windows to match, and an entry with neither is always available', () => {
+  const [weekdayPeak, night, alwaysAvailable] = entries()
   const mondayMorning = getZonedParts(shanghaiMs(2024, 3, 4, 10), 'Asia/Shanghai')
   const saturdayMorning = getZonedParts(shanghaiMs(2024, 3, 9, 10), 'Asia/Shanghai')
   const mondayNight = getZonedParts(shanghaiMs(2024, 3, 4, 1), 'Asia/Shanghai')
   assert.equal(mondayMorning.isoWeekday, 1)
   assert.equal(saturdayMorning.isoWeekday, 6)
 
-  assert.equal(matchRoute(weekdayPeak, mondayMorning), true)
-  assert.equal(matchRoute(weekdayPeak, saturdayMorning), false, 'days must match too')
-  assert.equal(matchRoute(weekdayPeak, mondayNight), false)
-  assert.equal(matchRoute(night, mondayNight), true, 'cross-midnight window matches after midnight')
-  assert.equal(matchRoute(night, mondayMorning), false)
-  assert.equal(matchRoute(offPeak, saturdayMorning), true, 'fallback route matches every moment')
-  assert.equal(matchRoute(offPeak, mondayMorning), true)
+  assert.equal(matchEntry(weekdayPeak, mondayMorning), true)
+  assert.equal(matchEntry(weekdayPeak, saturdayMorning), false, 'days must match too')
+  assert.equal(matchEntry(weekdayPeak, mondayNight), false)
+  assert.equal(matchEntry(night, mondayNight), true, 'cross-midnight window matches after midnight')
+  assert.equal(matchEntry(night, mondayMorning), false)
+  assert.equal(matchEntry(alwaysAvailable, saturdayMorning), true, 'no days and no windows = always available')
+  assert.equal(matchEntry(alwaysAvailable, mondayMorning), true)
 
   // `days` only (no windows) = whole day; `windows` only (no days) = every day.
-  assert.equal(matchRoute({ days: [6, 7] }, saturdayMorning), true)
-  assert.equal(matchRoute({ windows: [['09:00', '12:00']] }, saturdayMorning), true)
-  assert.equal(matchRoute({ windows: [['09:00', '12:00']] }, mondayNight), false)
+  assert.equal(matchEntry({ days: [6, 7] }, saturdayMorning), true)
+  assert.equal(matchEntry({ days: [6, 7] }, mondayMorning), false)
+  assert.equal(matchEntry({ windows: [['09:00', '12:00']] }, saturdayMorning), true)
+  assert.equal(matchEntry({ windows: [['09:00', '12:00']] }, mondayNight), false)
+  assert.equal(matchEntry(null, mondayMorning), false, 'a non-object entry never matches')
 })
 
-test('pickRoute takes the first matching route in order and `null` when nothing matches', () => {
-  const list = routes()
+test('availableEntries lists every entry available now in configured order', () => {
+  const list = entries()
   const mondayMorning = getZonedParts(shanghaiMs(2024, 3, 4, 10), 'Asia/Shanghai')
   const mondayNight = getZonedParts(shanghaiMs(2024, 3, 4, 1), 'Asia/Shanghai')
   const saturdayAfternoon = getZonedParts(shanghaiMs(2024, 3, 9, 15), 'Asia/Shanghai')
-  assert.equal(pickRoute(list, mondayMorning).name, 'weekday-peak')
-  assert.equal(pickRoute(list, mondayNight).name, 'night')
-  assert.equal(pickRoute(list, saturdayAfternoon).name, 'off-peak', 'fallback last route wins')
-  // Without a fallback route, an unmatched moment yields no route at all.
-  assert.equal(pickRoute(list.slice(0, 2), saturdayAfternoon), null)
-  assert.equal(pickRoute([], mondayMorning), null)
+
+  assert.deepEqual(availableEntries(list, mondayMorning).map(entry => entry.model), [
+    'opendesign/deepseek-v4.1-flash-eco-1214',
+    'opencode-go/deepseek-v4.1-flash',
+  ])
+  assert.deepEqual(availableEntries(list, mondayNight).map(entry => entry.model), [
+    'gemini-helium-high',
+    'opencode-go/deepseek-v4.1-flash',
+  ])
+  assert.deepEqual(availableEntries(list, saturdayAfternoon).map(entry => entry.model), [
+    'opencode-go/deepseek-v4.1-flash',
+  ])
+  assert.deepEqual(availableEntries([], mondayMorning), [])
+  assert.deepEqual(availableEntries(undefined, mondayMorning), [])
 })
 
 test('getZonedParts returns ISO weekdays and minutes independent of the host locale and time zone', () => {
@@ -128,43 +140,35 @@ test('getZonedParts stays correct across DST transitions', () => {
   assert.deepEqual(getZonedParts(Date.UTC(2024, 10, 3, 6, 30), 'America/New_York'), { isoWeekday: 7, minutes: 90 })
 })
 
-test('orderCandidates is a deterministic rotation: stable per key, spread across keys', () => {
-  const candidates = [{ provider: 'p1', model: 'm1' }, { provider: 'p2', model: 'm2' }, { provider: 'p3', model: 'm3' }]
-  const first = orderCandidates(candidates, 'sess-a|dev|logical')
-  const again = orderCandidates(candidates, 'sess-a|dev|logical')
-  assert.deepEqual(again, first, 'same key must produce the same order')
-  assert.equal(first.length, 3)
-  assert.deepEqual([...first].sort((a, b) => a.model.localeCompare(b.model)), candidates, 'rotation keeps every candidate exactly once')
-
-  const prefixed = new Set()
-  for (let index = 0; index < 24; index++) {
-    prefixed.add(orderCandidates(candidates, `sess-${index}|dev|logical`)[0].model)
-  }
-  assert.ok(prefixed.size > 1, 'different keys must spread the preferred candidate')
-
-  assert.deepEqual(orderCandidates([], 'k'), [])
-})
-
-test('resolveRouting returns a provider-ready binding plus the routing trace', () => {
-  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', routes: routes() } } }).models
+test('resolveRouting binds the first available entry and keeps config order for failover', () => {
+  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } } }).models
   const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
-  const nowMs = shanghaiMs(2024, 3, 4, 10) // Monday morning -> weekday-peak
+  const nowMs = shanghaiMs(2024, 3, 4, 10) // Monday morning -> peak entry + the always-available one
 
-  const plan = resolveRouting({ roleConfig, models, nowMs, sessionId: 'sess-1', role: 'dev' })
+  const plan = resolveRouting({ roleConfig, models, nowMs, role: 'dev' })
   assert.equal(plan.ok, true)
   assert.deepEqual(plan.binding, {
     provider: 'magpie',
     model: 'opendesign/deepseek-v4.1-flash-eco-1214',
     reasoningEffort: 'high',
   })
+  assert.equal(plan.binding, plan.trace.ordered[0], 'the first available entry is the preferred binding')
   assert.equal(plan.trace.logicalModel, 'logical')
-  assert.equal(plan.trace.routeName, 'weekday-peak')
   assert.equal(plan.trace.timeZone, 'Asia/Shanghai')
-  assert.equal(plan.trace.candidates.length, 1)
-  assert.equal(plan.trace.ordered.length, 1)
+  assert.equal(Object.hasOwn(plan.trace, 'routeName'), false, 'routeName is gone from the trace')
+  // The available set keeps config order: peak first, then always-available.
+  assert.deepEqual(plan.trace.candidates.map(entry => entry.model), [
+    'opendesign/deepseek-v4.1-flash-eco-1214',
+    'opencode-go/deepseek-v4.1-flash',
+  ])
+  assert.deepEqual(plan.trace.ordered.map(binding => `${binding.provider}/${binding.model}`), [
+    'magpie/opendesign/deepseek-v4.1-flash-eco-1214',
+    'magpie/opencode-go/deepseek-v4.1-flash',
+  ])
 
-  // Night route resolves an agy candidate: effort pinned to the candidate, timeout defaults to 1200.
-  const night = resolveRouting({ roleConfig, models, nowMs: shanghaiMs(2024, 3, 4, 1), sessionId: 'sess-1', role: 'dev' })
+  // Night resolves the agy entry first (it is available and precedes the always-available
+  // one): effort pinned to the entry, timeout defaults to 1200.
+  const night = resolveRouting({ roleConfig, models, nowMs: shanghaiMs(2024, 3, 4, 1), role: 'dev' })
   assert.equal(night.ok, true)
   assert.deepEqual(night.binding, {
     provider: 'agy',
@@ -172,54 +176,65 @@ test('resolveRouting returns a provider-ready binding plus the routing trace', (
     reasoningEffort: 'inherit',
     totalTimeoutSec: 1200,
   })
+  assert.deepEqual(night.trace.ordered.map(binding => binding.model), [
+    'gemini-helium-high',
+    'opencode-go/deepseek-v4.1-flash',
+  ])
+
+  // days-only / windows-only entries: only the matching ones enter the available set,
+  // and days AND windows must both match when an entry has both.
+  const mixed = normalizePureConfig({
+    models: {
+      logical: {
+        timeZone: 'Asia/Shanghai',
+        entries: [
+          { provider: 'magpie', model: 'weekend', days: [6, 7] },
+          { provider: 'magpie', model: 'evening', windows: [['20:00', '23:00']] },
+          { provider: 'magpie', model: 'both', days: [6, 7], windows: [['20:00', '23:00']] },
+          { provider: 'magpie', model: 'always' },
+        ],
+      },
+    },
+  }).models
+  const orderedAt = nowMs2 => resolveRouting({ roleConfig, models: mixed, nowMs: nowMs2, role: 'dev' })
+    .trace.ordered.map(binding => binding.model)
+  assert.deepEqual(orderedAt(shanghaiMs(2024, 3, 9, 21)), ['weekend', 'evening', 'both', 'always'], 'Saturday 21:00')
+  assert.deepEqual(orderedAt(shanghaiMs(2024, 3, 9, 9)), ['weekend', 'always'], 'Saturday 09:00')
+  assert.deepEqual(orderedAt(shanghaiMs(2024, 3, 8, 21)), ['evening', 'always'], 'Friday 21:00')
+  assert.deepEqual(orderedAt(shanghaiMs(2024, 3, 8, 9)), ['always'], 'Friday 09:00')
 })
 
 test('resolveRouting fails closed with NO_MODEL / NO_ROUTE / INVALID_TIMEZONE', () => {
-  const models = normalizePureConfig({ models: { logical: { routes: routes() } } }).models
+  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } } }).models
   const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
   const nowMs = shanghaiMs(2024, 3, 4, 10)
 
-  const noModel = resolveRouting({ roleConfig: { ...roleConfig, model: 'missing' }, models, nowMs, sessionId: 's', role: 'dev' })
+  const noModel = resolveRouting({ roleConfig: { ...roleConfig, model: 'missing' }, models, nowMs, role: 'dev' })
   assert.equal(noModel.ok, false)
   assert.equal(noModel.code, 'NO_MODEL')
+  assert.equal(noModel.message, '角色 dev 引用的逻辑模型 "missing" 未在 models 中定义')
 
-  const noRouteModels = { logical: { routes: routes().slice(0, 2) } }
-  const noRoute = resolveRouting({ roleConfig, models: noRouteModels, nowMs: shanghaiMs(2024, 3, 9, 15), sessionId: 's', role: 'dev' })
+  // NO_ROUTE is only reachable from a hand-built/stale `models` object (never via
+  // `normalizePureConfig`): a validated route always has an always-available entry.
+  const noRouteModels = {
+    logical: { timeZone: 'Asia/Shanghai', entries: [{ provider: 'magpie', model: 'peak', days: [1], windows: [['09:00', '12:00']] }] },
+  }
+  const noRoute = resolveRouting({ roleConfig, models: noRouteModels, nowMs: shanghaiMs(2024, 3, 9, 15), role: 'dev' })
   assert.equal(noRoute.ok, false)
   assert.equal(noRoute.code, 'NO_ROUTE')
+  assert.equal(noRoute.message, '角色 dev 的路由 "logical" 在当前时段没有可用条目（至少保留一条始终可用的条目）')
 
-  const badZoneModels = { logical: { timeZone: 'Mars/Olympus', routes: routes() } }
-  const badZone = resolveRouting({ roleConfig, models: badZoneModels, nowMs, sessionId: 's', role: 'dev' })
+  const badZoneModels = { logical: { timeZone: 'Mars/Olympus', entries: entries() } }
+  const badZone = resolveRouting({ roleConfig, models: badZoneModels, nowMs, role: 'dev' })
   assert.equal(badZone.ok, false)
   assert.equal(badZone.code, 'INVALID_TIMEZONE')
+  assert.match(badZone.message, /逻辑模型 "logical" 的 timeZone "Mars\/Olympus" 无效/u)
 })
 
-test('resolveRouting pins the preferred candidate per session+role+logical model', () => {
-  const twoCandidates = [
-    { candidates: [{ provider: 'magpie', model: 'a' }, { provider: 'magpie', model: 'b' }, { provider: 'magpie', model: 'c' }] },
-  ]
-  const models = normalizePureConfig({ models: { logical: { routes: twoCandidates } } }).models
-  const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
-  const nowMs = shanghaiMs(2024, 3, 4, 10)
-  const first = resolveRouting({ roleConfig, models, nowMs, sessionId: 'sess-1', role: 'dev' })
-  const second = resolveRouting({ roleConfig, models, nowMs: nowMs + 3_600_000, sessionId: 'sess-1', role: 'dev' })
-  assert.deepEqual(second.trace.ordered, first.trace.ordered, 'same session/role/model stays on the same order')
-  assert.deepEqual(second.binding, first.binding)
+test('nextSwitchAt reports the next whole-minute available-set change and rounds sub-minute clocks up', () => {
+  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } } }).models
 
-  const otherRole = resolveRouting({ roleConfig, models, nowMs, sessionId: 'sess-1', role: 'review' })
-  const otherSession = resolveRouting({ roleConfig, models, nowMs, sessionId: 'sess-2', role: 'dev' })
-  const preferredModels = new Set([first.binding.model, otherRole.binding.model, otherSession.binding.model])
-  assert.ok(preferredModels.size > 1, 'role and session are part of the sticky key')
-  // Without a session id the key degrades to role|logicalModel and stays stable.
-  const noSession = resolveRouting({ roleConfig, models, nowMs, sessionId: null, role: 'dev' })
-  const noSessionAgain = resolveRouting({ roleConfig, models, nowMs: nowMs + 60_000, sessionId: null, role: 'dev' })
-  assert.deepEqual(noSessionAgain.trace.ordered, noSession.trace.ordered)
-})
-
-test('nextSwitchAt reports the next whole-minute route change and rounds sub-minute clocks up', () => {
-  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', routes: routes() } } }).models
-
-  // Monday 08:30:37 -> the next change is Monday 09:00 local (weekday-peak starts).
+  // Monday 08:30:37 -> the next change is Monday 09:00 local (the peak entry becomes available).
   const beforePeak = shanghaiMs(2024, 3, 4, 8, 30) + 37_000
   assert.equal(nextSwitchAt({ models, logicalModel: 'logical', nowMs: beforePeak }), shanghaiMs(2024, 3, 4, 9))
 
@@ -228,8 +243,8 @@ test('nextSwitchAt reports the next whole-minute route change and rounds sub-min
   const afterPeak = shanghaiMs(2024, 3, 4, 12, 0) + 37_000
   assert.equal(nextSwitchAt({ models, logicalModel: 'logical', nowMs: afterPeak }), shanghaiMs(2024, 3, 4, 14))
 
-  // Sub-minute clocks: the baseline is the route in effect NOW, so 08:59:37 is
-  // still off-peak and the change lands on the 09:00 minute boundary.
+  // Sub-minute clocks: the baseline is the available set NOW, so 08:59:37 is
+  // still without the peak entry and the change lands on the 09:00 minute boundary.
   const justBeforePeak = shanghaiMs(2024, 3, 4, 8, 59) + 37_000
   assert.equal(nextSwitchAt({ models, logicalModel: 'logical', nowMs: justBeforePeak }), shanghaiMs(2024, 3, 4, 9))
 
@@ -238,22 +253,63 @@ test('nextSwitchAt reports the next whole-minute route change and rounds sub-min
     models: {
       logical: {
         timeZone: 'Asia/Shanghai',
-        routes: [
-          { name: 'peak', windows: [['09:00', '12:00']], candidates: [{ provider: 'magpie', model: 'a' }] },
-          { name: 'off', candidates: [{ provider: 'magpie', model: 'b' }] },
+        entries: [
+          { provider: 'magpie', model: 'a', windows: [['09:00', '12:00']] },
+          { provider: 'magpie', model: 'b' },
         ],
       },
     },
   }).models
   assert.equal(nextSwitchAt({ models: shortPeak, logicalModel: 'logical', nowMs: afterPeak }), shanghaiMs(2024, 3, 5, 9))
 
-  // Friday 18:30 (after the peak window) -> the night route starts at 22:00 the same day.
+  // Friday 18:30 (after the peak window) -> the night entry becomes available at 22:00 the same day.
   assert.equal(nextSwitchAt({ models, logicalModel: 'logical', nowMs: shanghaiMs(2024, 3, 8, 18, 30) }), shanghaiMs(2024, 3, 8, 22))
 
-  // A single fallback route never switches, and unknown models report null.
-  const flat = normalizePureConfig({ models: { logical: { routes: [{ candidates: [{ provider: 'magpie', model: 'a' }] }] } } }).models
+  // A single always-available entry never switches, and unknown routes report null.
+  const flat = normalizePureConfig({ models: { logical: { entries: [{ provider: 'magpie', model: 'a' }] } } }).models
   assert.equal(nextSwitchAt({ models: flat, logicalModel: 'logical', nowMs: beforePeak }), null)
   assert.equal(nextSwitchAt({ models, logicalModel: 'missing', nowMs: beforePeak }), null)
+})
+
+test('buildRoutingSummary reports route/candidates/resolved/nextSwitchAt per role and null for direct roles', () => {
+  const config = normalizePureConfig({
+    models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } },
+    roles: {
+      dev: { provider: 'auto', model: 'logical', reasoningEffort: 'high' },
+      scout: { provider: 'magpie', model: 'direct-model', reasoningEffort: 'low' },
+    },
+  })
+  const nowMs = shanghaiMs(2024, 3, 4, 10)
+  const routing = buildRoutingSummary(config, nowMs)
+  assert.deepEqual(Object.keys(routing).sort(), ['design', 'designReview', 'dev', 'research', 'review', 'scout', 'standaloneReview'])
+  // Direct roles stay null.
+  assert.equal(routing.scout, null)
+  assert.equal(routing.research, null)
+  const summary = routing.dev
+  assert.deepEqual(Object.keys(summary), ['route', 'candidates', 'resolved', 'nextSwitchAt'], 'summary fields are exactly the new set')
+  assert.equal(summary.route, 'logical')
+  assert.deepEqual(summary.candidates, [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-eco-1214' },
+    { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' },
+  ])
+  assert.deepEqual({ ...summary.resolved }, {
+    provider: 'magpie',
+    model: 'opendesign/deepseek-v4.1-flash-eco-1214',
+    reasoningEffort: 'high',
+  })
+  assert.equal(summary.nextSwitchAt, shanghaiMs(2024, 3, 4, 12))
+  for (const removed of ['activeRoute', 'preferred', 'logicalModel']) {
+    assert.equal(Object.hasOwn(summary, removed), false, `${removed} must be gone from the routing summary`)
+  }
+
+  // A role whose route cannot be resolved degrades to { error } instead of throwing.
+  const degraded = buildRoutingSummary({
+    ...config,
+    roles: { ...config.roles, dev: { provider: 'auto', model: 'gone', reasoningEffort: 'high' } },
+  }, nowMs)
+  assert.equal(Object.hasOwn(degraded.dev, 'error'), true)
+  assert.match(degraded.dev.error, /未在 models 中定义/u)
+  assert.equal(degraded.scout, null, 'a broken routed role does not affect the others')
 })
 
 test('isFailoverError classifies quota/unavailability failures case-insensitively and lets the blacklist win', () => {

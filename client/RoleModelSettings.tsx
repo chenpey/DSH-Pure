@@ -14,8 +14,8 @@
  *
  * Provider rules stay enforced here and on the Host:
  *  - All 7 roles accept `provider`: `'inherit'`, `'auto'` (按模型路由), `'agy'`,
- *    or a DSH provider id. `'auto'` roles name a logical model from
- *    `config.models` instead of a concrete model and carry no timeout.
+ *    or a DSH provider id. `'auto'` roles name a route from `config.models`
+ *    instead of a concrete model and carry no timeout.
  *  - `agy` couples model and reasoning effort: the agy model slug carries its
  *    tier suffix, so `agy` roles are pinned to `reasoningEffort: inherit` and
  *    expose `totalTimeoutSec`; non-`agy` roles expose DSH effort and never send
@@ -40,7 +40,10 @@ import {
   normalizeProviderSwitch,
   validateLogicalModels,
   autoRoleModelErrors,
+  renameLogicalModel,
+  renameRoutingDraft,
 } from './dsh-model-helpers.ts'
+import { parseRoutingText } from './routing-text.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
@@ -78,10 +81,25 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // Keep raw numeric text while editing so clearing a field never writes 0/NaN;
   // validity gates Save instead.
   const [numericDrafts, setNumericDrafts] = useState<Record<string, string>>({})
+  // Rule textarea text per route: kept out of the config until it parses, so a
+  // half-typed line is visible as an unsaved change instead of silently editing
+  // the route's entries.
+  const [routingDrafts, setRoutingDrafts] = useState<Record<string, string>>({})
   const latestConfigRef = useRef<any>(null)
   latestConfigRef.current = config
   const latestDraftsRef = useRef<Record<string, string>>({})
   latestDraftsRef.current = numericDrafts
+  const latestRoutingDraftsRef = useRef<Record<string, string>>({})
+  latestRoutingDraftsRef.current = routingDrafts
+
+  const configModels = config?.models && typeof config.models === 'object' && !Array.isArray(config.models) ? config.models : {}
+  // Local mirror of the Host rule-text grammar: every draft line that still
+  // fails to parse blocks Save, for the routes still present in `models`.
+  const routingDraftErrors = Object.entries(routingDrafts).flatMap(([name, text]) => (
+    Object.hasOwn(configModels, name)
+      ? parseRoutingText(text).errors.map(line => `路由「${name}」${line}`)
+      : []
+  ))
 
   const loadConfig = useCallback(async () => {
     setLoading(true)
@@ -92,6 +110,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       setConfig(cfg)
       setBaseline(snapshotConfig(cfg))
       setNumericDrafts({})
+      setRoutingDrafts({})
     } catch (err: any) {
       setError(err?.message ?? String(err))
     } finally {
@@ -202,6 +221,44 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     setNotice(null)
     setError(null)
     setConfig((prev: any) => (prev ? { ...prev, models: nextModels } : prev))
+    setRoutingDrafts(prev => {
+      const next: Record<string, string> = {}
+      for (const [name, text] of Object.entries(prev)) {
+        if (Object.hasOwn(nextModels, name)) next[name] = text
+      }
+      return Object.keys(next).length === Object.keys(prev).length ? prev : next
+    })
+  }
+
+  const renameRoute = (from: string, to: string): boolean => {
+    const current = latestConfigRef.current
+    const models = current?.models && typeof current.models === 'object' && !Array.isArray(current.models)
+      ? current.models
+      : null
+    if (!current || !models || Object.hasOwn(models, to)) return false
+    setNotice(null)
+    setError(null)
+    setConfig((prev: any) => (prev ? { ...prev, models: renameLogicalModel(prev.models ?? {}, from, to) } : prev))
+    // The rule draft moves with the card: an unparsed draft must keep blocking
+    // Save under the new name instead of silently reverting to committed entries.
+    setRoutingDrafts(prev => renameRoutingDraft(prev, from, to))
+    return true
+  }
+
+  const handleRoutingDraft = (name: string, text: string) => {
+    setNotice(null)
+    setError(null)
+    setRoutingDrafts(prev => ({ ...prev, [name]: text }))
+    const parsed = parseRoutingText(text)
+    // Only a clean parse reaches the config; the draft keeps the raw text so
+    // the user sees the broken line and Save stays disabled until it parses.
+    if (parsed.errors.length > 0) return
+    setConfig((prev: any) => {
+      if (!prev) return prev
+      const models = prev.models && typeof prev.models === 'object' && !Array.isArray(prev.models) ? prev.models : {}
+      if (!Object.hasOwn(models, name)) return prev
+      return { ...prev, models: { ...models, [name]: { ...models[name], entries: parsed.entries } } }
+    })
   }
 
   const handleSave = async () => {
@@ -211,17 +268,23 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       setError(`存在未完成或非法的数字输入（${invalidKeys.join('、')}），请修正后再保存。`)
       return
     }
-    // Same §1.1 rules as the Host (`normalizePureConfig`), surfaced locally so a
-    // broken routing config never reaches `config/save` as a raw English error.
-    const routingIssues = [...validateLogicalModels(config.models), ...autoRoleModelErrors(config.roles, config.models)]
+    // Same rules as the Host (`normalizePureConfig`) plus every unparsed rule
+    // draft line, surfaced locally so a broken routing config never reaches
+    // `config/save` as a raw English error.
+    const routingIssues = [
+      ...validateLogicalModels(config.models).map(issue => issue.message),
+      ...autoRoleModelErrors(config.roles, config.models).map(issue => issue.message),
+      ...routingDraftErrors,
+    ]
     if (routingIssues.length > 0) {
-      setError(`模型路由配置有误，请修正后再保存：${routingIssues.map(issue => issue.message).join('；')}。`)
+      setError(`模型路由配置有误，请修正后再保存：${routingIssues.join('；')}。`)
       return
     }
     setSaving(true)
     setError(null)
     setNotice(null)
     const submittedSnapshot = snapshotConfig(config)
+    const routingDraftsSnapshot = JSON.stringify(latestRoutingDraftsRef.current)
     try {
       // `models` must ride along: `config/save` replaces the whole config, so
       // omitting it would wipe the routing block. `routing` is a read-only Host
@@ -242,6 +305,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       const remainingInvalid = listInvalidNumericDrafts(remainingDrafts, currentConfig).length > 0
       const editedDuringSave = snapshotConfig(currentConfig) !== submittedSnapshot
         || Object.keys(remainingDrafts).length > 0
+        || JSON.stringify(latestRoutingDraftsRef.current) !== routingDraftsSnapshot
 
       // Baseline always tracks what Host just saved (B), even when local state
       // diverged during the save (e.g. user reverted to A) — otherwise config
@@ -252,6 +316,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       if (!editedDuringSave) {
         if (nextConfig) setConfig(nextConfig)
         setNumericDrafts({})
+        setRoutingDrafts({})
         setNotice(
           persisted
             ? { kind: 'success', text: '配置已保存并热更新，无需重启或重新加载。' }
@@ -294,11 +359,19 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   )
 
   const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 }
-  const configModels = config?.models && typeof config.models === 'object' && !Array.isArray(config.models) ? config.models : {}
   const logicalModels: string[] = Object.keys(configModels)
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline
+  // A pending rule draft is an unsaved change while it fails to parse or parses
+  // to entries that differ from the config; a draft that canonicalizes to the
+  // committed entries must not claim "未保存" (Save stays disabled then).
+  const routingDraftDirty = Object.entries(routingDrafts).some(([name, text]) => {
+    if (!Object.hasOwn(configModels, name)) return false
+    const parsed = parseRoutingText(text)
+    return parsed.errors.length > 0
+      || JSON.stringify(parsed.entries) !== JSON.stringify(configModels[name]?.entries ?? [])
+  })
   const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
-  const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0
+  const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0 || routingDraftErrors.length > 0
   // Same predicate as the Save gate, so `aria-invalid` and the blocked Save
   // button can never disagree.
   const numericInvalid = (key: string): boolean => isInvalidNumericDraft(numericDrafts, key, config)
@@ -334,8 +407,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         <div className="dsh-pure-actions">
           {loading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载配置…</span>}
           {!loading && modelsLoading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载模型目录…</span>}
-          {config && !loading && dirty && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
-          {config && !loading && !dirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
+          {config && !loading && (dirty || routingDraftDirty) && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
+          {config && !loading && !dirty && !routingDraftDirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
           <button
             type="button"
             className="dsh-pure-btn"
@@ -414,6 +487,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
               routing={config.routing ?? null}
               dshCatalog={dshCatalog}
               agyCatalog={agyCatalog}
+              drafts={routingDrafts}
+              onDraftChange={handleRoutingDraft}
+              onRenameRoute={renameRoute}
               onChange={updateModels}
             />
           </section>
@@ -470,7 +546,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <div className="dsh-pure-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
           <p className="dsh-pure-footnote">
-            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的逻辑模型名，派发时按该逻辑模型的 routes（时间段）与 candidates（provider/model）解析真实供应商；兜底路由（既无星期也无时间段）必须唯一且位于末位，候选耗尽不跨路由。agy 调用后返回 runId，用 agy_wait / agy_cancel 管理；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，派发时按该路由的条目（每行的星期 / 时间段 / provider-model）按序解析真实供应商：当前时段可用的条目中第一条即首选，额度或不可用类失败在同一路由内顺次 failover 到后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（写作 * *），且必须排在所有带时间条件的条目之后。agy 调用后返回 runId，用 agy_wait / agy_cancel 管理；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
           </p>
         </>
       )}

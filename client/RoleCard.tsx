@@ -20,7 +20,7 @@ export interface RoleCardProps {
   dshGroups: DshModelGroup[]
   agyCatalog: Array<{ model: string; modelName?: string }>
   agyStatus: { available: boolean; models?: string[]; error?: string | null } | null
-  /** Keys of `config.models`: the logical models a `provider: 'auto'` role can pick. */
+  /** Keys of `config.models`: the routes a `provider: 'auto'` role can pick. */
   logicalModels: string[]
   numericDrafts: Record<string, string>
   modelsReady: boolean
@@ -197,17 +197,17 @@ export function RoleCard({
       ) : isAuto ? (
         <>
           <label className="dsh-pure-field">
-            <span className="dsh-pure-label">逻辑模型</span>
+            <span className="dsh-pure-label">路由</span>
             {/* Same rule as the agy slug field: a catalog-backed `<select>` while
-                `config.models` defines at least one logical model, free text
-                otherwise (a routing config can be typed in before it exists). */}
+                `config.models` defines at least one route, free text otherwise
+                (a routing config can be typed in before it exists). */}
             {logicalModels.length > 0 ? (
               <select
                 className="dsh-pure-input"
                 value={rc.model}
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               >
-                <option value="">未选择逻辑模型</option>
+                <option value="">未选择路由</option>
                 {rc.model && !logicalModels.includes(rc.model) && (
                   <option value={rc.model}>{rc.model}（未在模型路由中定义）</option>
                 )}
@@ -220,12 +220,12 @@ export function RoleCard({
                 className="dsh-pure-input"
                 type="text"
                 value={rc.model}
-                placeholder="逻辑模型名（需在模型路由中定义）"
+                placeholder="路由名（需在模型路由中定义）"
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               />
             )}
             <span className="dsh-pure-inline-note">
-              按模型路由：派发时按 models 中该逻辑模型的 routes / candidates 解析真实 Provider 与模型；本角色不设超时（超时随 agy 候选）。
+              按模型路由：派发时按 models 中该路由的可用条目（按配置顺序 = 优先级与 failover）解析真实 Provider 与模型；本角色不设超时（超时随 agy 条目）。
             </span>
           </label>
           <label className="dsh-pure-field">

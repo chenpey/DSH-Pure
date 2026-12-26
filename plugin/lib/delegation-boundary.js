@@ -294,7 +294,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'pure_get_config',
-    description: 'Read the active sanitized DSH-Pure configuration ({ roles, workflow, models, routing }): role providers/models/reasoningEffort, defaultDesignRounds, defaultReviewRounds, maxActiveShards, the models routing table (logical model -> time-windowed routes -> ordered provider/model candidates), and a read-only per-role routing summary (logicalModel, activeRoute, candidates, preferred, resolved, nextSwitchAt; null for direct roles; preferred is keyed by role + logical model, not by session).',
+    description: 'Read the active sanitized DSH-Pure configuration ({ roles, workflow, models, routing }): role providers/models/reasoningEffort, defaultDesignRounds, defaultReviewRounds, maxActiveShards, the models routing table (route name -> ordered entries: a provider/model binding plus optional days/windows availability, where entry order is both priority and failover order), and a read-only per-role routing summary (route, candidates, resolved, nextSwitchAt; null for direct roles).',
     parameters: {
       type: 'object',
       properties: {},

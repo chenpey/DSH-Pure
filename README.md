@@ -42,31 +42,44 @@ dsh plugin --profile desktop exec dsh-pure-uninstall --apply
 
 ## 模型路由（可选）
 
-`roles.<role>.provider: auto` + `model: <逻辑模型名>` 让角色在**每次委派调用时**解析到真实供应商，`models` 描述「逻辑模型 → 时间段路由 → 有序候选」。省略 `models` 且没有 `provider: auto` 角色时行为与旧版一致。
+`roles.<role>.provider: auto` + `model: <路由名>` 让角色在**每次委派调用时**解析到真实供应商，`models` 描述「路由 → 有序条目（provider/model + 该条目自己的可用时间）」。省略 `models` 且没有 `provider: auto` 角色时行为与旧版一致。
 
 ```yaml
 models:
-  deepseek-v4.1-flash:                 # 逻辑模型名（键）
+  deepseek-v4.1-flash:                 # 路由名（键）；角色 provider: auto + model 引用它
     timeZone: Asia/Shanghai            # 可选；省略 = 宿主本地时区
-    routes:                            # 必需、非空、有序
-      - name: weekday-peak             # 可选，仅用于展示/日志
+    entries:                           # 必需、非空、有序 = 优先级 + failover 链
+      - provider: magpie               # 真实 provider id（不得 auto/inherit）
+        model: opencode-go/deepseek-v4.1-flash-eco-1214
+        reasoningEffort: high          # 可选；非 agy 取 EFFORTS；agy 只能 inherit
         days: [1, 2, 3, 4, 5]          # 可选；ISO 周序号 1..7（1=周一）；省略 = 任意天
         windows:                       # 可选；省略 = 全天；允许跨午夜（如 ["22:00", "02:00"]）
           - ["09:00", "12:00"]
-        candidates:                    # 必需、非空、有序
-          - { provider: magpie, model: opencode-go/deepseek-v4.1-flash-eco-1214 }
-      - name: off-peak                 # 兜底路由：无 days 且无 windows，必须唯一且位于末位
-        candidates:
-          - { provider: agy, model: gemini-helium-high, totalTimeoutSec: 1200 }
+      - provider: agy                  # 始终可用条目：既不写 days 也不写 windows，必须排在最后
+        model: gemini-helium-high
+        totalTimeoutSec: 1200          # 仅 agy；整数 30..7200（缺省 1200）
 roles:
   dev: { provider: auto, model: deepseek-v4.1-flash, reasoningEffort: high }
 ```
 
-- **黏性负载均衡**：同一父会话 + 同一角色 + 同一逻辑模型的候选顺序恒定（`sha1("sessionId|role|logicalModel")` 首字节取模作轮转起点），首位即首选；下一次调用仍从首选开始，不固化映射。
-- **本次调用内 failover**：额度/不可用类失败（429、`quota`、rate limit、`insufficient`、`unavailable`、`overloaded`、5xx、网络超时、`MODEL_NOT_AUTHORIZED`、`AGY_START_FAILED`）顺次尝试下一个候选；`INVALID_*` / `STORAGE_ERROR` / `CONCURRENCY_LIMIT_REACHED` 等立即返回。候选耗尽即失败（`ROUTING_ALL_CANDIDATES_FAILED`），不跨 route 落到兜底路由的候选。
+- **顺序即优先级**：一次调用先取「当前时间可用的条目」（时间窗 = 星期与时间段同时命中才可用，都不写 = 始终可用；时间段支持跨午夜），第一条即可用首选，其余是同一调用内的 failover 备选。**没有黏性哈希轮转**：旧版按 `sha1(sessionId|role|logicalModel)` 轮转候选的做法已删除，同一时刻总是从同一条可用条目开始。
+- **本次调用内 failover**：额度/不可用类失败（429、`quota`、rate limit、`insufficient`、`unavailable`、`overloaded`、5xx、网络超时、`MODEL_NOT_AUTHORIZED`、`AGY_START_FAILED`）顺次尝试下一个**可用**条目；`INVALID_*` / `STORAGE_ERROR` / `CONCURRENCY_LIMIT_REACHED` 等立即返回。可用条目全部失败即失败（`ROUTING_ALL_CANDIDATES_FAILED`），不跨路由。
 - **`agy` 边界**：只有启动期失败（`AGY_START_FAILED`）可切换；成功封套之后的运行期失败异步结算，不切换。
-- **校验与恢复**：逻辑模型名、`timeZone`（IANA）、`days`、`windows`（`HH:MM` 且起止不同）、候选（禁用 `provider: auto|inherit` 与 `model: inherit`，非 agy 候选的 `model` 需过 `SAFE_MODEL_RE`）以及「兜底路由唯一且末位」都在保存时严格校验；手改坏值的持久化配置在加载期按 `models` → `roles` 两阶段恢复并告警，不阻断插件启动。
-- **查看**：`pure_get_config` 返回 `{ roles, workflow, models, routing }`；`routing` 是每角色只读摘要（`logicalModel` / `activeRoute` / `candidates` / `preferred` / `resolved` / `nextSwitchAt`，直连角色为 `null`），其中 `preferred` 按「角色 + 逻辑模型」计算（非会话级），且只读、不可回灌保存。
+- **校验与恢复**：路由名（`SAFE_MODEL_RE`，不能取 `inherit`）、`timeZone`（IANA）、`entries`（非空）、条目字段（`provider` 过 `PROVIDER_ID_RE` 且不得 `auto`/`inherit`、禁用 `model: inherit`、非 agy 的 `model` 需过 `SAFE_MODEL_RE`、`reasoningEffort` 非 agy 取 `EFFORTS` / agy 只能 `inherit`、`totalTimeoutSec` 仅 agy 且为 30..7200 的整数、`days` 非空 1..7、`windows` 为 `HH:MM` 且起止不同）以及「**至少一条始终可用条目（既不写 `days` 也不写 `windows`），且所有始终可用条目必须排在所有带时间条件的条目之后**」（否则被遮蔽的带时间条目永远无法成为首选）都在保存时严格校验；写路径同时拒绝旧字段 `routes`。手改坏值的持久化配置在加载期按 `models` → `roles` 两阶段恢复并聚合告警，不阻断插件启动。
+- **旧配置自动迁移（仅读取路径）**：加载与热重载先把旧的 `models.<k>.routes[].candidates[]` 迁移为 `entries[]`——每个候选继承所属 route 的 `days`/`windows`，route `name` 与其它 route 字段被丢弃；迁移幂等，再次加载不会二次改写。语义随之变化：旧 route 的多候选 `[A, B]` 从「会话哈希轮转」变为「固定优先级 A → B」；旧兜底 route 的候选成为「始终可用」的最低优先级条目，failover 范围因此扩到始终可用条目。写路径不接受 `routes`，也不做新旧字段并存兼容层。
+- **回滚口径**：**未保存前**磁盘上仍是旧 schema，把代码退回 v0.19.1 可直接读取；**一旦在设置卡保存过一次**，`updateWithMeta` 会把归一化后的新 schema 写回 profile 的 `cordis.patch.yml`，此后旧版代码加载会按旧恢复逻辑丢弃 `models.<k>`（`routes must be an array`）并让 `auto` 角色整体回退默认值并告警 —— 回退代码时须手工把 `entries` 还原为 `routes[].candidates[]`（同一 `days`/`windows` 的连续条目合并为一个 route 的 `candidates`，最后一条始终可用条目作为兜底 route）。
+- **设置卡（规则文本）**：每个路由一张卡 = 路由名 + 时区 + 一个规则文本框（草稿由设置页持有并纳入未保存/保存门控）。每行一条条目：
+
+  ```text
+  <星期> <时间段> <provider>/<模型> [推理深度] [超时秒]
+  1-5 09:00-12:00 magpie/opencode-go/deepseek-v4.1-flash-eco-1214 high
+  1-5 18:00-09:00 magpie/opencode-go/deepseek-v4.1-flash-eco-1214
+  * * agy/gemini-helium-high 900
+  * * magpie/opencode-go/deepseek-v4.1-flash-eco-1214
+  ```
+
+  `星期` = `*`（省略 `days`）或 `1` / `1-5` / `1,3-5` 逗号列表（1 = 周一，`a <= b`）；`时间段` = `*`（省略 `windows`）或 `09:00-12:00` 逗号列表（起≠止，起 > 止 = 跨午夜）；`<provider>/<模型>` 按第一个 `/` 切分（模型可含 `/`，agy 可写作 `agy/` 留空模型）；第 4 / 5 段是可选推理深度与超时秒（仅 agy 可写超时秒）。空行与 `#` 开头的行忽略。至少要有一行 `* *` 形式的始终可用条目，且必须写在最后。逐行错误在文本框下方即时列出（Host 仍是唯一校验边界），文本有错时不写回配置并禁用保存。
+- **查看**：`pure_get_config` 返回 `{ roles, workflow, models, routing }`；`routing` 是每角色只读摘要（`route` / `candidates` / `resolved` / `nextSwitchAt`，直连角色为 `null`，解析失败降级 `{ error }`；`candidates` 为当前时段可用条目，`resolved` 为本次解析结果），只读、不可回灌保存。
 
 ## 本地开发与验证
 

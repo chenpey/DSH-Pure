@@ -22,32 +22,30 @@ export interface PureRpcClient {
 /** `roles.<role>.provider` sentinel: resolve through `config.models` (spec §1). */
 export type AutoProvider = 'auto'
 
-/** One `models.<name>.routes[].candidates[]` binding. */
-export interface RouteCandidateConfig {
+/**
+ * One `models.<name>.entries[]` binding; `days`/`windows` are the entry's own
+ * availability window and are both omitted for an always-available entry.
+ */
+export interface RouteEntryConfig {
   provider: string
   model: string
   reasoningEffort?: string
-  /** agy candidates only. */
+  /** agy entries only. */
   totalTimeoutSec?: number
-}
-
-/** One `models.<name>.routes[]` entry; the fallback route has neither `days` nor `windows`. */
-export interface RouteConfig {
-  name?: string
-  /** ISO weekdays 1..7 (1 = 周一). */
+  /** ISO weekdays 1..7 (1 = 周一); omitted/empty = any day. */
   days?: number[]
+  /** `[HH:MM, HH:MM]` pairs; omitted/empty = all day. */
   windows?: Array<[string, string]>
-  candidates: RouteCandidateConfig[]
 }
 
-/** One logical model (`models.<name>`). */
-export interface LogicalModelConfig {
+/** One route (`models.<name>`): ordered entries = priority + failover chain. */
+export interface RouteConfig {
   timeZone?: string
-  routes: RouteConfig[]
+  entries: RouteEntryConfig[]
 }
 
-/** The whole `config.models` block, keyed by logical model name. */
-export type LogicalModelsConfig = Record<string, LogicalModelConfig>
+/** The whole `config.models` block, keyed by route name. */
+export type LogicalModelsConfig = Record<string, RouteConfig>
 
 /**
  * Read-only per-role routing summary the Host may return on `config/get`
@@ -55,13 +53,11 @@ export type LogicalModelsConfig = Record<string, LogicalModelConfig>
  * routing plan cannot be evaluated. Never sent back to `config/save`.
  */
 export interface RoleRoutingSummary {
-  logicalModel?: string
-  activeRoute?: string | null
+  route?: string
+  /** Entries available right now, in configuration order. */
   candidates?: Array<{ provider: string; model: string }>
-  /** Deterministic first pick for this role + logical model (not session-scoped). */
-  preferred?: { provider: string; model: string } | null
   /** The complete binding this role resolves to right now. */
-  resolved?: RouteCandidateConfig | null
+  resolved?: RouteEntryConfig | null
   nextSwitchAt?: number | null
   error?: string
 }

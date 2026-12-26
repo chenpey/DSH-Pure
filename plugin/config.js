@@ -43,9 +43,8 @@ const AUTO_PROVIDER = 'auto'
 const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
 const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
-const MODEL_FIELDS = Object.freeze(['timeZone', 'routes'])
-const ROUTE_FIELDS = Object.freeze(['name', 'days', 'windows', 'candidates'])
-const CANDIDATE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
+const MODEL_FIELDS = Object.freeze(['timeZone', 'entries'])
+const ENTRY_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'days', 'windows'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
 const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/u
@@ -112,8 +111,8 @@ function validateEffort(value, label, allowedEfforts = EFFORTS) {
 
 /**
  * Validate one `provider` + `model`/`reasoningEffort`(+ `totalTimeoutSec`) binding.
- * Shared verbatim by role configs (`roles.<role>`) and routing candidates
- * (`models.<name>.routes[].candidates[]`), so both sides agree on the agy vs
+ * Shared verbatim by role configs (`roles.<role>`) and routing entries
+ * (`models.<name>.entries[]`), so both sides agree on the agy vs
  * DSH provider rules; callers add their own extra constraints on top.
  */
 function validateProviderBinding(provider, merged, label) {
@@ -239,11 +238,11 @@ function validateWindows(windows, label) {
   return Object.freeze(out)
 }
 
-function validateCandidate(raw, label) {
+function validateEntry(raw, label) {
   if (!isPlainObject(raw)) {
     throw new TypeError(`dsh-pure config ${label} must be an object`)
   }
-  assertOnlyKeys(raw, CANDIDATE_FIELDS, label)
+  assertOnlyKeys(raw, ENTRY_FIELDS, label)
   const provider = validateSafeString(raw.provider ?? '', `${label}.provider`)
   if (provider === AUTO_PROVIDER || provider === 'inherit') {
     throw new TypeError(`dsh-pure config ${label}.provider must be a real provider, not "${provider}"`)
@@ -258,27 +257,15 @@ function validateCandidate(raw, label) {
   if (provider !== AGY_PROVIDER && !SAFE_MODEL_RE.test(binding.model)) {
     throw new TypeError(`dsh-pure config ${label}.model must not contain whitespace or control characters`)
   }
-  return binding
+  // Key order is frozen: provider, model, reasoningEffort, [totalTimeoutSec], [days], [windows].
+  const entry = { ...binding }
+  if (raw.days !== undefined) entry.days = validateDays(raw.days, `${label}.days`)
+  if (raw.windows !== undefined) entry.windows = validateWindows(raw.windows, `${label}.windows`)
+  return Object.freeze(entry)
 }
 
-function validateRoute(raw, label) {
-  if (!isPlainObject(raw)) {
-    throw new TypeError(`dsh-pure config ${label} must be an object`)
-  }
-  assertOnlyKeys(raw, ROUTE_FIELDS, label)
-  const route = {}
-  if (raw.name !== undefined) route.name = validateSafeString(raw.name, `${label}.name`)
-  if (raw.days !== undefined) route.days = validateDays(raw.days, `${label}.days`)
-  if (raw.windows !== undefined) route.windows = validateWindows(raw.windows, `${label}.windows`)
-  if (!Array.isArray(raw.candidates) || raw.candidates.length === 0) {
-    throw new TypeError(`dsh-pure config ${label}.candidates must be a non-empty array`)
-  }
-  route.candidates = Object.freeze(raw.candidates.map((candidate, index) => validateCandidate(candidate, `${label}.candidates[${index}]`)))
-  return Object.freeze(route)
-}
-
-/** A route with neither `days` nor `windows` matches every moment (the fallback). */
-const isFallbackRoute = route => route.days === undefined && route.windows === undefined
+/** An entry with neither `days` nor `windows` is available at every moment. */
+const isAlwaysAvailableEntry = entry => entry.days === undefined && entry.windows === undefined
 
 function validateModelEntry(key, raw) {
   const label = `models.${key}`
@@ -286,22 +273,23 @@ function validateModelEntry(key, raw) {
     throw new TypeError(`dsh-pure config ${label} must be an object`)
   }
   assertOnlyKeys(raw, MODEL_FIELDS, label)
-  const entry = {}
-  if (raw.timeZone !== undefined) entry.timeZone = validateTimeZone(raw.timeZone, `${label}.timeZone`)
-  if (!Array.isArray(raw.routes) || raw.routes.length === 0) {
-    throw new TypeError(`dsh-pure config ${label}.routes must be a non-empty array`)
+  const model = {}
+  if (raw.timeZone !== undefined) model.timeZone = validateTimeZone(raw.timeZone, `${label}.timeZone`)
+  if (!Array.isArray(raw.entries) || raw.entries.length === 0) {
+    throw new TypeError(`dsh-pure config ${label}.entries must be a non-empty array`)
   }
-  entry.routes = Object.freeze(raw.routes.map((route, index) => validateRoute(route, `${label}.routes[${index}]`)))
-  // Exactly one fallback route and it must be last: a fallback in any earlier
-  // position matches every moment and would mask every route behind it.
-  const fallbackIndexes = entry.routes.flatMap((route, index) => (isFallbackRoute(route) ? [index] : []))
-  if (fallbackIndexes.length !== 1) {
-    throw new TypeError(`dsh-pure config ${label}.routes must contain exactly one fallback route (no days and no windows), found ${fallbackIndexes.length}`)
+  model.entries = Object.freeze(raw.entries.map((entry, index) => validateEntry(entry, `${label}.entries[${index}]`)))
+  if (!model.entries.some(isAlwaysAvailableEntry)) {
+    throw new TypeError(`dsh-pure config ${label}.entries must contain at least one always-available entry (no days and no windows)`)
   }
-  if (fallbackIndexes[0] !== entry.routes.length - 1) {
-    throw new TypeError(`dsh-pure config ${label}.routes fallback route must be the last route`)
+  // Every time-windowed entry must come before the first always-available one:
+  // an always-available entry matches every moment, so a time-windowed entry
+  // listed after it could never become the preferred (first available) one.
+  const firstAlwaysAvailable = model.entries.findIndex(isAlwaysAvailableEntry)
+  if (!model.entries.slice(firstAlwaysAvailable).every(isAlwaysAvailableEntry)) {
+    throw new TypeError(`dsh-pure config ${label}.entries must list all time-windowed entries before the first always-available entry`)
   }
-  return Object.freeze(entry)
+  return Object.freeze(model)
 }
 
 function normalizeModels(rawModels) {
@@ -406,6 +394,43 @@ export function migrateLegacyRoleConfig(role, raw) {
 }
 
 /**
+ * Migrate one legacy persisted routing table (`models.<route>.routes[].candidates[]`)
+ * to the flat `models.<route>.entries[]` schema. Idempotent:
+ *  - non-plain-object -> returned untouched;
+ *  - `entries` already present -> returned untouched (a leftover `routes` key is
+ *    only dropped, `entries` wins);
+ *  - otherwise `routes[].candidates[]` -> entries, each candidate inheriting its
+ *    route's `days`/`windows`; the route `name` and any other route field are
+ *    dropped;
+ *  - neither `entries` nor `routes` -> returned untouched (validation reports it).
+ * Shared by `migrateLegacyConfig()` and `recoverModelsOnLoad()`, because the
+ * Cordis `modelsNode` transform never goes through `migrateLegacyConfig()`.
+ */
+export function migrateLegacyModelEntry(rawEntry) {
+  if (!isPlainObject(rawEntry)) return rawEntry
+  if (Object.hasOwn(rawEntry, 'entries')) {
+    if (!Object.hasOwn(rawEntry, 'routes')) return rawEntry
+    const next = { ...rawEntry }
+    delete next.routes
+    return next
+  }
+  if (!Array.isArray(rawEntry.routes)) return rawEntry
+  const entries = rawEntry.routes.flatMap(route => (
+    isPlainObject(route) && Array.isArray(route.candidates)
+      ? route.candidates.map(candidate => ({
+        ...candidate,
+        ...(route.days !== undefined ? { days: route.days } : {}),
+        ...(route.windows !== undefined ? { windows: route.windows } : {}),
+      }))
+      : []
+  ))
+  return {
+    ...(rawEntry.timeZone !== undefined ? { timeZone: rawEntry.timeZone } : {}),
+    entries,
+  }
+}
+
+/**
  * Normalize legacy persisted config values so upgrades do not fail plugin startup.
  * The retired `budgets` block is dropped even when it is the only key present.
  */
@@ -424,6 +449,18 @@ export function migrateLegacyConfig(raw) {
       })
     }
     next.roles = roles
+  }
+  if (isPlainObject(raw.models)) {
+    const models = {}
+    for (const [model, mc] of Object.entries(raw.models)) {
+      Object.defineProperty(models, model, {
+        value: migrateLegacyModelEntry(mc),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      })
+    }
+    next.models = models
   }
   return next
 }
@@ -483,43 +520,16 @@ function recoverRoleConfigOnLoad(role, rawRole, onDropped = null) {
 }
 
 /**
- * Load-time recovery of one routing candidate: unparsable candidates are dropped
- * (not rewritten), so a hand-edited candidate list never silently widens a route.
+ * Load-time recovery of one routing entry: an unparsable entry is dropped (not
+ * rewritten), so a hand-edited entry list never silently widens a route.
  */
-function recoverRouteOnLoad(rawRoute, label, onNote) {
-  if (!isPlainObject(rawRoute)) {
-    onNote(`${label} dropped (not an object)`)
-    return null
-  }
-  const route = {}
-  // Each of these narrows or widens the route's match window, so a bad value
-  // invalidates the whole route instead of silently becoming "any day/all day".
+function recoverEntryOnLoad(rawEntry, label, onNote) {
   try {
-    if (rawRoute.name !== undefined) route.name = validateSafeString(rawRoute.name, `${label}.name`)
-    if (rawRoute.days !== undefined) route.days = validateDays(rawRoute.days, `${label}.days`)
-    if (rawRoute.windows !== undefined) route.windows = validateWindows(rawRoute.windows, `${label}.windows`)
+    return validateEntry(rawEntry, label)
   } catch (error) {
     onNote(`${label} dropped (${error instanceof Error ? error.message : String(error)})`)
     return null
   }
-  if (!Array.isArray(rawRoute.candidates)) {
-    onNote(`${label} dropped (candidates must be an array)`)
-    return null
-  }
-  const candidates = []
-  rawRoute.candidates.forEach((candidate, index) => {
-    try {
-      candidates.push(validateCandidate(candidate, `${label}.candidates[${index}]`))
-    } catch (error) {
-      onNote(`${label}.candidates[${index}] dropped (${error instanceof Error ? error.message : String(error)})`)
-    }
-  })
-  if (candidates.length === 0) {
-    onNote(`${label} dropped (no valid candidates)`)
-    return null
-  }
-  route.candidates = Object.freeze(candidates)
-  return Object.freeze(route)
 }
 
 function recoverModelOnLoad(key, rawEntry, onNote) {
@@ -528,33 +538,39 @@ function recoverModelOnLoad(key, rawEntry, onNote) {
     onNote(`${label} dropped (must be an object)`)
     return null
   }
-  const entry = {}
+  const model = {}
+  // `timeZone` shifts every entry's match window, so a bad value invalidates the
+  // whole route instead of silently becoming the host time zone.
   try {
-    if (rawEntry.timeZone !== undefined) entry.timeZone = validateTimeZone(rawEntry.timeZone, `${label}.timeZone`)
+    if (rawEntry.timeZone !== undefined) model.timeZone = validateTimeZone(rawEntry.timeZone, `${label}.timeZone`)
   } catch (error) {
     onNote(`${label} dropped (${error instanceof Error ? error.message : String(error)})`)
     return null
   }
-  if (!Array.isArray(rawEntry.routes)) {
-    onNote(`${label} dropped (routes must be an array)`)
+  if (!Array.isArray(rawEntry.entries)) {
+    onNote(`${label} dropped (entries must be an array)`)
     return null
   }
-  const routes = []
-  rawEntry.routes.forEach((rawRoute, index) => {
-    const route = recoverRouteOnLoad(rawRoute, `${label}.routes[${index}]`, onNote)
-    if (route) routes.push(route)
+  const entries = []
+  rawEntry.entries.forEach((rawRoutingEntry, index) => {
+    const entry = recoverEntryOnLoad(rawRoutingEntry, `${label}.entries[${index}]`, onNote)
+    if (entry) entries.push(entry)
   })
-  if (routes.length === 0) {
-    onNote(`${label} dropped (no usable routes)`)
+  if (entries.length === 0) {
+    onNote(`${label} dropped (no usable entries)`)
     return null
   }
-  const fallbackIndexes = routes.flatMap((route, index) => (isFallbackRoute(route) ? [index] : []))
-  if (fallbackIndexes.length !== 1 || fallbackIndexes[0] !== routes.length - 1) {
-    onNote(`${label} dropped (needs exactly one fallback route, and it must be last)`)
+  const firstAlwaysAvailable = entries.findIndex(isAlwaysAvailableEntry)
+  if (firstAlwaysAvailable === -1) {
+    onNote(`${label} dropped (needs at least one always-available entry (no days and no windows))`)
     return null
   }
-  entry.routes = Object.freeze(routes)
-  return Object.freeze(entry)
+  if (!entries.slice(firstAlwaysAvailable).every(isAlwaysAvailableEntry)) {
+    onNote(`${label} dropped (always-available entries must come after every time-windowed entry)`)
+    return null
+  }
+  model.entries = Object.freeze(entries)
+  return Object.freeze(model)
 }
 
 /** Phase 1 of load recovery: recover `models` before any role is resolved. */
@@ -565,14 +581,16 @@ function recoverModelsOnLoad(rawModels, onNote = null) {
     return Object.freeze({})
   }
   const models = {}
-  for (const [key, rawEntry] of Object.entries(rawModels)) {
+  for (const [key, rawValue] of Object.entries(rawModels)) {
     try {
       validateModelName(key)
     } catch (error) {
       onNote?.(`models.${key} dropped (${error instanceof Error ? error.message : String(error)})`)
       continue
     }
-    const entry = recoverModelOnLoad(key, rawEntry, onNote ?? (() => {}))
+    // Migration must happen here too: the Cordis `modelsNode` transform calls
+    // this directly and never goes through `migrateLegacyConfig()`.
+    const entry = recoverModelOnLoad(key, migrateLegacyModelEntry(rawValue), onNote ?? (() => {}))
     if (!entry) continue
     Object.defineProperty(models, key, { value: entry, enumerable: true, writable: true, configurable: true })
   }
@@ -760,8 +778,10 @@ export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {
   // validation either: the union lets it through untouched so `apply()` reports and
   // recovers it, while a plain object still resolves every role through its own schema.
   const rolesNode = typeof Schema.any === 'function' ? Schema.union([rolesBase, Schema.any()]) : rolesBase
-  // `models` is an open map (logical model names are config data), so its inner is
-  // a loose leaf and phase-1 recovery does the per-entry dropping.
+  // `models` is an open map (route names are config data), so its inner is a loose
+  // leaf and phase-1 recovery does the per-entry dropping; `recoverModelsOnLoad`
+  // migrates legacy `routes[].candidates[]` entries itself, because this transform
+  // never goes through `migrateLegacyConfig()`.
   const anyLeaf = () => (typeof Schema.any === 'function' ? Schema.any() : Schema.object({}))
   const modelsNode = def(
     hasTransform
