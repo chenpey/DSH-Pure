@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/dsh-pure` / `dsh-pure`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.16.0`
+- **版本**：`v0.16.1`
 
 DSH-Pure 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `dsh-pure`，提供 5 角色委派隔离、受信任 `pureagy` Host Runner、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
