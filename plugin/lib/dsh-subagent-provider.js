@@ -1,0 +1,377 @@
+/**
+ * DSH native subagent provider for role delegation
+ * (`plugin/lib/dsh-subagent-provider.js`).
+ *
+ * Owns everything DSH-`subagents`-specific, symmetric to
+ * `agy-subagent-provider.js` on the agy side:
+ *  - `onAgentCreated`: the `subagent/descriptor` / stored-record truth table and
+ *    its three-layer fail-closed lockdown;
+ *  - `dispatch`: `subagents.startActivation` with `delivery: "parent"`, childId
+ *    reservation before activation and reconciliation on a mismatched childId;
+ *  - `countActive`: per parent-session active shard count (including the
+ *    store-record reconciliation of untracked handles).
+ *
+ * The parent-session concurrency cap, dispatch locks and pending placeholders
+ * belong to the router in `plugin/role-delegation.js`, not here.
+ */
+import { randomUUID } from 'node:crypto'
+import { CONFIG_ROLES } from '../config.js'
+import { getService } from '../ctx-service.js'
+import { classifySession } from './session-classifier.js'
+import { specRefBriefHeader } from './role-prompt.js'
+import {
+  REVIEW_ROLES,
+  ROLE_TOOL_ALLOWLISTS,
+  buildDshAgentOptions,
+  makeJsonToolResult,
+  makeToolError,
+  resolveDelegationScope,
+  roleModelOf,
+  roleSlugFor,
+  roleToolLabel,
+} from './delegation-boundary.js'
+
+export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureService, presetId }) {
+  // Child session id -> parent session id, filled at dispatch time. Untracked
+  // handles are reconciled against the store record on demand.
+  const handleParents = new Map()
+
+  /**
+   * Fail-closed lockdown for an unverified or aborted subagent.
+   */
+  const lockDownSubagent = (agent, reason) => {
+    let allowFailed = false
+    let denyFailed = false
+    let hookFailed = false
+    const restrict = agent.ctx?.tools?.restrict
+    const on = agent.ctx?.on
+    try {
+      if (typeof restrict !== 'function') throw new Error('tools.restrict is not available')
+      restrict.call(agent.ctx.tools, { allow: [] })
+    } catch (error) {
+      allowFailed = true
+      ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 1 restrict({ allow: [] }) failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
+      try {
+        if (typeof restrict !== 'function') throw new Error('tools.restrict is not available')
+        const visible = agent.ctx?.tools?.getAll?.(agent)?.map(t => t.name) ?? []
+        if (visible.length > 0) restrict.call(agent.ctx.tools, { deny: visible })
+      } catch (denyError) {
+        denyFailed = true
+        ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 2 restrict({ deny }) failed for subagent ${agent?.id}: ${denyError instanceof Error ? denyError.message : String(denyError)} (reason: ${reason})`)
+      }
+    }
+    try {
+      if (typeof on !== 'function') throw new Error('ctx.on is not available')
+      on.call(agent.ctx, 'tools/pre-execute', async () => ({
+        kind: 'deny',
+        reason: `dsh-pure fail-closed: ${reason}`,
+      }))
+    } catch (error) {
+      hookFailed = true
+      ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 3 tools/pre-execute hook failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
+    }
+    if (allowFailed && denyFailed && hookFailed) {
+      ctx.logger?.warn?.(`dsh-pure role-delegation: all three lockdown layers failed for subagent ${agent?.id} (reason: ${reason}); subagent may remain unlocked`)
+    }
+  }
+
+  /**
+   * Handle `agent/created` serially before step 1 using the single truth table.
+   */
+  const onAgentCreated = async ({ agent }) => {
+    if (!agent || typeof agent !== 'object') return { action: 'ignore' }
+
+    // Scope to dsh-pure preset when host exposes agentPresets.composedPreset
+    try {
+      const presets = getService(ctx, 'agentPresets')
+      if (presets && typeof presets.composedPreset === 'function' && agent.ctx) {
+        const activePreset = presets.composedPreset(agent.ctx)
+        if (activePreset && activePreset !== presetId) {
+          return { action: 'ignore', reason: `different preset (${activePreset})` }
+        }
+      }
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-pure role-delegation: composedPreset probe failed, continuing fail-closed: ${error instanceof Error ? error.message : String(error)}`)
+    }
+
+    let classification
+    try {
+      classification = classifySession(agent)
+    } catch (error) {
+      const reason = `session classification failed: ${error instanceof Error ? error.message : String(error)}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    if (classification.kind === 'main' || classification.kind === 'user_fork_root') {
+      return { action: 'allow', kind: classification.kind }
+    }
+
+    if (classification.childIdMismatch) {
+      const reason = `managed subagent descriptor childId (${classification.childId}) does not match session id (${agent?.session?.id ?? agent?.id})`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+
+    const childId = classification.childId
+    if (!childId) {
+      const reason = 'managed subagent is missing childId in subagent/descriptor'
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+
+    let record
+    try {
+      record = await getStore().getSubagent(childId)
+    } catch (error) {
+      const reason = `storage unavailable while verifying subagent ${childId}: ${error instanceof Error ? error.message : String(error)}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+
+    if (!record) {
+      const reason = `no role record found in storage for managed subagent ${childId}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+
+    if (record.status === 'aborted') {
+      const reason = `subagent ${childId} was aborted`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+
+    // Valid managed subagent: require a known role and restrict tools to the
+    // strict intersection of stored allowedTools (when present) and the static
+    // role allowlist so tampered or empty records never widen privileges.
+    if (typeof record.role !== 'string' || !Object.hasOwn(ROLE_TOOL_ALLOWLISTS, record.role)) {
+      const reason = `subagent ${childId} has unknown or invalid role "${String(record.role)}"`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    if (record.allowedTools !== undefined && record.allowedTools !== null && !Array.isArray(record.allowedTools)) {
+      const reason = `subagent ${childId} has invalid allowedTools shape`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    const roleAllow = ROLE_TOOL_ALLOWLISTS[record.role]
+    const roleAllowSet = new Set(roleAllow)
+    const allow = Array.isArray(record.allowedTools)
+      ? record.allowedTools.filter(tool => typeof tool === 'string' && roleAllowSet.has(tool))
+      : roleAllow
+
+    try {
+      agent.ctx.tools.restrict({ allow: [...allow] })
+    } catch (error) {
+      const offered = agent.ctx?.tools?.getAll?.(agent)?.map(t => t.name) ?? []
+      const subset = allow.filter(tool => offered.includes(tool))
+      if (subset.length === 0) {
+        const reason = `failed to apply tools.restrict for role ${record.role}: ${error instanceof Error ? error.message : String(error)}`
+        lockDownSubagent(agent, reason)
+        throw new Error(`dsh-pure fail-closed: ${reason}`)
+      }
+      try {
+        agent.ctx.tools.restrict({ allow: subset })
+      } catch (subsetError) {
+        const reason = `failed to apply fallback tools.restrict for role ${record.role}: ${subsetError instanceof Error ? subsetError.message : String(subsetError)}`
+        lockDownSubagent(agent, reason)
+        throw new Error(`dsh-pure fail-closed: ${reason}`)
+      }
+    }
+
+    return { action: 'restricted', childId, role: record.role, allow }
+  }
+
+  /**
+   * Dispatch a `dsh_subagent` role delegation (parent delivery, immediate return).
+   */
+  const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null) => {
+    if (!CONFIG_ROLES.includes(role)) {
+      return makeToolError(`Unknown DSH-Pure role: ${String(role)}`, 'INVALID_ROLE')
+    }
+    const subagents = getService(ctx, 'subagents')
+    if (!subagents || typeof subagents.startActivation !== 'function') {
+      return makeToolError('DSH subagents service is unavailable', 'SUBAGENTS_UNAVAILABLE')
+    }
+
+    // 1. Pre-check Host subagentModelSelection allowlist
+    const allowCheck = await getPureService().validateDshModelAllowlist(roleCfg.provider, roleCfg.model)
+    if (!allowCheck.ok) {
+      return makeToolError(allowCheck.reason, 'MODEL_NOT_AUTHORIZED')
+    }
+
+    const store = getStore()
+    const allowedTools = [...ROLE_TOOL_ALLOWLISTS[role]]
+    const roleSlug = roleSlugFor(role)
+    const model = roleModelOf(roleCfg)
+    const childId = `pure-${roleSlug}-${randomUUID()}`
+    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
+    const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
+    if (requestedName !== null && (!/^[a-z][a-z0-9-]{0,31}$/u.test(requestedName) || requestedName === 'lead')) {
+      return makeToolError('name must be 1-32 lower-case letters, digits or hyphens, starting with a letter, and must not be "lead"', 'INVALID_ARGS')
+    }
+    const agentName = requestedName ?? `${roleSlug}-${childId.slice(-6)}`
+    const label = typeof args?.description === 'string' && args.description.trim()
+      ? args.description.trim()
+      : `DSH-Pure ${role}`
+    const rawPromptText = typeof args?.prompt === 'string' ? args.prompt : ''
+    if (!rawPromptText.trim()) {
+      return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
+    }
+    const scope = resolveDelegationScope(agent, role, args)
+    if (!scope.ok) {
+      return makeToolError(scope.reason, scope.code)
+    }
+    const specRef = scope.specRef
+    const header = REVIEW_ROLES.has(role)
+      ? (specRef === '' ? '' : specRefBriefHeader(specRef, 'review'))
+      : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : '')
+    const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
+
+    // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
+    try {
+      await store.reserveSubagent({
+        childId,
+        parentSessionId,
+        role,
+        runner: 'dsh_subagent',
+        model,
+        allowedTools,
+      })
+    } catch (error) {
+      return makeToolError(
+        `Failed to persist role record before starting subagent: ${error instanceof Error ? error.message : String(error)}`,
+        'STORAGE_ERROR',
+      )
+    }
+
+    // 3. Start activation with delivery: "parent", do NOT await activation.result.
+    let activation
+    try {
+      const agentOptions = buildDshAgentOptions(roleCfg)
+      const activationSignal = signal ?? new AbortController().signal
+      activation = await subagents.startActivation({
+        provider: 'spawn',
+        agentPreset: presetId,
+        childId,
+        name: agentName,
+        label,
+        prompt: [{ type: 'text', text: promptText }],
+        parent: agent,
+        delivery: 'parent',
+        signal: activationSignal,
+        cwd: scope.cwd,
+        ...(agentOptions ? { agentOptions } : {}),
+      })
+    } catch (error) {
+      try { await store.updateSubagentStatus(childId, 'aborted') } catch { /* best-effort rollback */ }
+      return makeToolError(
+        `Failed to start ${role} subagent: ${error instanceof Error ? error.message : String(error)}`,
+        'START_FAILED',
+      )
+    }
+
+    const effectiveChildId = activation?.childId ?? childId
+    if (effectiveChildId !== childId) {
+      try {
+        await store.reserveSubagent({
+          childId: effectiveChildId,
+          parentSessionId,
+          role,
+          runner: 'dsh_subagent',
+          model,
+          allowedTools,
+        })
+        await store.updateSubagentStatus(childId, 'aborted')
+      } catch (error) {
+        const reason = `failed to reconcile mismatched childId ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`
+        ctx.logger?.warn?.(`dsh-pure role-delegation: ${reason}`)
+        try { await activation?.dispose?.() } catch {}
+        try {
+          const subagentsSvc = getService(ctx, 'subagents')
+          if (subagentsSvc && typeof subagentsSvc.interrupt === 'function') {
+            subagentsSvc.interrupt(effectiveChildId, { kind: 'user' })
+          }
+        } catch {}
+        try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
+        return makeToolError(reason, 'CHILD_ID_MISMATCH')
+      }
+    }
+    const handlesMap = getHandles()
+    handlesMap.set(effectiveChildId, activation)
+    if (typeof parentSessionId === 'string' && parentSessionId.length > 0) {
+      handleParents.set(effectiveChildId, parentSessionId)
+    }
+    onHandleRegistered?.()
+
+    if (activation?.result && typeof activation.result.then === 'function') {
+      activation.result.then(
+        async childResult => {
+          getHandles().delete(effectiveChildId)
+          handleParents.delete(effectiveChildId)
+          const stopReason = childResult?.stopReason
+          const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
+          try {
+            await store.updateSubagentStatus(effectiveChildId, finalStatus, {
+              ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+            })
+          } catch {}
+        },
+        async () => {
+          getHandles().delete(effectiveChildId)
+          handleParents.delete(effectiveChildId)
+          try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
+        },
+      )
+    } else {
+      // Without a settlement promise a handle would occupy a shard slot forever.
+      getHandles().delete(effectiveChildId)
+      handleParents.delete(effectiveChildId)
+      // Settlement unknown: do not count as a completed review in audit views.
+      try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
+    }
+
+    store.runLazyGc().catch(() => {})
+
+    return makeJsonToolResult({
+      childId: effectiveChildId,
+      name: agentName,
+      role,
+      runner: 'dsh_subagent',
+      model,
+      ...(role === 'dev'
+        ? { nextRequiredStep: 'delegate_review(stage:"dev")' }
+        : (role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {})),
+    })
+  }
+
+  /**
+   * Count this parent session's active DSH subagent shards. Handles whose
+   * parent is not cached yet are reconciled from their store record, and the
+   * resolved owner is cached so later counts avoid the storage round trip.
+   */
+  const countActive = async parentSessionId => {
+    const store = getStore()
+    const handlesMap = getHandles()
+    let activeDsh = 0
+    const unknownChildIds = []
+    for (const childId of handlesMap.keys()) {
+      const owner = handleParents.get(childId)
+      if (owner === undefined) {
+        unknownChildIds.push(childId)
+      } else if (owner === parentSessionId) {
+        activeDsh++
+      }
+    }
+    if (unknownChildIds.length > 0) {
+      const records = await Promise.all(unknownChildIds.map(id => store.getSubagent(id)))
+      for (let i = 0; i < unknownChildIds.length; i++) {
+        const owner = records[i]?.parentSessionId ?? null
+        if (owner && handlesMap.has(unknownChildIds[i])) handleParents.set(unknownChildIds[i], owner)
+        if (owner === parentSessionId) activeDsh++
+      }
+    }
+    return activeDsh
+  }
+
+  return { onAgentCreated, dispatch, countActive }
+}
