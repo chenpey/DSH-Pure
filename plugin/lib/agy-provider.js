@@ -24,6 +24,13 @@ export const SETTLED_MAX_HANDLES = 32
 const FENCE_RE = /```json\s*([\s\S]*?)```/gi
 const DEFAULT_CANCEL_GRACE_MS = 5_000
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'timed_out'])
+// A `completed` run that produced no text at all is never a success: agy ends
+// the turn right after a denied `session/request_permission`, with no chance for
+// the model to retry.
+const EMPTY_OUTPUT_WARNINGS = Object.freeze({
+  AGY_TOOL_DENIED: 'agy 权限请求被拒后直接结束了本轮，未产出任何文本（模型无法重试）；请改用白名单内的只读命令或内置读/搜工具后重跑。',
+  AGY_EMPTY_OUTPUT: 'agy 本轮未产出任何文本，请收窄 brief 或重跑。',
+})
 const STRUCTURED_SHAPE_ROLES = new Set(['design', 'review', 'designReview', 'standaloneReview'])
 const ROLE_SLUGS = Object.freeze({
   designReview: 'design-review',
@@ -89,10 +96,23 @@ function unrefTimer(timer) {
   return timer
 }
 
-function sleep(ms) {
-  return new Promise(resolve => {
-    unrefTimer(setTimeout(resolve, ms))
+function cancellableSleep(ms) {
+  let timer = null
+  const promise = new Promise(resolve => {
+    timer = unrefTimer(setTimeout(() => {
+      timer = null
+      resolve()
+    }, ms))
   })
+  return {
+    promise,
+    cancel() {
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    },
+  }
 }
 
 function byteLength(value) {
@@ -162,6 +182,7 @@ export function createAgyProvider(options = {}) {
 
   const handles = new Map()
   const waitDedup = new Map()
+  const inFlightWaits = new Set()
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
@@ -201,9 +222,11 @@ export function createAgyProvider(options = {}) {
     const clientWarnings = (handle.client?.state?.warnings ?? [])
       .filter(w => !String(w).startsWith('Unknown ACP stopReason:'))
     const warnings = [...(handle.warnings ?? []), ...clientWarnings]
-    if (structured.shape && structured.shape.ok === false) {
+    if (structured.shape && structured.shape.ok === false && !handle.failureCode) {
       warnings.push(`结构化输出字段缺失或形状不符（missing: ${(structured.shape.missing ?? []).join(', ') || 'unknown'}），原始结果已保留`)
     }
+    const emptyWarning = handle.failureCode ? EMPTY_OUTPUT_WARNINGS[handle.failureCode] : null
+    if (emptyWarning) warnings.push(emptyWarning)
     return {
       runId: handle.runId,
       status: handle.status,
@@ -212,6 +235,7 @@ export function createAgyProvider(options = {}) {
       model: handle.model,
       effectModel: handle.effectModel,
       effectThoughtLevel: handle.effectThoughtLevel,
+      ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
       text: typeof handle.client?.state?.text === 'string' ? handle.client.state.text : '',
       durationMs: Math.max(0, (handle.settledAt ?? now()) - handle.startedAt),
       toolCallCount: handle.client?.state?.toolCallCount ?? 0,
@@ -231,6 +255,12 @@ export function createAgyProvider(options = {}) {
     handle.deadlineTimer = null
     handle.status = forcedStatus ?? handle.overrideStatus ?? 'completed'
     handle.settledAt = now()
+    // agy 在 session/request_permission 被拒后直接结束本轮（end_turn、无任何
+    // agent_message_chunk），模型没有重试机会；空文本无论原因都不是成功结果。
+    if (handle.status === 'completed' && String(handle.client?.state?.text ?? '').trim() === '') {
+      handle.status = 'failed'
+      handle.failureCode = (handle.client?.state?.deniedPermissionCount ?? 0) > 0 ? 'AGY_TOOL_DENIED' : 'AGY_EMPTY_OUTPUT'
+    }
     handle.result = buildPayload(handle)
     if (extraWarning && !handle.result.warnings.includes(extraWarning)) handle.result.warnings.push(extraWarning)
 
@@ -259,7 +289,11 @@ export function createAgyProvider(options = {}) {
     // the settled handle reachable for terminal wait / idempotent cancel.
     try {
       const store = typeof getStore === 'function' ? getStore() : null
-      Promise.resolve(store?.updateAgyRun?.(handle.runId, { status: handle.status, endedAt: handle.settledAt }))
+      Promise.resolve(store?.updateAgyRun?.(handle.runId, {
+        status: handle.status,
+        endedAt: handle.settledAt,
+        ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
+      }))
         .catch(error => {
           handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
         })
@@ -308,7 +342,7 @@ export function createAgyProvider(options = {}) {
       status: 'running', client, startedAt, settledAt: null, deadlineAt: null,
       result: null, settled: settledPromise, resolveSettled,
       effectModel: null, effectThoughtLevel: null,
-      warnings: [], overrideStatus: null, cancelRequested: false,
+      warnings: [], overrideStatus: null, cancelRequested: false, failureCode: null,
       hasSpecRef: effectiveHasSpecRef, deadlineTimer: null, forceKillTimer: null,
       rejectStartupDeadline,
     }
@@ -437,22 +471,38 @@ export function createAgyProvider(options = {}) {
 
     if (isSettled(handle)) return makeJsonToolResult(compactTerminalForWait(handle.result))
 
+    const dedupPayload = hint => makeJsonToolResult({
+      runId,
+      status: 'running',
+      terminal: false,
+      deduped: true,
+      hint,
+    })
+
     const nowMs = now()
     for (const [key, entry] of waitDedup) {
-      if (nowMs - entry.at >= AGY_RUN_DEFAULTS.waitDedupMs) waitDedup.delete(key)
+      if (nowMs - entry.startedAt >= AGY_RUN_DEFAULTS.waitDedupMs) waitDedup.delete(key)
     }
+    // A second wait for a runId that already has one blocking must not queue
+    // behind it: answer `deduped` immediately instead of holding a second timer.
+    if (inFlightWaits.has(runId)) return dedupPayload('该 runId 已有在途等待，请等待其返回或稍后再查。')
     const lastWait = waitDedup.get(runId)
-    if (lastWait && lastWait.timeoutSec === timeoutSec && nowMs - lastWait.at < AGY_RUN_DEFAULTS.waitDedupMs && !isSettled(handle)) {
-      return makeJsonToolResult({
-        runId,
-        status: 'running',
-        terminal: false,
-        deduped: true,
-        hint: '15 秒内重复等待相同 runId 与 timeoutSec，请稍后再查询或等待终态。',
-      })
+    if (lastWait && lastWait.timeoutSec === timeoutSec && nowMs - lastWait.startedAt < AGY_RUN_DEFAULTS.waitDedupMs && !isSettled(handle)) {
+      return dedupPayload('15 秒内重复等待相同 runId 与 timeoutSec，请稍后再查询或等待终态。')
     }
 
-    await Promise.race([handle.settled, sleep(timeoutSec * 1000)])
+    // The dedup window is measured from when this wait STARTED, not from when it
+    // returned: a long wait (e.g. timeoutSec=300) that returns `running` must let
+    // the immediate follow-up wait actually block again.
+    const waitStartedAt = now()
+    const waitTimer = cancellableSleep(timeoutSec * 1000)
+    inFlightWaits.add(runId)
+    try {
+      await Promise.race([handle.settled, waitTimer.promise])
+    } finally {
+      waitTimer.cancel()
+      inFlightWaits.delete(runId)
+    }
     if (isSettled(handle)) {
       waitDedup.delete(runId)
       return makeJsonToolResult(compactTerminalForWait(handle.result))
@@ -469,7 +519,7 @@ export function createAgyProvider(options = {}) {
         lastToolLabel: lastToolLabelOf(handle.client),
       },
     }
-    waitDedup.set(runId, { timeoutSec, at: now(), payload })
+    waitDedup.set(runId, { timeoutSec, startedAt: waitStartedAt })
     return makeJsonToolResult(payload)
   }
 
@@ -492,7 +542,12 @@ export function createAgyProvider(options = {}) {
     handle.cancelRequested = true
     handle.overrideStatus = 'canceled'
     try { handle.client.cancel() } catch { /* best-effort */ }
-    await Promise.race([handle.settled, sleep(cancelGraceMs)])
+    const graceTimer = cancellableSleep(cancelGraceMs)
+    try {
+      await Promise.race([handle.settled, graceTimer.promise])
+    } finally {
+      graceTimer.cancel()
+    }
     if (!isSettled(handle)) {
       try { handle.client.forceKill() } catch { /* best-effort */ }
       settle(handle, 'canceled')

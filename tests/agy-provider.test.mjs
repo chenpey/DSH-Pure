@@ -638,6 +638,14 @@ function realClientFactoryWithMode(observedMode, { includeModeInReply = true, cl
         } else if (msg.method === 'session/set_mode') {
           reply(includeModeInReply ? { currentModeId: observedMode } : {})
         } else if (msg.method === 'session/prompt') {
+          // A real successful agy turn always emits `agent_message_chunk` before it
+          // ends; without it the run would look like the denied-permission empty
+          // turn that `agy-provider` now settles as failed.
+          child.stdout.write(`${JSON.stringify({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 's-real', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } },
+          })}\n`)
           reply({ stopReason: 'end_turn', usage: { totalTokens: 3 } })
         } else reply({})
       }
@@ -682,6 +690,106 @@ test('R5: real client + provider fail AGY_START_FAILED when server reports mode 
     agent: omitted.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x',
   })
   assert.equal(omRes.isError, false)
+})
+
+test('S2: a completed run with no text at all is settled as failed, with AGY_TOOL_DENIED / AGY_EMPTY_OUTPUT', async t => {
+  const { provider, clients, store, agent } = setup(t, { providerOptions: { validateAgyStructuredShape } })
+
+  // Denied permission -> agy ends the turn with zero `agent_message_chunk`.
+  const denied = await provider.dispatchAgy({ agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'design' })
+  await nextTick()
+  clients[0].finish('', { deniedPermissionCount: 1 })
+  const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: denied.value.runId } })
+  assert.equal(w.value.status, 'failed')
+  assert.equal(w.value.errorCode, 'AGY_TOOL_DENIED')
+  assert.equal(w.value.terminal, true)
+  assert.equal(Object.hasOwn(w.value, 'nextRequiredStep'), false, 'a failed design run has nothing to review')
+  assert.ok(w.value.warnings.some(warning => warning.includes('权限请求被拒')))
+  assert.equal(w.value.warnings.some(warning => warning.includes('结构化输出字段缺失')), false, 'empty-output failure must not emit misleading shape-mismatch warning')
+  assert.equal(store.records.get(denied.value.runId).status, 'failed')
+  assert.equal(store.records.get(denied.value.runId).errorCode, 'AGY_TOOL_DENIED')
+
+  // Whitespace-only text is still empty output, and `dev` keeps its review hint.
+  const blank = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'dev' })
+  await nextTick()
+  clients[1].finish('   ', { deniedPermissionCount: 0 })
+  const b = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: blank.value.runId } })
+  assert.equal(b.value.status, 'failed')
+  assert.equal(b.value.errorCode, 'AGY_EMPTY_OUTPUT')
+  assert.equal(b.value.nextRequiredStep, 'delegate_review(stage:"dev")', 'dev hint stays unconditional')
+
+  // Existing contract: real text plus denied permissions is still a completed run
+  // and carries no `errorCode`.
+  const ok = await provider.dispatchAgy({ agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'design' })
+  await nextTick()
+  clients[2].finish('```json\n{"verdict":"ok"}\n```', { deniedPermissionCount: 1 })
+  const o = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: ok.value.runId } })
+  assert.equal(o.value.status, 'completed')
+  assert.equal(Object.hasOwn(o.value, 'errorCode'), false)
+  assert.equal(o.value.nextRequiredStep, 'delegate_review(stage:"design")')
+})
+
+test('S3: wait dedup is measured from the wait START, and a concurrent wait for the same run is refused in flight', async t => {
+  let clock = Date.now()
+  const { provider, clients, agent } = setup(t, { providerOptions: { now: () => clock } })
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work' })
+  const runId = res.value.runId
+  await nextTick()
+
+  // (a) A wait that ran out and returned `running`, then 20s of wall clock: the
+  // dedup window is anchored at the wait's START, so the follow-up really waits.
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  assert.equal(w1.value.status, 'running')
+  assert.equal(w1.value.deduped, undefined)
+  clock += 20000
+  const w2 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  assert.equal(w2.value.deduped, undefined, 'a wait that started >15s ago must not dedup its follow-up')
+  assert.equal(typeof w2.value.progress, 'object')
+  assert.equal(w2.value.status, 'running')
+
+  // (b) Same clock instant, same timeoutSec: now inside the window -> deduped.
+  const w3 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  assert.equal(w3.value.deduped, true)
+  assert.equal(w3.value.status, 'running')
+  assert.equal(w3.value.terminal, false)
+  assert.match(w3.value.hint, /15 秒/u, 'the 15s-window dedup keeps its own hint')
+
+  // (c) Concurrent waits for the same runId: the second one is refused immediately
+  // instead of queueing up behind the first.
+  const first = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 5 } })
+  const second = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 5 } })
+  const raced = await Promise.race([second, new Promise(resolve => setTimeout(() => resolve('STILL_BLOCKING'), 100))])
+  assert.notEqual(raced, 'STILL_BLOCKING', 'concurrent duplicate wait must not block')
+  assert.equal(raced.value.deduped, true)
+  assert.equal(raced.value.status, 'running')
+  assert.equal(raced.value.terminal, false)
+  assert.match(raced.value.hint, /在途等待/u, 'the in-flight refusal carries its own hint')
+
+  clients[0].finish('done text')
+  await nextTick()
+  const settled = await first
+  assert.equal(settled.value.terminal, true)
+  assert.equal(settled.value.status, 'completed')
+  assert.equal(settled.value.text, 'done text')
+
+  // (d) Distinguishing case for the dedup anchor: the wall clock advances while
+  // the wait is blocking, so a record stamped at RETURN time would be "0s ago"
+  // and wrongly dedup the follow-up wait, while a record anchored at the wait's
+  // START is 300s old and must let the follow-up really wait again.
+  const longRun = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'long' })
+  const longRunId = longRun.value.runId
+  await nextTick()
+  const blocking = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: longRunId, timeoutSec: 1 } })
+  clock += 300000
+  const expired = await blocking
+  assert.equal(expired.value.status, 'running')
+  assert.equal(expired.value.deduped, undefined)
+  const followUp = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: longRunId, timeoutSec: 1 } })
+  assert.equal(followUp.value.deduped, undefined, 'a wait that STARTED 300s ago must not dedup the follow-up')
+  assert.equal(typeof followUp.value.progress, 'object')
+  assert.equal(followUp.value.status, 'running')
+  clients[1].finish('done')
+  await nextTick()
 })
 
 test('P2: a failed/canceled design run does not advertise nextRequiredStep', async t => {

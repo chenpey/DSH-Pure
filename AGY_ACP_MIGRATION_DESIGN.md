@@ -234,8 +234,8 @@ handle = {
 - `runId` 必填；`timeoutSec` 夹 `1..300`，默认 `120`。
 - 句柄不存在 → `AGY_RUN_NOT_FOUND`；`handle.parentSessionId !== parentSessionId` → `AGY_OWNERSHIP_DENIED`。
 - 已结算 → 直接返回终态 payload；否则等待 `Promise.race([settlePromise, sleep(timeoutSec)])`。
-- 非终态返回 `{ runId, status:'running', terminal:false, progress:{ elapsedSec, lastUpdateAt, toolCallCount, lastToolLabel } }`。
-- **15 秒同 `(runId, timeoutSec)` 去重**（沿用现 `pureagy-runner.js:24,561-565` 语义），去重时返回 `{ deduped:true, hint }`。
+- 非终态返回 `{ runId, status:'running', terminal:false, progress:{ elapsedSec, lastActivityAt, toolCallCount, lastToolLabel } }`。
+- **15 秒同 `(runId, timeoutSec)` 去重**：窗口按该次等待**起始**时刻计（长超时返回 `running` 后可立即续等；同一 runId 有在途等待时并发重复等待直接去重；已终态则直接返回终态，不被去重遮蔽），去重时返回 `{ deduped:true, hint }`。
 - 结果体积预算 **6 KiB**（沿用 `PUREAGY_WAIT_RESULT_MAX_BYTES`）。
 
 #### 终态 payload（统一形状）
@@ -244,13 +244,14 @@ handle = {
   runId, status, terminal: true,
   role, model,
   effectModel, effectThoughtLevel,
+  ...(errorCode ? { errorCode } : {}), // 空文本结算改判 failed：AGY_TOOL_DENIED / AGY_EMPTY_OUTPUT
   text,                       // 聚合的 agent_message_chunk 文本
   durationMs, toolCallCount, deniedPermissionCount,
   structured: { ok, value?, error? },
   warnings: [...],
   ...(specRef 相关) outOfSpecCount, outOfSpecNotice,
-  ...(role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {}),
-  ...(role === 'dev' ? { nextRequiredStep: 'delegate_review(stage:"dev")' } : {}),
+  ...(mode === 'design' && status === 'completed' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {}),
+  ...(mode === 'dev' ? { nextRequiredStep: 'delegate_review(stage:"dev")' } : {}),
 }
 ```
 

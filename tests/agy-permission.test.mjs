@@ -313,6 +313,82 @@ test('sandbox/permission bypass flags are denied for every role and every kind',
   }).action, 'allow')
 })
 
+test('S1.5: quote-aware lexer unlocks quoted search patterns and read-only chains, and keeps every escape shape denied', (t) => {
+  const { ws } = makeSandbox(t)
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+
+  // Quoted pattern content is literal data the shell never expands, so a pattern
+  // may carry `|`, spaces, globs, brackets and regex backslashes.
+  for (const command of [
+    'rg -n "a|b" plugin',
+    'rg -n "foo bar" src',
+    'rg -n "foo.*bar" src',
+    'rg -n "foo[0-9]" src',
+    'rg -n "foo\\.bar" src',
+    "rg -n '\\bpickRoute\\b' src",
+    'git grep -n "a|b"',
+    'grep -e "it\'s" src/a.js',
+    'ls -la && ls -la src',
+    'ls -la; ls src',
+    'cat "src/a.js"',
+    'rg -n "a|b" src && cat src/a.js',
+    // A bare `--` only ends option parsing; it runs nothing itself.
+    'git diff HEAD -- plugin/guard/readonly-shell.js',
+    'rtk git diff HEAD -- plugin/guard/readonly-shell.js plugin/lib/agy-provider.js',
+    'cat -- src/a.js',
+    // A numeric or `.` pattern still consumes the pattern slot, so the path that
+    // follows it is path-checked instead of being mistaken for the pattern.
+    'rg -n pickRoute plugin',
+    'rg -n . src',
+    'grep -rn 5 src',
+  ]) {
+    assert.equal(cmd(command), true, `expected allow: ${command}`)
+  }
+
+  for (const command of [
+    'ls -la &',
+    'rg -n "a" src && rm x',
+    'ls && ls && ls && ls && ls && ls && ls',
+    'rg -n "$(whoami)" src',
+    'rg -n "a" src || pwd',
+    'rg -n "a" src; ls > out.txt',
+    'rg -n foo.*bar src',
+    'cat "escape-link/secret.txt"',
+    'rg -n "a" src &&',
+    'cat "a\\"b"',
+    'rg -n "a\\"; rm -rf ." src',
+    // `--` never relaxes the cwd path check for what follows it.
+    'cat -- /etc/hosts',
+    'cat -- ../outside/secret.txt',
+    // M1: a numeric / `.` pattern must not let the NEXT argument skip the path
+    // check by keeping the pattern slot open.
+    'rg . "escape-link/secret.txt"',
+    'rg -n 123 "/etc/passwd"',
+    'grep -rn 5 "/etc/passwd"',
+    'git grep 123 "/etc/passwd"',
+    // M2: an unquoted positional after `--` is still brace/glob expanded by the
+    // shell, so `-{a,/../..}/etc/passwd` cannot be treated as a literal path.
+    'cat -- -{a,/../..}/etc/passwd',
+    'rg -n -- 123 "/etc/passwd"',
+  ]) {
+    assert.equal(cmd(command), false, `expected deny: ${command}`)
+  }
+
+  // The rewrite must not have moved the legacy contract (representative sample).
+  for (const command of ['rtk grep -rnF "needle" .', 'grep -rn --include=*.js pattern src', 'git log --oneline -n 5', 'ls | head']) {
+    assert.equal(cmd(command), true, `expected legacy allow: ${command}`)
+  }
+  for (const command of ['ls; rm -rf .', 'ls || pwd', 'cat "/etc/hosts"', 'cat */*', 'echo $HOME']) {
+    assert.equal(cmd(command), false, `expected legacy deny: ${command}`)
+  }
+
+  // Policy integration: readonly roles reach the same verdict through `execute`.
+  const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false, commandCheck: () => undefined })
+  const exec = CommandLine => policy({ kind: 'execute', rawInput: { CommandLine } }).action
+  assert.equal(exec('rg -n "a|b" src'), 'allow')
+  assert.equal(exec('ls -la && rm x'), 'deny')
+})
+
 test('P0: short-flag clusters and quote concatenation cannot bypass the readonly shell gate', (t) => {
   const { ws } = makeSandbox(t)
   const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
@@ -332,7 +408,11 @@ test('P0: short-flag clusters and quote concatenation cannot bypass the readonly
   assert.equal(cmd("cat ''$(echo x)"), false)
   assert.equal(cmd("cat foo/'../../../etc/passwd'"), false)
   assert.equal(cmd('cat "a\\"b"'), false)
-  assert.equal(cmd('grep -e "it\'s" src/a.js'), false)
+  // Not a bypass: the old `false` was a blanket `stripQuotes` era refusal of any
+  // quote character inside a token. `'` is plain literal data inside double
+  // quotes, `-e` already supplies the search pattern, and `src/a.js` passes the
+  // cwd ownership check — so this is a provably read-only grep.
+  assert.equal(cmd('grep -e "it\'s" src/a.js'), true)
 
   // Legitimate read-only invocations keep working.
   assert.equal(cmd('rtk grep -rnF "needle" .'), true)
@@ -375,4 +455,55 @@ test('unquoted brace expansion is refused, quoted braces stay literal', (t) => {
   // Quoted braces never expand, so regex quantifiers keep working.
   assert.equal(cmd('grep -E "x{2}" src'), true)
   assert.equal(cmd("grep -E 'x{2}' src"), true)
+})
+
+test('audit hardening: numeric symlink escape, recursive symlink flags, flag value shapes, verb symlinks and \\\\ quotes', (t) => {
+  const { ws, outside } = makeSandbox(t)
+  // Numeric symlink `./1 -> outside/secret.txt` and verb/subcommand symlinks.
+  symlinkSync(join(outside, 'secret.txt'), join(ws, '1'))
+  symlinkSync(outside, join(ws, 'ls'))
+  symlinkSync(outside, join(ws, 'log'))
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+
+  // P1: purely numeric paths must go through realpath containment.
+  for (const command of ['cat 1', 'head -n 5 1', 'grep root 1', 'rg root 1', 'diff 1 src/a.js', 'stat 1', 'wc -l 1']) {
+    assert.equal(cmd(command), false, `expected deny numeric symlink: ${command}`)
+  }
+
+  // P1: recursive symlink-following flags (`grep -R`, `diff -r`/`--recursive`) stay denied.
+  for (const command of ['grep -R root .', 'diff -r . src', 'diff --recursive . src']) {
+    assert.equal(cmd(command), false, `expected deny recursive symlink flag: ${command}`)
+  }
+
+  // P1/P3: verb and git subcommand tokens are never stat'd as cwd paths.
+  assert.equal(cmd('ls src/a.js'), true)
+  assert.equal(cmd('git log -n 5'), true)
+
+  // P2: attached `e`/`f` in value-taking short flags must not falsely trigger patternSupplied.
+  assert.equal(cmd('rg -tperl "foo" src'), true)
+  assert.equal(cmd('rg -g*.env "foo" src'), true)
+  assert.equal(cmd('rg -tperl "foo" "/etc/passwd"'), false)
+
+  // P2: `--flag=<val>` rejects braces, tilde, empty values and invalid shapes.
+  for (const command of [
+    'rg --glob={*.js,*.ts} "foo"',
+    'rg --glob=~/../* "foo"',
+    'ls --color={auto,/etc/passwd}',
+    'rg --color=/etc/passwd "foo"',
+    'rg --max-count=abc "foo" src',
+    'rg --glob= "foo" src',
+  ]) {
+    assert.equal(cmd(command), false, `expected deny malformed long flag value: ${command}`)
+  }
+  assert.equal(cmd('rg --color=never "foo" src'), true)
+  assert.equal(cmd('rg --max-count=5 "foo" src'), true)
+
+  // P2: double-quoted escaped backslash `\\` before closing quote works.
+  assert.equal(cmd('echo "\\\\"'), true)
+
+  // P2/P3: quoted verbs/subcommands stay denied; `git status -s` & `git grep -e` work.
+  assert.equal(cmd('"rg" "foo" src'), false)
+  assert.equal(cmd('git "grep" "foo"'), false)
+  assert.equal(cmd('git status -s'), true)
+  assert.equal(cmd('git grep -e "foo"'), true)
 })
