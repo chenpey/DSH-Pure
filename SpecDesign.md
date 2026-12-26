@@ -2,9 +2,9 @@
 
 - **包名 / 模式 ID**：`@local/dsh-pure` / `dsh-pure`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.17.0`
+- **版本**：`v0.18.0`
 
-DSH-Pure 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `dsh-pure`，提供 5 角色委派隔离、受信任 `pureagy` Host Runner、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
+DSH-Pure 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `dsh-pure`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
 ---
 
@@ -16,7 +16,7 @@ flowchart LR
 
     Root --> M1["唯一模式与零绕过"]
     M1 --> M1a["唯一可见预设 dsh-pure"]
-    M1 --> M1b["5 角色委派 + pure_get_config + subagent-control + pureagy_wait/cancel"]
+    M1 --> M1b["5 角色委派 + pure_get_config + subagent-control + agy_wait/cancel"]
     M1 --> M1c["engines.dsh >=0.3.0-rc.5"]
 
     Root --> M2["状态持久化与角色隔离"]
@@ -28,12 +28,12 @@ flowchart LR
     Root --> M3["统一在途分片并发上限"]
     M3 --> M3a["workflow.maxActiveShards (默认 6, 范围 1..20, 全角色共享)"]
     M3 --> M3b["超限返回 CONCURRENCY_LIMIT_REACHED; 完成即释放槽位"]
-    M3 --> M3c["失控由 interrupt_agent / pureagy_cancel 终止"]
+    M3 --> M3c["失控由 interrupt_agent / agy_cancel 终止"]
 
-    Root --> M4["受信任 pureagy Host Runner"]
-    M4 --> M4a["先预留 starting + hardDeadlineAt 再启动 agy_run.py"]
-    M4 --> M4b["pureagy_wait(120s) / pureagy_cancel 归属校验与 starting 自愈"]
-    M4 --> M4c["guard.js 拦截经 bash 直启 agy_run.py"]
+    Root --> M4["agy acp ACP 适配器"]
+    M4 --> M4a["内存运行句柄 + agy- 存储摘要 + 启动期非终态对账"]
+    M4 --> M4b["mode 钉死 default + session/request_permission 权限策略"]
+    M4 --> M4c["agy_wait(15s 去重/6 KiB 预算) / agy_cancel 归属校验"]
 
     Root --> M5["原生 UI 与通信"]
     M5 --> M5a["Plugins 页配置卡: /dsh-pure owner-only RPC (512 KiB)"]
@@ -57,19 +57,19 @@ flowchart LR
     AuditUI <-->|"commands Remote (JSON-in-text)"| Cmds["Session Commands (commands.js, recordInput=false)"]
     Cmds <--> Svc2["pure-service.js (model-catalog + audit-aggregator)"]
 
-    Dev --> Pure["唯一模式: dsh-pure (5 角色委派 + pure_get_config + subagent-control + pureagy_wait/cancel)"]
+    Dev --> Pure["唯一模式: dsh-pure (5 角色委派 + pure_get_config + subagent-control + agy_wait/cancel)"]
     Pure -->|"局部单点改动"| Direct["主会话直出 (fs / fs-search / bash + 护栏)"]
     Pure -->|"delegate_scout / dev / design / review / research"| RoleDel["角色委派层 (role-delegation.js)"]
 
-    RoleDel -->|"runner = dsh_subagent"| PreAlloc["1. 预留 childId + 预检 allowlist + 落盘 storage"]
+    RoleDel -->|"provider !== agy"| PreAlloc["1. 预留 childId + 预检 allowlist + 落盘 storage"]
     PreAlloc --> StartAct["2. startActivation (delivery=parent) 立即返回"]
     StartAct --> Created["3. agent/created 校验 subagent/descriptor 并施加 tools.restrict"]
 
-    RoleDel -.->|"runner = pureagy"| PureAgy["预留 starting + hardDeadlineAt -> agy_run.py start -> pureagy_wait / cancel"]
+    RoleDel -->|"provider === agy"| AgyProvider["agy-provider: 内存句柄 + agy acp (ACP v1) + 权限策略 -> agy_wait / agy_cancel"]
 
     Storage[("DSH storage/storage-domain")] <--> PreAlloc
     Storage <--> Created
-    Storage <--> PureAgy
+    Storage <--> AgyProvider
 ```
 
 ---
@@ -85,17 +85,18 @@ DSH-Pure/
 ├── SpecDesign.md                   # 本文档（架构与契约规格）
 ├── plugin/                         # DSH Host Cordis 插件层
 │   ├── preset.js                   # dsh-pure 预设注册入口
-│   ├── config.js                   # runner 判别联合 Schema (.volatile()) + configEditor 持久化
+│   ├── config.js                   # provider 配置校验 Schema (.volatile()) + configEditor 持久化
 │   ├── rules-sync.js               # profile 加载时自动同步托管 $DSH_HOME/AGENTS.md
 │   ├── pure-service.js             # Host 共享服务（组合 model-catalog + audit-aggregator）
 │   ├── commands.js                 # 注册 pure-config / pure-models / pure-audit（JSON 信封）
 │   ├── settings-rpc.js             # Plugins 页 owner-only RPC（/dsh-pure）
-│   ├── state-store.js              # 会话角色白名单与 pureagy run 持久化存储
-│   ├── role-delegation.js          # 5 角色委派工具 + pure_get_config + pureagy_wait/cancel + agent/created 裁剪
+│   ├── state-store.js              # 会话角色白名单与 agy 运行摘要存储（agy- 前缀）
+│   ├── role-delegation.js          # 5 角色委派工具 + pure_get_config + agy_wait/agy_cancel + agent/created 裁剪
 │   ├── policy.js                   # 主会话工具白名单
 │   ├── guard.js & guard/           # 纯 JS 护栏（rules / path-guard / command-guard / result-guard）
 │   ├── ctx-service.js              # 可选服务访问器（ctx.get）
-│   ├── lib/                        # shared / session-classifier / model-catalog / audit-aggregator / pureagy-runner / rules-sync-core / rules-compose
+│   ├── prompts/                    # agy 路径业务提示词模板与 JSON Schema（design / review / common）
+│   ├── lib/                        # shared / session-classifier / model-catalog / audit-aggregator / agy-provider / agy-acp-client / agy-permission / rules-sync-core / rules-compose
 │   └── preset-locale/dsh-pure/     # 预设中英文文案
 ├── client/                         # Web 客户端原生 React 组件（esbuild 编译生成 client/bundle.js）
 │   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡与会话侧栏审计
@@ -105,10 +106,12 @@ DSH-Pure/
 │   └── role-meta.ts / ctx-helper.ts / styles.ts / numeric-drafts.js / bundle.js
 ├── rules/                          # 规则源（base.md + profile-fullstack.md → AGENTS.md）
 ├── guards/                         # codebase-map.mjs 与 redaction-rules.json (+ sha256 / golden)
-├── skills/                         # 零复制挂载的内置技能（puredev / pureagy / easyresearch）
-├── scripts/                        # build-client / compose-rules / sync-review-bar / dsh-pure-sync / update / uninstall / sdk-smoke
-└── tests/                          # Node 回归测试（Python 测试在 skills/*/tests/）
+├── skills/                         # 零复制挂载的内置技能（puredev / easyresearch；旧 pureagy 技能已删除）
+├── scripts/                        # build-client / compose-rules / dsh-pure-sync / update / uninstall / sdk-smoke
+└── tests/                          # Node 回归测试（Python 测试为 skills/puredev/tests/test_ledger.py）
 ```
+
+> **遗留清理说明**：`plugin/lib/rules-sync-core.js` 的 `SHADOWED_SKILLS = ['puredev','pureagy','easyresearch']` 刻意保留 `pureagy`，仅用于把用户机器上 `~/.agents/skills/pureagy` 的旧版托管遮蔽副本备份并清理（卸载器亦保留旧版 `pureagy` 临时目录/日志清理），不代表仍内置或运行 `pureagy`。
 
 ---
 
@@ -116,57 +119,61 @@ DSH-Pure/
 
 ### 3.1 角色委派、隔离与状态持久化
 
-1. **主会话工具面**：主会话仅暴露官方基础工具、5 个语义角色委派工具、只读配置查询工具 `pure_get_config`、`@deepseek-ai/dsh-tool-subagent-control`（`send_message` / `list_agents` / `interrupt_agent` / `wait_agent`）与 `pureagy_wait` / `pureagy_cancel`。
+1. **主会话工具面**：主会话仅暴露官方基础工具、5 个语义角色委派工具、只读配置查询工具 `pure_get_config`、`@deepseek-ai/dsh-tool-subagent-control`（`send_message` / `list_agents` / `interrupt_agent` / `wait_agent`）与 `agy_wait` / `agy_cancel`。
 
-| 角色委派工具 | 支持 Runner | 子代理 `tools.restrict` 白名单 | 用途 |
+下表「工具白名单」适用于 `provider !== 'agy'` 的 DSH 子代理路径（`tools.restrict`）；`provider === 'agy'` 时不走 DSH 子会话，而由 ACP `session/request_permission` 策略施加只读或开发写集/命令边界（见 §3.3）。7 个配置档均允许 `provider: 'agy'` 或 DSH provider（默认 `design`/`designReview`/`review`/`standaloneReview` 为 `'agy'`，其余为 `'inherit'`）。
+
+| 角色委派工具 | 支持 provider | DSH 子代理 `tools.restrict` 白名单 | 用途 |
 | --- | --- | --- | --- |
-| `delegate_scout` | `dsh_subagent` | `read` `glob` `grep` | 本地只读侦察 |
-| `delegate_design` | `pureagy` / `dsh_subagent` | `read` `read_image` `glob` `grep` `skill` | 架构设计与方案评审 |
-| `delegate_dev` | `dsh_subagent` | `read` `read_image` `write` `edit` `glob` `grep` `bash` `skill` | 可写开发与测试 |
-| `delegate_review` | `pureagy` / `dsh_subagent` | `read` `read_image` `glob` `grep` `skill` | 独立只读审查（按 `stage` 路由） |
-| `delegate_research` | `dsh_subagent` | `read` `read_image` `glob` `grep` `skill` `web_search` `web_fetch` | 只读联网调研 |
+| `delegate_scout` | `inherit` / DSH provider id / `agy` | `read` `glob` `grep` | 本地只读侦察 |
+| `delegate_design` | `inherit` / DSH provider id / `agy` | `read` `read_image` `glob` `grep` `skill` | 架构设计与方案评审 |
+| `delegate_dev` | `inherit` / DSH provider id / `agy` | `read` `read_image` `write` `edit` `glob` `grep` `bash` `skill` | 可写开发与测试 |
+| `delegate_review` | `inherit` / DSH provider id / `agy` | `read` `read_image` `glob` `grep` `skill` | 独立只读审查（按 `stage` 路由） |
+| `delegate_research` | `inherit` / DSH provider id / `agy` | `read` `read_image` `glob` `grep` `skill` `web_search` `web_fetch` | 只读联网调研（DSH 路径） |
 
-2. **`delegate_review` 三场景路由**：`stage: "design"` → `roles.designReview`（设计审查）；`stage: "dev"` → `roles.review`（开发/代码终审）；省略或 `"standalone"` → `roles.standaloneReview`（独立审查）。`dsh_subagent` 对应 childId 前缀分别为 `pure-design-review-`、`pure-review-`、`pure-standalone-review-`。
-3. **只读配置查询 `pure_get_config`**：仅暴露给主会话，实时返回脱敏的 `{ roles, workflow }`，供主代理在委派前核验角色路由/推理深度，并在初始化 `puredev` 账本时读取 `workflow.defaultDesignRounds`、`defaultReviewRounds` 与 `maxActiveShards`。
+2. **`delegate_review` 三场景路由**：`stage: "design"` → `roles.designReview`（设计审查）；`stage: "dev"` → `roles.review`（开发/代码终审）；省略或 `"standalone"` → `roles.standaloneReview`（独立审查）。DSH 子代理对应 childId 前缀分别为 `pure-design-review-`、`pure-review-`、`pure-standalone-review-`。
+3. **只读配置查询 `pure_get_config`**：仅暴露给主会话，实时返回脱敏的 `{ roles, workflow }`，供主代理在委派前核验角色 `provider`/`model`/推理深度，并在初始化 `puredev` 账本时读取 `workflow.defaultDesignRounds`、`defaultReviewRounds` 与 `maxActiveShards`。
 4. **`agent/created` 单一真理表**：
    - 无 `subagent/descriptor` → 主会话，按主模式白名单放行；
    - 有 `subagent/descriptor` 且同时满足：① `header.origin` 为空（任何非空 `origin`，包括 `subagent`、`side`、`rewind` 等一律直接拒斥）；② descriptor 的 `childId` 不等于当前会话 ID，且非本会话自有事件（优先扫描事件取 `seq`：`session.isOwnSeq(seq) === true` 视为自有；显式 `false` 视为权威的继承证据；其余结论不明时才回退到 `seq < inheritedEventCount`，且 `inheritedEventCount` 缺失即判为自有；`isOwnSeq` 仅在 `seq` 存在时调用；仅当 `seq` 缺失时要求显式 verified fork 元数据，此时以属性回退取得的 descriptor 不算继承证据）；③ 匹配已验证的用户 fork 独立根会话条件（显式 verified 元数据或 `isSeeded === true && inheritedEventCount > 0`）→ 作为独立根会话放行；
    - 其余带 `subagent/descriptor` 的会话一律按受管子会话执行 fail-closed 校验：若 `descriptor.childId !== sessionId`、`childId` 缺失、查询 `storage(childId)` 故障/缺记录、`status === "aborted"` 或 `record.role` 非法，立即锁定（deny-all）并抛错；`record.allowedTools` 非法类型（既非数组也非 `null`/`undefined`）同样立即锁定并抛错；有效记录按 `record.allowedTools ∩ ROLE_TOOL_ALLOWLISTS[record.role]`（缺省或为 `null` 时取完整角色白名单，空数组保持空集不回退扩权）施加 `tools.restrict`。主策略（`policy.js`）在预设探针或会话分类异常时同样 fail-closed 锁定。
-5. **Delivery 与返回语义**：`delegate_*` 统一使用 `startActivation(..., { delivery: "parent" })`，立即返回 JSON `{ childId, name, role, runner, model }`，完成结果通过 DSH completion notice 异步投递。`dev` 返回附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`；`design`（以及 `pureagy_wait` 终态 `completed` 的 `design` 运行）附带 `nextRequiredStep: 'delegate_review(stage:"design")'`。
-6. **状态持久化与 GC**：子代理记录状态流转为 `active` → `aborted` / `completed` / `failed`。有效且可恢复的 Session（含归档会话）永久保留角色记录；7 天惰性 GC 仅清理 `aborted` 记录及已永久删除、无在线 handle 的 Session 记录。
+5. **Delivery 与返回语义**：`provider !== 'agy'` 时使用 `startActivation(..., { delivery: "parent" })`，立即返回含 `childId`、`name`、`role`、`model` 等字段的 JSON 派发回执，完成结果通过 DSH completion notice 异步投递。`provider === 'agy'` 时 `agy-provider` 立即返回 `{ runId, role, mode, provider: "agy", model, effectModel, effectThoughtLevel, timeoutSec, hardDeadlineSec }`，主代理由 `agy_wait` 收取终态、`agy_cancel` 取消。DSH `dev` 派发回执附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`；`agy` 终态结果在 `design` 模式附带 `nextRequiredStep: 'delegate_review(stage:"design")'`、`dev` 模式附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`。
+6. **状态持久化与 GC**：DSH 子代理记录状态流转为 `active` → `aborted` / `completed` / `failed`，有效且可恢复的 Session（含归档会话）永久保留角色记录。`agy` 运行摘要使用 `agy-` 前缀记录 `{ runId, parentSessionId, role, provider:'agy', model, status, createdAt, updatedAt, endedAt }`（不含 `runDir`/`hardDeadlineAt`/`runner`），插件启动时调用 `abortStaleAgyRuns()` 将所有遗留非终态记录置 `failed`（`stopReason:'host_restart'`）；按 `endedAt ?? updatedAt ?? createdAt` 满 7 天惰性 GC。
 
 ### 3.2 统一在途分片并发上限
 
 - 每个父会话由 `plugin/role-delegation.js` 实施统一的**在途并发分片硬上限** `workflow.maxActiveShards`（整数 `1..20`，默认 `6`，`.volatile()` 热更新后对下一次派发生效）。
-- 开发、审查与全部委派角色共享该在途槽位（统计活跃 `dsh_subagent` handle、未终态 `pureagy` run 及派发中占位）；完成或取消后立即释放槽位。
+- 开发、审查与全部委派角色共享该在途槽位（统计活跃 DSH 子代理 handle、活跃 `agy` 内存句柄及派发中占位，`countActiveShards` 合并计数）；终态结算或取消后立即释放槽位。
 - 缺失 `parentSessionId` 返回 `MISSING_PARENT_SESSION`（fail-closed）；超限返回 `CONCURRENCY_LIMIT_REACHED`（主代理须先等待现有分片完成或合并分片再续派）。
-- 失控子代理由主代理调用 `interrupt_agent` 终止，`pureagy` 运行由 `pureagy_cancel` 终止。工作流审查轮次遵循 `workflow.defaultDesignRounds` / `defaultReviewRounds`（默认 2 轮）软约定。
+- 失控 DSH 子代理由主代理调用 `interrupt_agent` 终止，`agy` 委派由 `agy_cancel` 终止。工作流审查轮次遵循 `workflow.defaultDesignRounds` / `defaultReviewRounds`（默认 2 轮）软约定。
 
-### 3.3 `pureagy` 受信任 Host Runner
+### 3.3 `agy acp` 适配器契约
 
-- **执行边界**：由 Host 直接以参数白名单、最小环境变量、临时只读 `settings.json`、`agy --sandbox` 与 JSON Schema 校验运行 `agy_run.py`。
-- **预留与超时**：启动前先在 `storage` 预留 `{ runId, runDir, parentSessionId, role, runner: "pureagy", model, status: "starting", hasSpecRef, hardDeadlineAt }`（`--timeout` 格式化为 `${totalTimeoutSec}s`，硬截止含 30s grace + 60s 缓冲）；启动成功转 `running`，无 supervisor/终态产物失败转 `aborted`。
-- **`starting` 自愈**：`pureagy_wait` / `pureagy_cancel` 均接受 `starting` 与 `running`。访问 `starting` 时依据 `final.json`、supervisor identity 与短 `wait` 探针纠正状态：进程存活转 `running`；有终态产物转对应终态；超宽限期（60s）无 live lock/identity/终态产物（或探针退出码 2 且超宽限期）转 `aborted` 纳入 7 天 GC；有 identity 但探针返回非 0/非 2 错误码或 `wait` 探测失联超宽限期转 `failed`。
-- **等待、去重与载荷上限**：`pureagy_wait(runId, timeoutSec=120)` 校验 `parentSessionId` 归属与受控临时根目录；`final.json` 已落盘时直接读产物结算；同 `(runId, timeoutSec)` 在 15 秒内重复等待返回上次非终态结果并标 `deduped: true`。有效结构化成功唯一谓词为 `status === "SUCCESS" && structured_output_valid === true && runner_exit_code === 0`。模型可见结果压缩至 6 KiB UTF-8 以内（运行中 `progress` 截断至 1024 字符），完整产物保留在磁盘 `final_file`。
-- **统一审查标准注入**：`skills/pureagy/assets/review-prompt.md` 通过 `{{REVIEW_BAR}}` 注入 `skills/pureagy/assets/review-bar.md`（由 `scripts/sync-review-bar.mjs` 原样同步自 `skills/puredev/references/review-bar.md`，并由契约测试校验一致），确保 `pureagy` 与 `dsh_subagent` 共用同一阻断门槛、8 类缺陷定义与不报清单；`review.schema.json` 支持可选 `reachability`、`e2eImpact` 与 `specScope`。
-- **规格锚定与规格外形态信号（`specRef` / `writeSet`）**：`delegate_dev` 支持可选 `specRef` 与 `writeSet`（1..64 条经 `resolveRealWithTail` 校验严格落在工作区内的相对路径），在开发子代理正文头部注入 `冻结规格（specRef）` 施工反偏离约束与 `授权写集（writeSet）` 提示词软约束（声明未列入文件及前置 E2E 红测只读，非沙箱强制，停写后由主代理核 `git diff` 兜底）；`delegate_review` 传入 `specRef`（单行归一、上限 512 字符）时，`pureagy` 与 `dsh_subagent` 均在审查正文头部注入 `冻结规格（specRef）：<path>` 与 `specScope: "out-of-spec"` 指示，其中 `pureagy` 在有效结构化成功且 `out-of-spec` 条数 `N > 0` 时额外返回 `outOfSpecCount` 与 `outOfSpecNotice`。`pureagy` 设计模式（`design.schema.json` + `design-prompt.md`）强制结构化输出 `non_goals`、`validation_boundary`（单次边界校验）、`change_manifest` 与闭合 `test_plan`（`budget` / `e2e_cases` / `do_not_test`）。
+- **协议与进程边界**：`agy-provider` 通过 `agy-acp-client` 以 stdio NDJSON JSON-RPC 连接每个运行独立启动的 `agy acp --sandbox --process-per-session`（ACP `protocolVersion: 1`），不经过 bash、Python runner 或磁盘运行目录。`agy-acp-client.js` / `agy-provider.js` 只依赖 Node 标准库与本地客户端模块，业务权限策略、存储与配置由 `role-delegation.js` 注入。`initialize` 后 `session/new` 传入 `{ cwd, mcpServers: [] }`，随后**必须先钉死 `mode` 为 `'default'`**（`session/set_config_option`，失败回退 `session/set_mode`）再发 `session/prompt`，避免继承用户全局 `accept-edits` / `auto` / `plan` 模式绕过权限回调。环境变量按白名单透传并剥离 `API_KEY`/`TOKEN`/`SECRET`/`PASSWORD`/`CREDENTIAL`/`AUTH` 类敏感变量。
+- **配置与模型下发**：角色 `provider: "agy"` 形状为 `{ provider, model, reasoningEffort: 'inherit', totalTimeoutSec }`：`model` 为 `''`（使用 agy 默认模型）或安全 slug（可直接传 `agy models` 的带档位复合 slug，不能为 `'inherit'`），`totalTimeoutSec` 为 `30..7200` 整数（默认 `1200`）。运行时用 `session/set_config_option(model, slug)` 下发模型并从返回 `configOptions` 读取实际生效的 `model` 与 `thought_level`；与请求不一致时记入 `warnings` 并通过 `effectModel` / `effectThoughtLevel` 暴露，不静默降级。`reasoningEffort` 固定 `'inherit'`（档位编码在模型 slug 中）。
+- **唯一权限边界 `session/request_permission`**：权限判定由注入的 `permissionPolicy`（`plugin/lib/agy-permission.js`）按角色能力分为 `readonly` 与 `workspace-write`（`dev`）两类并 fail-closed：① `think` 放行；`read`/`search` 指定路径须位于 `cwd` 内（无路径 `search` 放行、无路径 `read` 拒绝）；② `edit`/`delete`/`move` 在 `readonly` 下一律拒绝，在 `workspace-write` 下须位于 `cwd` 内且（若给 `writeSet`）命中白名单；③ `execute` 在 `readonly` 下拒绝，在 `workspace-write` 下交注入的 `commandCheck` 审核；④ `fetch` 与未知/缺路径写操作一律拒绝（含工作区外路径与 `~/.gemini/.../brain/`）。允许回 `allow_once` 选项，拒绝回 `reject_once`（策略抛错或缺省同样拒绝）并累计 `deniedPermissionCount`。注意 `writeSet` 对 `workspace-write` 的 shell 写入仍是软约束（由 `commandCheck` 审命令、非路径沙箱），与 DSH 提示词级写集约束一致。
+- **内存句柄、超时与取消**：运行句柄保存在进程内 `Map<runId, handle>`（`runId = agy-<role>-<uuid>`），状态为 `running` / `completed` / `failed` / `canceled` / `timed_out`；`storage` 只保存精简摘要并在启动时把非终态遗留记录对账为 `failed`。`totalTimeoutSec` 到点触发取消与强杀并结算 `timed_out`；取消先发 `session/cancel` 通知，5s 宽限后按进程组/SIGTERM、再 2s 后 SIGKILL 升级，子进程退出时 reject 所有 pending RPC 请求。终态结算立即释放并发槽位；`status` 映射 `end_turn`/缺省 → `completed`、`cancelled`/`canceled` → `canceled`、`max_tokens`/`max_turn_requests`/`refusal` 及其他未知 → `failed`（记 warning）。
+- **等待、去重与 6 KiB 载荷预算**：`agy_wait(runId, timeoutSec=120)`（`timeoutSec` 夹到 `1..300`）先校验句柄存在（否则 `AGY_RUN_NOT_FOUND`）与 `parentSessionId` 归属（否则 `AGY_OWNERSHIP_DENIED`）。非终态返回 `{ runId, status:'running', terminal:false, progress:{ elapsedSec, lastUpdateAt, toolCallCount, lastToolLabel } }`；同 `(runId, timeoutSec)` 在 **15 秒**内重复等待返回 `{ deduped: true, hint }`（已终态则直接返回终态，不被去重遮蔽）。终态返回 `{ runId, status, terminal:true, role, model, effectModel, effectThoughtLevel, text, durationMs, toolCallCount, deniedPermissionCount, structured, warnings, ... }`：`text` 为聚合的 `agent_message_chunk` 文本；`structured` 是从 `text`（优先最后一个 ```json 围栏、否则最后一个平衡顶层对象）容错提取 JSON 的结果 `{ ok, value?, error? }`，`ok:true` 仅表示 JSON 解析成功，主代理仍须核对字段。整个终态 JSON 超过 **6 KiB** 时二分截断 `text` 并标 `truncated: true`，必要时进一步精简 `warnings`/`structured`，极端情况只保留 `{ runId, status, terminal, truncated }`。**不再有磁盘 `final.json` / `final_file` 兜底产物**；遇到 `truncated` 或 `structured.ok === false` 时不得假造完整结构化结果，应收窄 brief 或重跑。`agy_cancel` 幂等：已终态返回 `{ canceled:false, idempotent:true }`，在途取消返回 `{ status:'canceled', canceled:true }`。常见错误码还包括 `AGY_START_FAILED`、`AGY_PROCESS_EXITED`、`AGY_PROTOCOL_ERROR`、`AGY_TIMEOUT`、`AGY_CANCELED`、`AGY_RPC_ERROR` 与 `AGY_NOT_AUTHENTICATED`（后者提示先运行 `agy` 或 `agy acp --login` 登录）。
+- **ACP 通知与服务端请求**：只把 `session/update` 聚合进内部状态（忽略 `available_commands_update` 等无关通知以免污染文本/进度）；除 `session/request_permission` 外，任何带 `id` 的服务端请求一律回复 `-32601 Method not found`，避免对端挂起。
+- **业务提示词与统一审查标准注入**：`agy` 路径业务模板与 schema 位于 `plugin/lib/prompts/{common,design,review}-prompt.md` 与 `{design,review}.schema.json`，由 `role-delegation.js` 调用 `plugin/lib/role-prompt.js` 的 `composeAgyPrompt` 组装为纯文本 brief（`design`/审查角色使用模板，其余角色仅拼规格/写集头部）后交给 `agy-provider`（`agy-provider` 不读模板）。`review` 系提示词中的 `{{REVIEW_BAR}}` 占位在组装时直接注入 `skills/puredev/references/review-bar.md` 的标记区间正文，与 DSH 审查共用同一审查标准；原 `scripts/sync-review-bar.mjs` 与 `skills/pureagy/assets/review-bar.md` 同步副本已删除。
+- **规格锚定与规格外形态信号（`specRef` / `writeSet`）**：`delegate_dev` 支持可选 `specRef` 与 `writeSet`（1..64 条经 `resolveRealWithTail` 校验严格落在工作区内的相对路径），在开发 brief 头部注入 `冻结规格（specRef）` 施工约束与 `授权写集（writeSet）` 提示词软约束；`delegate_review` 传入 `specRef` 时注入 `冻结规格（specRef）：<path>` 与 `specScope: "out-of-spec"` 指示。`agy` 审查角色且带 `specRef` 时，若 `structured.ok === true` 且 `structured.value.findings` 中 `specScope === 'out-of-spec'` 的条数 `N > 0`，终态额外返回 `outOfSpecCount` 与 `outOfSpecNotice`。`design` 提示词要求输出 `non_goals`、`validation_boundary`、`change_manifest` 与闭合 `test_plan`（`budget` / `e2e_cases` / `do_not_test`）等 schema 字段。
 
 ### 3.4 配置 Schema、RPC 与审计协议
 
 - **角色与工作流 Config（`.volatile()`）**：顶层字段为 `roles`（7 个角色档：`scout` / `design` / `designReview` / `dev` / `review` / `standaloneReview` / `research`）与 `workflow`（`defaultDesignRounds`、`defaultReviewRounds`、`maxActiveShards`，均为 `1..20` 整数）。
-  - `runner: "dsh_subagent"`：`{ runner, provider, model, reasoningEffort }`，派发前经 Host `subagentModelSelection` 白名单预检；`reasoningEffort` 支持 `inherit|none|minimal|low|medium|high|xhigh|max`（默认 `high`）。
-  - `runner: "pureagy"`：`{ runner, model, reasoningEffort: "inherit", totalTimeoutSec }`，推理档位随模型名后缀传递。
-  - **加载恢复与写入严格边界**：Cordis Loader `Schema.transform`、`apply()` 启动加载及热更新（`loader/volatile-update` / `config/update`）对持久化中的旧版/未知/越界字段按字段回退默认并输出告警（跨角色非法 `runner` 整角色回退默认），避免升级阻断插件启动；所有写入路径（`normalizePureConfig`、`updateWithMeta`、`/dsh-pure` `config/save`、`/pure-config save`）始终严格校验并拒绝未知或非法键。
-- **Plugins 页配置卡（`plugins.bundle.config`）**：通过 `plugin/settings-rpc.js` 在 `connection.rpc.handle('/dsh-pure', ...)` 提供 owner-only RPC（`config/get`、`config/save`、`models/list`，请求上限 64 KiB、响应上限 512 KiB，不写会话日志）。`agy models`（一次约 4 秒的网络探测）只在持久缓存 `$DSH_HOME/cache/dsh-pure/agy-models.json` 不存在/不可用时才执行；该缓存无有效期，唯一续期方式是 `models/list { refresh: true }`（设置卡「刷新模型列表」按钮，重探成功后重写缓存并重新拉取列表），进程内另有 30 秒内存复用仅用于减少重复读盘。缓存只保存 slug（读取时按 slug 字符集复校验、去重、上限 500 条）。按「设计 / 开发 / 独立审查」三场景与辅助角色分组；模型下拉与官方子智能体设置同源（`modelController.catalog()` + `subagentModelSelection.allowedRoutes()`，`catalog_fallback` 仅作未授权预览）。PureAGY 角色的模型字段是 `<select>`（「留空使用 agy 默认模型」+ `agy models` 目录全部 slug；配置值不在目录时额外保留该值并标注），目录不可用（`agy` 缺失/离线/目录为空）时回退为手填文本框。目录可用时不能手填目录外模型，`agy models` 新增的模型需点「刷新模型列表」后才会出现在选项中。
+  - `provider !== "agy"`（DSH 子代理路径）：`{ provider, model, reasoningEffort }`，不含 `totalTimeoutSec`；`provider` 为 `'inherit'` 或合法 DSH provider id，`model` 为 `'inherit'` 或安全 slug，`reasoningEffort` 支持 `inherit|none|minimal|low|medium|high|xhigh|max`；非 inherit 模型路由在派发前经 Host `subagentModelSelection` 白名单预检。
+  - `provider: "agy"`：`{ provider, model, reasoningEffort: "inherit", totalTimeoutSec }`（约束见 §3.3），推理档位随模型 slug 后缀传递。
+  - **加载恢复与写入严格边界**：加载时先把旧版含 `runner` 的角色配置迁移为 `provider` 并剥离 `runner`；Cordis Loader `Schema.transform`、`apply()` 启动加载及热更新（`loader/volatile-update` / `config/update`）对持久化中的旧版/未知/越界字段按字段回退默认并输出告警，避免升级阻断插件启动；所有写入路径（`normalizePureConfig`、`updateWithMeta`、`/dsh-pure` `config/save`、`/pure-config save`）始终严格校验并拒绝未知或非法键。
+- **Plugins 页配置卡（`plugins.bundle.config`）**：通过 `plugin/settings-rpc.js` 在 `connection.rpc.handle('/dsh-pure', ...)` 提供 owner-only RPC（`config/get`、`config/save`、`models/list`，请求上限 64 KiB、响应上限 512 KiB，不写会话日志）。`agy models` 只在持久缓存 `$DSH_HOME/cache/dsh-pure/agy-models.json` 不存在/不可用时才执行；该缓存无有效期，唯一续期方式是 `models/list { refresh: true }`（设置卡「刷新模型列表」按钮，重探成功后重写缓存并重新拉取列表），进程内另有 30 秒内存复用仅用于减少重复读盘。`models/list` 并列返回 DSH 授权目录（`dshCatalog` / `dshAuthorized`）与 `agyCatalog`（`{ provider:'agy', providerName:'Antigravity (agy)', model, modelName }`）及 `agyStatus: { available, models, error }`，`agy` 模型不混入 DSH 授权目录；缓存只保存 slug（读取时复校验、去重、上限 500 条）。配置卡按「设计 / 开发 / 独立审查」三场景与辅助角色分组，Provider 下拉含 `inherit` / `agy` / DSH provider；`provider === 'agy'` 时模型下拉取 `agyCatalog`（目录不可用时回退手填），推理档位显示「随模型档位」（`inherit`）并暴露 `totalTimeoutSec`（30..7200），不再提供旧版 runner 切换开关。
 - **会话审计与命令（`plugin/commands.js`）**：注册 `pure-config`、`pure-models`、`pure-audit`，全部设 `recordInput: false`、采用 `schemaVersion: 1` JSON 输入/输出信封，入参在 `JSON.parse` 前硬限 64 KiB UTF-8 字节、输出硬限 32 KiB（`pure-models` 信封同 `models/list` 支持 `refresh: true` 强制重探，非布尔值报错）。会话面板仅在手动刷新时调用 `pure-audit`（目标 ≤4 KiB）：优先读取 `ctx.sessionProjections`（回退 `ctx.tokenMeter`）统计启发式 token/上下文分布，以受限并发（4）读取子 Session 并释放 `SessionObservation` 租约，输出最近 ≤12 条 `delegations` 摘要与 `hasDevWithoutReview` 告警；子代理会话返回 `session/agent-busy` 时由客户端映射为父会话查看提示。
 - **Web 客户端构建**：`client/index.tsx` 及兄弟模块经 `scripts/build-client.mjs`（esbuild）生成 `client/bundle.js`，由 `npm run check:client` 与 `npm test` 校验同步。
 
 ### 3.5 运行期护栏与 Preset 参数
 
 - **纯 JS 护栏（`plugin/guard.js` + `plugin/guard/`）**：
-  - `tools/pre-execute`：依次执行 `agy_run.py` 直启拦截、敏感路径（`.env`/凭据目录）拦截、写回护栏（`checkWritePayload`，阻断 `[REDACTED:<Rule>]` 计数增长、网关占位符与固定前缀密钥写入，始终启用）与 bash 启发式防呆/防卡死护栏（交互命令、无超时网络命令、破坏性操作等，受 `enableChecker` 控制）。
+  - `tools/pre-execute`：依次执行敏感路径（`.env`/凭据目录）拦截、写回护栏（`checkWritePayload`，阻断 `[REDACTED:<Rule>]` 计数增长、网关占位符与固定前缀密钥写入，始终启用）与 bash 启发式防呆/防卡死护栏（交互命令、无超时网络命令、破坏性操作等，受 `enableChecker` 控制）；不再包含旧 runner 脚本直启拦截。
   - `tools/execute` & `tools/post-execute`：基于 `guards/redaction-rules.json` 对工具输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。
-- **Preset 参数（`cordis.patch.yml`）**：`agent-instructions.maxBytes: 65536`；`bash-sandbox`（`timeoutMs: 60000` / `maxTimeoutMs: 600000` / `maxSpillBytes: 1`）；`compaction-basic.thresholdRatio: 0.68`；`tool-result-pruner`（`thresholdChars: 8192` / `headChars: 4096` / `tailChars: 1024`）；`tool-policy.allow` 含官方基础工具、5 个委派工具、`pure_get_config`、`pureagy_wait`/`pureagy_cancel`、4 个 subagent-control 工具与 `cua_run_code`。
+- **Preset 参数（`cordis.patch.yml`）**：`agent-instructions.maxBytes: 65536`；`bash-sandbox`（`timeoutMs: 60000` / `maxTimeoutMs: 600000` / `maxSpillBytes: 1`）；`compaction-basic.thresholdRatio: 0.68`；`tool-result-pruner`（`thresholdChars: 8192` / `headChars: 4096` / `tailChars: 1024`）；`tool-policy.allow` 含官方基础工具、5 个委派工具、`pure_get_config`、`agy_wait`/`agy_cancel`、4 个 subagent-control 工具与 `cua_run_code`。
 
 ---
 

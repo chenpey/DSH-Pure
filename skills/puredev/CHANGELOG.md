@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.18.0 更新说明（2026-12-26）
+
+按中版本升级：`@local/dsh-pure` 0.17.0→0.18.0（含破坏性变更，见下）。
+破坏性：角色配置移除 `runner` 字段（旧 `runner: "pureagy"` 自动迁移为 `provider: "agy"`）；`pureagy_wait`/`pureagy_cancel` 更名为 `agy_wait`/`agy_cancel`；`models/list` 的 `pureagyCli` 改为 `agyStatus` + `agyCatalog`；审计字段 `pureagy` 改为 `agy`；包内删除 `skills/pureagy/`、`plugin/lib/pureagy-runner.js`、`scripts/sync-review-bar.mjs` 与 npm 脚本 `sync:review-bar`。
+
+### `agy` provider（`agy acp`）迁移
+
+- DSH-Pure 废除旧版只读 runner 二元结构与 Python `agy_run.py` 进程托管，统一以角色 `provider` 路由：非 `'agy'` 走 DSH 子代理，`'agy'` 走 `agy acp`（ACP v1 stdio）适配器；配置形状改为 `{ provider, model, reasoningEffort, totalTimeoutSec }`（`provider === 'agy'` 时 `reasoningEffort` 固定 `'inherit'`）。原 `pureagy` 技能与 runner 脚本随包删除，包内仅保留 `puredev` 与 `easyresearch` 技能（`SHADOWED_SKILLS` 与卸载器仍保留 `pureagy` 遗留清理项）。
+- 监督工具更名并收敛为 `agy_wait` / `agy_cancel`：基于内存运行句柄、归属校验、15 秒同参去重、6 KiB 终态载荷预算与幂等取消；不再有磁盘 `final_file` 兜底。`specRef` 与 `writeSet` 软约束保留，`agy` 审查终态按 `specScope: "out-of-spec"` 计数返回 `outOfSpecCount`。
+- 业务提示词模板迁至 `plugin/lib/prompts/`；审查标准继续以 `references/review-bar.md` 标记区间为单一真源，运行时直接注入 `{{REVIEW_BAR}}` 占位，删除 `sync-review-bar` 同步脚本。冷路径参考由 `references/pureagy.md` 更名并重写为 [agy.md](references/agy.md)。下方历史版本条目保留当时的 `pureagy` 名称与脚本路径，仅作历史记录。
+
 ## 2.52.0 更新说明（2026-12-26）
 
 针对“独立设计指导 Flash 级轻量模型落地开发”收紧设计锚点契约、单次边界防错与闭合 E2E 测试矩阵，在 `delegate_dev` 补齐 `specRef` 与 `writeSet` 提示词软约束头注入，并升级审查高信噪快收敛规程。按中版本升级：PureDev 2.51.0→2.52.0、Pureagy 0.13.0-dsh-pure→0.14.0-dsh-pure。
