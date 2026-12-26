@@ -7,7 +7,9 @@
  * in `plugin/guard/`:
  *  - `rules.js`         redaction rule pack loading/verification + sanitizers
  *  - `path-guard.js`    sensitive path detection (`.env*`, credential dirs)
- *  - `command-guard.js` anti-hang / dangerous-op / secret bash + write guardrails
+ *  - `command-guard.js` anti-hang / dangerous-op / secret bash guardrails
+ *  - `write-guard.js`   write/edit payload guardrails (redaction write-back, placeholders, secrets)
+ *  - `readonly-shell.js` strict fail-closed read-only shell allowlist (agy read-only roles)
  *  - `result-guard.js`  tool result redaction decision core
  *
  * Redaction boundary (three layers, never blurred):
@@ -26,13 +28,14 @@
  *    unknown field name, or a non-patterned random value, is not guaranteed to be
  *    recognised by the local rules.
  *
- * This file only wires the four `tools/*` hooks and adapts their envelopes.
+ * This file only wires the five `tools/*` hooks and adapts their envelopes.
  */
 import { basename } from 'node:path'
 import { isPlainObject, isRecord } from './lib/shared.js'
 import { loadRulePack, redactText } from './guard/rules.js'
 import { cwdOf, isSensitivePath } from './guard/path-guard.js'
-import { checkCommand, checkWritePayload } from './guard/command-guard.js'
+import { checkCommand } from './guard/command-guard.js'
+import { checkWritePayload } from './guard/write-guard.js'
 import { evaluateToolResult } from './guard/result-guard.js'
 
 export { checkCommand, checkWritePayload, isSensitivePath, loadRulePack, redactText }
