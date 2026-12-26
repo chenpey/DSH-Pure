@@ -64,6 +64,7 @@ function makeFixture({ agents = '<!-- dsh-pure:managed source=rules/base.md -->\
   writeFileSync(join(dshHome, '.dsh-pure-backups', 'stamp', 'manifest.json'), '{}')
   mkdirSync(join(dshHome, 'cache', 'dsh-pure'), { recursive: true })
   writeFileSync(join(dshHome, 'cache', 'dsh-pure', 'agy-models.json'), '{"savedAt":1,"models":["agy-1"]}\n')
+  // Legacy pureagy temp artifacts (removed in v0.18) must still be cleaned up.
   mkdirSync(join(tmpDir, 'dsh-pure-pureagy', 'run-1'), { recursive: true })
   mkdirSync(join(tmpDir, 'pureagy-abcdef12'), { recursive: true })
   writeFileSync(join(tmpDir, 'pureagy-detached-abc123.log'), 'log')

@@ -43,62 +43,49 @@ test('cordis.patch.yml exposes only 1 visible preset dsh-pure, mounts bundledSki
   assert.ok(!/^\s*-\s+subagent\s*$/mu.test(yaml), 'policy allowlist must not include generic subagent')
 })
 
-test('discriminated union config enforces runner rules and separates DSH provider from pureagy', () => {
+test('unified provider role config enforces agy and DSH provider rules and new defaults', () => {
   const defaults = normalizePureConfig({})
-  assert.equal(defaults.roles.dev.runner, 'dsh_subagent')
-  assert.equal(defaults.roles.design.runner, 'pureagy')
-  assert.equal(defaults.roles.review.runner, 'pureagy')
-  assert.equal(defaults.roles.designReview.runner, 'pureagy')
-  assert.equal(defaults.roles.standaloneReview.runner, 'pureagy')
-  // pureagy couples model and effort: the slug suffix carries the tier.
-  assert.equal(defaults.roles.design.reasoningEffort, 'inherit')
-  assert.equal(defaults.roles.designReview.reasoningEffort, 'inherit')
-  assert.equal(defaults.roles.review.reasoningEffort, 'inherit')
-  assert.equal(defaults.roles.standaloneReview.reasoningEffort, 'inherit')
-  // DSH subagent roles share the default effort (high); `off` is retired.
+  assert.deepEqual(DEFAULT_CONFIG.roles.design, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  for (const role of ['design', 'designReview', 'review', 'standaloneReview']) {
+    assert.deepEqual(defaults.roles[role], { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+    assert.equal(Object.hasOwn(defaults.roles[role], 'runner'), false)
+  }
+  for (const role of ['scout', 'dev', 'research']) {
+    assert.deepEqual(defaults.roles[role], { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
+  }
   assert.equal(DEFAULT_ROLE_EFFORT, 'high')
   assert.equal(EFFORTS.includes('off'), false)
-  for (const role of ['scout', 'dev', 'research']) {
-    assert.equal(defaults.roles[role].reasoningEffort, 'high', `${role} must default to high`)
-  }
   assert.equal(Object.hasOwn(defaults, 'budgets'), false)
-  assert.equal(defaults.roles.designReview.provider, undefined)
-  const flexible = normalizePureConfig({ roles: { designReview: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'review-model', reasoningEffort: 'high' } } })
-  assert.equal(flexible.roles.designReview.runner, 'dsh_subagent')
-  assert.equal(flexible.roles.designReview.model, 'review-model')
-  assert.throws(() => validateRoleConfig('designReview', { runner: 'pureagy', provider: 'x' }), /must not specify DSH provider/)
-  assert.throws(() => validateRoleConfig('dev', { runner: 'pureagy', model: 'x', reasoningEffort: 'inherit' }), /not allowed/)
   assert.equal(defaults.workflow.defaultReviewRounds, 2)
   assert.equal(defaults.workflow.defaultDesignRounds, 2)
   assert.equal(defaults.workflow.maxActiveShards, 6)
 
-  // dev, scout, research MUST NOT allow pureagy
-  for (const role of ['dev', 'scout', 'research']) {
-    assert.throws(
-      () => validateRoleConfig(role, { runner: 'pureagy', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
-      /not allowed/,
-    )
+  // All 7 roles allow provider: 'agy' with default ('') or composite slug models.
+  for (const role of ['scout', 'design', 'designReview', 'dev', 'review', 'standaloneReview', 'research']) {
+    assert.deepEqual(validateRoleConfig(role, { provider: 'agy', model: '', reasoningEffort: 'inherit' }), {
+      provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200,
+    })
+    assert.equal(validateRoleConfig(role, { provider: 'agy', model: 'gemini-4-neon-high' }).model, 'gemini-4-neon-high')
+    assert.throws(() => validateRoleConfig(role, { provider: 'agy', model: 'inherit' }), /must not be "inherit"/)
+    assert.throws(() => validateRoleConfig(role, { provider: 'agy', model: '-foo' }), /must not start with "-"/)
+    assert.throws(() => validateRoleConfig(role, { provider: 'agy', reasoningEffort: 'high' }), /reasoningEffort must be "inherit"/)
+    assert.throws(() => validateRoleConfig(role, { provider: 'agy', totalTimeoutSec: 29 }), /30\.\.7200/)
+    assert.throws(() => validateRoleConfig(role, { provider: 'agy', totalTimeoutSec: 7201 }), /30\.\.7200/)
+    assert.equal(validateRoleConfig(role, { provider: 'agy', totalTimeoutSec: 30 }).totalTimeoutSec, 30)
+    assert.equal(validateRoleConfig(role, { provider: 'agy', totalTimeoutSec: 7200 }).totalTimeoutSec, 7200)
   }
 
-  // pureagy MUST NOT accept DSH provider field
-  assert.throws(
-    () => validateRoleConfig('design', { runner: 'pureagy', provider: 'deepseek', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }),
-    /must not specify DSH provider/,
-  )
-
-  // pureagy pins reasoning effort to "inherit" (model slug carries the tier)
-  assert.throws(
-    () => validateRoleConfig('design', { runner: 'pureagy', model: 'gemini-pro', reasoningEffort: 'high' }),
-    /reasoningEffort must be "inherit"/,
-  )
-  assert.equal(validateRoleConfig('design', { runner: 'pureagy', model: 'gemini-pro' }).reasoningEffort, 'inherit')
-  assert.equal(validateRoleConfig('standaloneReview', { runner: 'pureagy', model: 'gemini-pro-high' }).model, 'gemini-pro-high')
-
-  // dsh_subagent MUST NOT accept totalTimeoutSec
-  assert.throws(
-    () => validateRoleConfig('dev', { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit', reasoningEffort: 'medium', totalTimeoutSec: 600 }),
-    /must not specify totalTimeoutSec/,
-  )
+  // DSH providers keep DSH rules: provider id charset, no totalTimeoutSec, EFFORTS allowed.
+  assert.throws(() => validateRoleConfig('dev', { provider: 'magpie', totalTimeoutSec: 600 }), /must not specify totalTimeoutSec/)
+  assert.throws(() => validateRoleConfig('dev', { provider: 'bad provider!' }), /not a valid provider id/)
+  assert.deepEqual(validateRoleConfig('dev', { provider: 'magpie', model: 'm1', reasoningEffort: 'medium' }), {
+    provider: 'magpie', model: 'm1', reasoningEffort: 'medium',
+  })
+  const flexible = normalizePureConfig({ roles: { designReview: { provider: 'deepseek-official', model: 'review-model', reasoningEffort: 'high' } } })
+  assert.equal(flexible.roles.designReview.provider, 'deepseek-official')
+  assert.equal(flexible.roles.designReview.model, 'review-model')
+  // Legacy `runner` field is no longer part of the schema on write.
+  assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'x' }), /unknown field "runner"/)
 })
 
 test('pureConfig supports volatile in-place updates and persists via configEditor.edit()', async () => {
@@ -116,10 +103,10 @@ test('pureConfig supports volatile in-place updates and persists via configEdito
     ...DEFAULT_CONFIG,
     roles: {
       ...DEFAULT_CONFIG.roles,
-      design: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'high' },
+      design: { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'high' },
     },
   })
-  assert.equal(updated.roles.design.runner, 'dsh_subagent')
+  assert.equal(updated.roles.design.provider, 'deepseek-official')
   assert.equal(svc.getRole('design').model, 'deepseek-r1')
   assert.equal(edits.length, 1)
   assert.equal(edits[0].id, 'pure-config')
@@ -144,36 +131,34 @@ test('config rejects unknown fields, unknown roles, and typo keys instead of sil
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, extra: 1 }), /unknown top-level field "extra"/)
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, roles: { ...DEFAULT_CONFIG.roles, developer: DEFAULT_CONFIG.roles.dev } }), /unknown role "developer"/)
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, workflow: { ...DEFAULT_CONFIG.workflow, reviewRounds: 3 } }), /unknown field "reviewRounds"/)
-  assert.throws(() => validateRoleConfig('dev', { runner: 'dsh_subagent', maxSteps: 1 }), /unknown field "maxSteps"/)
+  assert.throws(() => validateRoleConfig('dev', { maxSteps: 1 }), /unknown field "maxSteps"/)
   assert.throws(
-    () => validateRoleConfig('dev', { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'off' }),
+    () => validateRoleConfig('dev', { provider: 'p', model: 'm', reasoningEffort: 'off' }),
     /must be one of/,
   )
+  // Migration leaves DSH effort values untouched (load recovery handles invalid ones).
   assert.equal(
-    migrateLegacyRoleConfig({ runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'off' }, 'dev').reasoningEffort,
-    'high',
+    migrateLegacyRoleConfig('dev', { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'off' }).reasoningEffort,
+    'off',
   )
-  // Missing `runner` falls back to the role default (dsh_subagent for dev) before retiring `off`.
-  assert.equal(migrateLegacyRoleConfig({ reasoningEffort: 'off' }, 'dev').reasoningEffort, 'high')
-  // Explicit non-default efforts stay untouched on migration.
   assert.equal(
-    migrateLegacyRoleConfig({ runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'low' }, 'dev').reasoningEffort,
+    migrateLegacyRoleConfig('dev', { provider: 'p', model: 'm', reasoningEffort: 'low' }).reasoningEffort,
     'low',
   )
-  // Load-time migration also normalizes a persisted DSH `off` to the default effort.
+  // Load-time field recovery normalizes an invalid persisted DSH `off` to the default effort.
   const services = new Map()
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
-  applyConfig(ctx, { roles: { dev: { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: 'off' } } })
+  applyConfig(ctx, { roles: { dev: { provider: 'p', model: 'm', reasoningEffort: 'off' } } })
   assert.equal(services.get('pureConfig').getRole('dev').reasoningEffort, 'high')
-  assert.throws(() => validateRoleConfig('dev', { runner: 'dsh_subagent', model: 'm', reasoningEffort: 'high', provider: 'p', totalTimeoutSec: 10 }), /must not specify totalTimeoutSec/)
+  assert.equal(services.get('pureConfig').getRole('dev').model, 'm')
+  assert.throws(() => validateRoleConfig('dev', { model: 'm', reasoningEffort: 'high', provider: 'p', totalTimeoutSec: 10 }), /must not specify totalTimeoutSec/)
   assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/)
-  assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'bad model', reasoningEffort: 'inherit' }), /whitespace or control/)
-  assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'ok', reasoningEffort: 'off' }), /reasoningEffort must be "inherit"/)
-  assert.equal(validateRoleConfig('design', { runner: 'pureagy', model: 'ok', reasoningEffort: 'inherit' }).reasoningEffort, 'inherit')
+  assert.throws(() => validateRoleConfig('design', { provider: 'agy', model: 'bad model' }), /whitespace or control/)
+  assert.throws(() => validateRoleConfig('design', { provider: 'agy', model: 'ok', reasoningEffort: 'off' }), /reasoningEffort must be "inherit"/)
+  assert.equal(validateRoleConfig('design', { provider: 'agy', model: 'ok' }).reasoningEffort, 'inherit')
 })
 
-test('migrateLegacyConfig strips budgets and normalizes pureagy roles on load; writes stay strict', async () => {
-  // A retired budgets-only config (no roles) must still migrate cleanly.
+test('migrateLegacyConfig strips budgets and migrates legacy runner roles on load; writes stay strict', async () => {
   const budgetsOnly = migrateLegacyConfig({ budgets: { dev: { maxModelSteps: 50 } } })
   assert.equal(Object.hasOwn(budgetsOnly, 'budgets'), false)
 
@@ -183,31 +168,35 @@ test('migrateLegacyConfig strips budgets and normalizes pureagy roles on load; w
       ...DEFAULT_CONFIG.roles,
       design: { runner: 'pureagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
       review: { runner: 'pureagy', model: 'gemini-4-neon-high', reasoningEffort: 'off', totalTimeoutSec: 1200 },
+      dev: { runner: 'dsh_subagent', provider: 'magpie', model: 'm1', reasoningEffort: 'medium' },
     },
     budgets: { design: { maxModelSteps: 9 }, review: { maxToolCalls: 1 } },
   }
   const migrated = migrateLegacyConfig(legacy)
   assert.equal(Object.hasOwn(migrated, 'budgets'), false)
-  assert.equal(Object.hasOwn(migrated.roles.design, 'provider'), false)
-  assert.equal(migrated.roles.design.reasoningEffort, 'inherit')
-  assert.equal(migrated.roles.review.reasoningEffort, 'inherit')
-  // Model slug suffixes are passed through untouched (agy owns the tier).
-  assert.equal(migrated.roles.review.model, 'gemini-4-neon-high')
+  assert.deepEqual(migrated.roles.design, { provider: 'agy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  assert.deepEqual(migrated.roles.review, { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  assert.deepEqual(migrated.roles.dev, { provider: 'magpie', model: 'm1', reasoningEffort: 'medium' })
 
   const services = new Map()
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
   applyConfig(ctx, legacy)
   const svc = services.get('pureConfig')
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
+  assert.equal(svc.getRole('review').provider, 'agy')
   assert.equal(svc.getRole('review').reasoningEffort, 'inherit')
   assert.equal(svc.getRole('design').model, 'gemini-helium-high')
-  assert.equal(svc.getRole('standaloneReview').runner, 'pureagy')
+  assert.equal(svc.getRole('standaloneReview').provider, 'agy')
   assert.equal(svc.getBudget, undefined)
   // Writes are strict: retired fields are rejected instead of silently migrated.
   await assert.rejects(() => svc.update({ ...svc.get(), budgets: {} }), /unknown top-level field "budgets"/)
   await assert.rejects(
-    () => svc.update({ ...svc.get(), roles: { ...svc.get().roles, design: { runner: 'pureagy', model: 'x', reasoningEffort: 'high', totalTimeoutSec: 1200 } } }),
+    () => svc.update({ ...svc.get(), roles: { ...svc.get().roles, design: { provider: 'agy', model: 'x', reasoningEffort: 'high', totalTimeoutSec: 1200 } } }),
     /reasoningEffort must be "inherit"/,
+  )
+  await assert.rejects(
+    () => svc.update({ ...svc.get(), roles: { ...svc.get().roles, design: { runner: 'pureagy', model: 'x' } } }),
+    /unknown field "runner"/,
   )
 })
 
@@ -234,7 +223,7 @@ test('updateWithMeta returns per-call persisted and queues host config/update be
   assert.equal(svc.get().workflow.defaultReviewRounds, 7, 'host config/update must not be overwritten by the earlier save')
 })
 
-test('buildCordisConfigSchema supplies defaults for every runner and never marks runner required()', () => {
+test('buildCordisConfigSchema supplies defaults for every provider shape and never uses required()', () => {
   let requiredCalls = 0
   const node = extra => ({
     _default: undefined,
@@ -260,7 +249,7 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
   const loaderWarnings = []
   const schema = buildCordisConfigSchema(Schema, { warn: msg => loaderWarnings.push(msg) })
   assert.ok(schema)
-  assert.equal(requiredCalls, 0, 'runner fields must use defaults instead of required()')
+  assert.equal(requiredCalls, 0, 'provider fields must use defaults instead of required()')
   assert.deepEqual(schema._default, {})
   assert.ok(schema._fields.roles._default && typeof schema._fields.roles._default === 'object')
   assert.ok(schema._fields.workflow._default)
@@ -278,42 +267,31 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
     const roleNode = roleNodes[role]
     assert.equal(roleNode._inner._any, true, `role ${role} transform inner must accept any persisted value`)
     assert.equal(roleNode._preserve, true, `role ${role} transform must not double-invoke its callback`)
-    assert.ok(roleNode._default && typeof roleNode._default.runner === 'string', `role ${role} needs a default object`)
+    assert.ok(roleNode._default && typeof roleNode._default.provider === 'string', `role ${role} needs a default object`)
+    assert.equal(Object.hasOwn(roleNode._default, 'runner'), false)
+    // Every role schema accepts provider: 'agy' and rejects agy + non-inherit effort on write.
+    assert.equal(roleNode._transform({ provider: 'agy', model: '' }).provider, 'agy')
   }
-  // A partial pureagy-eligible role must resolve to the runner-correct shape
-  // (no provider default leaking from the pureagy|dsh_subagent union).
   const designNode = roleNodes.design
   assert.equal(typeof designNode._transform, 'function')
-  const pure = designNode._transform({ runner: 'pureagy', model: 'x' })
-  assert.equal(pure.runner, 'pureagy')
-  assert.equal(Object.hasOwn(pure, 'provider'), false)
-  assert.equal(pure.model, 'x')
-  assert.equal(pure.totalTimeoutSec, 1200)
-  const dsh = designNode._transform({ runner: 'dsh_subagent' })
-  assert.equal(dsh.provider, 'inherit')
+  const pure = designNode._transform({ provider: 'agy', model: 'x' })
+  assert.deepEqual(pure, { provider: 'agy', model: 'x', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  const dsh = designNode._transform({ provider: 'deepseek-official' })
+  assert.equal(dsh.provider, 'deepseek-official')
   assert.equal(dsh.model, 'inherit')
   assert.equal(dsh.reasoningEffort, 'high')
   assert.equal(Object.hasOwn(dsh, 'totalTimeoutSec'), false)
-  // Retired `off` effort on a DSH role is normalized to the default effort.
-  assert.equal(designNode._transform({ runner: 'dsh_subagent', reasoningEffort: 'off' }).reasoningEffort, 'high')
-  // DSH-only roles (`scout`/`dev`/`research`) recover cleanly in Loader while strict write validation still throws.
-  for (const dshOnlyRole of ['scout', 'dev', 'research']) {
-    const nodeRef = roleNodes[dshOnlyRole]
-    assert.equal(typeof nodeRef._transform, 'function', `${dshOnlyRole} schema must attach transform`)
-    const migrated = nodeRef._transform({ runner: 'dsh_subagent', reasoningEffort: 'off' })
-    assert.equal(migrated.reasoningEffort, 'high')
-    assert.throws(
-      () => validateRoleConfig(dshOnlyRole, { runner: 'dsh_subagent', totalTimeoutSec: 60 }),
-      /must not specify totalTimeoutSec/,
-    )
-    const recoveredCross = nodeRef._transform({ runner: 'dsh_subagent', provider: 'deepseek-official', model: 'm1', totalTimeoutSec: 60, maxSteps: 99 })
+  // Retired `off` effort on a DSH role recovers to the default effort without wiping other fields.
+  assert.equal(designNode._transform({ provider: 'deepseek-official', reasoningEffort: 'off', model: 'm' }).reasoningEffort, 'high')
+  assert.equal(designNode._transform({ provider: 'deepseek-official', reasoningEffort: 'off', model: 'm' }).model, 'm')
+  for (const role of ['scout', 'dev', 'research', 'design']) {
+    const nodeRef = roleNodes[role]
+    assert.throws(() => validateRoleConfig(role, { provider: 'magpie', totalTimeoutSec: 60 }), /must not specify totalTimeoutSec/)
+    const recoveredCross = nodeRef._transform({ provider: 'deepseek-official', model: 'm1', totalTimeoutSec: 60, maxSteps: 99 })
     assert.equal(recoveredCross.provider, 'deepseek-official')
     assert.equal(recoveredCross.model, 'm1')
     assert.equal(Object.hasOwn(recoveredCross, 'totalTimeoutSec'), false)
     assert.equal(Object.hasOwn(recoveredCross, 'maxSteps'), false)
-    // Disallowed runner in Loader resets the role to defaults without throwing.
-    const recoveredRunner = nodeRef._transform({ runner: 'pureagy', model: 'gemini-helium-high', totalTimeoutSec: 600 })
-    assert.deepEqual(recoveredRunner, DEFAULT_CONFIG.roles[dshOnlyRole])
   }
   // Workflow transform recovers out-of-range ints and drops unknown keys with warnings.
   const wfNode = schema._fields.workflow
@@ -322,14 +300,12 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
   assert.deepEqual(recoveredWf, { defaultReviewRounds: 2, defaultDesignRounds: 5, maxActiveShards: 6 })
   assert.ok(loaderWarnings.some(w => /ignored unknown field\(s\): maxSteps/u.test(w)))
   assert.ok(loaderWarnings.some(w => /workflow\.defaultReviewRounds had invalid value 0/u.test(w)))
-  // A legacy partial pureagy role without `runner` falls back to the role's
-  // default runner and is normalized to the pinned effort.
-  const legacyNoRunner = designNode._transform({ provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal' })
-  assert.equal(legacyNoRunner.runner, 'pureagy')
-  assert.equal(Object.hasOwn(legacyNoRunner, 'provider'), false)
-  assert.equal(legacyNoRunner.reasoningEffort, 'inherit')
-  // Legacy pureagy role fields must be migrated before validateRoleConfig:
-  // the Loader resolves Config before apply() can call migrateLegacyConfig().
+  // Cordis schema transform must pass legal agy shapes and reject agy + non-inherit effort on strict writes.
+  assert.deepEqual(designNode._transform({ provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }), {
+    provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200,
+  })
+  assert.equal(designNode._transform({ provider: 'agy', model: 'x', reasoningEffort: 'high', totalTimeoutSec: 1200 }).reasoningEffort, 'inherit')
+  // Legacy runner roles are migrated inside the Loader before validateRoleConfig runs.
   const legacy = designNode._transform({
     runner: 'pureagy',
     provider: 'legacy-provider',
@@ -337,18 +313,9 @@ test('buildCordisConfigSchema supplies defaults for every runner and never marks
     reasoningEffort: 'minimal',
     totalTimeoutSec: 1200,
   })
-  assert.equal(legacy.runner, 'pureagy')
-  assert.equal(Object.hasOwn(legacy, 'provider'), false)
-  assert.equal(legacy.model, 'gemini-helium-high')
-  assert.equal(legacy.reasoningEffort, 'inherit')
-  assert.equal(legacy.totalTimeoutSec, 1200)
+  assert.deepEqual(legacy, { provider: 'agy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
   assert.equal(
-    migrateLegacyRoleConfig({ runner: 'pureagy', provider: 'old', reasoningEffort: 'off', model: 'm-low' }, 'design').reasoningEffort,
-    'inherit',
-  )
-  // A partial legacy role without `runner` falls back to the role default runner.
-  assert.equal(
-    migrateLegacyRoleConfig({ provider: 'old', reasoningEffort: 'high' }, 'design').reasoningEffort,
+    migrateLegacyRoleConfig('design', { runner: 'pureagy', provider: 'old', reasoningEffort: 'off', model: 'm-low' }).reasoningEffort,
     'inherit',
   )
   // Exactly one volatile marker: the root config reference. DSH/Comsmokit
@@ -423,9 +390,9 @@ test('Cordis Loader schema recovers non-object persisted roles/workflow instead 
 
   // Legacy string/array role values and a string workflow must recover, not throw.
   const [recovered] = resolveNode({ roles: { dev: 'inherit', design: ['model'] }, workflow: 'default' }, schema)
-  assert.equal(recovered.roles.dev.runner, 'dsh_subagent')
+  assert.equal(recovered.roles.dev.provider, 'inherit')
   assert.equal(recovered.roles.dev.model, 'inherit')
-  assert.equal(recovered.roles.design.runner, DEFAULT_CONFIG.roles.design.runner)
+  assert.equal(recovered.roles.design.provider, DEFAULT_CONFIG.roles.design.provider)
   assert.deepEqual(recovered.workflow, DEFAULT_CONFIG.workflow)
   assert.ok(warnings.some(w => /roles\.dev fell back after validation error/u.test(w)))
   assert.ok(warnings.some(w => /roles\.design fell back after validation error/u.test(w)))
@@ -439,7 +406,7 @@ test('Cordis Loader schema recovers non-object persisted roles/workflow instead 
   // Valid persisted values still resolve, out-of-range ints recover, and unknown
   // role fields are reported (they are only visible once the inner no longer strips them).
   const [valid] = resolveNode({
-    roles: { design: { runner: 'pureagy', model: 'gemini-helium-high', totalTimeoutSec: 900 }, scout: { model: 'm1', maxSteps: 99 } },
+    roles: { design: { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 900 }, scout: { model: 'm1', maxSteps: 99 } },
     workflow: { defaultReviewRounds: 5, maxActiveShards: 99 },
   }, schema)
   assert.equal(valid.roles.design.model, 'gemini-helium-high')
@@ -514,7 +481,7 @@ test('pureConfig reads a Cordis root-volatile config ref and reacts to loader/vo
   }
   applyConfig(ctx, configRef)
   const svc = ctx.get('pureConfig')
-  assert.equal(svc.getRole('dev').runner, 'dsh_subagent')
+  assert.equal(svc.getRole('dev').provider, 'inherit')
 
   value = {
     ...DEFAULT_CONFIG,
@@ -537,7 +504,8 @@ test('pureConfig reads a Cordis root-volatile config ref and reacts to loader/vo
   assert.equal(svc.get().workflow.maxActiveShards, 6)
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
   assert.equal(svc.getRole('design').reasoningEffort, 'inherit')
-  assert.equal(Object.hasOwn(svc.getRole('design'), 'provider'), false)
+  assert.equal(svc.getRole('design').provider, 'agy')
+  assert.equal(Object.hasOwn(svc.getRole('design'), 'runner'), false)
 })
 
 test('saving through a loader volatile edit notifies listeners exactly once', async () => {
@@ -700,9 +668,9 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
   applyConfig(ctx, {
     legacyTopField: true,
     roles: {
-      dev: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'turbo', maxSteps: 99 },
-      design: { runner: ' pureagy ', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 900 },
-      unknownRole: { runner: 'dsh_subagent' },
+      dev: { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'turbo', maxSteps: 99 },
+      design: { provider: 'agy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 900 },
+      unknownRole: { provider: 'inherit' },
     },
     workflow: { defaultReviewRounds: 4, defaultDesignRounds: 3, maxActiveShards: 8, retiredFlag: 1 },
   })
@@ -715,7 +683,7 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
   assert.equal(svc.getRole('dev').model, 'deepseek-r1')
   assert.equal(svc.getRole('dev').provider, 'deepseek-official')
   assert.equal(svc.getRole('dev').reasoningEffort, DEFAULT_ROLE_EFFORT)
-  assert.equal(svc.getRole('design').runner, 'pureagy')
+  assert.equal(svc.getRole('design').provider, 'agy')
   assert.equal(svc.getRole('design').totalTimeoutSec, 900)
   assert.equal(svc.get().workflow.defaultReviewRounds, 4)
   assert.equal(svc.get().workflow.maxActiveShards, 8)
@@ -723,38 +691,40 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
   assert.equal(Object.hasOwn(svc.getRole('dev'), 'maxSteps'), false)
   await assert.rejects(() => svc.update({ ...svc.get(), legacyTopField: true }), /unknown top-level field/)
 
-  // Disallowed runner on a role resets the whole role to defaults (never copies mismatched fields).
-  const servicesMismatch = new Map()
-  const ctxMismatch = {
-    get: k => servicesMismatch.get(k),
-    provide: (k, v) => servicesMismatch.set(k, v),
+  // Invalid cross-provider fields drop only the offending field instead of resetting the whole role.
+  const servicesFieldDrop = new Map()
+  const ctxFieldDrop = {
+    get: k => servicesFieldDrop.get(k),
+    provide: (k, v) => servicesFieldDrop.set(k, v),
     on() {},
     logger: { warn: msg => warnings.push(msg) },
   }
-  applyConfig(ctxMismatch, {
+  applyConfig(ctxFieldDrop, {
     roles: {
-      dev: { runner: 'pureagy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 600 },
+      dev: { provider: 'magpie', model: 'm1', reasoningEffort: 'low', totalTimeoutSec: 600 },
+      design: { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'high', totalTimeoutSec: 600 },
     },
   })
-  assert.deepEqual(servicesMismatch.get('pureConfig').getRole('dev'), DEFAULT_CONFIG.roles.dev)
+  assert.deepEqual(servicesFieldDrop.get('pureConfig').getRole('dev'), { provider: 'magpie', model: 'm1', reasoningEffort: 'low' })
+  assert.deepEqual(servicesFieldDrop.get('pureConfig').getRole('design'), { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 600 })
 
-  // Null/empty runner is treated as unspecified so valid provider/model fields survive recovery.
-  const servicesNullRunner = new Map()
-  const ctxNullRunner = {
-    get: k => servicesNullRunner.get(k),
-    provide: (k, v) => servicesNullRunner.set(k, v),
+  // Null/empty provider is treated as invalid field-level input so valid model fields survive recovery.
+  const servicesNullProvider = new Map()
+  const ctxNullProvider = {
+    get: k => servicesNullProvider.get(k),
+    provide: (k, v) => servicesNullProvider.set(k, v),
     on() {},
     logger: { warn: msg => warnings.push(msg) },
   }
-  applyConfig(ctxNullRunner, {
+  applyConfig(ctxNullProvider, {
     roles: {
-      dev: { runner: null, provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'high' },
-      scout: { runner: '', provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'low' },
+      dev: { provider: null, model: 'deepseek-r1', reasoningEffort: 'high' },
+      scout: { provider: '', model: 'deepseek-chat', reasoningEffort: 'low' },
     },
   })
-  assert.equal(servicesNullRunner.get('pureConfig').getRole('dev').runner, 'dsh_subagent')
-  assert.equal(servicesNullRunner.get('pureConfig').getRole('dev').model, 'deepseek-r1')
-  assert.equal(servicesNullRunner.get('pureConfig').getRole('scout').model, 'deepseek-chat')
+  assert.equal(servicesNullProvider.get('pureConfig').getRole('dev').provider, 'inherit')
+  assert.equal(servicesNullProvider.get('pureConfig').getRole('dev').model, 'deepseek-r1')
+  assert.equal(servicesNullProvider.get('pureConfig').getRole('scout').model, 'deepseek-chat')
 
   // Hot-reload paths (`loader/volatile-update` and `config/update`) also recover per-field.
   const listeners = new Map()
@@ -770,7 +740,7 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
   const hotSvc = hotServices.get('pureConfig')
   hotValue = {
     ...DEFAULT_CONFIG,
-    roles: { ...DEFAULT_CONFIG.roles, dev: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'turbo' } },
+    roles: { ...DEFAULT_CONFIG.roles, dev: { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'turbo' } },
   }
   listeners.get('loader/volatile-update')()
   await new Promise(r => setImmediate(r))
@@ -779,7 +749,7 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
 
   listeners.get('config/update')({
     ...DEFAULT_CONFIG,
-    roles: { ...DEFAULT_CONFIG.roles, dev: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'deepseek-v3', reasoningEffort: 'bad-effort' } },
+    roles: { ...DEFAULT_CONFIG.roles, dev: { provider: 'deepseek-official', model: 'deepseek-v3', reasoningEffort: 'bad-effort' } },
   })
   await new Promise(r => setImmediate(r))
   assert.equal(hotSvc.getRole('dev').model, 'deepseek-v3')
@@ -798,15 +768,15 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
 })
 
 test('load recovery treats throwing role getters as absent while keeping other valid fields', () => {
-  const modelGetterRole = { runner: 'dsh_subagent', provider: 'deepseek-official', reasoningEffort: 'high' }
+  const modelGetterRole = { provider: 'deepseek-official', reasoningEffort: 'high' }
   Object.defineProperty(modelGetterRole, 'model', {
     enumerable: true,
     get() { throw new Error('model getter boom') },
   })
-  const runnerGetterRole = { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'low' }
-  Object.defineProperty(runnerGetterRole, 'runner', {
+  const providerGetterRole = { model: 'deepseek-r1', reasoningEffort: 'low' }
+  Object.defineProperty(providerGetterRole, 'provider', {
     enumerable: true,
-    get() { throw new Error('runner getter boom') },
+    get() { throw new Error('provider getter boom') },
   })
   const services = new Map()
   const ctx = {
@@ -815,21 +785,20 @@ test('load recovery treats throwing role getters as absent while keeping other v
     on() {},
     logger: { warn() {} },
   }
-  applyConfig(ctx, { roles: { dev: modelGetterRole, scout: runnerGetterRole } })
+  applyConfig(ctx, { roles: { dev: modelGetterRole, scout: providerGetterRole } })
   const svc = services.get('pureConfig')
   assert.equal(svc.getRole('dev').provider, 'deepseek-official')
   assert.equal(svc.getRole('dev').reasoningEffort, 'high')
   assert.equal(svc.getRole('dev').model, DEFAULT_CONFIG.roles.dev.model)
   assert.deepEqual(svc.getRole('scout'), {
-    runner: 'dsh_subagent',
-    provider: 'deepseek-official',
+    provider: 'inherit',
     model: 'deepseek-r1',
     reasoningEffort: 'low',
   })
 })
 
-test('loader warnings summarize disallowed runner strings instead of echoing them', () => {
-  const secretRunner = `sk-live-secret-runner-${'x'.repeat(5000)}`
+test('loader warnings summarize invalid provider strings instead of echoing them', () => {
+  const secretRunner = `bad-provider-${'x'.repeat(5000)}`
   const warnings = []
   const node = extra => ({
     default() { return this },
@@ -849,10 +818,12 @@ test('loader warnings summarize disallowed runner strings instead of echoing the
     transform: (inner, callback) => node({ _inner: inner, _transform: callback }),
   }
   const schema = buildCordisConfigSchema(Schema, { warn: msg => warnings.push(msg) })
-  const recovered = schema._fields.roles._union[0]._fields.dev._transform({ runner: secretRunner, provider: 'deepseek-official', model: 'deepseek-r1' })
-  assert.deepEqual(recovered, DEFAULT_CONFIG.roles.dev)
-  assert.ok(warnings.some(w => w.includes('is not allowed') && w.includes(`length=${secretRunner.length}`)))
-  assert.ok(warnings.every(w => !w.includes(secretRunner) && !w.includes('sk-live-secret-runner')))
+  const secretProvider = `1${secretRunner}`
+  const recovered = schema._fields.roles._union[0]._fields.dev._transform({ provider: secretProvider, model: 'deepseek-r1' })
+  assert.equal(recovered.provider, 'inherit')
+  assert.equal(recovered.model, 'deepseek-r1')
+  assert.ok(warnings.some(w => w.includes('not a valid provider id') && w.includes(`length=${secretProvider.length}`)))
+  assert.ok(warnings.every(w => !w.includes(secretProvider) && !w.includes('bad-provider')))
 })
 
 test('migrateLegacyConfig preserves __proto__ as an own property so normalizePureConfig rejects it', () => {
@@ -862,17 +833,35 @@ test('migrateLegacyConfig preserves __proto__ as an own property so normalizePur
   assert.throws(() => normalizePureConfig(migrated), /unknown role "__proto__"/)
 })
 
-test('migrateLegacyRoleConfig trims string runners and treats blank runners as unspecified', () => {
-  assert.deepEqual(
-    migrateLegacyRoleConfig({ runner: ' pureagy ', provider: 'x', model: 'gemini-pro', reasoningEffort: 'high' }, 'design'),
-    { runner: ' pureagy ', model: 'gemini-pro', reasoningEffort: 'inherit' },
-  )
-  assert.deepEqual(
-    migrateLegacyRoleConfig({ runner: '   ', provider: 'x', model: 'gemini-pro', reasoningEffort: 'high' }, 'design'),
-    { runner: '   ', model: 'gemini-pro', reasoningEffort: 'inherit' },
-  )
-  const unknownRole = { runner: '   ', provider: 'keep-provider', reasoningEffort: 'low' }
-  assert.equal(migrateLegacyRoleConfig(unknownRole, 'unknownRole'), unknownRole)
+test('migrateLegacyRoleConfig migrates legacy runners to provider, preserves shapes, and is idempotent', () => {
+  // runner: 'pureagy' -> provider 'agy', default timeout 1200, drop legacy provider & effort, keep string model.
+  const fromPureagy = migrateLegacyRoleConfig('design', {
+    runner: 'pureagy', provider: 'legacy', model: 'gemini-pro', reasoningEffort: 'high',
+  })
+  assert.deepEqual(fromPureagy, { provider: 'agy', model: 'gemini-pro', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  assert.deepEqual(migrateLegacyRoleConfig('design', fromPureagy), fromPureagy)
+  assert.deepEqual(validateRoleConfig('design', fromPureagy), fromPureagy)
+
+  // Missing/non-string model defaults to '' and missing timeout defaults to 1200; explicit timeout preserved.
+  assert.deepEqual(migrateLegacyRoleConfig('design', { runner: 'pureagy', totalTimeoutSec: 900 }), {
+    provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 900,
+  })
+  assert.equal(migrateLegacyRoleConfig('design', { runner: 'pureagy', model: 42 }).model, '')
+
+  // runner: 'dsh_subagent' -> strip runner, keep provider/model/reasoningEffort values untouched.
+  const fromDsh = migrateLegacyRoleConfig('dev', {
+    runner: 'dsh_subagent', provider: 'magpie', model: 'm1', reasoningEffort: 'low',
+  })
+  assert.deepEqual(fromDsh, { provider: 'magpie', model: 'm1', reasoningEffort: 'low' })
+  assert.deepEqual(migrateLegacyRoleConfig('dev', fromDsh), fromDsh)
+  assert.deepEqual(validateRoleConfig('dev', fromDsh), fromDsh)
+
+  // No runner -> untouched; other runner values -> untouched (rejected later by strict validation).
+  const noRunner = { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }
+  assert.equal(migrateLegacyRoleConfig('design', noRunner), noRunner)
+  const otherRunner = { runner: 'other', provider: 'keep', reasoningEffort: 'low' }
+  assert.equal(migrateLegacyRoleConfig('dev', otherRunner), otherRunner)
+  assert.throws(() => validateRoleConfig('dev', otherRunner), /unknown field "runner"/)
 })
 
 test('config/update drains a null payload and only applies the latest pending external update', async () => {
@@ -915,7 +904,7 @@ test('applyConfig load recovery summarizes dropped invalid fields in one warning
   }
   applyConfig(ctx, {
     roles: {
-      dev: { runner: 'dsh_subagent', provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: secret, totalTimeoutSec: 600 },
+      dev: { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: secret, totalTimeoutSec: 600 },
     },
   })
   const dev = services.get('pureConfig').getRole('dev')

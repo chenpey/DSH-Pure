@@ -1,8 +1,8 @@
 # 审查标准与审查角色
 
-所有代码审查实例（不论 `normal`/`full`、首审/复审/终审，`pureagy` 或 `dsh_subagent`）共用本文件定级，brief 与其他文件不得另立严重度口径。
+所有代码审查实例（不论 `normal`/`full`、首审/复审/终审，`agy` 或 `dsh_subagent`）共用本文件定级，brief 与其他文件不得另立严重度口径。
 
-下方 `review-bar:begin` 与 `review-bar:end` 之间为**唯一来源**，由 `node scripts/sync-review-bar.mjs` 原样同步到 `skills/pureagy/assets/review-bar.md` 并注入 pureagy 审查模板；只改此处，改后运行同步脚本（`--check` 只校验），契约测试会拦截不一致。区间内不放相对链接。
+下方 `review-bar:begin` 与 `review-bar:end` 之间为**唯一来源**，在运行时组装审查提示词时直接读取并注入 `plugin/lib/prompts/review-prompt.md` 的 `{{REVIEW_BAR}}` 占位；只改此处，契约测试会校验注入一致性。区间内不放相对链接。
 
 <!-- review-bar:begin -->
 ## 1. 审查目标

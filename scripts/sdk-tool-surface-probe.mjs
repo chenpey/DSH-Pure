@@ -180,9 +180,10 @@ export function apply(ctx, config = {}) {
     if (currentConfig) {
       const review = currentConfig.roles?.review
       configProbe = {
-        reviewRunner: review?.runner ?? null,
+        provider: review?.provider ?? null,
         reviewEffort: review?.reasoningEffort ?? null,
-        reviewHasProvider: review ? Object.hasOwn(review, 'provider') : null,
+        reviewHasRunner: review ? Object.hasOwn(review, 'runner') : null,
+        reviewTotalTimeoutSec: review?.totalTimeoutSec ?? null,
         hasBudgets: Object.hasOwn(currentConfig, 'budgets'),
       }
       const saveExec = await commands.execute(agent, '/pure-config ' + JSON.stringify({ schemaVersion: 1, op: 'save', config: currentConfig }), [], new AbortController().signal)

@@ -17,8 +17,12 @@ improvise error codes, or add defensive bloat.
   workspace modules, helpers, and patterns first; do not add speculative
   abstractions, unrequested config flags, compatibility wrappers, telemetry or
   observability boilerplate, or staged rollout switches unless requested.
-- Return **only** one JSON object conforming to the supplied schema. Do not wrap
+- Return **only** one JSON object conforming to the output schema below. Do not wrap
   it in Markdown code fences or add prose before/after it.
+
+# Output schema (authoritative)
+
+{{OUTPUT_SCHEMA}}
 
 # Web search (public, read-only)
 

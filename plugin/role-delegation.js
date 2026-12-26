@@ -2,35 +2,19 @@
  * DSH-Pure role delegation, `subagent/descriptor` truth-table enforcement,
  * and tool registration (`plugin/role-delegation.js`).
  *
- * The trusted Host `pureagy` runner lives in `plugin/lib/pureagy-runner.js`;
- * its helpers remain re-exported from this module for backwards compatibility.
+ * Roles with `provider: 'agy'` run over ACP via `plugin/lib/agy-provider.js`;
+ * roles with other providers use DSH `subagents.startActivation`.
  */
 import { randomUUID } from 'node:crypto'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS, REVIEW_STAGE_ROLES, ROLES } from './config.js'
 import { getService } from './ctx-service.js'
-import { TERMINAL_PUREAGY_STATUSES } from './state-store.js'
 import { isStrictlyInside, resolveRealWithTail } from './lib/shared.js'
 import { classifySession } from './lib/session-classifier.js'
-import {
-  compactPureagyFinalJson,
-  createPureagyRunner,
-  formatGoTimeoutSeconds,
-  isValidStructuredSuccess,
-  mapFinalStatusToRunStatus,
-  normalizeSpecRef,
-  readPureagyFinalStatus,
-  specRefBriefHeader,
-  validateControlledRunDir,
-} from './lib/pureagy-runner.js'
-
-export {
-  compactPureagyFinalJson,
-  formatGoTimeoutSeconds,
-  isValidStructuredSuccess,
-  mapFinalStatusToRunStatus,
-  validateControlledRunDir,
-}
+import { createAgyProvider } from './lib/agy-provider.js'
+import { buildAgyPermissionPolicy } from './lib/agy-permission.js'
+import { checkCommand } from './guard/command-guard.js'
+import { composeAgyPrompt, normalizeSpecRef, specRefBriefHeader, validateAgyStructuredShape } from './lib/role-prompt.js'
 
 export const name = 'dsh-pure-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
@@ -38,7 +22,7 @@ export const name = 'dsh-pure-role-delegation'
 export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService']
 
 const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill'])
-const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
+export const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
 export { DEFAULT_MAX_ACTIVE_SHARDS }
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
@@ -111,8 +95,8 @@ function makeJsonToolResult(payload) {
 
 /**
  * Validate an optional workspace-relative `cwd` against the active session
- * workspace. Shared by the pureagy Host Runner and dsh_subagent delegation so
- * the tool schema and both runners agree on the same boundary.
+ * workspace. Shared by the agy provider and dsh_subagent delegation so
+ * the tool schema and both providers agree on the same boundary.
  */
 function resolveWorkspaceCwd(agent, rawCwd) {
   const sessionCwd = agent?.session?.header?.cwd
@@ -196,7 +180,7 @@ function resolveWriteSet(workspaceCwd, rawWriteSet) {
  * actually delegated to (the only authoritative source for that report).
  */
 function roleModelOf(roleCfg) {
-  if (roleCfg?.runner === 'pureagy') return roleCfg.model || ''
+  if (roleCfg?.provider === 'agy') return roleCfg.model || ''
   if (roleCfg?.provider === 'inherit' && roleCfg?.model === 'inherit') return 'inherit'
   return `${roleCfg?.provider ?? ''}/${roleCfg?.model ?? ''}`
 }
@@ -286,24 +270,25 @@ export function createRoleDelegation(ctx, internals = {}) {
     return svc
   }
 
-  const makePureagyRunner = (onRunReserved = null) => createPureagyRunner({
-    ctx,
+  const agy = createAgyProvider({
     getStore,
-    pureagyRoot: internals.pureagyRoot,
-    agyRunnerPath: internals.agyRunnerPath,
-    pythonBin: internals.pythonBin,
-    spawnRunner: internals.spawnRunner,
-    now: internals.now,
-    startingGraceMs: internals.startingGraceMs,
-    resolveWorkspaceCwd,
-    roleModelOf,
-    roleToolLabel,
+    now,
+    agyBin: internals.agyBin,
+    clientFactory: internals.agyClientFactory,
+    permissionPolicyFor: ({ role, cwd, writeSet }) => buildAgyPermissionPolicy({
+      cwd,
+      canWrite: ROLE_TOOL_ALLOWLISTS[role].includes('write') || ROLE_TOOL_ALLOWLISTS[role].includes('edit'),
+      canShell: ROLE_TOOL_ALLOWLISTS[role].includes('bash'),
+      writeSet,
+      commandCheck: checkCommand,
+    }),
     makeToolError,
     makeJsonToolResult,
+    resolveWorkspaceCwd,
+    roleModelOf,
     reviewRoles: REVIEW_ROLES,
-    onRunReserved,
+    validateAgyStructuredShape,
   })
-  const pureagy = makePureagyRunner()
 
   /**
    * Fail-closed lockdown for an unverified or aborted subagent.
@@ -617,9 +602,36 @@ export function createRoleDelegation(ctx, internals = {}) {
     })
   }
 
-  // Default fallback TTL for legacy non-terminal pureagy records that were
-  // persisted without `hardDeadlineAt` (max role timeout 7200s + 30s grace + 60s buffer).
-  const LEGACY_PUREAGY_TTL_MS = (7200 + 30 + 60) * 1000
+  const dispatchAgyRole = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null) => {
+    void signal
+    const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
+    if (!cwdResolution.ok) {
+      return makeToolError(cwdResolution.reason, 'INVALID_CWD')
+    }
+    const writeSetResolution = role === 'dev' ? resolveWriteSet(cwdResolution.cwd, args?.writeSet) : { ok: true, paths: null }
+    if (!writeSetResolution.ok) {
+      return makeToolError(writeSetResolution.reason, 'INVALID_ARGS')
+    }
+    const specRef = (REVIEW_ROLES.has(role) || role === 'dev') ? normalizeSpecRef(args?.specRef) : ''
+    const rawPromptText = typeof args?.prompt === 'string' ? args.prompt : ''
+    if (!rawPromptText.trim()) {
+      return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
+    }
+    const promptText = composeAgyPrompt({ role, promptText: rawPromptText, specRef, writeSet: writeSetResolution.paths })
+    const mode = role === 'design' ? 'design' : (REVIEW_ROLES.has(role) ? 'review' : role)
+    return agy.dispatchAgy({
+      agent,
+      role,
+      roleCfg,
+      args: { ...args, cwd: cwdResolution.cwd, specRef },
+      promptText,
+      mode,
+      roleSlug: roleSlugFor(role),
+      writeSet: writeSetResolution.paths,
+      hasSpecRef: specRef !== '',
+      onHandleRegistered,
+    })
+  }
 
   const countActiveShards = async parentSessionId => {
     const store = getStore()
@@ -642,37 +654,9 @@ export function createRoleDelegation(ctx, internals = {}) {
         if (owner === parentSessionId) activeDsh++
       }
     }
-    const pureagyRuns = await store.listPureagyRunsByParent(parentSessionId)
-    const ts = now()
-    let activePureagy = 0
-    for (const rec of pureagyRuns) {
-      if (!rec || TERMINAL_PUREAGY_STATUSES.has(rec.status)) continue
-      const hasDeadline = Number.isFinite(rec.hardDeadlineAt)
-      const hasCreatedAt = Number.isFinite(rec.createdAt)
-      if (!hasDeadline && !hasCreatedAt) {
-        // Never assume epoch 0 for legacy records missing both timestamps: only
-        // settle if a terminal `final.json` is already on disk, else fail-closed
-        // and keep counting the slot as active.
-        const settledStatus = readPureagyFinalStatus(rec.runDir)
-        if (settledStatus !== null) {
-          try { await store.updatePureagyRun(rec.runId, { status: settledStatus }, { onlyIfNonTerminal: true }) } catch {}
-          continue
-        }
-        activePureagy++
-        continue
-      }
-      const deadline = hasDeadline ? rec.hardDeadlineAt : rec.createdAt + LEGACY_PUREAGY_TTL_MS
-      if (ts > deadline) {
-        // Check `final.json` first so a run that actually succeeded on disk is
-        // settled to its true status rather than blindly overwritten as `timed_out`.
-        const settledStatus = readPureagyFinalStatus(rec.runDir) ?? 'timed_out'
-        try { await store.updatePureagyRun(rec.runId, { status: settledStatus }, { onlyIfNonTerminal: true }) } catch {}
-        continue
-      }
-      activePureagy++
-    }
+    const activeAgy = agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId).length
     const pending = pendingDispatches.get(parentSessionId) ?? 0
-    return activeDsh + activePureagy + pending
+    return activeDsh + activeAgy + pending
   }
 
   // `workflow.maxActiveShards` (config default 6) is read on every dispatch so a
@@ -733,7 +717,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       }
       pendingDispatches.set(parentSessionId, (pendingDispatches.get(parentSessionId) ?? 0) + 1)
       // Release exactly once, either as soon as the dispatch is registered
-      // in handlesMap / pureagy store (so it is not double-counted) or in finally.
+      // in handlesMap (so it is not double-counted) or in finally.
       let released = false
       releasePending = () => {
         if (released) return
@@ -746,10 +730,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (slotError) return slotError
 
     try {
-      if (roleCfg.runner === 'pureagy') {
-        // Fresh runner carries a once-only pending release so the newly written
-        // `starting` record is never double-counted during the start spawn.
-        return await makePureagyRunner(releasePending).dispatchPureagy(agent, effectiveRole, roleCfg, args, signal)
+      if (roleCfg.provider === 'agy') {
+        return await dispatchAgyRole(agent, effectiveRole, roleCfg, args, signal, releasePending)
       }
       return await dispatchDshSubagent(agent, effectiveRole, roleCfg, args, signal, releasePending)
     } finally {
@@ -777,9 +759,9 @@ export function createRoleDelegation(ctx, internals = {}) {
     onAgentCreated,
     dispatchRole,
     handleGetConfig,
-    handlePureagyWait: pureagy.handlePureagyWait,
-    handlePureagyCancel: pureagy.handlePureagyCancel,
-    healStartingRun: pureagy.healStartingRun,
+    handleAgyWait: (agent, args) => agy.handleAgyWait({ parentSessionId: agent?.session?.id ?? agent?.id, args }),
+    handleAgyCancel: (agent, args) => agy.handleAgyCancel({ parentSessionId: agent?.session?.id ?? agent?.id, args }),
+    abortAgyRuns: () => agy.abortAll(),
   }
 }
 
@@ -788,10 +770,15 @@ export function apply(ctx) {
   const tools = getService(ctx, 'tools')
   const disposers = []
 
+  // Reconcile non-terminal agy rows left by a previous Host process (best-effort).
+  void Promise.resolve()
+    .then(() => getService(ctx, 'pureStateStore')?.abortStaleAgyRuns?.())
+    .catch(error => ctx.logger?.warn?.(`dsh-pure role-delegation: abortStaleAgyRuns failed: ${error instanceof Error ? error.message : String(error)}`))
+
   // Register `agent/created` listener (serial awaited before step 1)
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
 
-  // Register the 5 role delegation tools + pureagy_wait / pureagy_cancel
+  // Register the 5 role delegation tools + agy_wait / agy_cancel
   if (tools && typeof tools.register === 'function') {
     for (const role of ROLES) {
       const toolName = ROLE_TOOL_NAMES[role]
@@ -830,7 +817,7 @@ export function apply(ctx) {
         }
         properties.specRef = {
           type: 'string',
-          description: 'Optional frozen-spec path/identifier: prepended to the review prompt on both runners; the pureagy runner also reports machine-counted outOfSpecCount.',
+          description: 'Optional frozen-spec path/identifier: prepended to the review prompt; agy reviews also report machine-counted outOfSpecCount.',
         }
       }
       disposers.push(tools.register({
@@ -857,7 +844,7 @@ export function apply(ctx) {
 
     disposers.push(tools.register({
       name: 'pure_get_config',
-      description: 'Read the active sanitized DSH-Pure configuration ({ roles, workflow }) including role runners/models/reasoningEffort, defaultDesignRounds, defaultReviewRounds, and maxActiveShards.',
+      description: 'Read the active sanitized DSH-Pure configuration ({ roles, workflow }) including role providers/models/reasoningEffort, defaultDesignRounds, defaultReviewRounds, and maxActiveShards.',
       parameters: {
         type: 'object',
         properties: {},
@@ -870,13 +857,13 @@ export function apply(ctx) {
     }))
 
     disposers.push(tools.register({
-      name: 'pureagy_wait',
-      description: 'Wait up to timeoutSec (default 120s) for a Host-managed pureagy run by runId.',
+      name: 'agy_wait',
+      description: 'Wait up to timeoutSec (default 120s) for a Host-managed agy ACP run by runId.',
       parameters: {
         type: 'object',
         required: ['runId'],
         properties: {
-          runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review.' },
+          runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review / delegate_dev.' },
           timeoutSec: { type: 'integer', description: 'Poll window in seconds (1-300, default 120; clamped).' },
         },
       },
@@ -885,18 +872,18 @@ export function apply(ctx) {
         render: renderPureToolOutput,
       },
       execute: async (args, execCtx) => canonicalToolValue(
-        await delegation.handlePureagyWait(execCtx?.agent, args, execCtx?.signal ?? null),
+        await delegation.handleAgyWait(execCtx?.agent, args),
       ),
     }))
 
     disposers.push(tools.register({
-      name: 'pureagy_cancel',
-      description: 'Cancel a Host-managed pureagy run by runId (idempotent).',
+      name: 'agy_cancel',
+      description: 'Cancel a Host-managed agy ACP run by runId (idempotent).',
       parameters: {
         type: 'object',
         required: ['runId'],
         properties: {
-          runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review.' },
+          runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review / delegate_dev.' },
         },
       },
       output: {
@@ -904,7 +891,7 @@ export function apply(ctx) {
         render: renderPureToolOutput,
       },
       execute: async (args, execCtx) => canonicalToolValue(
-        await delegation.handlePureagyCancel(execCtx?.agent, args, execCtx?.signal ?? null),
+        await delegation.handleAgyCancel(execCtx?.agent, args),
       ),
     }))
   }
@@ -916,6 +903,7 @@ export function apply(ctx) {
   }
 
   ctx.effect?.(() => () => {
+    try { delegation.abortAgyRuns() } catch {}
     for (const dispose of disposers) {
       try { if (typeof dispose === 'function') dispose() } catch {}
     }

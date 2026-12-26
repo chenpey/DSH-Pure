@@ -22,9 +22,13 @@ const AGY_HEADER_WORD_RE = /^(?:models?|name|available|usage|default|provider|id
 const AGY_MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._:/@+-]*$/iu
 // `shortcut: 500 cached slugs; 升级触发为 agy 目录超过该规模或单条超长`.
 const MAX_AGY_CACHED_MODELS = 500
+// Display labels only; bounded so a hand-edited cache cannot bloat the RPC
+// response. Slugs stay the validated identifier (`AGY_MODEL_SLUG_RE`).
+const MAX_AGY_LABEL_CHARS = 120
 
-export function parseAgyModelsOutput(stdout) {
-  const models = []
+export function parseAgyModelEntries(stdout) {
+  const entries = []
+  const seen = new Set()
   for (const rawLine of String(stdout ?? '').split(/\r?\n/u)) {
     const line = rawLine.trim()
     if (!line || line.startsWith('#') || /^[-=]+$/u.test(line) || line.endsWith(':')) continue
@@ -33,11 +37,16 @@ export function parseAgyModelsOutput(stdout) {
     const body = line.replace(/^[*•-]\s+/u, '')
     const token = body.split(/\s+/u)[0]
     if (!token || token.endsWith(':') || token.endsWith('.') || AGY_HEADER_WORD_RE.test(token)) continue
-    if (AGY_MODEL_SLUG_RE.test(token) && !models.includes(token)) {
-      models.push(token)
+    if (AGY_MODEL_SLUG_RE.test(token) && !seen.has(token)) {
+      seen.add(token)
+      entries.push({ model: token, label: body.slice(token.length).trim() })
     }
   }
-  return models
+  return entries
+}
+
+export function parseAgyModelsOutput(stdout) {
+  return parseAgyModelEntries(stdout).map(entry => entry.model)
 }
 
 const MAX_AGY_ERROR_CHARS = 1024
@@ -65,20 +74,34 @@ function readAgyModelsCacheFile(path) {
       ? [...new Set(parsed.models.filter(model => typeof model === 'string' && AGY_MODEL_SLUG_RE.test(model)))]
         .slice(0, MAX_AGY_CACHED_MODELS)
       : []
-    return models.length > 0 ? models : null
+    if (models.length === 0) return null
+    // `entries` is optional so a cache file written by an older build (models
+    // only) still loads; display labels then fall back to the bare slug.
+    const labels = new Map(
+      (Array.isArray(parsed?.entries) ? parsed.entries : [])
+        .filter(entry => entry && typeof entry.model === 'string' && AGY_MODEL_SLUG_RE.test(entry.model))
+        .map(entry => [entry.model, typeof entry.label === 'string' ? entry.label.slice(0, MAX_AGY_LABEL_CHARS) : '']),
+    )
+    const entries = models.map(model => ({ model, label: labels.get(model) ?? '' }))
+    return { models, entries }
   } catch {
     return null
   }
 }
 
-function writeAgyModelsCacheFile(path, models, savedAt, onError) {
+function writeAgyModelsCacheFile(path, models, savedAt, onError, entries = null) {
   if (!path || !Array.isArray(models) || models.length === 0) return
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    writeFileAtomic(path, `${JSON.stringify({ savedAt, models })}\n`, { tempTag: 'dsh-pure-agy-models', mode: 0o600 })
+    const payload = Array.isArray(entries) && entries.length > 0
+      ? { savedAt, models, entries }
+      : { savedAt, models }
+    writeFileAtomic(path, `${JSON.stringify(payload)}\n`, { tempTag: 'dsh-pure-agy-models', mode: 0o600 })
   } catch (error) {
     // A cache write failure must never break models/list, but it must stay visible.
-    onError?.(error)
+    // The reporter itself is isolated too: a throwing logger must not reject the
+    // catalog promise and downgrade a fresh catalog into "unavailable".
+    try { onError?.(error) } catch { /* ignore a failing reporter */ }
   }
 }
 
@@ -97,9 +120,11 @@ async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
       // On Windows, `agy` is typically a `.cmd` shim which Node refuses to spawn without shell.
       shell: process.platform === 'win32',
     })
+    const entries = parseAgyModelEntries(stdout)
     return {
       available: true,
-      models: parseAgyModelsOutput(stdout),
+      models: entries.map(entry => entry.model),
+      entries,
       error: null,
     }
   } catch (error) {
@@ -210,8 +235,15 @@ export function createModelCatalog(ctx, internals = {}) {
     }
     if (agyState.inFlight) return agyState.inFlight
     if (!refresh && agyCaching) {
-      const diskModels = readAgyModelsCacheFile(agyModelsCachePath)
-      if (diskModels) return Promise.resolve(rememberAgyModels({ available: true, models: diskModels, error: null }))
+      const diskCache = readAgyModelsCacheFile(agyModelsCachePath)
+      if (diskCache) {
+        return Promise.resolve(rememberAgyModels({
+          available: true,
+          models: diskCache.models,
+          entries: diskCache.entries,
+          error: null,
+        }))
+      }
     }
     agyState.inFlight = Promise.resolve()
       .then(() => listAgyModelsFn())
@@ -225,7 +257,7 @@ export function createModelCatalog(ctx, internals = {}) {
           if (agyCaching) {
             writeAgyModelsCacheFile(agyModelsCachePath, value.models, now(), error => {
               ctx.logger?.warn?.(`dsh-pure model-catalog: failed to persist agy models cache: ${error instanceof Error ? error.message : String(error)}`)
-            })
+            }, Array.isArray(value.entries) ? value.entries : null)
           }
           return rememberAgyModels(value)
         }
@@ -387,6 +419,12 @@ export function createModelCatalog(ctx, internals = {}) {
         getDshModelCatalog(),
       ])
       const dshModels = dshAuth.models
+      const agyModels = Array.isArray(agy.models) ? agy.models : []
+      const agyLabels = new Map(
+        (Array.isArray(agy.entries) ? agy.entries : [])
+          .filter(entry => entry && typeof entry.model === 'string' && entry.label)
+          .map(entry => [entry.model, String(entry.label)]),
+      )
       return {
         dshAuthorizedSource: dshAuth.source,
         dshAuthorized: dshModels.map(entry => ({
@@ -398,9 +436,17 @@ export function createModelCatalog(ctx, internals = {}) {
         dshDefaultRoute: dshAuth.defaultRoute ?? null,
         dshCatalogSource: dshCatalog.source,
         dshCatalog: dshCatalog.models,
-        pureagyCli: {
+        // Keep agy models separate from dshCatalog: mixing them would pollute
+        // DSH subagent allowlist validation (design §2.4).
+        agyCatalog: agyModels.map(model => ({
+          provider: 'agy',
+          providerName: 'Antigravity (agy)',
+          model,
+          modelName: agyLabels.get(model) ?? model,
+        })),
+        agyStatus: {
           available: Boolean(agy.available),
-          models: [...(agy.models ?? [])],
+          models: [...agyModels],
           error: agy.error ? boundAgyError(agy.error) : null,
         },
       }

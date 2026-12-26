@@ -76,21 +76,20 @@ try {
     '  config:',
     '    default: dsh-pure',
     '    selectedDefault: dsh-pure',
-    // A partial role override (only model, runner omitted) must resolve through
-    // the root-volatile role schema to a valid runner-correct config. The
-    // second role uses legacy fields (provider + old effort + tier suffix) and
-    // the config carries a retired top-level `budgets` block: both must be
-    // migrated before validation.
+    // A partial role override (only model, provider omitted) must resolve through
+    // the root-volatile role schema to a valid provider config. The second role
+    // selects the agy provider with its pinned effort/timeout shape, and the
+    // config carries a retired top-level `budgets` block that must be dropped
+    // before validation.
     '- id: pure-config',
     '  config:',
     '    roles:',
     '      design:',
     '        model: ""',
     '      review:',
-    '        runner: pureagy',
-    '        provider: legacy-provider',
-    '        model: gemini-helium-high',
-    '        reasoningEffort: minimal',
+    '        provider: "agy"',
+    '        model: ""',
+    '        reasoningEffort: inherit',
     '        totalTimeoutSec: 1200',
     '    budgets:',
     '      review:',
@@ -212,7 +211,7 @@ try {
   const tools = new Set(Array.isArray(surface.tools) ? surface.tools : [])
   for (const required of [
     'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-    'pure_get_config', 'pureagy_wait', 'pureagy_cancel',
+    'pure_get_config', 'agy_wait', 'agy_cancel',
   ]) {
     if (!tools.has(required)) throw new Error(`live tool surface missing required tool: ${required}`)
   }
@@ -255,10 +254,10 @@ try {
   if (!cmdProbe.configSave || cmdProbe.configSave.kind !== 'success' || cmdProbe.configSave.ok !== true || cmdProbe.configSave.persisted !== true) {
     throw new Error(`live pure-config save did not persist through ConfigEditor: ${JSON.stringify(cmdProbe.configSave)}`)
   }
-  if (!cmdProbe.configProbe || cmdProbe.configProbe.reviewRunner !== 'pureagy'
-    || cmdProbe.configProbe.reviewEffort !== 'inherit' || cmdProbe.configProbe.reviewHasProvider !== false
-    || cmdProbe.configProbe.hasBudgets !== false) {
-    throw new Error(`legacy pureagy role/budgets were not migrated before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
+  if (!cmdProbe.configProbe || cmdProbe.configProbe.provider !== 'agy'
+    || cmdProbe.configProbe.reviewEffort !== 'inherit' || cmdProbe.configProbe.reviewHasRunner !== false
+    || cmdProbe.configProbe.reviewTotalTimeoutSec !== 1200 || cmdProbe.configProbe.hasBudgets !== false) {
+    throw new Error(`agy provider role config or retired budgets were not normalized before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
   }
   if (cmdProbe.maxDoneBytes > 32768) throw new Error(`command/done result exceeded 32 KiB: ${cmdProbe.maxDoneBytes}`)
   const auditBytes = cmdProbe.commands?.['pure-audit']?.dataBytes

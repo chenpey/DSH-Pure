@@ -62,6 +62,7 @@ test('dsh-pure-sync blocks on unmanaged user AGENTS.md or unmanaged skill direct
   try {
     mkdirSync(join(fakeHome, '.dsh'), { recursive: true })
     writeFileSync(join(fakeHome, '.dsh', 'AGENTS.md'), '# My custom personal notes\n')
+    // `pureagy` is intentionally retained in SHADOWED_SKILLS for legacy cleanup only.
     mkdirSync(join(fakeHome, '.agents', 'skills', 'pureagy'), { recursive: true })
     writeFileSync(join(fakeHome, '.agents', 'skills', 'pureagy', 'README.md'), 'unmanaged folder')
 

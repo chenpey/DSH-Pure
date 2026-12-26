@@ -6,8 +6,8 @@
 
 /** @typedef {{ min: number, max: number }} NumericRule */
 
-/** Per-role pureagy timeout key; the capture group is the role name. */
-const PUREAGY_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u
+/** Per-role agy timeout key; the capture group is the role name. */
+const ROLE_TIMEOUT_KEY_RE = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u
 
 /**
  * @param {string} key
@@ -21,7 +21,7 @@ export function numericRuleFor(key) {
   ) {
     return { min: 1, max: 20 }
   }
-  if (PUREAGY_TIMEOUT_KEY_RE.test(key)) return { min: 30, max: 7200 }
+  if (ROLE_TIMEOUT_KEY_RE.test(key)) return { min: 30, max: 7200 }
   return null
 }
 
@@ -37,16 +37,16 @@ export function isValidNumericText(raw, rule) {
 }
 
 /**
- * A timeout draft is only visible/editable while that role uses the pureagy
- * runner. Ignore drafts hidden by a runner switch so they cannot lock Save.
+ * A timeout draft is only visible/editable while that role uses the agy
+ * provider. Ignore drafts hidden by a provider switch so they cannot lock Save.
  * @param {string} key
  * @param {any} config
  * @returns {boolean}
  */
 export function isActiveNumericDraft(key, config) {
-  const match = PUREAGY_TIMEOUT_KEY_RE.exec(key)
+  const match = ROLE_TIMEOUT_KEY_RE.exec(key)
   if (!match) return true
-  return config?.roles?.[match[1]]?.runner === 'pureagy'
+  return config?.roles?.[match[1]]?.provider === 'agy'
 }
 
 /**

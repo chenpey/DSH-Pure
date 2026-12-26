@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "pureagy review report",
+  "title": "agy review report",
   "type": "object",
   "additionalProperties": false,
   "required": ["verdict", "summary", "findings", "coverage", "unknowns"],

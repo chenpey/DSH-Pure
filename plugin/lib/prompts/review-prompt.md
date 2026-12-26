@@ -31,8 +31,12 @@ perfection or pad non-blocking nits.
   an input shape or case the frozen spec/brief never defined (report it for a
   residual-boundary note or a user decision — do not ask for a widened
   implementation), otherwise `"in-spec"` or omit the field.
-- Return **only** one JSON object conforming to the supplied schema. Do not wrap
+- Return **only** one JSON object conforming to the output schema below. Do not wrap
   it in Markdown code fences or add prose before/after it.
+
+# Output schema (authoritative)
+
+{{OUTPUT_SCHEMA}}
 
 # Web search (public, read-only)
 

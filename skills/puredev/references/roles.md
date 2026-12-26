@@ -1,17 +1,17 @@
 # 子代理角色（DSH-Pure）
 
-主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具（均 `delivery: "parent"` 立即返回，结果由 DSH completion notice 异步投递）：
+主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具。DSH 子代理路径（配置 `provider` 为 `'inherit'` 或 DSH provider id）立即返回派发回执并由 DSH completion notice 异步投递结果；`agy` 路径（配置 `provider: 'agy'`）立即返回 `{ runId, ... }`，由主代理用 `agy_wait` / `agy_cancel` 收取或取消：
 
-| 语义角色 | 委派工具与配置档 | 允许 Runner | 角色规范 |
+| 语义角色 | 委派工具与配置档 | 支持 provider 路径 | 角色规范 |
 | --- | --- | --- | --- |
-| scout（侦察） | `delegate_scout`（`roles.scout`） | 仅 `dsh_subagent` | 本地只读侦察（`read`/`glob`/`grep`） |
-| designer（设计） | `delegate_design`（`roles.design`） | `pureagy` / `dsh_subagent` | 见下方「设计角色」 |
-| developer（开发） | `delegate_dev`（`roles.dev`） | 仅 `dsh_subagent` | 见下方「开发角色」 |
-| reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `pureagy` / `dsh_subagent` | [review-bar.md](review-bar.md) |
-| researcher（调研） | `delegate_research`（`roles.research`） | 仅 `dsh_subagent` | 只读联网调研（`web_search`/`web_fetch`） |
+| scout（侦察） | `delegate_scout`（`roles.scout`） | DSH 子代理 / `agy`（默认 DSH） | 本地只读侦察（DSH 路径限 `read`/`glob`/`grep`） |
+| designer（设计） | `delegate_design`（`roles.design`） | `agy` / DSH 子代理（默认 `agy`） | 见下方「设计角色」 |
+| developer（开发） | `delegate_dev`（`roles.dev`） | DSH 子代理 / `agy`（默认 DSH） | 见下方「开发角色」 |
+| reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `agy` / DSH 子代理（默认 `agy`） | [review-bar.md](review-bar.md) |
+| researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 DSH；需 `web_search`/`web_fetch` 时用 DSH 路径） | 只读联网调研 |
 
-- `dsh_subagent` 由 `send_message`/`list_agents`/`interrupt_agent`/`wait_agent` 监督，按角色白名单 `tools.restrict` 隔离。
-- `pureagy` 由受信任 Host Runner 启动，`pureagy_wait`/`pureagy_cancel` 管理，禁经 `bash` 直启 `agy_run.py`；推理深度固定 `inherit`（模型名后缀即档位）。
+- DSH 子代理由 `send_message`/`list_agents`/`interrupt_agent`/`wait_agent` 监督，按角色白名单 `tools.restrict` 隔离。
+- `agy` 走 `agy acp` ACP 适配器与 `session/request_permission` 权限策略（只读角色禁写/禁命令，`dev` 限工作区与 `writeSet`/命令审核），由 `agy_wait`/`agy_cancel` 管理，禁经 `bash` 直启 `agy` CLI；推理深度固定 `inherit`（模型 slug 后缀即档位）。细则见 [agy.md](agy.md)。
 - 7 个配置档与工作流软预算（默认 `defaultDesignRounds: 2` / `defaultReviewRounds: 2`）在插件页配置卡实时热更新，详见 [environment.md](environment.md#模型与运行配置)。
 
 ## 角色共性约束

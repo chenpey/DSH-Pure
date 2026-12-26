@@ -12,13 +12,12 @@
  * per-session active shard cap `workflow.maxActiveShards`) and the read-only
  * support roles (scout, research).
  *
- * Runner constraints stay enforced here and on the Host:
- *  - `dev` / `scout` / `research`: `dsh_subagent` only.
- *  - `design` / `designReview` / `review` / `standaloneReview`: `pureagy` or
- *    `dsh_subagent`.
- *  - pureagy couples model and reasoning effort: the agy model slug carries its
- *    tier suffix, so pureagy roles are pinned to `reasoningEffort: inherit` and
- *    only `dsh_subagent` roles expose the effort selector.
+ * Provider rules stay enforced here and on the Host:
+ *  - All 7 roles accept `provider`: `'inherit'`, `'agy'`, or a DSH provider id.
+ *  - `agy` couples model and reasoning effort: the agy model slug carries its
+ *    tier suffix, so `agy` roles are pinned to `reasoningEffort: inherit` and
+ *    expose `totalTimeoutSec`; non-`agy` roles expose DSH effort and never send
+ *    `totalTimeoutSec`.
  *  - `delegate_review` selects `designReview` (stage "design"), `review`
  *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
  */
@@ -33,12 +32,10 @@ import {
   listInvalidNumericDrafts,
 } from './numeric-drafts.js'
 import {
-  DSH_EFFORTS,
   buildDshModelGroups,
   snapshotConfig,
   filterEquivalentDrafts,
-  collectRunnerMemory,
-  resolveDshEffort,
+  normalizeProviderSwitch,
 } from './dsh-model-helpers.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
@@ -80,8 +77,6 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   latestConfigRef.current = config
   const latestDraftsRef = useRef<Record<string, string>>({})
   latestDraftsRef.current = numericDrafts
-  const lastPureagyRef = useRef<Record<string, { model: string; totalTimeoutSec: number }>>({})
-  const lastDshRef = useRef<Record<string, { provider: string; model: string; reasoningEffort: string }>>({})
 
   const loadConfig = useCallback(async () => {
     setLoading(true)
@@ -89,9 +84,6 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     setNotice(null)
     try {
       const cfg = await rpc.getConfig()
-      const memory = collectRunnerMemory(cfg)
-      lastPureagyRef.current = memory.pureagy
-      lastDshRef.current = memory.dsh
       setConfig(cfg)
       setBaseline(snapshotConfig(cfg))
       setNumericDrafts({})
@@ -134,8 +126,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   }, [loadConfig, loadModels])
 
   const updateRoleField = (role: string, patch: Record<string, unknown>) => {
-    if (patch.runner !== undefined && patch.runner !== 'pureagy') {
-      // Drop the now-hidden timeout draft when leaving pureagy; otherwise an
+    if (patch.provider !== undefined && patch.provider !== 'agy') {
+      // Drop the now-hidden timeout draft when leaving agy; otherwise an
       // empty/invalid value would keep Save disabled with no visible field.
       setNumericDrafts(prev => {
         const key = `roles.${role}.totalTimeoutSec`
@@ -147,50 +139,30 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     }
     setNotice(null)
     setError(null)
+    // Derive catalogs from current `models` state here (outside `setConfig`) so
+    // the updater closure never captures stale or forward-declared variables.
+    const agyModels = (Array.isArray(models?.agyCatalog) ? models.agyCatalog : EMPTY_LIST).map((item: any) => String(item.model))
+    const dshCatalogForSwitch = Array.isArray(models?.dshCatalog) ? models.dshCatalog : EMPTY_LIST
     setConfig((prev: any) => {
       if (!prev) return prev
-      const current = prev.roles[role]
-      const nextRunner = (patch.runner ?? current.runner) as string
-      let nextRole: Record<string, unknown>
-      if (nextRunner === 'pureagy') {
-        if (current.runner === 'dsh_subagent') {
-          lastDshRef.current[role] = {
-            provider: String(current.provider ?? 'inherit'),
-            model: String(current.model ?? 'inherit'),
-            reasoningEffort: resolveDshEffort(current.reasoningEffort),
+      const current = prev.roles[role] ?? {}
+      const nextRole: Record<string, unknown> = patch.provider !== undefined && patch.provider !== current.provider
+        ? {
+            ...normalizeProviderSwitch({
+              nextProvider: String(patch.provider),
+              roleConfig: current,
+              agyModels,
+              dshCatalog: dshCatalogForSwitch,
+            }),
+            ...patch,
           }
-        }
-        // pureagy model and reasoning effort travel together (slug suffix).
-        const remembered = current.runner === 'pureagy' ? null : lastPureagyRef.current[role]
-        nextRole = {
-          runner: 'pureagy',
-          model: patch.model !== undefined ? patch.model : (current.runner === 'pureagy' ? current.model : (remembered?.model ?? '')),
-          reasoningEffort: 'inherit',
-          totalTimeoutSec: patch.totalTimeoutSec ?? (current.runner === 'pureagy' ? current.totalTimeoutSec : (remembered?.totalTimeoutSec ?? 1200)),
-        }
-        lastPureagyRef.current[role] = { model: nextRole.model as string, totalTimeoutSec: nextRole.totalTimeoutSec as number }
+        : { ...current, ...patch }
+      if (nextRole.provider === 'agy') {
+        if (nextRole.model === 'inherit' || nextRole.model == null) nextRole.model = ''
+        nextRole.reasoningEffort = 'inherit'
+        nextRole.totalTimeoutSec ??= 1200
       } else {
-        if (current.runner === 'pureagy') {
-          lastPureagyRef.current[role] = {
-            model: String(current.model ?? ''),
-            totalTimeoutSec: current.totalTimeoutSec ?? 1200,
-          }
-        }
-        // Switching back to a DSH subagent restores its remembered route and
-        // effort (or starts from the default effort high).
-        const rememberedDsh = current.runner === 'dsh_subagent' ? current : lastDshRef.current[role]
-        const rawEffort = String(patch.reasoningEffort ?? (rememberedDsh ? rememberedDsh.reasoningEffort : 'high'))
-        nextRole = {
-          runner: 'dsh_subagent',
-          provider: patch.provider !== undefined ? patch.provider : (rememberedDsh ? rememberedDsh.provider : 'inherit'),
-          model: patch.model !== undefined ? patch.model : (rememberedDsh ? rememberedDsh.model : 'inherit'),
-          reasoningEffort: DSH_EFFORTS.includes(rawEffort) ? rawEffort : 'high',
-        }
-        lastDshRef.current[role] = {
-          provider: String(nextRole.provider),
-          model: String(nextRole.model),
-          reasoningEffort: String(nextRole.reasoningEffort),
-        }
+        delete nextRole.totalTimeoutSec
       }
       return { ...prev, roles: { ...prev.roles, [role]: nextRole } }
     })
@@ -285,8 +257,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const dshCatalog = Array.isArray(models?.dshCatalog) ? models.dshCatalog : EMPTY_LIST
   const dshAuthorizedSource = models?.dshAuthorizedSource ?? 'unknown'
   const dshSelectionEnabled: boolean | null = typeof models?.dshSelectionEnabled === 'boolean' ? models.dshSelectionEnabled : null
-  const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : EMPTY_LIST
-  const agyError = models?.pureagyCli?.error ?? null
+  const agyCatalog = Array.isArray(models?.agyCatalog) ? models.agyCatalog : EMPTY_LIST
+  const agyStatus = models?.agyStatus ?? null
   // `catalog_fallback` is an unverified preview list: dispatch still fail-closes
   // against the subagentModelSelection allowlist, so those entries must never be
   // rendered as selectable authorized routes.
@@ -315,8 +287,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       dshCatalog={dshCatalog}
       dshAuthorizedKeys={dshAuthorizedKeys}
       dshGroups={dshGroups}
-      agyModels={agyModels}
-      agyError={agyError}
+      agyCatalog={agyCatalog}
+      agyStatus={agyStatus}
       numericDrafts={numericDrafts}
       modelsReady={models !== null}
       numericInvalid={numericInvalid}
@@ -331,7 +303,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         <div className="dsh-pure-hero-main">
           <h4 className="dsh-pure-title">模型与运行配置</h4>
           <p className="dsh-pure-subtitle">
-            按设计、开发、独立审查三个场景指定模型与执行器：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。
+            按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。
           </p>
         </div>
         <div className="dsh-pure-actions">
@@ -366,7 +338,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         notice={notice}
         invalidNumericKeys={invalidNumericKeys}
         modelsError={modelsError}
-        agyError={agyError}
+        agyStatus={agyStatus}
         hasConfig={Boolean(config)}
         loading={loading}
         hasModels={Boolean(models)}
@@ -463,7 +435,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <div className="dsh-pure-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
           <p className="dsh-pure-footnote">
-            Runner 说明：PureAGY 是受信任的 Host 只读执行器，仅设计/审查类角色可选，调用后返回 runId，用 pureagy_wait / pureagy_cancel 管理；PureAGY 角色的模型名后缀即推理深度（如 gemini-…-high），因此推理深度固定 inherit，只有 DSH 子代理角色可选档位。开发、侦察、调研固定使用 DSH 子代理。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、Antigravity (agy) 或 DSH provider。agy 调用后返回 runId，用 agy_wait / agy_cancel 管理；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
           </p>
         </>
       )}

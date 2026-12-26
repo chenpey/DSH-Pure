@@ -1,0 +1,378 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import { buildAgyPermissionPolicy, isReadOnlyShellCommand, resolveToolCallPath } from '../plugin/lib/agy-permission.js'
+
+function makeSandbox(t) {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-agy-perm-'))
+  const ws = join(root, 'ws')
+  const outside = join(root, 'outside')
+  mkdirSync(join(ws, 'src'), { recursive: true })
+  mkdirSync(outside, { recursive: true })
+  writeFileSync(join(ws, 'src', 'a.js'), 'export const a = 1\n')
+  writeFileSync(join(ws, 'src', 'b.js'), 'export const b = 2\n')
+  writeFileSync(join(outside, 'secret.txt'), 'secret\n')
+  symlinkSync(outside, join(ws, 'escape-link'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  return { root, ws, outside }
+}
+
+test('resolveToolCallPath precedence and missing path', () => {
+  assert.equal(resolveToolCallPath({ rawInput: { Path: '/raw' }, args: { Path: '/arg' }, locations: [{ path: '/loc' }] }), '/raw')
+  assert.equal(resolveToolCallPath({ args: { Path: '/arg' }, locations: [{ path: '/loc' }] }), '/arg')
+  assert.equal(resolveToolCallPath({ locations: [{ path: '/loc' }] }), '/loc')
+  assert.equal(resolveToolCallPath({}), null)
+  assert.equal(resolveToolCallPath(undefined), null)
+})
+
+test('read / search / think decision matrix on real filesystem', t => {
+  const { ws } = makeSandbox(t)
+  const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false })
+
+  assert.equal(policy({ kind: 'read', rawInput: { Path: 'src/a.js' } }).action, 'allow')
+  assert.equal(policy({ kind: 'read', args: { Path: join(ws, 'src', 'a.js') } }).action, 'allow')
+  assert.equal(policy({ kind: 'read', rawInput: { Path: join(ws, 'escape-link', 'secret.txt') } }).action, 'deny', 'symlink escape must be denied')
+  assert.equal(policy({ kind: 'read', rawInput: { Path: '../outside/secret.txt' } }).action, 'deny')
+  assert.equal(policy({ kind: 'read', locations: [{ path: join(ws, 'src', 'b.js') }] }).action, 'allow')
+  assert.equal(policy({ kind: 'read', args: {} }).action, 'deny')
+
+  assert.equal(policy({ kind: 'search', rawInput: {} }).action, 'deny')
+  assert.equal(policy({ kind: 'search', rawInput: { Path: 'src' } }).action, 'allow')
+  assert.equal(policy({ kind: 'search', rawInput: { Path: join(ws, '..') } }).action, 'deny')
+  assert.equal(policy({ kind: 'think' }).action, 'allow')
+})
+
+test('brain directory outside workspace (~/.gemini/.../brain/<id>/implementation_plan.md) is denied for read and edit', t => {
+  const { ws } = makeSandbox(t)
+  const brainPath = join(homedir(), '.gemini', 'antigravity-cli', 'brain', 'test-session-id', 'implementation_plan.md')
+  const readonly = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false })
+  const writable = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, writeSet: [], commandCheck: () => undefined })
+
+  assert.equal(readonly({ kind: 'read', rawInput: { Path: brainPath } }).action, 'deny')
+  assert.equal(writable({ kind: 'edit', rawInput: { Path: brainPath, Content: 'x' } }).action, 'deny')
+  assert.equal(writable({ kind: 'edit', rawInput: { Path: join(brainPath, '..', 'other.md') } }).action, 'deny')
+})
+
+test('edit / delete / move readonly, writeSet whitelist, and path normalization', t => {
+  const { ws } = makeSandbox(t)
+  const readonly = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: true, commandCheck: () => undefined })
+  for (const kind of ['edit', 'delete', 'move']) {
+    const res = readonly({ kind, rawInput: { Path: 'src/a.js' } })
+    assert.equal(res.action, 'deny')
+    assert.match(res.reason, /只读/)
+  }
+
+  const unrestricted = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, writeSet: [] })
+  assert.equal(unrestricted({ kind: 'edit', rawInput: { Path: 'src/b.js' } }).action, 'allow')
+  assert.equal(unrestricted({ kind: 'move', rawInput: { Path: 'src/b.js' } }).action, 'allow')
+  assert.equal(unrestricted({ kind: 'delete', args: {} }).action, 'deny')
+  assert.equal(unrestricted({ kind: 'edit', rawInput: { Path: '../outside/secret.txt' } }).action, 'deny')
+
+  const whitelisted = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['src/a.js'],
+  })
+  assert.equal(whitelisted({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'allow')
+  assert.equal(whitelisted({ kind: 'edit', rawInput: { Path: './src/../src/a.js' } }).action, 'allow')
+  assert.equal(whitelisted({ kind: 'edit', rawInput: { Path: join(ws, 'src', 'a.js') } }).action, 'allow')
+  assert.equal(whitelisted({ kind: 'edit', rawInput: { Path: 'src/b.js' } }).action, 'deny')
+  assert.equal(whitelisted({ kind: 'delete', rawInput: { Path: 'src/b.js' } }).action, 'deny')
+  assert.equal(whitelisted({ kind: 'edit' }).action, 'deny')
+})
+
+test('execute policy: readonly shell allowlist, CommandLine source, commandCheck verdict and missing dependencies', t => {
+  const { ws } = makeSandbox(t)
+  const noShell = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, commandCheck: () => undefined })
+  assert.equal(noShell({ kind: 'execute', rawInput: { CommandLine: 'ls' } }).action, 'allow')
+  assert.match(noShell({ kind: 'execute', rawInput: { CommandLine: 'ls' } }).reason, /只读命令放行/)
+  assert.equal(noShell({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.js' } }).action, 'deny')
+
+  const seen = []
+  const rejectRm = (cmd, opts) => {
+    seen.push([cmd, opts])
+    return cmd.includes('rm ') ? '禁止删除文件' : undefined
+  }
+  const shell = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: rejectRm })
+  const denied = shell({ kind: 'execute', rawInput: { CommandLine: 'rm -rf src' } })
+  assert.equal(denied.action, 'deny')
+  assert.match(denied.reason, /禁止删除文件/)
+  assert.deepEqual(seen[0], ['rm -rf src', { cwd: ws }])
+  assert.equal(shell({ kind: 'execute', args: { CommandLine: 'git status' } }).action, 'allow')
+  assert.equal(shell({ kind: 'execute', rawInput: { CommandLine: 'ls' }, args: { CommandLine: 'rm -rf src' } }).action, 'allow')
+  assert.equal(shell({ kind: 'execute', rawInput: {} }).action, 'deny')
+  assert.equal(shell({ kind: 'execute' }).action, 'deny')
+
+  const missingChecker = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: null })
+  assert.equal(missingChecker({ kind: 'execute', rawInput: { CommandLine: 'ls' } }).action, 'deny')
+})
+
+test('fetch and unknown kinds fail closed', t => {
+  const { ws } = makeSandbox(t)
+  const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: () => undefined })
+  assert.equal(policy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).action, 'deny')
+  assert.equal(policy({ kind: 'unknown_tool' }).action, 'deny')
+  assert.equal(policy({}).action, 'deny')
+})
+
+test('isReadOnlyShellCommand allowlist, metacharacters, flags, git subcommands and cwd path constraints (F6)', t => {
+  const { ws } = makeSandbox(t)
+  const allowCases = [
+    'rtk grep -rnF "needle" .',
+    'grep -rn x .',
+    'grep -rn --include=*.js pattern src',
+    "grep -oE 'x' f",
+    'grep -rn -A3 -B1 x src',
+    'ls | head',
+    'ls -la src',
+    'git status',
+    'git log',
+    'git log --oneline -n 5',
+    'git diff --stat',
+    'git diff src/a.js',
+    'cat src/a.js',
+    'head -n 20 src/a.js',
+    'wc -l src/a.js',
+    'sort -rn f',
+    'grep -e "curl" src',
+    'grep -rn needle src',
+  ]
+  for (const cmd of allowCases) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), true, `expected allow: ${cmd}`)
+  }
+
+  const denyCases = [
+    'rg --pre=sh foo .',
+    'git grep -Osh foo',
+    'sort --compress-program=sh f',
+    'sort -T/tmp f',
+    'sort --temporary-directory=/tmp f',
+    'file -C -m magic',
+    'grep -f/etc/passwd x',
+    'grep --file=/etc/passwd x',
+    'wc --files0-from=/etc/passwd',
+    'cat */*',
+    'cat escape-link/*',
+    "find . -name '*.js'",
+    'git -c core.pager=sh log',
+    'git --no-pager log',
+    'tail -f src/a.js',
+    'grep -rn x /etc',
+    'cat ~/.gemini/antigravity-cli/antigravity-oauth-token',
+    'cat ../outside/secret.txt',
+    'cat ../outside/../outside/secret.txt',
+    'cat "/etc/hosts"',
+    'ls; rm -rf .',
+    'ls && rm x',
+    'echo hi > out.txt',
+    'cat < input.txt',
+    'echo `whoami`',
+    'echo $HOME',
+    'ls || pwd',
+    'git commit -m x',
+    'git push origin main',
+    'git -C /tmp status',
+    'find . -name x -delete',
+    'find . -exec rm {} +',
+    'find . -fprint out',
+    'sed -n 1p f',
+    'awk 1 src/a.js',
+    'python -c 1',
+    'node -e 1',
+    'xargs rm < list',
+    'sh -c ls',
+    'env',
+    'ls |',
+    '| ls',
+    'grep --output=out x .',
+    'find . -execdir mv {} src/x +',
+    'find . -execdir touch pwned +',
+    'find . -execdir curl https://x +',
+    'find . -okdir touch pwned +',
+    'find . -ok rm {} +',
+    'cat src/a.js | sort -o src/a.js',
+    'sort -osrc/out src/a.js',
+    'sort --output src/out src/a.js',
+    'uniq src/a.js src/b.js',
+    'find . -fprintf out \'%p\\n\'',
+    'find . -fprint0 out',
+    'cat escape-link/secret.txt',
+    'ls escape-link',
+    '',
+    null,
+  ]
+  for (const cmd of denyCases) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), false, `expected deny: ${String(cmd)}`)
+  }
+
+  // Policy integration: readonly roles run provably read-only shell commands via commandCheck, nothing else.
+  let checked = 0
+  const policy = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: false,
+    canShell: false,
+    commandCheck: (cmd) => { checked++; return cmd.includes('FORBID_ME') ? 'guard rejected' : undefined },
+  })
+  const exec = CommandLine => policy({ kind: 'execute', rawInput: { CommandLine } }).action
+  assert.equal(exec('rtk grep -rnF "needle" .'), 'allow')
+  assert.equal(exec('grep -rn x .'), 'allow')
+  assert.equal(exec('git status'), 'allow')
+  assert.ok(checked >= 3, 'read-only shell allow path must still run commandCheck')
+  assert.equal(exec('grep -rn x /etc'), 'deny')
+  assert.equal(exec('cat ~/.gemini/antigravity-cli/antigravity-oauth-token'), 'deny')
+  assert.equal(exec('cat ../outside/secret.txt'), 'deny')
+  assert.equal(exec('ls | head'), 'allow')
+  assert.equal(exec('ls; rm -rf .'), 'deny')
+  assert.equal(exec('ls && rm x'), 'deny')
+  assert.equal(exec('echo hi > out.txt'), 'deny')
+  assert.equal(exec('git commit -m x'), 'deny')
+  assert.equal(exec('git log'), 'allow')
+  assert.equal(exec('find . -name x -delete'), 'deny')
+  assert.equal(exec('sed -n 1p f'), 'deny')
+
+  // commandCheck rejection still denies even a read-only command.
+  const strictGuard = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false, commandCheck: () => 'denied by guard' })
+  assert.equal(strictGuard({ kind: 'execute', rawInput: { CommandLine: 'grep x .' } }).action, 'deny')
+
+  // canShell / canWrite undefined must fail closed to non-shell / non-write permissions (never full shell/write).
+  const undefCaps = buildAgyPermissionPolicy({ cwd: ws, canWrite: undefined, canShell: undefined, commandCheck: () => undefined })
+  assert.equal(undefCaps({ kind: 'execute', rawInput: { CommandLine: 'npm test' } }).action, 'deny')
+  assert.equal(undefCaps({ kind: 'execute', rawInput: { CommandLine: 'touch x' } }).action, 'deny')
+  assert.equal(undefCaps({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
+  assert.equal(undefCaps({ kind: 'search', rawInput: {} }).action, 'deny')
+})
+
+test('R3/R4: execdir/option-prefix/write-token escapes and symlink escape paths fail closed', t => {
+  const { ws } = makeSandbox(t)
+  for (const cmd of [
+    'find . -execdir mv {} src/x +',
+    'find . -execdir touch pwned +',
+    'find . -execdir curl https://x +',
+    'cat src/a.js | sort -o src/a.js',
+    'uniq src/a.js src/b.js',
+    "find . -fprintf out '%p\\n'",
+    'find . -okdir rm {} +',
+    'sort --output=out src/a.js',
+    'cat escape-link/secret.txt',
+    'grep needle escape-link/secret.txt',
+    "find . -name '*.js'",
+  ]) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), false, `expected deny: ${cmd}`)
+  }
+  for (const cmd of [
+    'rtk grep -rnF "needle" .',
+    'grep -rn x .',
+    'ls | head',
+    'git status',
+    'git log',
+    'cat src/a.js',
+    'grep -rn needle src',
+  ]) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), true, `expected allow: ${cmd}`)
+  }
+})
+
+test('sandbox/permission bypass flags are denied for every role and every kind', (t) => {
+  const { ws } = makeSandbox(t)
+  // Measured agy behaviour: after a sandboxed `run_command` fails, it retries
+  // the same command with `rawInput.BypassSandbox: true`.
+  const readonly = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false, commandCheck: () => undefined })
+  const writable = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: () => undefined })
+
+  for (const policy of [readonly, writable]) {
+    assert.equal(policy({
+      kind: 'execute',
+      rawInput: { CommandLine: 'grep x .', BypassSandbox: true },
+    }).action, 'deny')
+    assert.equal(policy({
+      kind: 'edit',
+      rawInput: { Path: 'src/a.js', Content: 'x', BypassSandbox: true },
+    }).action, 'deny')
+    assert.equal(policy({
+      kind: 'read',
+      rawInput: { Path: 'src/a.js', dangerouslySkipPermissions: true },
+    }).action, 'deny')
+    assert.equal(policy({
+      kind: 'execute',
+      args: { CommandLine: 'ls', skip_permission: true },
+    }).action, 'deny')
+  }
+
+  // A falsy flag is not a bypass request and must not widen or block anything.
+  assert.equal(readonly({
+    kind: 'execute',
+    rawInput: { CommandLine: 'grep x .', BypassSandbox: false },
+  }).action, 'allow')
+  assert.equal(writable({
+    kind: 'execute',
+    rawInput: { CommandLine: 'npm test', BypassSandbox: false },
+  }).action, 'allow')
+})
+
+test('P0: short-flag clusters and quote concatenation cannot bypass the readonly shell gate', (t) => {
+  const { ws } = makeSandbox(t)
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+
+  // Cluster bypass: a bare prefix match let `-uo...` / `-if...` through and then
+  // skipped the path check entirely.
+  assert.equal(cmd('sort -uo./evil.txt package.json'), false)
+  assert.equal(cmd('sort -uo/tmp/pwn package.json'), false)
+  assert.equal(cmd('sort -o evil.txt package.json'), false)
+  assert.equal(cmd('grep -if/etc/passwd package.json'), false)
+  assert.equal(cmd('grep -e x -f /etc/passwd package.json'), false)
+
+  // Quote concatenation: the shell drops empty/inner quotes, so a lexical
+  // resolve() called `''/etc/passwd` a workspace-relative path.
+  assert.equal(cmd("cat ''/etc/passwd"), false)
+  assert.equal(cmd('cat ""/etc/passwd'), false)
+  assert.equal(cmd("cat ''$(echo x)"), false)
+  assert.equal(cmd("cat foo/'../../../etc/passwd'"), false)
+  assert.equal(cmd('cat "a\\"b"'), false)
+  assert.equal(cmd('grep -e "it\'s" src/a.js'), false)
+
+  // Legitimate read-only invocations keep working.
+  assert.equal(cmd('rtk grep -rnF "needle" .'), true)
+  assert.equal(cmd('grep -oE "x+" f'), true)
+  assert.equal(cmd('grep -e "curl" src'), true)
+  assert.equal(cmd('head -n 20 src/a.js'), true)
+  // Legacy `head -20` is a digits-only cluster: rejected on purpose (fail-closed).
+  assert.equal(cmd('head -20 src/a.js'), false)
+  assert.equal(cmd('sort -rn f'), true)
+  assert.equal(cmd('cut -d, -f1 src/a.js'), true)
+  assert.equal(cmd('git log --oneline -n 5'), true)
+  assert.equal(cmd('ls -la src'), true)
+})
+
+test('P1: read/search may target the workspace root, write kinds may not', (t) => {
+  const { ws } = makeSandbox(t)
+  const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, commandCheck: () => undefined })
+
+  assert.equal(policy({ kind: 'read', rawInput: { Path: '.' } }).action, 'allow')
+  assert.equal(policy({ kind: 'read', rawInput: { Path: ws } }).action, 'allow')
+  assert.equal(policy({ kind: 'search', rawInput: { Path: '.' } }).action, 'allow')
+  assert.equal(policy({ kind: 'search', rawInput: { Path: ws } }).action, 'allow')
+  // Still outside the workspace.
+  assert.equal(policy({ kind: 'read', rawInput: { Path: '..' } }).action, 'deny')
+
+  // The root itself is never a writable target.
+  assert.equal(policy({ kind: 'delete', rawInput: { Path: '.' } }).action, 'deny')
+  assert.equal(policy({ kind: 'delete', rawInput: { Path: ws } }).action, 'deny')
+  assert.equal(policy({ kind: 'edit', rawInput: { Path: '.' } }).action, 'deny')
+  assert.equal(policy({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'allow')
+})
+
+test('unquoted brace expansion is refused, quoted braces stay literal', (t) => {
+  const { ws } = makeSandbox(t)
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+  // bash/zsh expand `{.,}` to `.` + `` so this runs `cat /etc/passwd`.
+  assert.equal(cmd('cat {.,}/etc/passwd'), false)
+  assert.equal(cmd('cat {a,b}'), false)
+  assert.equal(cmd('grep -E x{2} src'), false)
+  // Quoted braces never expand, so regex quantifiers keep working.
+  assert.equal(cmd('grep -E "x{2}" src'), true)
+  assert.equal(cmd("grep -E 'x{2}' src"), true)
+})

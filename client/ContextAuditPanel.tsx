@@ -3,7 +3,7 @@
  *
  * Displays token usage, heuristic context breakdown (explicitly labeled as
  * estimation), tool call counts/latencies, per-role child session stats,
- * delegation/review coverage, and pureagy run summary. Never fetches or
+ * delegation/review coverage, and agy run summary. Never fetches or
  * renders raw prompts or tool outputs.
  */
 import React, { useState, useCallback, useEffect, useRef } from 'react'
@@ -62,7 +62,7 @@ export function ContextAuditPanel({
 
   const roles = Object.entries(audit.byRole ?? {}) as Array<[string, any]>
   const missingSessions = roles.filter(([, stats]) => (stats?.missingSessions ?? 0) > 0)
-  const pure = audit.pureagy ?? {}
+  const agy = audit.agy ?? {}
   // Host may omit the list entirely, or trim it to an empty array while
   // flagging `delegationsTruncated`.
   const delegations: any[] = Array.isArray(audit.delegations) ? audit.delegations : []
@@ -204,7 +204,7 @@ export function ContextAuditPanel({
               <thead>
                 <tr>
                   <th>角色</th>
-                  <th>执行器</th>
+                  <th>Provider</th>
                   <th>模型</th>
                   <th>状态</th>
                 </tr>
@@ -213,7 +213,7 @@ export function ContextAuditPanel({
                 {delegations.map((item, index) => (
                   <tr key={item?.id ?? index}>
                     <td>{roleLabel(String(item?.role ?? ''))}</td>
-                    <td>{item?.runner ?? '—'}</td>
+                    <td>{item?.provider ?? '—'}</td>
                     <td>{item?.model || '—'}</td>
                     <td>{item?.status ?? '—'}</td>
                   </tr>
@@ -228,27 +228,27 @@ export function ContextAuditPanel({
       </section>
 
       <section className="dsh-pure-audit-section">
-        <div className="dsh-pure-audit-section-title">PureAGY 运行统计</div>
+        <div className="dsh-pure-audit-section-title">Antigravity (agy) 委派</div>
         <div className="dsh-pure-audit-grid">
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">总计</div>
-            <div className="dsh-pure-stat-value">{numberText(pure.total ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(agy.total ?? 0)}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">运行中</div>
-            <div className="dsh-pure-stat-value">{numberText((pure.starting ?? 0) + (pure.running ?? 0))}</div>
+            <div className="dsh-pure-stat-value">{numberText((agy.starting ?? 0) + (agy.running ?? 0))}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">完成</div>
-            <div className="dsh-pure-stat-value">{numberText(pure.completed ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(agy.completed ?? 0)}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">取消</div>
-            <div className="dsh-pure-stat-value">{numberText(pure.canceled ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(agy.canceled ?? 0)}</div>
           </div>
           <div className="dsh-pure-stat">
             <div className="dsh-pure-stat-label">失败</div>
-            <div className="dsh-pure-stat-value">{numberText(pure.failed ?? 0)}</div>
+            <div className="dsh-pure-stat-value">{numberText(agy.failed ?? 0)}</div>
           </div>
         </div>
       </section>

@@ -2,22 +2,20 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import { extractReviewBar, isReviewBarInSync, normalizeLineEndings, REVIEW_BAR_ASSET, REVIEW_BAR_SOURCE } from '../scripts/sync-review-bar.mjs'
+import { composeAgyPrompt, extractReviewBar } from '../plugin/lib/role-prompt.js'
 import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
 
 const REFS = join(PACKAGE_ROOT, 'skills', 'puredev', 'references')
+const REVIEW_BAR_SOURCE = join(REFS, 'review-bar.md')
+const PROMPTS_DIR = join(PACKAGE_ROOT, 'plugin', 'lib', 'prompts')
 const CATEGORIES = ['functional', 'data', 'reliability', 'security', 'performance', 'architecture', 'compatibility', 'safeguard']
 
-test('pureagy review-bar asset is a verbatim copy of the puredev source region', () => {
+test('review-bar.md is the single source of truth with a clean shared region', () => {
   const source = readFileSync(REVIEW_BAR_SOURCE, 'utf8')
-  const asset = readFileSync(REVIEW_BAR_ASSET, 'utf8')
   const expected = extractReviewBar(source)
-  assert.equal(normalizeLineEndings(asset), expected, 'run node scripts/sync-review-bar.mjs')
-  assert.equal(isReviewBarInSync(source, asset), true)
-  assert.equal(isReviewBarInSync(source, expected.replace(/\n/g, '\r\n')), true, 'CRLF checkout must remain in sync')
+  assert.equal(extractReviewBar(source.replace(/\n/g, '\r\n')), expected, 'CRLF source must extract identically')
   assert.doesNotMatch(expected, /\]\([^)]*\.md/u, 'shared region must not contain relative links')
-  const gitattributes = readFileSync(join(PACKAGE_ROOT, '.gitattributes'), 'utf8')
-  assert.match(gitattributes, /^skills\/pureagy\/assets\/review-bar\.md\s+.*eol=lf/m)
+  assert.ok(!existsSync(join(PACKAGE_ROOT, 'skills', 'pureagy')), 'retired skills/pureagy directory is removed')
 })
 
 test('extractReviewBar rejects missing, duplicated, or empty markers', () => {
@@ -48,11 +46,17 @@ test('full.md and triage.md align P2 residual-risk handling with review-bar.md',
   assert.ok(triage.includes('需修复的非局部 P2') && triage.includes('review-bar.md#3-定级') && triage.includes('记入残余风险后交付'))
 })
 
-test('pureagy review template injects the shared standard instead of its own severity rubric', () => {
-  const prompt = readFileSync(join(PACKAGE_ROOT, 'skills', 'pureagy', 'assets', 'review-prompt.md'), 'utf8')
+test('review template injects the shared standard into composed agy prompts instead of its own severity rubric', () => {
+  const prompt = readFileSync(join(PROMPTS_DIR, 'review-prompt.md'), 'utf8')
   assert.ok(prompt.includes('{{REVIEW_BAR}}'))
   assert.doesNotMatch(prompt, /P1 — major|P2 — minor|# Severity/u)
-  const schema = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'skills', 'pureagy', 'assets', 'review.schema.json'), 'utf8'))
+
+  const composed = composeAgyPrompt({ role: 'review', promptText: 'Review the diff', specRef: '' })
+  const bar = extractReviewBar()
+  assert.ok(composed.includes(bar.trim()), 'composed review prompt must contain the review-bar body')
+  assert.ok(composed.includes('Review the diff'))
+
+  const schema = JSON.parse(readFileSync(join(PROMPTS_DIR, 'review.schema.json'), 'utf8'))
   const item = schema.properties.findings.items
   assert.deepEqual(item.properties.reachability.enum, ['common', 'plausible', 'edge'])
   assert.equal(item.properties.e2eImpact.type, 'string')
@@ -71,7 +75,7 @@ test('role-review.md is merged into review-bar.md and no reference is left dangl
 
 test('review convergence bar enforces high-confidence (>=80) blocking, silent non-blocking, conditional pass, and single-pass final review', () => {
   const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
-  const prompt = readFileSync(join(PACKAGE_ROOT, 'skills', 'pureagy', 'assets', 'review-prompt.md'), 'utf8')
+  const prompt = readFileSync(join(PROMPTS_DIR, 'review-prompt.md'), 'utf8')
   assert.ok(bar.includes('≥80/100') && bar.includes('默认静默不报') && bar.includes('条件放行') && bar.includes('不受 P3 静默约束'))
   assert.ok(prompt.includes('>=80/100') && prompt.includes('[条件放行]') && prompt.includes('silently') && prompt.includes('outOfSpecCount'))
 
@@ -79,9 +83,7 @@ test('review convergence bar enforces high-confidence (>=80) blocking, silent no
     assert.doesNotMatch(readFileSync(file, 'utf8'), /#终审两阶段/u, `${file} must not link to retired #终审两阶段 anchor`)
   }
   const reviewFlow = readFileSync(join(REFS, 'review.md'), 'utf8')
-  const pureagyFlow = readFileSync(join(REFS, 'pureagy.md'), 'utf8')
   const fullFlow = readFileSync(join(REFS, 'full.md'), 'utf8')
   assert.ok(reviewFlow.includes('### 单次合并终审与条件放行'))
-  assert.ok(pureagyFlow.includes('不再拆两次串行进程'))
   assert.ok(fullFlow.includes('源码反证核查'))
 })

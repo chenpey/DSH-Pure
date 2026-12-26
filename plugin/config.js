@@ -1,10 +1,10 @@
 /**
  * DSH-Pure configuration schema and volatile runtime config service.
  *
- * Roles are validated per runner (`dsh_subagent` vs `pureagy`): the Cordis
- * schema applies the runner default and then runs the same `validateRoleConfig`
- * used at load time. `.volatile()` metadata lets in-place config edits never
- * dispose/re-mount the preset or drop active tool restrictions.
+ * Roles are validated per `provider` (`agy` vs DSH providers): the Cordis
+ * schema runs the same `validateRoleConfig` used at load time and applies
+ * field-level load recovery. `.volatile()` metadata lets in-place config edits
+ * never dispose/re-mount the preset or drop active tool restrictions.
  */
 import { createRequire } from 'node:module'
 import { getService } from './ctx-service.js'
@@ -19,7 +19,6 @@ export const inject = []
 // (designReview for `stage: "design"`, standaloneReview for a standalone review).
 export const ROLES = Object.freeze(['scout', 'design', 'dev', 'review', 'research'])
 export const CONFIG_ROLES = Object.freeze(['scout', 'design', 'designReview', 'dev', 'review', 'standaloneReview', 'research'])
-export const PUREAGY_ELIGIBLE_ROLES = Object.freeze(['design', 'designReview', 'review', 'standaloneReview'])
 // `delegate_review` stage -> configured model profile. Omitting the stage is a
 // standalone review; `dev` stays the development/code review profile.
 export const REVIEW_STAGE_ROLES = Object.freeze({ design: 'designReview', dev: 'review', standalone: 'standaloneReview' })
@@ -34,13 +33,12 @@ export const DEFAULT_ROLE_EFFORT = 'high'
 // (dev, review and all auxiliary roles). Config default + upper bound; the
 // live value is read from `workflow.maxActiveShards` on every dispatch.
 export const DEFAULT_MAX_ACTIVE_SHARDS = 6
-// pureagy couples model and reasoning effort: the agy model slug carries its
+// agy couples model and reasoning effort: the agy model slug carries its
 // tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
-const PUREAGY_EFFORT = 'inherit'
-const ROLE_FIELDS = Object.freeze({
-  dsh_subagent: Object.freeze(['runner', 'provider', 'model', 'reasoningEffort']),
-  pureagy: Object.freeze(['runner', 'model', 'reasoningEffort', 'totalTimeoutSec']),
-})
+const AGY_PROVIDER = 'agy'
+const AGY_DEFAULT_TIMEOUT_SEC = 1200
+const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
+const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
@@ -53,60 +51,27 @@ function assertOnlyKeys(obj, allowed, label) {
   }
 }
 
-const ROLE_ALLOWED_RUNNERS = Object.freeze({
-  scout: Object.freeze(['dsh_subagent']),
-  design: Object.freeze(['pureagy', 'dsh_subagent']),
-  designReview: Object.freeze(['pureagy', 'dsh_subagent']),
-  dev: Object.freeze(['dsh_subagent']),
-  review: Object.freeze(['pureagy', 'dsh_subagent']),
-  standaloneReview: Object.freeze(['pureagy', 'dsh_subagent']),
-  research: Object.freeze(['dsh_subagent']),
+const DSH_DEFAULT_ROLE = Object.freeze({
+  provider: 'inherit',
+  model: 'inherit',
+  reasoningEffort: 'inherit',
+})
+const AGY_DEFAULT_ROLE = Object.freeze({
+  provider: AGY_PROVIDER,
+  model: '',
+  reasoningEffort: 'inherit',
+  totalTimeoutSec: AGY_DEFAULT_TIMEOUT_SEC,
 })
 
 export const DEFAULT_CONFIG = Object.freeze({
   roles: Object.freeze({
-    scout: Object.freeze({
-      runner: 'dsh_subagent',
-      provider: 'inherit',
-      model: 'inherit',
-      reasoningEffort: DEFAULT_ROLE_EFFORT,
-    }),
-    design: Object.freeze({
-      runner: 'pureagy',
-      model: '',
-      reasoningEffort: PUREAGY_EFFORT,
-      totalTimeoutSec: 1200,
-    }),
-    designReview: Object.freeze({
-      runner: 'pureagy',
-      model: '',
-      reasoningEffort: PUREAGY_EFFORT,
-      totalTimeoutSec: 1200,
-    }),
-    dev: Object.freeze({
-      runner: 'dsh_subagent',
-      provider: 'inherit',
-      model: 'inherit',
-      reasoningEffort: DEFAULT_ROLE_EFFORT,
-    }),
-    review: Object.freeze({
-      runner: 'pureagy',
-      model: '',
-      reasoningEffort: PUREAGY_EFFORT,
-      totalTimeoutSec: 1200,
-    }),
-    standaloneReview: Object.freeze({
-      runner: 'pureagy',
-      model: '',
-      reasoningEffort: PUREAGY_EFFORT,
-      totalTimeoutSec: 1200,
-    }),
-    research: Object.freeze({
-      runner: 'dsh_subagent',
-      provider: 'inherit',
-      model: 'inherit',
-      reasoningEffort: DEFAULT_ROLE_EFFORT,
-    }),
+    scout: DSH_DEFAULT_ROLE,
+    design: AGY_DEFAULT_ROLE,
+    designReview: AGY_DEFAULT_ROLE,
+    dev: DSH_DEFAULT_ROLE,
+    review: AGY_DEFAULT_ROLE,
+    standaloneReview: AGY_DEFAULT_ROLE,
+    research: DSH_DEFAULT_ROLE,
   }),
   workflow: Object.freeze({
     defaultReviewRounds: 2,
@@ -144,43 +109,39 @@ export function validateRoleConfig(role, raw) {
     throw new TypeError(`dsh-pure config roles.${role} must be an object`)
   }
   const merged = raw === undefined ? DEFAULT_CONFIG.roles[role] : raw
-  const runner = validateSafeString(merged.runner ?? DEFAULT_CONFIG.roles[role].runner, `roles.${role}.runner`)
-  const allowed = ROLE_ALLOWED_RUNNERS[role]
-  if (!allowed.includes(runner)) {
-    throw new TypeError(`dsh-pure config roles.${role}.runner ${summarizeInvalidFieldValue(runner)} is not allowed (allowed: ${allowed.join(', ')})`)
+  assertOnlyKeys(merged, ROLE_FIELDS, `roles.${role}`)
+  const provider = validateSafeString(merged.provider ?? 'inherit', `roles.${role}.provider`)
+  if (!PROVIDER_ID_RE.test(provider)) {
+    throw new TypeError(`dsh-pure config roles.${role}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
   }
-  if (runner === 'dsh_subagent') {
+  if (provider !== AGY_PROVIDER) {
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
-      throw new TypeError(`dsh-pure config roles.${role} with runner "dsh_subagent" must not specify totalTimeoutSec`)
+      throw new TypeError(`dsh-pure config roles.${role} with provider "${provider}" must not specify totalTimeoutSec`)
     }
-    assertOnlyKeys(merged, ROLE_FIELDS.dsh_subagent, `roles.${role}`)
-    const provider = validateSafeString(merged.provider ?? 'inherit', `roles.${role}.provider`)
     const model = validateSafeString(merged.model ?? 'inherit', `roles.${role}.model`)
     const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `roles.${role}.reasoningEffort`, EFFORTS)
-    return Object.freeze({ runner, provider, model, reasoningEffort })
+    return Object.freeze({ provider, model, reasoningEffort })
   }
-  // runner === 'pureagy': MUST NOT carry DSH provider field
-  if (Object.hasOwn(merged, 'provider') && merged.provider !== undefined) {
-    throw new TypeError(`dsh-pure config roles.${role} with runner "pureagy" must not specify DSH provider`)
-  }
-  assertOnlyKeys(merged, ROLE_FIELDS.pureagy, `roles.${role}`)
+  // provider === 'agy': model slug carries the tier, so effort is pinned to "inherit".
   const model = validateSafeString(merged.model ?? '', `roles.${role}.model`, { allowEmpty: true })
+  if (model === 'inherit') {
+    throw new TypeError(`dsh-pure config roles.${role}.model must not be "inherit" when provider is "agy" (use "" for the agy default model)`)
+  }
   if (model.startsWith('-')) {
     throw new TypeError(`dsh-pure config roles.${role}.model must not start with "-"`)
   }
   if (model && !SAFE_MODEL_RE.test(model)) {
     throw new TypeError(`dsh-pure config roles.${role}.model must not contain whitespace or control characters`)
   }
-  const rawEffort = merged.reasoningEffort ?? PUREAGY_EFFORT
-  if (rawEffort !== PUREAGY_EFFORT) {
-    throw new TypeError(`dsh-pure config roles.${role}.reasoningEffort must be "${PUREAGY_EFFORT}" for the pureagy runner`)
+  const rawEffort = merged.reasoningEffort ?? 'inherit'
+  if (rawEffort !== 'inherit') {
+    throw new TypeError(`dsh-pure config roles.${role}.reasoningEffort must be "inherit" when provider is "agy"`)
   }
-  const reasoningEffort = PUREAGY_EFFORT
-  const totalTimeoutSec = merged.totalTimeoutSec ?? 1200
+  const totalTimeoutSec = merged.totalTimeoutSec ?? AGY_DEFAULT_TIMEOUT_SEC
   if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
     throw new TypeError(`dsh-pure config roles.${role}.totalTimeoutSec must be an integer in 30..7200`)
   }
-  return Object.freeze({ runner, model, reasoningEffort, totalTimeoutSec })
+  return Object.freeze({ provider, model, reasoningEffort: 'inherit', totalTimeoutSec })
 }
 
 export function normalizePureConfig(raw = {}) {
@@ -231,26 +192,30 @@ export function normalizePureConfig(raw = {}) {
 }
 
 /**
- * Migrate one legacy persisted role config so upgrades do not fail startup:
- *  - legacy DSH `provider` field on pureagy roles -> dropped
- *  - pureagy reasoning effort is pinned to "inherit" (model slug carries the tier)
+ * Migrate one legacy persisted role config from `runner` to unified `provider`:
+ *  - `runner: 'pureagy'` -> `{ provider: 'agy', model, reasoningEffort: 'inherit', totalTimeoutSec }`
+ *    (legacy DSH `provider` is dropped, model defaults to `''`)
+ *  - `runner: 'dsh_subagent'` -> strip `runner`, keep provider/model/reasoningEffort
+ *  - no `runner` or any other `runner` value -> returned untouched (idempotent)
  * Shared by load-time `migrateLegacyConfig()` and the Cordis Config schema
  * transform, which runs before `apply()` can normalize anything.
  */
-export function migrateLegacyRoleConfig(rc, role) {
-  if (!isPlainObject(rc)) return rc
-  const fallbackRunner = Object.hasOwn(DEFAULT_CONFIG.roles, role) ? DEFAULT_CONFIG.roles[role].runner : undefined
-  const rawRunner = rc.runner ?? fallbackRunner
-  const runner = typeof rawRunner === 'string' ? rawRunner.trim() || fallbackRunner : rawRunner
-  if (runner !== 'pureagy') {
-    // Retired `off` effort on DSH roles falls back to the role default effort.
-    if (rc.reasoningEffort === 'off') return { ...rc, reasoningEffort: DEFAULT_ROLE_EFFORT }
-    return rc
+export function migrateLegacyRoleConfig(role, raw) {
+  if (!isPlainObject(raw)) return raw
+  if (raw.runner === 'pureagy') {
+    return {
+      provider: AGY_PROVIDER,
+      model: typeof raw.model === 'string' ? raw.model : '',
+      reasoningEffort: 'inherit',
+      totalTimeoutSec: raw.totalTimeoutSec ?? AGY_DEFAULT_TIMEOUT_SEC,
+    }
   }
-  const next = { ...rc }
-  if (Object.hasOwn(next, 'provider')) delete next.provider
-  next.reasoningEffort = PUREAGY_EFFORT
-  return next
+  if (raw.runner === 'dsh_subagent') {
+    const next = { ...raw }
+    delete next.runner
+    return next
+  }
+  return raw
 }
 
 /**
@@ -265,7 +230,7 @@ export function migrateLegacyConfig(raw) {
     const roles = {}
     for (const [role, rc] of Object.entries(raw.roles)) {
       Object.defineProperty(roles, role, {
-        value: migrateLegacyRoleConfig(rc, role),
+        value: migrateLegacyRoleConfig(role, rc),
         enumerable: true,
         writable: true,
         configurable: true,
@@ -282,19 +247,16 @@ export function migrateLegacyConfig(raw) {
  * Preserves every valid known role/workflow setting and falls back to defaults
  * only for invalid fields. Never used on write paths.
  */
-const ALL_KNOWN_ROLE_FIELDS = new Set([...ROLE_FIELDS.dsh_subagent, ...ROLE_FIELDS.pureagy])
-
 /**
- * Strip only fields unknown to every runner (e.g. retired upgrade keys like
- * `maxSteps`) while keeping known cross-runner fields (like `totalTimeoutSec`
- * on `dsh_subagent`) intact so strict runner validation still sees them.
+ * Strip unknown fields (e.g. retired upgrade keys like `maxSteps` or leftover
+ * `runner` values that migration did not consume) before strict validation.
  */
 function stripUnknownRoleFields(rc, onStripped = null) {
   if (!isPlainObject(rc)) return rc
   const cleaned = {}
   const dropped = []
   for (const [k, v] of Object.entries(rc)) {
-    if (ALL_KNOWN_ROLE_FIELDS.has(k)) cleaned[k] = v
+    if (ROLE_FIELDS.includes(k)) cleaned[k] = v
     else dropped.push(k)
   }
   if (dropped.length > 0) onStripped?.(dropped)
@@ -310,7 +272,7 @@ function recoverRoleConfigOnLoad(role, rawRole, onDropped = null) {
     // load-time recovery; unreadable fields are treated as absent.
     const safeRole = {}
     const unreadable = new Set()
-    for (const field of ALL_KNOWN_ROLE_FIELDS) {
+    for (const field of ROLE_FIELDS) {
       try {
         if (Object.hasOwn(rawRole, field)) safeRole[field] = rawRole[field]
       } catch {
@@ -318,37 +280,16 @@ function recoverRoleConfigOnLoad(role, rawRole, onDropped = null) {
       }
     }
     for (const field of unreadable) onDropped?.(role, field, undefined)
-    const rawRunner = safeRole.runner
-    // Treat absent, null, or blank runner as unspecified so valid provider/model
-    // settings on the role survive instead of being wiped to defaults.
-    const hasExplicitRunner = !unreadable.has('runner')
-      && Object.hasOwn(safeRole, 'runner')
-      && rawRunner !== undefined
-      && rawRunner !== null
-      && (typeof rawRunner !== 'string' || rawRunner.trim().length > 0)
-    const trimmedRunner = typeof rawRunner === 'string' ? rawRunner.trim() : ''
-    // If an explicit runner is disallowed for this role (e.g. `pureagy` on `dev`),
-    // reset the whole role to defaults rather than copying mismatched runner fields
-    // (such as a pureagy model slug) onto the default runner.
-    if (hasExplicitRunner && !ROLE_ALLOWED_RUNNERS[role].includes(trimmedRunner)) {
-      onDropped?.(role, 'runner', rawRunner)
-      return DEFAULT_CONFIG.roles[role]
-    }
-    const runner = hasExplicitRunner ? trimmedRunner : DEFAULT_CONFIG.roles[role].runner
-    const allowedFields = ROLE_FIELDS[runner]
-    // Per-field recovery: retain every valid known field and drop only invalid ones
-    // so a single bad field (e.g. a retired effort value) never wipes valid model/timeout settings.
-    const candidate = { runner }
-    for (const field of allowedFields) {
-      if (field === 'runner' || unreadable.has(field) || !Object.hasOwn(safeRole, field) || safeRole[field] === undefined) continue
+    // Per-field recovery in dependency order (`provider` first so model/effort/
+    // timeout rules match it): retain valid fields, reset only invalid ones.
+    const candidate = {}
+    for (const field of ROLE_FIELDS) {
+      if (unreadable.has(field) || !Object.hasOwn(safeRole, field) || safeRole[field] === undefined) continue
       const probe = { ...candidate, [field]: safeRole[field] }
       try {
         validateRoleConfig(role, probe)
         candidate[field] = safeRole[field]
       } catch { onDropped?.(role, field, safeRole[field]) }
-    }
-    for (const field of Object.keys(safeRole)) {
-      if (!allowedFields.includes(field) && safeRole[field] !== undefined) onDropped?.(role, field, safeRole[field])
     }
     return validateRoleConfig(role, candidate)
   }
@@ -402,7 +343,7 @@ const defaultLoaderWarn = message => {
 }
 
 /**
- * Build a Cordis/Schemastery runner-validated schema with `.volatile()`
+ * Build a Cordis/Schemastery provider-validated schema with `.volatile()`
  * so Host config edits update in-place without tearing down tool restrictions.
  *
  * Every `Schema.transform` node resolves its inner schema with `Schema.any()`
@@ -423,7 +364,7 @@ export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {
   const resolveRoleInLoader = (role, value) => {
     let cleaned
     try {
-      const migrated = migrateLegacyRoleConfig(value, role)
+      const migrated = migrateLegacyRoleConfig(role, value)
       cleaned = stripUnknownRoleFields(migrated, dropped => {
         warn(`roles.${role} ignored unknown field(s): ${dropped.join(', ')}`)
       })
@@ -480,26 +421,11 @@ export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {
   // `Schema.any` / `Schema.transform` are unavailable. With them, the transform inner
   // is `Schema.any()`, so the authoritative defaults live in `validateRoleConfig` /
   // `recoverWorkflowOnLoad` — keep both in sync when adding a field.
-  const dshRoleSchema = role => {
-    const base = Schema.object({
-      runner: def(looseLeaf(Schema.const('dsh_subagent')), 'dsh_subagent'),
-      provider: def(looseLeaf(Schema.string()), 'inherit'),
-      model: def(looseLeaf(Schema.string()), 'inherit'),
-      reasoningEffort: def(looseLeaf(Schema.union(SCHEMA_EFFORTS)), DEFAULT_CONFIG.roles[role].reasoningEffort),
-    })
-    const validated = hasTransform
-      ? Schema.transform(looseLeaf(base), value => resolveRoleInLoader(role, value), true)
-      : base
-    return def(validated, { ...DEFAULT_CONFIG.roles[role] })
-  }
   const roleSchema = role => {
-    const allowed = ROLE_ALLOWED_RUNNERS[role]
-    if (!allowed.includes('pureagy')) return dshRoleSchema(role)
     const base = Schema.object({
-      runner: def(looseLeaf(Schema.union(allowed)), DEFAULT_CONFIG.roles[role].runner),
-      provider: looseLeaf(Schema.string()),
-      model: looseLeaf(Schema.string()),
-      reasoningEffort: looseLeaf(Schema.union(SCHEMA_EFFORTS)),
+      provider: def(looseLeaf(Schema.string()), DEFAULT_CONFIG.roles[role].provider),
+      model: def(looseLeaf(Schema.string()), DEFAULT_CONFIG.roles[role].model),
+      reasoningEffort: def(looseLeaf(Schema.union(SCHEMA_EFFORTS)), DEFAULT_CONFIG.roles[role].reasoningEffort),
       totalTimeoutSec: looseLeaf(Schema.natural().min(30).max(7200)),
     })
     const validated = hasTransform

@@ -1,7 +1,7 @@
 # DSH-Pure bundle patch (v3.5):
 # Exposes ONLY ONE visible preset (`dsh-pure`).
 # Generic `@deepseek-ai/dsh-tool-subagent` is deliberately NOT mounted to prevent
-# role-bypass. Five role-delegation tools + subagent-control + pureagy_wait/cancel
+# role-bypass. Five role-delegation tools + subagent-control + agy_wait/cancel
 # are mounted instead, with bundled skills mounted zero-copy via `bundledSkillDir`.
 - insert:
     - id: preset-dsh-pure
@@ -9,7 +9,7 @@
       config:
         id: dsh-pure
         name: DSH-Pure
-        description: 全栈单模式：5 角色委派、内置规则护栏与 Skills、可信 pureagy 执行器与配置/审计面板。
+        description: 全栈单模式：5 角色委派、内置规则护栏与 Skills、`agy acp` 适配器与配置/审计面板。
         order: 4.5
         plugins:
           - id: agent-instructions
@@ -24,16 +24,16 @@
                 - For local, single-module low-risk edits, work directly with official fs/fs-search/bash tools.
                 - Generic `subagent` is intentionally absent. Use the five role delegation tools instead:
                   - `delegate_scout`: read-only local reconnaissance (read, glob, grep).
-                  - `delegate_design`: read-only architecture/design proposals (supports pureagy or dsh_subagent); use `delegate_review` with stage:"design" for design review.
-                  - `delegate_dev`: write-capable implementation & testing (dsh_subagent only; pass optional specRef and writeSet to inject frozen-spec and soft writable-file scope prompt headers).
-                  - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports pureagy or dsh_subagent).
+                  - `delegate_design`: read-only architecture/design proposals (supports `agy` or `dsh_subagent`); use `delegate_review` with stage:"design" for design review.
+                  - `delegate_dev`: write-capable implementation & testing (supports `agy` or `dsh_subagent`; pass optional specRef and writeSet to inject frozen-spec and soft writable-file scope prompt headers).
+                  - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports `agy` or `dsh_subagent`).
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
-                - Use `pure_get_config` to inspect active `{ roles, workflow }` settings (role runner/model/reasoningEffort, `defaultDesignRounds`, `defaultReviewRounds`, `maxActiveShards`) before delegating or initializing a `puredev` ledger.
-                - Use `pureagy_wait` and `pureagy_cancel` to manage pureagy runs; never invoke `agy_run.py` directly via bash.
+                - Use `pure_get_config` to inspect active `{ roles, workflow }` settings (role provider/model/reasoningEffort, `defaultDesignRounds`, `defaultReviewRounds`, `maxActiveShards`) before delegating or initializing a `puredev` ledger.
+                - Use `agy_wait` and `agy_cancel` to collect or cancel in-flight `agy` delegations; never spawn the `agy` CLI directly via bash.
                 - Parallel sharding (shared across dev, review, and all delegated roles) has a hard per-session ceiling of active in-flight shards (default 6, configurable via DSH-Pure settings `workflow.maxActiveShards`; `CONCURRENCY_LIMIT_REACHED` if exceeded; completed shards free slots immediately). Treat the cap as an upper bound, not a default target—autonomously choose between 1 shard and the configured cap based on task size and module independence, and avoid fanning out small or tightly coupled work.
                 - Follow puredev triage (quick/normal/full). For cross-module, shared-contract or high-risk changes, `delegate_review` with stage: "dev" is REQUIRED before reporting completion (after `delegate_dev` or direct main-agent edits); design work is reviewed with stage: "design". Reviews or audits pasted by the user or an external source are reference only and never replace `delegate_review`.
-                - When `delegate_dev` or `delegate_design` returns `nextRequiredStep`, do it before finishing. If `pureagy_wait` reports `PUREAGY_WAIT_ERROR`, retry the same `runId` instead of starting a new run.
+                - When `delegate_dev` or `delegate_design` returns `nextRequiredStep`, do it before finishing. An `agy` delegation returns a `runId` and settles asynchronously: poll the same `runId` with `agy_wait` until `terminal:true` instead of dispatching a second run; `AGY_RUN_NOT_FOUND` means that `runId` is unknown, so check the audit view before re-dispatching.
                 - Research-before-design & proactive web lookup: keep web tools restricted to `delegate_research` only (main agent and `dev`/other roles have no web tools so all external lookups stay on the unified Web redaction and audit path). When encountering unclear third-party library/external API behavior, version changes, or unfamiliar error codes—or before `delegate_design` on non-confidential design/selection work to check whether mature solutions already exist—proactively dispatch `delegate_research` first (do not wait for 3 failed fix attempts), abstracting the query without internal code/secrets, then pass the summarized findings into `delegate_design` or debugging.
                 - Keep work within the active sandbox and global rules.
               complete: true
@@ -117,6 +117,7 @@
                 name: '@local/dsh-pure/pure-service'
               - id: pure-commands
                 name: '@local/dsh-pure/commands'
+              # Dispatches roles by provider ('agy' via agy acp, otherwise DSH subagents).
               - id: pure-role-delegation
                 name: '@local/dsh-pure/role-delegation'
           - id: guard
@@ -142,8 +143,8 @@
                 - delegate_review
                 - delegate_research
                 - pure_get_config
-                - pureagy_wait
-                - pureagy_cancel
+                - agy_wait
+                - agy_cancel
                 - send_message
                 - list_agents
                 - interrupt_agent

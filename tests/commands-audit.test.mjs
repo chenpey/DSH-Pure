@@ -51,7 +51,7 @@ test('commands register legal names, set recordInput=false on all three, and enf
   const cfgParsed = JSON.parse(cfgRes.text)
   assert.equal(cfgParsed.schemaVersion, 1)
   assert.equal(cfgParsed.ok, true)
-  assert.equal(cfgParsed.data.roles.dev.runner, 'dsh_subagent')
+  assert.equal(cfgParsed.data.roles.dev.provider, 'inherit')
 
   // pure-config invalid version rejected
   const badRes = await registered.get('pure-config').execute(null, JSON.stringify({ schemaVersion: 99, op: 'get' }))
@@ -62,7 +62,11 @@ test('commands register legal names, set recordInput=false on all three, and enf
   const mdlParsed = JSON.parse(mdlRes.text)
   assert.equal(mdlParsed.ok, true)
   assert.equal(mdlParsed.data.dshAuthorized[0].model, 'deepseek-flash')
-  assert.deepEqual(mdlParsed.data.pureagyCli.models, ['gemini-helium-high'])
+  assert.deepEqual(mdlParsed.data.agyStatus.models, ['gemini-helium-high'])
+  assert.deepEqual(mdlParsed.data.agyCatalog, [
+    { provider: 'agy', providerName: 'Antigravity (agy)', model: 'gemini-helium-high', modelName: 'gemini-helium-high' },
+  ])
+  assert.ok(!mdlParsed.data.dshCatalog.some(entry => entry.provider === 'agy'), 'agy models must not mix into dshCatalog')
   // `refresh` must be a boolean, same contract as `models/list`.
   const badRefresh = JSON.parse((await registered.get('pure-models').execute(null, JSON.stringify({ schemaVersion: 1, op: 'list', refresh: 'yes' }))).text)
   assert.equal(badRefresh.ok, false)
@@ -155,7 +159,7 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   assert.deepEqual(parsed.data.delegations, [{
     id: 'child-dev-1',
     role: 'dev',
-    runner: 'dsh_subagent',
+    provider: 'dsh_subagent',
     model: null,
     status: 'completed',
   }])
@@ -346,16 +350,16 @@ test('pure-models returns the full model catalog without truncating and bounds a
   assert.equal(listed.dshCatalog.length, 600, 'models/list must not silently drop catalog entries')
   assert.equal(listed.dshCatalogTruncated, undefined)
   assert.deepEqual(listed.dshAuthorized, [{ provider: 'magpie', model: firstRoute.model, label: undefined }])
-  assert.equal(listed.pureagyCli.error.length, 1025, 'agy CLI error text is bounded to 1024 chars + ellipsis')
-  assert.ok(listed.pureagyCli.error.endsWith('…'))
+  assert.equal(listed.agyStatus.error.length, 1025, 'agy CLI error text is bounded to 1024 chars + ellipsis')
+  assert.ok(listed.agyStatus.error.endsWith('…'))
 
-  // A rejecting listAgyModels provider must degrade to pureagyCli.available=false instead of failing models/list.
+  // A rejecting listAgyModels provider must degrade to agyStatus.available=false instead of failing models/list.
   const svcErr = createPureService(ctx, {
     listAgyModels: async () => { throw new Error('agy binary crashed') },
   })
   const degraded = await svcErr.listModels()
-  assert.equal(degraded.pureagyCli.available, false)
-  assert.match(degraded.pureagyCli.error, /agy binary crashed/u)
+  assert.equal(degraded.agyStatus.available, false)
+  assert.match(degraded.agyStatus.error, /agy binary crashed/u)
   assert.equal(degraded.dshCatalog.length, 600)
 
   // Direct parser coverage against real `agy models` output format plus header/bullet edge cases.
@@ -405,6 +409,32 @@ test('pure-models returns the full model catalog without truncating and bounds a
     'Usage: agy models',
   ].join('\n'))
   assert.deepEqual(parsedEdges, ['gemini-helium-high', 'opendesign/kimi-k3.2-flash', 'gemini-x@1.6.2', 'model-x'])
+
+  // parseAgyModelEntries preserves the display label (second column) and falls back cleanly.
+  const { parseAgyModelEntries } = await import('../plugin/lib/model-catalog.js')
+  assert.deepEqual(
+    parseAgyModelEntries('gemini-4-neon-high\tGemini Neon (High)\nmodel-x\nmodel-x\tDuplicate'),
+    [
+      { model: 'gemini-4-neon-high', label: 'Gemini Neon (High)' },
+      { model: 'model-x', label: '' },
+    ],
+  )
+  assert.deepEqual(parseAgyModelsOutput('gemini-4-neon-high\tGemini Neon (High)'), parseAgyModelEntries('gemini-4-neon-high\tGemini Neon (High)').map(e => e.model))
+
+  // Live probe labels feed agyCatalog.modelName while agyStatus stays a slug list.
+  const labeled = createPureService(ctx, {
+    listAgyModels: () => ({
+      available: true,
+      models: ['gemini-4-neon-high', 'bare-slug'],
+      entries: [{ model: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }, { model: 'bare-slug', label: '' }],
+      error: null,
+    }),
+  })
+  const labeledList = await labeled.listModels()
+  assert.deepEqual(labeledList.agyStatus.models, ['gemini-4-neon-high', 'bare-slug'])
+  assert.deepEqual(labeledList.agyCatalog.map(e => e.modelName), ['Gemini Neon (High)', 'bare-slug'])
+  assert.ok(labeledList.agyCatalog.every(e => e.provider === 'agy' && e.providerName === 'Antigravity (agy)'))
+  assert.ok(!('pureagyCli' in labeledList))
 })
 
 test('commands enforce the 32 KiB hard cap with a structured error envelope', async () => {
@@ -606,20 +636,20 @@ test('pure-models caches agy models for 30s and deduplicates concurrent refreshe
   releaseFirst()
   const [r1, r2] = await Promise.all([p1, p2])
   assert.equal(calls, 1, 'concurrent listModels calls must share one agy models process')
-  assert.deepEqual(r1.pureagyCli.models, ['agy-1'])
-  assert.deepEqual(r2.pureagyCli.models, ['agy-1'])
+  assert.deepEqual(r1.agyStatus.models, ['agy-1'])
+  assert.deepEqual(r2.agyStatus.models, ['agy-1'])
 
   // Within the TTL, no new subprocess.
   clock += 10_000
   const r3 = await svc.listModels()
   assert.equal(calls, 1)
-  assert.deepEqual(r3.pureagyCli.models, ['agy-1'])
+  assert.deepEqual(r3.agyStatus.models, ['agy-1'])
 
   // After the TTL, refresh once.
   clock += 25_000
   const r4 = await svc.listModels()
   assert.equal(calls, 2)
-  assert.deepEqual(r4.pureagyCli.models, ['agy-2'])
+  assert.deepEqual(r4.agyStatus.models, ['agy-2'])
 })
 
 test('pure-models retries after an unavailable agy result instead of caching the failure', async () => {
@@ -639,14 +669,14 @@ test('pure-models retries after an unavailable agy result instead of caching the
   })
 
   const failed = await svc.listModels()
-  assert.equal(failed.pureagyCli.available, false)
+  assert.equal(failed.agyStatus.available, false)
   const refreshed = await svc.listModels()
   assert.equal(calls, 2, 'an unavailable result must not be cached for the TTL')
-  assert.equal(refreshed.pureagyCli.available, true)
-  assert.deepEqual(refreshed.pureagyCli.models, ['agy-ready'])
+  assert.equal(refreshed.agyStatus.available, true)
+  assert.deepEqual(refreshed.agyStatus.models, ['agy-ready'])
   const cached = await svc.listModels()
   assert.equal(calls, 2, 'a successful result is cached for the TTL')
-  assert.deepEqual(cached.pureagyCli.models, ['agy-ready'])
+  assert.deepEqual(cached.agyStatus.models, ['agy-ready'])
 })
 
 test('pure-models persists agy models to disk, skips the probe across instances, and re-probes on refresh', async () => {
@@ -675,7 +705,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
     const first = makeService({ now: () => clock, calls })
     const probed = await first.listModels()
     assert.equal(calls.n, 1)
-    assert.deepEqual(probed.pureagyCli.models, ['agy-1'])
+    assert.deepEqual(probed.agyStatus.models, ['agy-1'])
     assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), { savedAt: clock, models: ['agy-1'] })
 
     // A fresh service (new Host process) never spawns agy while the cache exists.
@@ -683,13 +713,13 @@ test('pure-models persists agy models to disk, skips the probe across instances,
     const second = makeService({ now: () => clock, calls })
     const fromDisk = await second.listModels()
     assert.equal(calls.n, 1, 'disk cache must serve models/list without re-running agy models')
-    assert.equal(fromDisk.pureagyCli.available, true)
-    assert.deepEqual(fromDisk.pureagyCli.models, ['agy-1'])
+    assert.equal(fromDisk.agyStatus.available, true)
+    assert.deepEqual(fromDisk.agyStatus.models, ['agy-1'])
 
     // Explicit refresh bypasses the cache, re-probes, and rewrites the file.
     const refreshed = await second.listModels({ refresh: true })
     assert.equal(calls.n, 2)
-    assert.deepEqual(refreshed.pureagyCli.models, ['agy-2'])
+    assert.deepEqual(refreshed.agyStatus.models, ['agy-2'])
     assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), { savedAt: clock, models: ['agy-2'] })
 
     // The disk cache has no expiry: an ancient savedAt is still served as-is.
@@ -698,7 +728,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
     const third = makeService({ now: () => clock, calls })
     const ancient = await third.listModels()
     assert.equal(calls.n, 2, 'only an explicit refresh re-probes; the cache never expires')
-    assert.deepEqual(ancient.pureagyCli.models, ['agy-ancient'])
+    assert.deepEqual(ancient.agyStatus.models, ['agy-ancient'])
 
     // A corrupt cache file is a cache miss, never an error.
     writeFileSync(cachePath, '{not json', 'utf8')
@@ -706,7 +736,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
     const fourth = makeService({ now: () => clock, calls })
     const recovered = await fourth.listModels()
     assert.equal(calls.n, 3)
-    assert.deepEqual(recovered.pureagyCli.models, ['agy-3'])
+    assert.deepEqual(recovered.agyStatus.models, ['agy-3'])
 
     // A hand-edited cache is re-validated: non-slug entries are dropped, dupes collapse.
     writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-3', 'bad slug', 42, 'agy-3'] }), 'utf8')
@@ -714,12 +744,12 @@ test('pure-models persists agy models to disk, skips the probe across instances,
     const fifth = makeService({ now: () => clock, calls })
     const sanitized = await fifth.listModels()
     assert.equal(calls.n, 3, 'a valid cache entry must not re-probe')
-    assert.deepEqual(sanitized.pureagyCli.models, ['agy-3'], 'cached entries are slug-validated and de-duplicated')
+    assert.deepEqual(sanitized.agyStatus.models, ['agy-3'], 'cached entries are slug-validated and de-duplicated')
     writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: Array.from({ length: 600 }, (_, i) => `agy-cap-${i}`) }), 'utf8')
     const capped = await makeService({ now: () => clock, calls }).listModels()
     assert.equal(calls.n, 3)
-    assert.equal(capped.pureagyCli.models.length, 500, 'cached catalogs are capped on read')
-    assert.equal(capped.pureagyCli.models[0], 'agy-cap-0')
+    assert.equal(capped.agyStatus.models.length, 500, 'cached catalogs are capped on read')
+    assert.equal(capped.agyStatus.models[0], 'agy-cap-0')
 
     // A failed probe never overwrites the cached catalog.
     writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-last-good'] }), 'utf8')
@@ -730,7 +760,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
       listAgyModels: async () => ({ available: false, models: [], error: 'agy models timed out' }),
     })
     const degraded = await broken.listModels({ refresh: true })
-    assert.equal(degraded.pureagyCli.available, false)
+    assert.equal(degraded.agyStatus.available, false)
     assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')).models, ['agy-last-good'], 'a failed refresh keeps the last good cache')
 
     // `agyModelsTtlMs: 0` disables caching entirely (no read, no write).
@@ -741,7 +771,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
       agyModelsCachePath: cacheless,
       listAgyModels: async () => ({ available: true, models: ['agy-fresh'], error: null }),
     })
-    assert.deepEqual((await noCache.listModels()).pureagyCli.models, ['agy-fresh'])
+    assert.deepEqual((await noCache.listModels()).agyStatus.models, ['agy-fresh'])
     assert.equal(existsSync(cacheless), false, 'agyModelsTtlMs: 0 must not persist a cache file')
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -913,20 +943,20 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
     childId: 'child-dev-1',
     parentSessionId: 'main-del',
     role: 'dev',
-    runner: 'dsh_subagent',
+    provider: 'dsh_subagent',
     model: 'deepseek-official/deepseek-flash',
     allowedTools: ['edit'],
   })
   await store.updateSubagentStatus('child-dev-1', 'completed')
   clock += 1000
-  await store.reservePureagyRun({
+  await store.reserveAgyRun({
     runId: 'agy-design-1',
     runDir: '/tmp/dsh-pure-audit-design',
     parentSessionId: 'main-del',
     role: 'design',
     model: 'design-x-high',
   })
-  await store.updatePureagyRun('agy-design-1', { status: 'running' })
+  await store.updateAgyRun('agy-design-1', { status: 'running' })
 
   services.set('pureService', createPureService(ctx))
   applyCommands(ctx)
@@ -937,13 +967,13 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
   const before = await runAudit()
   assert.equal(before.ok, true)
   assert.deepEqual(before.data.delegations, [
-    { id: 'agy-design-1', role: 'design', runner: 'pureagy', model: 'design-x-high', status: 'running' },
-    { id: 'child-dev-1', role: 'dev', runner: 'dsh_subagent', model: 'deepseek-official/deepseek-flash', status: 'completed' },
+    { id: 'agy-design-1', role: 'design', provider: 'agy', model: 'design-x-high', status: 'running' },
+    { id: 'child-dev-1', role: 'dev', provider: 'dsh_subagent', model: 'deepseek-official/deepseek-flash', status: 'completed' },
   ])
   assert.equal(before.data.hasDevWithoutReview, true, 'dev/design without a completed review must be flagged')
   // The pre-existing pureagy statistics are unchanged by the delegation summary.
-  assert.equal(before.data.pureagy.total, 1)
-  assert.equal(before.data.pureagy.running, 1)
+  assert.equal(before.data.agy.total, 1)
+  assert.equal(before.data.agy.running, 1)
 
   // An in-flight review does not close the pairing gap...
   clock += 1000
@@ -951,7 +981,7 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
     childId: 'child-review-1',
     parentSessionId: 'main-del',
     role: 'designReview',
-    runner: 'pureagy',
+    provider: 'agy',
     model: 'review-a-high',
     allowedTools: ['read'],
   })
@@ -970,7 +1000,7 @@ test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation wit
     const services = new Map([
       ['pureStateStore', {
         listSubagentsByParent: async () => childRecords,
-        listPureagyRunsByParent: async () => pureagyRecords,
+        listAgyRunsByParent: async () => pureagyRecords,
       }],
       ['sessions', { get: async () => ({ id: 'main-pair', events: [] }) }],
     ])
@@ -1076,7 +1106,7 @@ test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation wit
   assert.equal(tiedOneCovered.hasDevWithoutReview, true, 'a covered dev tie does not excuse the uncovered design tie')
 
   const tiedOneCoveredReversed = await auditFor([
-    { childId: 'agy-design-tied', role: 'design', runner: 'pureagy', status: 'completed', createdAt: 100 },
+    { childId: 'agy-design-tied', role: 'design', provider: 'agy', status: 'completed', createdAt: 100 },
     child('c-review', 'review', 'completed', 200),
     child('c-dev-tied', 'dev', 'completed', 100),
   ])
@@ -1117,7 +1147,7 @@ test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation wit
   // Only pureagy design runs get that exemption; a failed dsh_subagent design
   // delegation still counts.
   const failedSubagentDesign = await auditFor([
-    { childId: 'c-design-failed', role: 'design', runner: 'dsh_subagent', status: 'failed', createdAt: 100 },
+    { childId: 'c-design-failed', role: 'design', provider: 'dsh_subagent', status: 'failed', createdAt: 100 },
   ])
   assert.equal(failedSubagentDesign.hasDevWithoutReview, true, 'the exemption is scoped to pureagy design runs')
 })
@@ -1139,7 +1169,7 @@ test('pure-audit ignores failed/canceled pureagy design runs stored in the real 
     childId: 'child-dev-1',
     parentSessionId: 'main-design-dead',
     role: 'dev',
-    runner: 'dsh_subagent',
+    provider: 'dsh_subagent',
     model: 'deepseek-official/deepseek-flash',
     allowedTools: ['edit'],
   })
@@ -1149,20 +1179,20 @@ test('pure-audit ignores failed/canceled pureagy design runs stored in the real 
     childId: 'child-review-1',
     parentSessionId: 'main-design-dead',
     role: 'review',
-    runner: 'dsh_subagent',
+    provider: 'dsh_subagent',
     model: 'deepseek-official/deepseek-flash',
     allowedTools: ['read'],
   })
   await store.updateSubagentStatus('child-review-1', 'completed')
   clock += 1000
-  await store.reservePureagyRun({
+  await store.reserveAgyRun({
     runId: 'agy-design-dead',
     runDir: '/tmp/dsh-pure-audit-dead-design',
     parentSessionId: 'main-design-dead',
     role: 'design',
     model: 'design-x-high',
   })
-  await store.updatePureagyRun('agy-design-dead', { status: 'failed' })
+  await store.updateAgyRun('agy-design-dead', { status: 'failed' })
 
   services.set('pureService', createPureService(ctx))
   applyCommands(ctx)
@@ -1175,7 +1205,7 @@ test('pure-audit ignores failed/canceled pureagy design runs stored in the real 
   assert.equal(audit.data.hasDevWithoutReview, false, 'a failed pureagy design run does not open a pairing gap')
 
   // Flipping the same run to `completed` (a real design to review) reopens it.
-  await store.updatePureagyRun('agy-design-dead', { status: 'completed' })
+  await store.updateAgyRun('agy-design-dead', { status: 'completed' })
   const reviewed = JSON.parse(
     (await registered.get('pure-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
   )
@@ -1187,7 +1217,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
     const services = new Map([
       ['pureStateStore', {
         listSubagentsByParent: async () => childRecords,
-        listPureagyRunsByParent: async () => pureagyRecords,
+        listAgyRunsByParent: async () => pureagyRecords,
       }],
       ['sessions', { get: async () => ({ id: 'main-cap', events: mainEvents }) }],
     ])
@@ -1201,7 +1231,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
   const datedRuns = Array.from({ length: 16 }, (_, i) => ({
     runId: `agy-${i}`,
     role: 'review',
-    runner: 'pureagy',
+    provider: 'agy',
     model: `review-${i}-high`,
     status: 'completed',
     createdAt: 5_000 + i * 10,
@@ -1215,7 +1245,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
   assert.equal(capped.delegations[11].id, 'agy-4')
   assert.equal(capped.delegations.some(row => row.id === 'child-undated'), false)
   for (const row of capped.delegations) {
-    assert.deepEqual(Object.keys(row).sort(), ['id', 'model', 'role', 'runner', 'status'])
+    assert.deepEqual(Object.keys(row).sort(), ['id', 'model', 'provider', 'role', 'status'])
   }
   assert.equal(capped.hasDevWithoutReview, false, 'review-only sessions need no pairing')
 
@@ -1228,7 +1258,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
     pureagyRecords: [],
   })
   assert.deepEqual(sparse.delegations.map(row => row.id), ['child-dated', 'child-undated'])
-  assert.equal(sparse.delegations[0].runner, 'dsh_subagent')
+  assert.equal(sparse.delegations[0].provider, 'dsh_subagent')
   assert.equal(sparse.delegations[0].model, null)
   assert.equal(sparse.delegations[1].model, null)
   assert.equal(sparse.hasDevWithoutReview, true)
@@ -1241,7 +1271,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
     childRecords: Array.from({ length: 8 }, (_, i) => ({
       childId: `child-${i}`,
       role: `role-${i}-${paddedRole}`,
-      runner: 'dsh_subagent',
+      provider: 'dsh_subagent',
       model: 'inherit',
       status: 'completed',
       createdAt: 1_000 + i,
@@ -1255,7 +1285,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
     childRecords: Array.from({ length: 14 }, (_, i) => ({
       childId: `child-${i}`,
       role: `role-${i}-${paddedRole}`,
-      runner: 'dsh_subagent',
+      provider: 'dsh_subagent',
       model: 'inherit',
       status: 'completed',
       createdAt: 1_000 + i,
@@ -1339,4 +1369,82 @@ test('commands enforce MAX_INPUT_BYTES UTF-8 byte cap before JSON.parse with str
   assert.equal(badRes.schemaVersion, 1)
   assert.equal(badRes.ok, false)
   assert.match(badRes.error, new RegExp(`exceeded ${MAX_INPUT_BYTES} bytes`))
+})
+
+test('pure-models keeps agy model labels across a disk-cache round trip and tolerates legacy caches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-agy-label-'))
+  const cachePath = join(dir, 'cache', 'dsh-pure', 'agy-models.json')
+  const ctxFor = () => {
+    const services = new Map([['storage', createMemoryStorage()]])
+    return { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  }
+  const makeService = ({ now, listAgyModels }) => {
+    const ctx = ctxFor()
+    applyConfig(ctx, DEFAULT_CONFIG)
+    return createPureService(ctx, { now, agyModelsTtlMs: 30_000, agyModelsCachePath: cachePath, listAgyModels })
+  }
+  try {
+    const entries = [{ model: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }]
+    let clock = 3_000_000
+    const first = makeService({
+      now: () => clock,
+      listAgyModels: async () => ({ available: true, models: ['gemini-4-neon-high'], entries, error: null }),
+    })
+    const live = await first.listModels()
+    assert.equal(live.agyCatalog[0].modelName, 'Gemini Neon (High)')
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')).entries, entries)
+
+    // A fresh service reads the cache (no agy probe) and still shows the label.
+    clock += 31_000
+    const fromDisk = await makeService({
+      now: () => clock,
+      listAgyModels: async () => { throw new Error('must not probe while the cache is valid') },
+    }).listModels()
+    assert.equal(fromDisk.agyCatalog[0].modelName, 'Gemini Neon (High)')
+
+    // A cache written by an older build (models only) still loads, label = slug.
+    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['gemini-4-neon-high'] }))
+    clock += 31_000
+    const legacy = await makeService({
+      now: () => clock,
+      listAgyModels: async () => { throw new Error('must not probe while the cache is valid') },
+    }).listModels()
+    assert.equal(legacy.agyCatalog[0].model, 'gemini-4-neon-high')
+    assert.equal(legacy.agyCatalog[0].modelName, 'gemini-4-neon-high')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('pure-models still returns the catalog when persisting the agy cache fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-agy-badcache-'))
+  const blocker = join(dir, 'blocker')
+  writeFileSync(blocker, 'not a directory')
+  const cachePath = join(blocker, 'dsh-pure', 'agy-models.json')
+  const services = new Map([['storage', createMemoryStorage()]])
+  const warns = []
+  const ctx = {
+    get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {},
+    logger: { warn: (...args) => warns.push(args.join(' ')) },
+  }
+  try {
+    applyConfig(ctx, DEFAULT_CONFIG)
+    const svc = createPureService(ctx, {
+      now: () => 5_000_000,
+      agyModelsTtlMs: 30_000,
+      agyModelsCachePath: cachePath,
+      listAgyModels: async () => ({
+        available: true,
+        models: ['gemini-4-neon-high'],
+        entries: [{ model: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }],
+        error: null,
+      }),
+    })
+    const listed = await svc.listModels()
+    assert.deepEqual(listed.agyStatus.models, ['gemini-4-neon-high'])
+    assert.equal(listed.agyCatalog[0].modelName, 'Gemini Neon (High)')
+    assert.ok(warns.some(line => line.includes('failed to persist agy models cache')), 'cache failure must stay visible')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

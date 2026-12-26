@@ -10,7 +10,6 @@ import {
   apply as applyGuard,
   checkCommand,
   checkWritePayload,
-  isDirectAgyRunnerBashCommand,
   isSensitivePath,
   loadRulePack,
   redactText,
@@ -50,54 +49,15 @@ test('bundled redaction-rules.json passes sha256 verification and all golden red
   }
 })
 
-test('bash pre-execute guardrail rejects direct agy_run.py invocations including bypass variants', async () => {
-  const blockedCommands = [
-    'python3 skills/pureagy/scripts/agy_run.py --mode review --brief "hi"',
-    'python3 "/Users/chenpey/workspace/DSH-Pure/skills/pureagy/scripts/agy_run.py" start --run-dir /tmp/r',
-    './agy_run.py --help',
-    'python3 agy\\_run.py --mode design',
-    'cd /tmp && python3 /opt/pureagy/scripts/agy_run.py wait --run-dir /tmp/x',
-    'python3 agy_run.py</dev/null',
-    'F=agy_run.py; python3 "$F"',
-    'python3 agy""_run.py --mode review',
-    "python3 agy''_run.py --mode design",
-    'python3 -m agy_run --help',
-    'python3 skills/pureagy/scripts/agy_*.py --mode review',
-    'python3 agy_run*.py --mode review',
-    'python3 agy_run.p? --help',
-    // scripts dir derived from the bundled runner location must match Windows separators too
-    'python3 skills\\pureagy\\scripts\\agy_run.py --mode review',
-    'python3 skills\\pureagy\\scripts\\a*.py --mode review',
-  ]
-  for (const cmd of blockedCommands) {
-    assert.equal(isDirectAgyRunnerBashCommand(cmd), true, `should block: ${cmd}`)
+test('checkCommand no longer false-positives on inspecting or mentioning agy_run.py paths', () => {
+  const opts = { cwd: ROOT, pack: loadRulePack() }
+  for (const cmd of [
+    'grep -n agy_run.py skills/pureagy/scripts/agy_run.py',
+    "sed -n '1,10p' skills/pureagy/scripts/agy_run.py",
+    'grep -n x y | head',
+  ]) {
+    assert.equal(checkCommand(cmd, opts), undefined, `must not block read-only inspection: ${cmd}`)
   }
-
-  const allowedCommands = [
-    'git status',
-    'python3 -m pytest tests/',
-    'ls -la skills/pureagy',
-    'cat agy_run_notes.py',
-    'ls agy_run_backup.py',
-  ]
-  for (const cmd of allowedCommands) {
-    assert.equal(isDirectAgyRunnerBashCommand(cmd), false, `should allow: ${cmd}`)
-  }
-
-  // Verify live pre-execute hook denies bash agy_run.py even when enableChecker is false
-  const preHooks = []
-  const ctx = {
-    on(event, fn) { if (event === 'tools/pre-execute') preHooks.push(fn) },
-    logger: { warn() {} },
-  }
-  applyGuard(ctx, { enableChecker: false })
-  const agyHook = preHooks[0]
-  const decision = await agyHook(
-    { name: 'bash', arguments: { command: 'python3 agy_run.py</dev/null' } },
-    async () => ({ kind: 'allow' }),
-  )
-  assert.equal(decision.kind, 'deny')
-  assert.match(decision.reason, /delegate_design/)
 })
 
 test('guard fails closed on bash/write/edit when redaction pack cannot load', async () => {
@@ -133,32 +93,6 @@ test('sensitive path guard blocks .env and private SSH keys', () => {
   assert.equal(isSensitivePath('/tmp/project/src/index.js', '/tmp/project', pack), false)
 })
 
-test('bash guardrail blocks new bypass variants and exempts simple read-only inspections', () => {
-  const blocked = [
-    'python3 -magy_run --help',
-    'python3 -um agy_run --help',
-    'python3 -Bm agy_run --help',
-    'python3 agy_\\\nrun.py --mode review',
-    'python3 skills/pureagy/scripts/agy*.py --mode review',
-    'python3 skills/pureagy/scripts/*.py --mode review',
-    'python3 ./agy_r?n.py --help',
-    'git diff -- skills/pureagy/scripts/agy_run.py | sh',
-  ]
-  for (const cmd of blocked) {
-    assert.equal(isDirectAgyRunnerBashCommand(cmd), true, `should block: ${JSON.stringify(cmd)}`)
-  }
-  const allowed = [
-    'git diff -- skills/pureagy/scripts/agy_run.py',
-    'git log -p skills/pureagy/scripts/agy_run.py',
-    'grep -n timeout skills/pureagy/scripts/agy_run.py',
-    'cat agy_run_notes.py',
-    'ls agy_run_backup.py',
-  ]
-  for (const cmd of allowed) {
-    assert.equal(isDirectAgyRunnerBashCommand(cmd), false, `should allow: ${JSON.stringify(cmd)}`)
-  }
-})
-
 test('loadRulePack accepts uppercase sha256 hex digest', () => {
   const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-hash-'))
   try {
@@ -170,28 +104,6 @@ test('loadRulePack accepts uppercase sha256 hex digest', () => {
     assert.equal(pack.version, '1')
   } finally {
     rmSync(dir, { recursive: true, force: true })
-  }
-})
-
-test('bash guardrail blocks cwd + glob and module-import agy_run bypasses', () => {
-  const blocked = [
-    'cd skills/pureagy/scripts && python3 *.py start --mode review',
-    'cd skills/pureagy/scripts && python3 a*.py --mode design',
-    'PYTHONPATH=skills/pureagy/scripts python3 -c "import agy_run; print(1)"',
-    'python3 -c "import agy_run"',
-    '/usr/bin/python3 -c "import agy_run"',
-    'cd skills/pureagy/scripts && ./a*.py --mode review',
-  ]
-  for (const cmd of blocked) {
-    assert.equal(isDirectAgyRunnerBashCommand(cmd), true, `should block: ${JSON.stringify(cmd)}`)
-  }
-  const allowed = [
-    'python3 -m pytest tests/*.py',
-    'python3 -m pytest tests/',
-    'ls -la skills/pureagy/scripts',
-  ]
-  for (const cmd of allowed) {
-    assert.equal(isDirectAgyRunnerBashCommand(cmd), false, `should allow: ${JSON.stringify(cmd)}`)
   }
 })
 
@@ -1847,22 +1759,6 @@ test('checkCommand splits background jobs and inspects command substitutions', (
   assert.equal(checkCommand('true && echo $(date +%Y) </dev/null | cat', opts), undefined)
 })
 
-test('isDirectAgyRunnerBashCommand refuses the rg --pre escape hatch but keeps plain inspections', () => {
-  // Assembled at runtime so this file never stores a runner invocation literal.
-  const runner = 'agy_' + 'run.py'
-  const runnerDir = ['skills', 'pureagy', 'scripts'].join('/')
-  assert.equal(isDirectAgyRunnerBashCommand(`rg --pre "python3 ${runnerDir}/${runner} start" foo src`), true)
-  assert.equal(isDirectAgyRunnerBashCommand(`rg "--pre" "python3 ${runnerDir}/${runner} start" foo src`), true)
-  assert.equal(isDirectAgyRunnerBashCommand(`rg --p\\re "python3 ${runnerDir}/${runner} start" foo src`), true)
-  assert.equal(isDirectAgyRunnerBashCommand(`git grep -O "python3 ${runnerDir}/${runner} start" foo src`), true)
-  assert.equal(isDirectAgyRunnerBashCommand(`git grep --open-files-in-pager="python3 ${runnerDir}/${runner} start" foo src`), true)
-  assert.equal(isDirectAgyRunnerBashCommand(`rg --pre-glob "*.py" ${runner} src`), false)
-  assert.equal(isDirectAgyRunnerBashCommand('rg --pre sh foo src'), false)
-  assert.equal(isDirectAgyRunnerBashCommand(`rg -n ${runner} src`), false)
-  assert.equal(isDirectAgyRunnerBashCommand(`git log -p ${runner}`), false)
-  assert.equal(isDirectAgyRunnerBashCommand(`git commit -m "fix ${runner}"`), false)
-})
-
 test('checkCommand handles |& pipelines, sh -ce, and sensitive input redirects', () => {
   const opts = { cwd: process.cwd(), pack: loadRulePack() }
   // `|&` is a stdout+stderr pipe, not a background `&` separator.
@@ -1876,8 +1772,8 @@ test('checkCommand handles |& pipelines, sh -ce, and sensitive input redirects',
   assert.ok(checkCommand('sh -ce "rm -rf /"', opts))
   // Repeated `VAR="x"` prefixes must not cause exponential regex backtracking.
   const t0 = performance.now()
-  isDirectAgyRunnerBashCommand('A="x" '.repeat(30) + 'foo')
-  assert.ok(performance.now() - t0 < 100, 'PYTHON_INTERPRETER_RE must stay linear-time')
+  assert.equal(checkCommand('A="x" '.repeat(30) + 'foo', opts), undefined)
+  assert.ok(performance.now() - t0 < 100, 'command prefix matching must stay linear-time')
 })
 
 test('contextual-secret preserves source code expressions while still redacting bare/quoted secrets', () => {

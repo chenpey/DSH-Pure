@@ -11,7 +11,6 @@
  *     disposable/temp targets, `find -delete`/`-exec rm`, recursive root/home
  *     `chmod`/`chown`, destructive `git`, and `curl|sh`.
  *  3. Accidental secret & `.env` exposure across `bash` and `write`/`edit` payloads.
- *  4. DSH-Pure contract: blocks direct `bash` invocations of the bundled runner.
  *
  * Explicit Non-Goal (Security Boundary):
  *  This module is NOT an adversarial security sandbox and deliberately does NOT
@@ -24,40 +23,11 @@
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, relative, resolve } from 'node:path'
-import { AGY_RUNNER_REL_DIR, BUNDLED_AGY_RUNNER, isRecord } from '../lib/shared.js'
+import { isRecord } from '../lib/shared.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, loadRulePack, testRegex } from './rules.js'
 import { cwdOf, isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
 
 const MAX_CMD_DEPTH = 4
-
-// --- DSH-Pure direct agy_run.py bash block ---
-const escapeRegExpSource = value => value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
-
-// `AGY_RUNNER_REL_DIR` is POSIX-normalized; command strings may use either
-// separator, so the flexible form matches `/` or `\` runs between segments.
-const AGY_RUNNER_DIR_RE = AGY_RUNNER_REL_DIR.split('/').map(escapeRegExpSource).join('/')
-const AGY_RUNNER_DIR_FLEX_RE = AGY_RUNNER_REL_DIR.split('/').map(escapeRegExpSource).join('[\\\\/]+')
-
-const DIRECT_AGY_RUNNER_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run\.py(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
-const DIRECT_AGY_MODULE_RE = /(?:^|[\s"'`;&|(])(?:-[A-Za-z]*m\s*|--module(?:=|\s*))['"]?agy_run(?:$|\.|[\s"'`;&|)<>=])/iu
-const DIRECT_AGY_GLOB_RE = new RegExp(
-  `(?:^|[\\s"'\`;&|(\\\\/<>=])(?:${AGY_RUNNER_DIR_RE}/[^\\s"'\`;&|)]*\\.py`
-  + `|agy_run[*?\\[\\]][^\\s"'\`;&|)]*\\.py`
-  + `|agy_run\\.p[*?\\[\\]][^\\s"'\`;&|)]*`
-  + `|agy_[*?\\[\\]][^\\s"'\`;&|)]*\\.py`
-  + `|agy[*?\\[\\]][^\\s"'\`;&|)]*\\.py`
-  + `|a[*?\\[\\]]y_run[^\\s"'\`;&|)]*\\.py`
-  + `|agy_r[*?\\[\\]]n\\.py)`
-  + `(?:$|[\\s"'\`;&|)<>=])`,
-  'iu',
-)
-const READONLY_INSPECT_RE = /^\s*(?:git\s+(?:diff|log|show|grep|blame|status|ls-files|commit|tag|notes)\b|(?:grep|rg|cat|ls|stat|head|tail|wc|file)\b)/u
-const PYTHON_INTERPRETER_RE = /(?:^|[\s;&|(])(?:[^\s;&|]*\/)?(?:python(?:\d+(?:\.\d+)*)?|py)(?:\s|$)/iu
-const AGY_RUNNER_MODULE_TOKEN_RE = /(?:^|[\s"'`;&|(\\/<>=:,{}\[\]])agy_run(?:$|[\s"'`;&|)<>=:,{}\[\]])/iu
-const PUREAGY_SCRIPTS_PATH_RE = new RegExp(AGY_RUNNER_DIR_FLEX_RE, 'iu')
-const PYTHON_GLOB_SCRIPT_RE = /(?:^|[\s;&|(])python(?:\d+(?:\.\d+)*)?\s+[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
-const SCRIPT_GLOB_RE = /(?:^|[\s;&|(])(?:\.\/)?[^\s;&|]*[*?\[\]][^\s;&|]*\.py(?:$|[\s;&|)<>=])/iu
-const SHELL_EXECUTION_RE = /(?:^|[\s;&|(])(?:sh|bash|zsh|dash|ksh|source|eval|exec)\b/iu
 
 // --- Lightweight command guard tables ---
 const INTERACTIVE_CMDS = new Set([
@@ -114,38 +84,6 @@ function isIdentityKeyPath(value, cwd) {
   if (!underSsh(norm)) return false
   const resolved = resolvedPathWithSuffix(norm)
   return resolved !== undefined && underSsh(resolved)
-}
-
-function isSimpleReadOnlyInspection(command) {
-  if (/[$`|;&><\n]/u.test(command)) return false
-  if (/(?:^|\s)(?:-c|--exec|-exec|-e|--output|--ext-diff|--textconv|--pre|-O|--open-files-in-pager)(?:\s|=|$)/u.test(command)) return false
-  return READONLY_INSPECT_RE.test(command)
-}
-
-export function isDirectAgyRunnerBashCommand(command, bundledRunnerPath = BUNDLED_AGY_RUNNER) {
-  if (typeof command !== 'string' || command.trim().length === 0) return false
-  const joined = command.replace(/\\\r?\n/gu, '')
-  const unescaped = joined.replace(/\\(.)/gu, '$1')
-  const quoteCollapsed = unescaped.replace(/["']/gu, '')
-  // Check read-only inspection against all three views so quoted/escaped flags
-  // like `rg "--pre"` or `rg --p\re` cannot evade the dangerous-flag denylist.
-  if (isSimpleReadOnlyInspection(joined) && isSimpleReadOnlyInspection(unescaped) && isSimpleReadOnlyInspection(quoteCollapsed)) {
-    return false
-  }
-  for (const view of [joined, unescaped, quoteCollapsed]) {
-    if (DIRECT_AGY_RUNNER_RE.test(view) || DIRECT_AGY_MODULE_RE.test(view) || DIRECT_AGY_GLOB_RE.test(view)) {
-      return true
-    }
-    if (bundledRunnerPath && view.includes(bundledRunnerPath)) return true
-    const hasPython = PYTHON_INTERPRETER_RE.test(view)
-    const mentionsRunnerModule = AGY_RUNNER_MODULE_TOKEN_RE.test(view)
-    const mentionsScriptsDir = PUREAGY_SCRIPTS_PATH_RE.test(view)
-    if (hasPython && mentionsRunnerModule) return true
-    if (mentionsScriptsDir && (hasPython || PYTHON_GLOB_SCRIPT_RE.test(view) || SCRIPT_GLOB_RE.test(view) || SHELL_EXECUTION_RE.test(view))) {
-      return true
-    }
-  }
-  return false
 }
 
 function splitOutsideQuotes(text, seps) {

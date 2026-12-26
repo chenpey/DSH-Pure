@@ -6,14 +6,14 @@
 
 角色配置由 `plugin/config.js`（`.volatile()` 热更新）统一管理，入口为 **DSH 插件页 → DSH-Pure 详情 → 模型与运行配置**（`plugins.bundle.config`）或 `pure-config` 命令：
 
-- `runner: "dsh_subagent"`：`{ runner, provider, model, reasoningEffort }`，派发前自动预检 Host `subagentModelSelection` 白名单。
-- `runner: "pureagy"`：`{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不走 Host allowlist）；`reasoningEffort` 固定 `inherit`（模型名后缀即档位）。
-- 无步数/工具调用硬熔断；失控子代理由主代理 `interrupt_agent` 终止。
+- DSH 子代理路径（`provider: 'inherit'` 或 DSH provider id）：`{ provider, model, reasoningEffort }`，不含 `totalTimeoutSec`；非 inherit 模型路由在派发前自动预检 Host `subagentModelSelection` 白名单。
+- `agy` 路径（`provider: 'agy'`）：`{ provider, model, reasoningEffort, totalTimeoutSec }`（`model` 为 `''` 或安全 slug，不能为 `'inherit'`；`reasoningEffort` 固定 `inherit`，模型 slug 后缀即档位；`totalTimeoutSec` 为 `30..7200` 整数、默认 `1200`）。走 `agy acp` ACP 适配器，不走 DSH `subagentModelSelection` allowlist，权限由 ACP `session/request_permission` 策略裁决（详见 [agy.md](agy.md)）。
+- 无步数硬熔断；失控 DSH 子代理由主代理 `interrupt_agent` 终止，`agy` 运行由 `agy_cancel` 终止。旧版 `runner` 字段配置会在加载时迁移为 `provider` 并剥离 `runner`。
 - 工作流默认软预算（`workflow`）：`defaultDesignRounds: 2`、`defaultReviewRounds: 2`（用户或任务显式指定时可覆盖）。主代理在委派前与建账前调用只读工具 `pure_get_config` 读取当前生效的 `{ roles, workflow }`，建账时传入 `ledger.py init --d-max <defaultDesignRounds> --r-max <defaultReviewRounds>`（未读取时按默认 2 轮）。
 - 单会话在途并发分片硬上限：`workflow.maxActiveShards`（`pure_get_config` 返回，默认 6），编排与退避规程见 [parallel](parallel.md#并行执行)。
 
 ## 分派与监督
 
 - 监督 DSH 子代理：`list_agents`、`wait_agent`、`send_message`、`interrupt_agent`。
-- 监督 `pureagy` 运行：`pureagy_wait(runId, timeoutSec=120)`、`pureagy_cancel(runId)`。
+- 监督 `agy` 运行：`agy_wait(runId, timeoutSec=120)`、`agy_cancel(runId)`。
 - **fail-closed 兜底**：模型不在 Host 白名单、storage 不可用、子代理记录缺失或 `aborted` 均停派报受阻，禁止静默降级或绕过。

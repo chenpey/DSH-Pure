@@ -1,0 +1,935 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
+import { PassThrough } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import {
+  AGY_ACP_PROTOCOL_VERSION,
+  buildAgyEnv,
+  classifyAgyError,
+  createAgyAcpClient,
+  mapStopReasonToStatus,
+} from '../plugin/lib/agy-acp-client.js'
+
+const AUTH_HINT = '请先在终端运行 `agy` 或 `agy acp --login` 完成登录。'
+const BASE_CONFIG_OPTIONS = () => [
+  { id: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-hydrogen' }] },
+  { id: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'low' }, { value: 'medium' }, { value: 'high' }, { value: 'xhigh' }] },
+  { id: 'mode', type: 'select', currentValue: 'default', options: [{ value: 'default' }, { value: 'plan' }] },
+]
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function createFakeChild({ pid = 987654321 } = {}) {
+  const child = new EventEmitter()
+  child.pid = pid
+  child.stdin = new PassThrough()
+  child.stdout = new PassThrough()
+  child.stderr = new PassThrough()
+  child.signals = []
+  child.killedWith = null
+  child.kill = signal => {
+    child.signals.push(signal)
+    child.killedWith = signal
+    return true
+  }
+  return child
+}
+
+function createFakeAcpServer(child, overrides = {}) {
+  const configOptions = BASE_CONFIG_OPTIONS()
+  const pendingServerResponses = new Map()
+  const state = {
+    clientMessages: [],
+    responses: [],
+    notifications: [],
+    serverRequests: [],
+    configOptions,
+  }
+  let inputBuffer = ''
+  let rawInput = ''
+
+  function send(message) {
+    child.stdout.write(`${JSON.stringify(message)}\n`)
+  }
+
+  function reply(id, result) {
+    send({ jsonrpc: '2.0', id, result })
+  }
+
+  function replyError(id, error) {
+    send({ jsonrpc: '2.0', id, error })
+  }
+
+  function setConfigValue(configId, value) {
+    if (configId === 'model') {
+      const match = /-(low|medium|high|xhigh)$/.exec(value)
+      if (match) {
+        const tier = match[1]
+        configOptions.find(o => o.id === 'model').currentValue = value.slice(0, -match[0].length)
+        configOptions.find(o => o.id === 'thought_level').currentValue = tier
+      } else {
+        configOptions.find(o => o.id === 'model').currentValue = value
+      }
+    } else if (configId === 'thought_level') {
+      configOptions.find(o => o.id === 'thought_level').currentValue = value
+    } else if (configId === 'mode') {
+      configOptions.find(o => o.id === 'mode').currentValue = value
+    }
+  }
+
+  async function handleClientMessage(message) {
+    state.clientMessages.push(message)
+    if (!message.method) {
+      state.responses.push(message)
+      const resolvePending = pendingServerResponses.get(message.id)
+      if (resolvePending) {
+        pendingServerResponses.delete(message.id)
+        resolvePending(message)
+      }
+      return
+    }
+    if (message.id === undefined) {
+      state.notifications.push(message)
+    }
+    if (overrides.handle) {
+      const handled = overrides.handle(message, { send, reply, replyError, state })
+      if (handled === true || handled === 'handled') return
+      if (handled && typeof handled === 'object') {
+        if (handled.error) replyError(message.id, handled.error)
+        else reply(message.id, handled.result)
+        return
+      }
+      if (handled === 'ignore') return
+    }
+    if (message.id === undefined) return
+    switch (message.method) {
+      case 'initialize':
+        reply(message.id, {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: false },
+          authMethods: [{ id: 'oauth-personal', name: 'Continue with Google' }],
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.6.4' },
+        })
+        break
+      case 'session/new':
+        reply(message.id, {
+          sessionId: 'sess-test-1',
+          models: { currentModelId: 'gemini-4-neon', availableModels: [{ modelId: 'gemini-4-neon' }] },
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] },
+          configOptions: configOptions.map(option => ({ ...option })),
+        })
+        break
+      case 'session/set_config_option': {
+        const { configId, value } = message.params
+        setConfigValue(configId, value)
+        reply(message.id, { configOptions: configOptions.map(option => ({ ...option })) })
+        break
+      }
+      case 'session/set_mode':
+        setConfigValue('mode', message.params.modeId)
+        reply(message.id, {})
+        break
+      case 'session/prompt':
+        reply(message.id, { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 } })
+        break
+      default:
+        reply(message.id, {})
+    }
+  }
+
+  child.stdin.on('data', chunk => {
+    const text = chunk.toString('utf8')
+    rawInput += text
+    inputBuffer += text
+    let index
+    while ((index = inputBuffer.indexOf('\n')) >= 0) {
+      const line = inputBuffer.slice(0, index)
+      inputBuffer = inputBuffer.slice(index + 1)
+      if (line.trim()) void handleClientMessage(JSON.parse(line))
+    }
+  })
+
+  function serverRequest(method, params, id) {
+    const requestId = id ?? `srv-${state.serverRequests.length + 1}`
+    const promise = new Promise(resolve => {
+      pendingServerResponses.set(requestId, resolve)
+    })
+    state.serverRequests.push({ id: requestId, method, params })
+    send({ jsonrpc: '2.0', id: requestId, method, params })
+    return promise
+  }
+
+  return {
+    ...state,
+    send,
+    reply,
+    replyError,
+    serverRequest,
+    notify(update, sessionId = 'sess-test-1') {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })
+    },
+    raw(text) {
+      rawInput += text
+      child.stdout.write(text)
+    },
+  }
+}
+
+function createHarness(clientOptions = {}, serverOverrides = {}, fakeOptions = {}) {
+  const child = createFakeChild(fakeOptions)
+  const server = createFakeAcpServer(child, serverOverrides)
+  const spawnCalls = []
+  const client = createAgyAcpClient({
+    cwd: '/workspace/project',
+    env: { PATH: '/usr/bin', HOME: '/home/test', OPENAI_API_KEY: 'sk-secret' },
+    permissionPolicy: () => ({ action: 'deny' }),
+    spawn: (bin, args, options) => {
+      spawnCalls.push({ bin, args, options })
+      return child
+    },
+    ...clientOptions,
+  })
+  return { child, server, client, spawnCalls }
+}
+
+test('module only imports node: builtins and never references non-standard _meta or bypass flags', () => {
+  const source = readFileSync(fileURLToPath(new URL('../plugin/lib/agy-acp-client.js', import.meta.url)), 'utf8')
+  const imports = source.split('\n').filter(line => line.startsWith('import '))
+  assert.ok(imports.length >= 1)
+  for (const line of imports) assert.match(line, /^import .* from 'node:[a-z_]+'$/u)
+  assert.equal(source.includes('systemPrompt.append'), false)
+  assert.equal(source.includes('--dangerously-skip-permissions'), false)
+})
+
+test('start performs initialize then session/new with safe spawn args, caps and CRLF chunks', async () => {
+  const { child, server, client, spawnCalls } = createHarness()
+  try {
+    const started = await client.start({ timeoutMs: 2000 })
+    assert.equal(AGY_ACP_PROTOCOL_VERSION, 1)
+    assert.equal(started.sessionId, 'sess-test-1')
+    assert.deepEqual(started.agentInfo, { name: 'Antigravity ACP Server', version: '1.6.4' })
+    assert.equal(started.authMethods[0].id, 'oauth-personal')
+    assert.equal(started.models.currentModelId, 'gemini-4-neon')
+    assert.equal(started.modes.currentModeId, 'default')
+    assert.equal(started.configOptions.length, 3)
+    assert.equal(client.state.sessionId, 'sess-test-1')
+    assert.equal(client.state.phase, 'ready')
+
+    assert.equal(spawnCalls.length, 1)
+    assert.equal(spawnCalls[0].bin, 'agy')
+    assert.deepEqual(spawnCalls[0].args, ['acp', '--sandbox', '--process-per-session'])
+    assert.equal(spawnCalls[0].args.includes('--dangerously-skip-permissions'), false)
+    assert.deepEqual(spawnCalls[0].options.stdio, ['pipe', 'pipe', 'pipe'])
+    assert.equal(spawnCalls[0].options.cwd, '/workspace/project')
+    assert.equal(spawnCalls[0].options.env.OPENAI_API_KEY, undefined)
+    assert.equal(spawnCalls[0].options.env.PATH, '/usr/bin')
+
+    const methods = server.clientMessages.map(m => m.method)
+    assert.deepEqual(methods.slice(0, 2), ['initialize', 'session/new'])
+    assert.deepEqual(server.clientMessages[0].params, {
+      protocolVersion: 1,
+      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+    })
+    assert.deepEqual(server.clientMessages[1].params, { cwd: '/workspace/project', mcpServers: [] })
+
+    // CRLF + multi-byte UTF-8 split across stdout chunks must reassemble cleanly.
+    const rawLine = `${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '你好' } } } })}\r\n`
+    const bytes = Buffer.from(rawLine, 'utf8')
+    child.stdout.write(bytes.subarray(0, bytes.length - 12))
+    child.stdout.write(bytes.subarray(bytes.length - 12))
+    assert.equal(client.state.text, '你好')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('unauthenticated -32000 or auth message during initialize and session/new maps to AGY_NOT_AUTHENTICATED with Chinese hint', async () => {
+  for (const [stage, errorPayload] of [
+    ['initialize', { code: -32000, message: 'auth required' }],
+    ['session/new', { code: -32000, message: 'not authenticated' }],
+    ['session/new', { code: -32603, message: 'Please log in first: credential missing' }],
+  ]) {
+    const { client } = createHarness({}, {
+      handle(message) {
+        if (message.method === stage) return { error: errorPayload }
+        return undefined
+      },
+    })
+    try {
+      await assert.rejects(client.start(), error => {
+        assert.equal(error.code, 'AGY_NOT_AUTHENTICATED')
+        assert.ok(error.message.includes(AUTH_HINT), `message should contain login hint, got: ${error.message}`)
+        return true
+      })
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // classifyAgyError also applies auth matching to non-RPC / later-stage errors.
+  assert.deepEqual(classifyAgyError(new Error('token credential expired, please sign in')), {
+    code: 'AGY_NOT_AUTHENTICATED', retryable: false, message: AUTH_HINT,
+  })
+  assert.deepEqual(classifyAgyError({ code: 'AGY_TIMEOUT', message: 'slow' }), {
+    code: 'AGY_TIMEOUT', retryable: true, message: 'slow',
+  })
+  assert.equal(classifyAgyError({ code: 'ENOENT', message: 'spawn agy ENOENT' }).code, 'AGY_SPAWN_FAILED')
+})
+
+test('session/request_permission handles allow, deny, missing/throwing/invalid policy fail-closed', async () => {
+  const policies = [
+    { policy: () => ({ action: 'allow', reason: 'safe read' }), optionId: 'allow', deniedDelta: 0 },
+    { policy: () => ({ action: 'deny', reason: 'outside cwd' }), optionId: 'deny', deniedDelta: 1 },
+    { policy: () => { throw new Error('policy boom') }, optionId: 'deny', deniedDelta: 1 },
+    { policy: undefined, optionId: 'deny', deniedDelta: 1 },
+    { policy: () => ({ action: 'maybe' }), optionId: 'deny', deniedDelta: 1 },
+  ]
+  const options = [
+    { optionId: 'allow', kind: 'allow_once' },
+    { optionId: 'deny', kind: 'reject_once' },
+  ]
+  for (const { policy, optionId, deniedDelta } of policies) {
+    const { client, server } = createHarness({ permissionPolicy: policy })
+    try {
+      await client.start()
+      const before = client.state.deniedPermissionCount
+      const response = await server.serverRequest('session/request_permission', {
+        sessionId: 'sess-test-1',
+        toolCall: { toolCallId: 'tc-1', name: 'write_file', kind: 'edit' },
+        options,
+      })
+      assert.deepEqual(response.result, { outcome: { outcome: 'selected', optionId } })
+      assert.equal(client.state.deniedPermissionCount, before + deniedDelta)
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // Keyword fallback when kind is absent; never fall back to options[0] (fail-closed).
+  const { client, server } = createHarness({ permissionPolicy: () => ({ action: 'allow' }) })
+  try {
+    await client.start()
+    const byKeyword = await server.serverRequest('session/request_permission', {
+      toolCall: { toolCallId: 'tc-2' },
+      options: [{ optionId: 'opt-deny', kind: 'other' }, { optionId: 'opt-allow', kind: 'other' }],
+    }, 'srv-kw')
+    assert.equal(byKeyword.result.outcome.optionId, 'opt-allow')
+    const noMatch = await server.serverRequest('session/request_permission', {
+      toolCall: { toolCallId: 'tc-3' },
+      options: [{ optionId: 'first-opt', kind: 'other' }, { optionId: 'second-opt', kind: 'other' }],
+    }, 'srv-first')
+    assert.equal(noMatch.result.outcome.optionId, 'allow')
+
+    // F1: allow must not select allow_always / session-scoped / persistent approvals.
+    for (const badId of ['allow_always', 'allow_session', 'allow_forever', 'allow-persistent', 'session_allow']) {
+      const res = await server.serverRequest('session/request_permission', {
+        toolCall: { toolCallId: `tc-${badId}` },
+        options: [{ optionId: badId, kind: 'other' }, { optionId: 'opt-allow-once', kind: 'other' }],
+      })
+      assert.equal(res.result.outcome.optionId, 'opt-allow-once', `${badId} must not be selected for allow`)
+    }
+  } finally {
+    client.dispose()
+  }
+
+  // F1: allow with only allow_always optionId must not return allow_always.
+  {
+    const { client, server } = createHarness({ permissionPolicy: () => ({ action: 'allow' }) })
+    try {
+      await client.start()
+      const res = await server.serverRequest('session/request_permission', {
+        toolCall: { toolCallId: 'tc-always' },
+        options: [{ optionId: 'allow_always', kind: 'allow_always' }],
+      })
+      assert.equal(res.result.outcome.optionId, 'allow')
+      assert.equal(client.state.deniedPermissionCount, 0)
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // F1: deny with only allow_once option falls back to literal 'deny' (never 'allow').
+  {
+    const { client, server } = createHarness({ permissionPolicy: () => ({ action: 'deny' }) })
+    try {
+      await client.start()
+      const before = client.state.deniedPermissionCount
+      const res = await server.serverRequest('session/request_permission', {
+        toolCall: { toolCallId: 'tc-deny-only-allow' },
+        options: [{ optionId: 'allow', kind: 'allow_once' }],
+      })
+      assert.equal(res.result.outcome.optionId, 'deny')
+      assert.equal(client.state.deniedPermissionCount, before + 1)
+      const byRejectKeyword = await server.serverRequest('session/request_permission', {
+        toolCall: { toolCallId: 'tc-deny-kw' },
+        options: [{ optionId: 'allow', kind: 'other' }, { optionId: 'btn-reject-2', kind: 'other' }],
+      })
+      assert.equal(byRejectKeyword.result.outcome.optionId, 'btn-reject-2')
+    } finally {
+      client.dispose()
+    }
+  }
+})
+
+test('unknown server requests receive -32601 Method not found reply so agy never hangs', async () => {
+  const { client, server } = createHarness()
+  try {
+    await client.start()
+    const response = await server.serverRequest('fs/read_text_file', { path: '/etc/passwd' }, 'fs-1')
+    assert.deepEqual(response, {
+      jsonrpc: '2.0',
+      id: 'fs-1',
+      error: { code: -32601, message: 'Method not found' },
+    })
+  } finally {
+    client.dispose()
+  }
+})
+
+test('session/update aggregates text, ignores available_commands_update, dedupes toolCallCount and tracks metadata', async () => {
+  let clock = 1000
+  const { client, server, child } = createHarness({ now: () => clock })
+  try {
+    await client.start()
+    clock = 2000
+    server.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Hello, ' } })
+    server.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'world' } })
+    server.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'thought', text: 'SECRET_THOUGHT' } })
+    server.notify({ sessionUpdate: 'available_commands_update', availableCommands: [{ name: 'huge-noise', description: 'noise' }] })
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', name: 'run_command', kind: 'execute', status: 'pending', rawInput: { CommandLine: 'ls' } })
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-2', name: 'read_file', kind: 'read', status: 'in_progress', rawInput: { Path: 'a.txt' } })
+    server.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' })
+    server.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-3', name: 'read_file', status: 'completed', rawInput: { Path: 'b.txt' } })
+    server.notify({ sessionUpdate: 'usage_update', used: 1200, size: 1048576 })
+    server.notify({ sessionUpdate: 'config_option_update', configOptions: [{ id: 'mode', currentValue: 'plan' }] })
+    server.notify({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' })
+    assert.equal(client.state.currentModeId, 'plan')
+    server.notify({ sessionUpdate: 'session_info_update', title: 'Updated title' })
+    server.send({ jsonrpc: '2.0', method: 'some/unknown_notification', params: { text: 'IGNORED' } })
+    // Allow async queue to drain.
+    await new Promise(resolve => setImmediate(resolve))
+
+    const state = client.state
+    assert.equal(state.text, 'Hello, world')
+    assert.equal(state.toolCallCount, 3)
+    assert.equal(state.toolCalls.length, 3)
+    const tc1 = state.toolCalls.find(t => t.toolCallId === 'tc-1')
+    assert.equal(tc1.name, 'run_command')
+    assert.equal(tc1.kind, 'execute')
+    assert.equal(tc1.status, 'completed')
+    assert.deepEqual(tc1.rawInput, { CommandLine: 'ls' })
+    assert.equal(state.lastActivityAt, 2000)
+    assert.equal(state.lastUpdateAt, 2000)
+
+    child.stderr.write('E'.repeat(40 * 1024))
+    assert.ok(Buffer.byteLength(client.state.stderrTail, 'utf8') <= 32 * 1024)
+    assert.ok(client.state.stderrTail.endsWith('EEE'))
+  } finally {
+    client.dispose()
+  }
+})
+
+test('mapStopReasonToStatus and prompt map stopReasons and return { stopReason, usage, text }', async () => {
+  assert.equal(mapStopReasonToStatus('end_turn'), 'completed')
+  assert.equal(mapStopReasonToStatus('cancelled'), 'canceled')
+  assert.equal(mapStopReasonToStatus('canceled'), 'canceled')
+  assert.equal(mapStopReasonToStatus('max_tokens'), 'failed')
+  assert.equal(mapStopReasonToStatus('max_turn_requests'), 'failed')
+  assert.equal(mapStopReasonToStatus('refusal'), 'failed')
+  assert.equal(mapStopReasonToStatus(undefined), 'completed')
+  assert.equal(mapStopReasonToStatus('surprise_reason'), 'failed')
+
+  for (const stopReason of ['end_turn', 'cancelled', 'max_tokens']) {
+    const { client, server } = createHarness({}, {
+      handle(message, api) {
+        if (message.method === 'session/prompt') {
+          api.reply(message.id, { stopReason, usage: { totalTokens: 42 } })
+          return 'handled'
+        }
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const result = await client.prompt('Say hi')
+      server.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'unused after result' } })
+      assert.deepEqual(result, {
+        stopReason,
+        usage: { totalTokens: 42 },
+        text: '',
+      })
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // Streaming chunks arriving while prompt is in flight are aggregated into prompt.text.
+  const { client: c2, server: s2 } = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/prompt') {
+        s2.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part1-' } })
+        setTimeout(() => {
+          s2.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part2' } })
+          api.reply(message.id, { stopReason: 'end_turn', usage: { totalTokens: 7 } })
+        }, 10)
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await c2.start()
+    const res = await c2.prompt('stream')
+    assert.equal(res.text, 'part1-part2')
+    assert.equal(c2.state.text, 'part1-part2')
+    assert.deepEqual(res.usage, { totalTokens: 7 })
+  } finally {
+    c2.dispose()
+  }
+})
+
+test('prompt AbortSignal and cancel() send session/cancel idempotently without timers stacking', async () => {
+  const { client, server } = createHarness({ cancelGraceMs: 5000 })
+  try {
+    await client.start()
+    const ac = new AbortController()
+    const p = client.prompt('long task', { signal: ac.signal })
+    await sleep(5)
+    ac.abort()
+    await client.cancel('aborted')
+    await client.cancel('aborted-again')
+    await sleep(10)
+    const cancels = server.notifications.filter(n => n.method === 'session/cancel')
+    assert.equal(cancels.length, 1, 'cancel must be idempotent and not resend or stack timers')
+    assert.equal(cancels[0].id, undefined)
+    await client.forceKill()
+    // forceKill escalates cleanly; reject of the in-flight prompt happens on SIGKILL/exit.
+    const outcome = await Promise.race([
+      p.then(() => 'resolved', err => `rejected:${err.code}`),
+      sleep(150).then(() => 'still-pending'),
+    ])
+    assert.notEqual(outcome, 'still-pending')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('cancel escalates to SIGTERM after cancelGraceMs and SIGKILL after killGraceMs when child stays alive', async () => {
+  const { child, client } = createHarness({ cancelGraceMs: 25, killGraceMs: 25 })
+  try {
+    await client.start()
+    await client.cancel('test cancel')
+    assert.deepEqual(child.signals, [], 'SIGTERM must wait for cancelGraceMs')
+    await sleep(45)
+    assert.ok(child.signals.includes('SIGTERM'), `expected SIGTERM, got ${JSON.stringify(child.signals)}`)
+    assert.equal(child.signals.includes('SIGKILL'), false, 'SIGKILL must wait for killGraceMs after SIGTERM')
+    await sleep(45)
+    assert.ok(child.signals.includes('SIGKILL'), `expected SIGKILL, got ${JSON.stringify(child.signals)}`)
+  } finally {
+    client.dispose()
+  }
+})
+
+test('forceKill sends SIGTERM immediately then SIGKILL after killGraceMs', async () => {
+  const { child, client } = createHarness({ killGraceMs: 25 })
+  try {
+    await client.start()
+    client.forceKill()
+    assert.deepEqual(child.signals, ['SIGTERM'])
+    await sleep(45)
+    assert.deepEqual(child.signals, ['SIGTERM', 'SIGKILL'])
+  } finally {
+    client.dispose()
+  }
+})
+
+test('child exit and child error reject pending prompt/requests without hanging and clear timers', async () => {
+  for (const eventKind of ['exit', 'error']) {
+    const { child, client } = createHarness({}, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const pendingPrompt = client.prompt('hang forever')
+      const assertion = assert.rejects(pendingPrompt, error => {
+        assert.ok(['AGY_PROCESS_EXITED', 'AGY_SPAWN_FAILED'].includes(error.code), `unexpected code ${error.code}`)
+        return true
+      })
+      if (eventKind === 'exit') child.emit('exit', 1, null)
+      else child.emit('error', new Error('IPC channel broken'))
+      await assertion
+      assert.ok(['exited', 'failed'].includes(client.state.phase))
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // Spawn error before spawn completes maps to AGY_SPAWN_FAILED.
+  const spawnFailChild = createFakeChild({ pid: undefined })
+  const spawnFailClient = createAgyAcpClient({
+    spawn: () => spawnFailChild,
+  })
+  const startPromise = spawnFailClient.start()
+  const startAssert = assert.rejects(startPromise, err => err.code === 'AGY_SPAWN_FAILED')
+  const spawnErr = new Error('spawn agy ENOENT')
+  spawnErr.code = 'ENOENT'
+  spawnFailChild.emit('error', spawnErr)
+  await startAssert
+  spawnFailClient.dispose()
+})
+
+test('frames exceeding maxLineBytes fail with AGY_PROTOCOL_ERROR and destroy child', async () => {
+  for (const terminate of [true, false]) {
+    const { client, server, child } = createHarness({ maxLineBytes: 2048 }, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const pendingPrompt = client.prompt('trigger oversize')
+      const assertion = assert.rejects(pendingPrompt, error => {
+        assert.equal(error.code, 'AGY_PROTOCOL_ERROR')
+        return true
+      })
+      const oversize = 'x'.repeat(4096)
+      if (terminate) server.raw(`${JSON.stringify({ jsonrpc: '2.0', method: 'noise', params: { oversize } })}\n`)
+      else server.raw('{"jsonrpc":"2.0","method":"' + 'x'.repeat(3000))
+      await assertion
+      assert.ok(child.signals.includes('SIGKILL'), `oversize line must kill child, got ${child.signals}`)
+      assert.equal(client.state.phase, 'failed')
+    } finally {
+      client.dispose()
+    }
+  }
+})
+
+test('buildAgyEnv whitelist and blacklist matrix: blacklist wins and preserves safe variables', () => {
+  const input = {
+    PATH: '/usr/bin',
+    path: '/win/system32',
+    HOME: '/Users/test',
+    TMPDIR: '/tmp',
+    LANG: 'zh_CN.UTF-8',
+    LC_ALL: 'C',
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+    http_proxy: 'http://127.0.0.1:7890',
+    NO_PROXY: 'localhost',
+    SSL_CERT_FILE: '/etc/ssl/cert.pem',
+    NODE_EXTRA_CA_CERTS: '/etc/extra-ca.pem',
+    XDG_CONFIG_HOME: '/Users/test/.config',
+    SystemRoot: 'C:\\Windows',
+    USERPROFILE: 'C:\\Users\\test',
+    USER: 'test',
+    SHELL: '/bin/zsh',
+    LC_CUSTOM: '1',
+    XDG_CACHE_HOME: '/tmp/cache',
+    // Blacklisted secrets (even when disguised behind XDG_/PROXY patterns):
+    OPENAI_API_KEY: 'sk-1',
+    DEEPSEEK_API_KEY: 'sk-2',
+    DEEPSEEK_TOKEN: 'tok-1',
+    AWS_SECRET_ACCESS_KEY: 'aws-sec',
+    GITHUB_TOKEN: 'ghp-1',
+    MY_PASSWORD: 'pw',
+    DSH_PURE_AUTH: 'dsh-auth',
+    APIKEY: 'bare-apikey',
+    AUTH_TOKEN: 'auth-tok',
+    XDG_AUTH_TOKEN: 'xdg-auth',
+    GEMINI_API_KEY: 'gem-key',
+    OTHER_API_KEY: 'other-key',
+    SECRET_VALUE: 's',
+    PASSWORD: 'p',
+    CREDENTIALS: 'not-match-plural',
+    UNRELATED_VAR: 'not-in-whitelist',
+  }
+  const env = buildAgyEnv(input)
+  const expectedKept = [
+    'PATH', 'path', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL', 'HTTPS_PROXY', 'http_proxy',
+    'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'XDG_CONFIG_HOME', 'SystemRoot',
+    'USERPROFILE', 'USER', 'SHELL', 'LC_CUSTOM', 'XDG_CACHE_HOME',
+  ]
+  assert.deepEqual(Object.keys(env).sort(), expectedKept.sort())
+  for (const key of expectedKept) assert.equal(env[key], input[key])
+  for (const banned of ['OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'DEEPSEEK_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'MY_PASSWORD', 'DSH_PURE_AUTH', 'APIKEY', 'AUTH_TOKEN', 'XDG_AUTH_TOKEN', 'GEMINI_API_KEY', 'OTHER_API_KEY', 'SECRET_VALUE', 'PASSWORD']) {
+    assert.equal(Object.hasOwn(env, banned), false, `${banned} must be stripped`)
+  }
+  // Default parameter uses process.env without mutating it.
+  assert.doesNotThrow(() => buildAgyEnv())
+})
+
+test('setModel sets composite slug directly, reports mismatches honestly and falls back on -32602', async () => {
+  // 1. Composite slug accepted by server (real agy behavior): auto-splits model + thought_level.
+  const direct = createHarness({}, {
+    handle(message, api) {
+      // Simulate a model whose thought_level options shrink (xhigh unavailable -> clamped to high).
+      if (message.method === 'session/set_config_option' && message.params.value === 'gemini-4-carbon-xhigh') {
+        const options = api.state.configOptions.map(o => o.id === 'thought_level' ? { ...o, currentValue: 'high' } : { ...o })
+        api.state.configOptions.find(o => o.id === 'thought_level').currentValue = 'high'
+        api.reply(message.id, { configOptions: options })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await direct.client.start()
+    const r = await direct.client.setModel('gemini-4-hydrogen-xhigh')
+    assert.deepEqual(r, {
+      requested: 'gemini-4-hydrogen-xhigh',
+      model: 'gemini-4-hydrogen',
+      thoughtLevel: 'xhigh',
+      matched: true,
+    })
+    // Mismatch is reported via matched:false (upper layer logs warning).
+    const mismatch = await direct.client.setModel('gemini-4-carbon-xhigh')
+    assert.equal(mismatch.matched, false)
+    assert.equal(mismatch.thoughtLevel, 'high')
+    assert.equal(mismatch.requested, 'gemini-4-carbon-xhigh')
+  } finally {
+    direct.client.dispose()
+  }
+
+  // 2. Server rejects composite slug with -32602 -> split into base model then thought_level.
+  const fallback = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/set_config_option' && message.params.configId === 'model'
+        && (/-(low|medium|high|xhigh)$/.test(message.params.value) || message.params.value === 'nonexistent-base')) {
+        return { error: { code: -32602, message: 'Invalid value for model' } }
+      }
+      return undefined
+    },
+  })
+  try {
+    await fallback.client.start()
+    const r = await fallback.client.setModel('gemini-4-carbon-high')
+    assert.deepEqual(r, {
+      requested: 'gemini-4-carbon-high',
+      model: 'gemini-4-carbon',
+      thoughtLevel: 'high',
+      matched: true,
+    })
+    const configCalls = fallback.server.clientMessages.filter(m => m.method === 'session/set_config_option')
+    assert.deepEqual(configCalls.map(m => [m.params.configId, m.params.value]), [
+      ['model', 'gemini-4-carbon-high'],
+      ['model', 'gemini-4-carbon'],
+      ['thought_level', 'high'],
+    ])
+
+    // Non-tier slug with -32602 must NOT split or fallback; error propagates.
+    await assert.rejects(fallback.client.setModel('nonexistent-base'), error => error.rpcCode === -32602 || error.code === -32602)
+    const afterCalls = fallback.server.clientMessages.filter(m => m.method === 'session/set_config_option')
+    assert.equal(afterCalls.length, 4)
+  } finally {
+    fallback.client.dispose()
+  }
+})
+
+test('setModel fallback with non-allow/deny option kinds and setMode fallback chain', async () => {
+  const { client, server } = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/set_config_option' && message.params.configId === 'mode') {
+        return { error: { code: -32602, message: 'Unknown config option: mode' } }
+      }
+      return undefined
+    },
+  })
+  try {
+    await client.start()
+    await client.setMode('plan')
+    const methods = server.clientMessages.map(m => `${m.method}:${m.params.configId ?? m.params.modeId}`)
+    assert.ok(methods.includes('session/set_config_option:mode'))
+    assert.ok(methods.includes('session/set_mode:plan'))
+    assert.equal(client.state.sessionId, 'sess-test-1')
+  } finally {
+    client.dispose()
+  }
+
+  const failing = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/set_config_option' && message.params.configId === 'mode') {
+        return { error: { code: -32602, message: 'config mode failed' } }
+      }
+      if (message.method === 'session/set_mode') {
+        return { error: { code: -32603, message: 'set_mode also failed' } }
+      }
+      return undefined
+    },
+  })
+  try {
+    await failing.client.start()
+    await assert.rejects(failing.client.setMode('plan'), /set_mode also failed/)
+  } finally {
+    failing.client.dispose()
+  }
+})
+
+test('RPC request timeout rejects with AGY_TIMEOUT and cleans up', async () => {
+  const { client } = createHarness({}, {
+    handle(message) {
+      if (message.method === 'session/new') return 'ignore'
+      return undefined
+    },
+  })
+  try {
+    await assert.rejects(client.start({ timeoutMs: 30 }), error => error.code === 'AGY_TIMEOUT')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('setConfigOption / setMode / setModel carry default and overridable timeoutMs (F3, F7)', async () => {
+  const { client, server } = createHarness()
+  try {
+    await client.start()
+    assert.equal(client.state.currentModeId, 'default')
+    await client.setMode('plan')
+    assert.equal(client.state.currentModeId, 'plan')
+    await client.setMode('default')
+    assert.equal(client.state.currentModeId, 'default')
+  } finally {
+    client.dispose()
+  }
+
+  const { client: hung } = createHarness({}, {
+    handle(message) {
+      if (message.method === 'session/set_config_option' || message.method === 'session/set_mode') return 'ignore'
+      return undefined
+    },
+  })
+  try {
+    await hung.start()
+    const start = Date.now()
+    // Custom timeoutMs override propagates; timeout on set_config_option must not double-wait on fallback.
+    await assert.rejects(hung.setMode('default', { timeoutMs: 30 }), error => error.code === 'AGY_TIMEOUT')
+    assert.ok(Date.now() - start < 500, 'setMode timeout must honor caller timeoutMs without fallback stacking')
+    await assert.rejects(hung.setModel('gemini-test', { timeoutMs: 30 }), error => error.code === 'AGY_TIMEOUT')
+    await assert.rejects(hung.setModel('gemini-test-high', { timeoutMs: 30 }), error => error.code === 'AGY_TIMEOUT')
+  } finally {
+    hung.dispose()
+  }
+})
+
+test('R1: dispose keeps SIGTERM -> SIGKILL escalation alive via process group and is idempotent', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { child, client } = createHarness({ killGraceMs: 50 })
+  await client.start()
+  client.dispose()
+  assert.equal(child.signals.filter(s => s === 'SIGTERM').length, 1)
+  assert.equal(child.signals.includes('SIGKILL'), false)
+  client.dispose()
+  assert.equal(child.signals.filter(s => s === 'SIGTERM').length, 1, 'repeated dispose must be idempotent')
+  t.mock.timers.tick(60)
+  assert.ok(child.signals.includes('SIGKILL'), `expected SIGKILL after dispose, got ${child.signals}`)
+  client.dispose()
+})
+
+test('R1: cancel + dispose escalation still reaches SIGKILL, but an exited child gets no signals', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const first = createHarness({ cancelGraceMs: 500, killGraceMs: 50 })
+  await first.client.start()
+  await first.client.cancel('test cancel')
+  first.client.dispose()
+  t.mock.timers.tick(60)
+  assert.ok(first.child.signals.includes('SIGKILL'))
+
+  const exited = createHarness({ killGraceMs: 50 })
+  await exited.client.start()
+  exited.child.emit('exit', 0, null)
+  exited.client.dispose()
+  exited.client.forceKill()
+  t.mock.timers.tick(10_000)
+  assert.deepEqual(exited.child.signals, [], 'exited child must not receive any signal')
+})
+
+test('R2: dispose, escalation and destroyChildProcess target the process group via sendSignal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const groupCalls = []
+  t.mock.method(process, 'kill', (pid, signal) => {
+    groupCalls.push([pid, signal])
+    return true
+  })
+
+  const first = createHarness({ killGraceMs: 50 })
+  await first.client.start()
+  first.client.dispose()
+  assert.deepEqual(groupCalls, [[-first.child.pid, 'SIGTERM']])
+  t.mock.timers.tick(60)
+  assert.deepEqual(groupCalls, [[-first.child.pid, 'SIGTERM'], [-first.child.pid, 'SIGKILL']])
+
+  const second = createHarness({ maxLineBytes: 2048 })
+  await second.client.start()
+  second.server.raw('invalid json frame\n')
+  assert.ok(groupCalls.some(([pid, sig]) => pid === -second.child.pid && sig === 'SIGKILL'),
+    `destroyChildProcess must signal process group with SIGKILL, got ${JSON.stringify(groupCalls)}`)
+})
+
+test('R6: allow optionId fallback rejects persistent kinds even when optionId looks like allow', async () => {
+  const { client, server } = createHarness({ permissionPolicy: () => ({ action: 'allow' }) })
+  try {
+    await client.start()
+    const res = await server.serverRequest('session/request_permission', {
+      toolCall: { toolCallId: 'tc-kind-allow' },
+      options: [
+        { optionId: 'allow', kind: 'allow_always' },
+        { optionId: 'opt-allow-once-fallback', kind: undefined },
+      ],
+    })
+    assert.equal(res.result.outcome.optionId, 'opt-allow-once-fallback')
+
+    const onlyBad = await server.serverRequest('session/request_permission', {
+      toolCall: { toolCallId: 'tc-kind-only-bad' },
+      options: [{ optionId: 'allow_persistent_btn', kind: 'allow_always' }],
+    })
+    assert.equal(onlyBad.result.outcome.optionId, 'allow')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('R5: setMode keeps server-observed mode and warns when reply omits mode info', async t => {
+  const mismatched = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/set_config_option' && message.params.configId === 'mode') {
+        const options = api.state.configOptions.map(o => o.id === 'mode' ? { ...o, currentValue: 'auto' } : { ...o })
+        api.state.configOptions.find(o => o.id === 'mode').currentValue = 'auto'
+        api.reply(message.id, { configOptions: options })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await mismatched.client.start()
+    await mismatched.client.setMode('default')
+    assert.equal(mismatched.client.state.currentModeId, 'auto')
+  } finally {
+    mismatched.client.dispose()
+  }
+
+  const silent = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/set_config_option' || message.method === 'session/set_mode') {
+        api.reply(message.id, {})
+        return 'handled'
+      }
+      return undefined
+    },
+  }, )
+  try {
+    await silent.client.start()
+    assert.equal(silent.client.state.currentModeId, 'default')
+    await silent.client.setMode('plan')
+    assert.equal(silent.client.state.currentModeId, 'default', 'must not overwrite observed mode with requested mode')
+    assert.ok(silent.client.state.warnings.some(w => w.includes('agy setMode(plan) 未在回包中回报当前模式，无法验证')))
+  } finally {
+    silent.client.dispose()
+  }
+})

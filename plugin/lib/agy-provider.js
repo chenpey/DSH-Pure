@@ -1,0 +1,535 @@
+/**
+ * Business-free run facade for `agy acp` sessions.
+ *
+ * Only Node built-ins and `./agy-acp-client.js` may be imported here; business
+ * policies, prompts, role config and store access arrive via injection.
+ */
+import { randomUUID } from 'node:crypto'
+import { Buffer } from 'node:buffer'
+import { createAgyAcpClient, mapStopReasonToStatus } from './agy-acp-client.js'
+
+export const AGY_RUN_DEFAULTS = Object.freeze({
+  timeoutSec: 1200,
+  minTimeoutSec: 30,
+  maxTimeoutSec: 7200,
+  waitMaxSec: 300,
+  waitDedupMs: 15000,
+  resultMaxBytes: 6144,
+})
+
+// shortcut: 32 条/10 分钟上限, 若单会话长时间驻留并频繁调度再调参
+export const SETTLED_RETENTION_MS = 10 * 60_000
+export const SETTLED_MAX_HANDLES = 32
+
+const FENCE_RE = /```json\s*([\s\S]*?)```/gi
+const DEFAULT_CANCEL_GRACE_MS = 5_000
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'timed_out'])
+const STRUCTURED_SHAPE_ROLES = new Set(['design', 'review', 'designReview', 'standaloneReview'])
+const ROLE_SLUGS = Object.freeze({
+  designReview: 'design-review',
+  standaloneReview: 'standalone-review',
+})
+
+function findLastBalancedObject(text) {
+  let depth = 0
+  let start = -1
+  let inString = false
+  let escaped = false
+  let last = null
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (depth > 0 && ch === '"') {
+      inString = true
+    } else if (ch === '{') {
+      if (depth === 0) start = i
+      depth++
+    } else if (ch === '}' && depth > 0) {
+      depth--
+      if (depth === 0 && start >= 0) last = text.slice(start, i + 1)
+    }
+  }
+  return last
+}
+
+export function extractAgyStructuredOutput(text) {
+  if (typeof text !== 'string') return { ok: false, error: '输入不是字符串，无法提取结构化输出' }
+  FENCE_RE.lastIndex = 0
+  let lastFence = null
+  let match
+  while ((match = FENCE_RE.exec(text)) !== null) lastFence = match[1]
+  const candidate = lastFence !== null ? lastFence.trim() : findLastBalancedObject(text)
+  if (candidate === null || candidate === '') {
+    return { ok: false, error: '未找到 JSON 代码围栏或平衡的顶层 JSON 对象' }
+  }
+  try {
+    return { ok: true, value: JSON.parse(candidate) }
+  } catch (error) {
+    return { ok: false, error: `JSON 解析失败：${error instanceof Error ? error.message : String(error)}` }
+  }
+}
+
+function clampTimeoutSec(raw) {
+  const value = typeof raw === 'number' && Number.isFinite(raw) ? raw : AGY_RUN_DEFAULTS.timeoutSec
+  return Math.min(AGY_RUN_DEFAULTS.maxTimeoutSec, Math.max(AGY_RUN_DEFAULTS.minTimeoutSec, Math.round(value)))
+}
+
+function clampWaitTimeoutSec(raw) {
+  const value = typeof raw === 'number' && Number.isFinite(raw) ? raw : 120
+  return Math.min(AGY_RUN_DEFAULTS.waitMaxSec, Math.max(1, Math.round(value)))
+}
+
+function unrefTimer(timer) {
+  if (timer && typeof timer.unref === 'function') timer.unref()
+  return timer
+}
+
+function sleep(ms) {
+  return new Promise(resolve => {
+    unrefTimer(setTimeout(resolve, ms))
+  })
+}
+
+function byteLength(value) {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
+/** Fit a terminal payload into the wait byte budget without losing runId/status/terminal. */
+function compactTerminalForWait(payload, maxBytes = AGY_RUN_DEFAULTS.resultMaxBytes) {
+  if (byteLength(payload) <= maxBytes) return payload
+  const withTruncated = (text) => ({ ...payload, text, truncated: true })
+  let lo = 0
+  let hi = payload.text.length
+  let best = withTruncated('')
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2)
+    // Avoid splitting a surrogate pair at the cut point.
+    let end = mid
+    if (end > 0 && end < payload.text.length) {
+      const code = payload.text.charCodeAt(end - 1)
+      if (code >= 0xd800 && code <= 0xdbff) end--
+    }
+    const candidate = withTruncated(payload.text.slice(0, end))
+    if (byteLength(candidate) <= maxBytes) {
+      best = candidate
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  if (byteLength(best) <= maxBytes) return best
+  const slim = { ...payload, text: '', warnings: [], structured: { ok: false, error: '结果超出预算已省略' }, truncated: true }
+  if (byteLength(slim) <= maxBytes) return slim
+  return { runId: payload.runId, status: payload.status, terminal: true, truncated: true }
+}
+
+function lastToolLabelOf(client) {
+  const state = client?.state
+  if (typeof state?.lastToolLabel === 'string') return state.lastToolLabel
+  if (Array.isArray(state?.toolCalls) && state.toolCalls.length > 0) {
+    const last = state.toolCalls[state.toolCalls.length - 1]
+    return last?.title ?? last?.label ?? last?.name ?? null
+  }
+  return null
+}
+
+function normalizeCallInput(input, maybeArgs) {
+  if (maybeArgs !== undefined || (input && typeof input === 'object' && !('args' in input) && !('parentSessionId' in input))) {
+    return { parentSessionId: input?.session?.id ?? input?.id, args: maybeArgs }
+  }
+  return { parentSessionId: input?.parentSessionId, args: input?.args }
+}
+
+export function createAgyProvider(options = {}) {
+  const {
+    getStore,
+    now = () => Date.now(),
+    agyBin = 'agy',
+    clientFactory = createAgyAcpClient,
+    permissionPolicyFor,
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd,
+    roleModelOf,
+    reviewRoles = new Set(),
+    validateAgyStructuredShape = null,
+  } = options
+
+  const handles = new Map()
+  const waitDedup = new Map()
+  const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS
+  const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
+
+  const isSettled = handle => handle.result !== null
+
+  // Lazy bounded reclamation (no timers to leak). Only terminal handles are
+  // evicted; running handles are never touched.
+  const pruneSettledHandles = () => {
+    const cutoff = now() - SETTLED_RETENTION_MS
+    const retained = []
+    for (const handle of handles.values()) {
+      if (!isSettled(handle)) continue
+      if ((handle.settledAt ?? 0) < cutoff) {
+        handles.delete(handle.runId)
+        waitDedup.delete(handle.runId)
+      } else {
+        retained.push(handle)
+      }
+    }
+    if (retained.length > SETTLED_MAX_HANDLES) {
+      retained.sort((a, b) => (a.settledAt ?? 0) - (b.settledAt ?? 0))
+      const excess = retained.length - SETTLED_MAX_HANDLES
+      for (let i = 0; i < excess; i++) {
+        handles.delete(retained[i].runId)
+        waitDedup.delete(retained[i].runId)
+      }
+    }
+  }
+
+  const buildPayload = (handle) => {
+    const structured = extractAgyStructuredOutput(handle.client?.state?.text ?? '')
+    if (typeof validateAgyStructuredShape === 'function' && STRUCTURED_SHAPE_ROLES.has(handle.role)) {
+      structured.shape = structured.ok
+        ? validateAgyStructuredShape(handle.role, structured.value)
+        : { ok: false, missing: ['<unparsed>'] }
+    }
+    const clientWarnings = (handle.client?.state?.warnings ?? [])
+      .filter(w => !String(w).startsWith('Unknown ACP stopReason:'))
+    const warnings = [...(handle.warnings ?? []), ...clientWarnings]
+    if (structured.shape && structured.shape.ok === false) {
+      warnings.push(`结构化输出字段缺失或形状不符（missing: ${(structured.shape.missing ?? []).join(', ') || 'unknown'}），原始结果已保留`)
+    }
+    return {
+      runId: handle.runId,
+      status: handle.status,
+      terminal: true,
+      role: handle.role,
+      model: handle.model,
+      effectModel: handle.effectModel,
+      effectThoughtLevel: handle.effectThoughtLevel,
+      text: typeof handle.client?.state?.text === 'string' ? handle.client.state.text : '',
+      durationMs: Math.max(0, (handle.settledAt ?? now()) - handle.startedAt),
+      toolCallCount: handle.client?.state?.toolCallCount ?? 0,
+      deniedPermissionCount: handle.client?.state?.deniedPermissionCount ?? 0,
+      structured,
+      warnings: [...new Set(warnings)],
+    }
+  }
+
+  const disposeClient = (client) => {
+    try { Promise.resolve(client?.dispose?.()).catch(() => {}) } catch { /* best-effort */ }
+  }
+
+  const settle = (handle, forcedStatus = null, extraWarning = null) => {
+    if (isSettled(handle)) return
+    clearTimeout(handle.deadlineTimer)
+    handle.deadlineTimer = null
+    handle.status = forcedStatus ?? handle.overrideStatus ?? 'completed'
+    handle.settledAt = now()
+    handle.result = buildPayload(handle)
+    if (extraWarning && !handle.result.warnings.includes(extraWarning)) handle.result.warnings.push(extraWarning)
+
+    if (reviewRoleSet.has(handle.role) && handle.hasSpecRef === true) {
+      const structured = handle.result.structured
+      if (structured.ok && Array.isArray(structured.value?.findings)) {
+        const count = structured.value.findings.filter(f => f?.specScope === 'out-of-spec').length
+        if (count > 0) {
+          handle.result.outOfSpecCount = count
+          handle.result.outOfSpecNotice = `${count} 条 out-of-spec 发现：超出冻结规格范围，禁止直接扩写分支，请记入残余边界或上呈用户决策。`
+        }
+      }
+    }
+
+    // Only a COMPLETED design needs a design review; a failed/canceled/timed_out
+    // design produced nothing to review (matches the audit pairing contract in
+    // `audit-aggregator.js`). `dev` keeps the hint unconditionally: partial edits
+    // may still have landed on disk, so they must be reviewed.
+    if (handle.mode === 'design' && handle.status === 'completed') handle.result.nextRequiredStep = 'delegate_review(stage:"design")'
+    else if (handle.mode === 'dev') handle.result.nextRequiredStep = 'delegate_review(stage:"dev")'
+
+    // Release the child process once all payload fields are computed.
+    disposeClient(handle.client)
+
+    // Release the shard slot immediately at terminal settlement, while keeping
+    // the settled handle reachable for terminal wait / idempotent cancel.
+    try {
+      const store = typeof getStore === 'function' ? getStore() : null
+      Promise.resolve(store?.updateAgyRun?.(handle.runId, { status: handle.status, endedAt: handle.settledAt }))
+        .catch(error => {
+          handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
+        })
+    } catch (error) {
+      handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+
+    handle.resolveSettled(handle.result)
+    pruneSettledHandles()
+  }
+
+  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, onHandleRegistered = null }) => {
+    const cwdRes = resolveWorkspaceCwd(agent, args?.cwd)
+    if (!cwdRes?.ok) return makeToolError(cwdRes?.reason ?? 'Invalid cwd', 'INVALID_CWD')
+    const cwd = cwdRes.cwd
+    const runMode = mode ?? role
+    const slug = roleSlug ?? ROLE_SLUGS[role] ?? role
+    const runId = `agy-${slug}-${randomUUID()}`
+    const parentSessionId = agent?.session?.id ?? agent?.id
+    if (!parentSessionId) return makeToolError('缺少父会话 ID，无法派发 agy 运行', 'MISSING_PARENT_SESSION')
+
+    const store = typeof getStore === 'function' ? getStore() : null
+    const model = typeof roleModelOf === 'function' ? roleModelOf(roleCfg) : (roleCfg?.model ?? '')
+    const startedAt = now()
+    try {
+      await store.reserveAgyRun({ runId, parentSessionId, role, provider: 'agy', model, status: 'running', createdAt: startedAt })
+    } catch (error) {
+      return makeToolError(`预登记 agy 运行记录失败：${error instanceof Error ? error.message : String(error)}`, 'STORAGE_ERROR')
+    }
+
+    const permissionPolicy = typeof permissionPolicyFor === 'function'
+      ? permissionPolicyFor({ role, cwd, writeSet })
+      : undefined
+    const client = clientFactory({ cwd, agyBin, permissionPolicy })
+    const timeoutSec = clampTimeoutSec(roleCfg?.totalTimeoutSec)
+    const effectiveHasSpecRef = hasSpecRef !== undefined ? hasSpecRef === true : Boolean(specRef ?? args?.specRef)
+
+    let resolveSettled
+    const settledPromise = new Promise(resolve => { resolveSettled = resolve })
+    let rejectStartupDeadline
+    const startupDeadlinePromise = new Promise((_, reject) => { rejectStartupDeadline = reject })
+    startupDeadlinePromise.catch(() => {})
+
+    const handle = {
+      runId, role, mode: runMode, model, cwd, parentSessionId,
+      status: 'running', client, startedAt, settledAt: null, deadlineAt: null,
+      result: null, settled: settledPromise, resolveSettled,
+      effectModel: null, effectThoughtLevel: null,
+      warnings: [], overrideStatus: null, cancelRequested: false,
+      hasSpecRef: effectiveHasSpecRef, deadlineTimer: null, forceKillTimer: null,
+      rejectStartupDeadline,
+    }
+    handles.set(runId, handle)
+    // Release the caller's pending-dispatch placeholder synchronously now that
+    // this handle is visible to listActiveHandles(), avoiding double counting.
+    try { onHandleRegistered?.() } catch { /* best-effort */ }
+
+    // Arm the overall deadline BEFORE start/setMode/setModel so a hung startup
+    // RPC cannot leak the shard slot forever.
+    const deadlineMs = timeoutSec * 1000
+    handle.deadlineAt = now() + deadlineMs
+    handle.deadlineTimer = unrefTimer(setTimeout(() => {
+      if (isSettled(handle)) return
+      handle.overrideStatus = 'timed_out'
+      try { client.cancel() } catch { /* best-effort */ }
+      // Let the client's own cancelGraceMs escalation run; only forceKill if the
+      // child still has not exited after 2x cancelGraceMs.
+      handle.forceKillTimer = unrefTimer(setTimeout(() => {
+        handle.forceKillTimer = null
+        try { client.forceKill() } catch { /* best-effort */ }
+      }, cancelGraceMs * 2))
+      settle(handle, 'timed_out')
+      const timeoutError = new Error(`agy 启动/运行超过 deadline（${timeoutSec}s）`)
+      timeoutError.code = 'AGY_TIMEOUT'
+      handle.rejectStartupDeadline?.(timeoutError)
+    }, deadlineMs))
+
+    try {
+      await Promise.race([
+        (async () => {
+          await client.start()
+          await client.setMode('default')
+          const currentModeId = client.state?.currentModeId
+          if (currentModeId !== null && currentModeId !== undefined && currentModeId !== 'default') {
+            throw new Error(`agy 未接受 default 权限模式（当前 mode=${String(currentModeId)}）`)
+          }
+          if (currentModeId === null || currentModeId === undefined) {
+            handle.warnings.push('agy 未通告当前权限模式（currentModeId 缺失），未能验证 default 模式已生效')
+          }
+          if (typeof roleCfg?.model === 'string' && roleCfg.model.trim() !== '') {
+            const setModelResult = await client.setModel(roleCfg.model)
+            if (setModelResult?.model !== undefined) handle.effectModel = setModelResult.model
+            if (setModelResult?.thoughtLevel !== undefined) handle.effectThoughtLevel = setModelResult.thoughtLevel
+            if (setModelResult?.matched === false) {
+              handle.warnings.push(`模型档位未完全匹配：请求 ${setModelResult.requested ?? roleCfg.model}，实际 model=${handle.effectModel}、thought_level=${handle.effectThoughtLevel}`)
+            }
+          }
+          if (handle.effectModel === null) handle.effectModel = model || roleCfg?.model || null
+        })(),
+        startupDeadlinePromise,
+      ])
+      handle.rejectStartupDeadline = null
+    } catch (error) {
+      handle.rejectStartupDeadline = null
+      clearTimeout(handle.deadlineTimer)
+      handle.deadlineTimer = null
+      if (handle.forceKillTimer !== null) {
+        clearTimeout(handle.forceKillTimer)
+        handle.forceKillTimer = null
+      }
+      handle.status = 'failed'
+      handles.delete(runId)
+      disposeClient(client)
+      try {
+        await store.updateAgyRun(runId, { status: 'failed', endedAt: now() })
+      } catch { /* best-effort cleanup */ }
+      const msg = error instanceof Error ? error.message : String(error)
+      const code = error?.code ? ` (${error.code})` : ''
+      const errResult = makeToolError(`agy 启动失败：${msg}${code}`, 'AGY_START_FAILED')
+      if (errResult && typeof errResult === 'object') {
+        if (errResult.error && typeof errResult.error === 'object') {
+          errResult.error.info = { ...(errResult.error.info ?? {}), runId }
+        } else {
+          errResult.info = { runId }
+        }
+        errResult.runId = runId
+      }
+      return errResult
+    }
+
+    Promise.resolve()
+      .then(() => client.prompt(promptText))
+      .then(
+        result => {
+          if (isSettled(handle)) return
+          const stopStatus = mapStopReasonToStatus(result?.stopReason)
+          const extra = stopStatus === 'failed' && result?.stopReason !== undefined
+            ? `agy 结束原因异常：${String(result.stopReason)}`
+            : null
+          settle(handle, handle.overrideStatus ?? stopStatus, extra)
+        },
+        error => {
+          if (isSettled(handle)) return
+          const msg = error instanceof Error ? error.message : String(error)
+          settle(handle, handle.overrideStatus ?? (handle.cancelRequested ? 'canceled' : 'failed'), `agy 运行异常结束：${msg}`)
+        },
+      )
+
+    return makeJsonToolResult({
+      runId,
+      role,
+      mode: runMode,
+      provider: 'agy',
+      model,
+      effectModel: handle.effectModel,
+      effectThoughtLevel: handle.effectThoughtLevel,
+      timeoutSec,
+      hardDeadlineSec: timeoutSec,
+    })
+  }
+
+  const handleAgyWait = async (input, maybeArgs) => {
+    const { parentSessionId, args } = normalizeCallInput(input, maybeArgs)
+    const runId = args?.runId
+    if (typeof runId !== 'string' || runId.trim().length === 0) {
+      return makeToolError('runId 必须是非空字符串', 'INVALID_ARGS')
+    }
+    pruneSettledHandles()
+    const timeoutSec = clampWaitTimeoutSec(args?.timeoutSec)
+    const handle = handles.get(runId)
+    if (!handle) return makeToolError(`未找到 agy 运行句柄：${runId}（若运行已终态并回收，结果请从审计视图获取）`, 'AGY_RUN_NOT_FOUND')
+    if (handle.parentSessionId !== parentSessionId) {
+      return makeToolError('该 agy 运行不属于当前会话，拒绝访问', 'AGY_OWNERSHIP_DENIED')
+    }
+
+    if (isSettled(handle)) return makeJsonToolResult(compactTerminalForWait(handle.result))
+
+    const nowMs = now()
+    for (const [key, entry] of waitDedup) {
+      if (nowMs - entry.at >= AGY_RUN_DEFAULTS.waitDedupMs) waitDedup.delete(key)
+    }
+    const lastWait = waitDedup.get(runId)
+    if (lastWait && lastWait.timeoutSec === timeoutSec && nowMs - lastWait.at < AGY_RUN_DEFAULTS.waitDedupMs && !isSettled(handle)) {
+      return makeJsonToolResult({
+        runId,
+        status: 'running',
+        terminal: false,
+        deduped: true,
+        hint: '15 秒内重复等待相同 runId 与 timeoutSec，请稍后再查询或等待终态。',
+      })
+    }
+
+    await Promise.race([handle.settled, sleep(timeoutSec * 1000)])
+    if (isSettled(handle)) {
+      waitDedup.delete(runId)
+      return makeJsonToolResult(compactTerminalForWait(handle.result))
+    }
+
+    const payload = {
+      runId,
+      status: 'running',
+      terminal: false,
+      progress: {
+        elapsedSec: Math.max(0, Math.floor((now() - handle.startedAt) / 1000)),
+        lastActivityAt: handle.client?.state?.lastActivityAt ?? handle.startedAt,
+        toolCallCount: handle.client?.state?.toolCallCount ?? 0,
+        lastToolLabel: lastToolLabelOf(handle.client),
+      },
+    }
+    waitDedup.set(runId, { timeoutSec, at: now(), payload })
+    return makeJsonToolResult(payload)
+  }
+
+  const handleAgyCancel = async (input, maybeArgs) => {
+    const { parentSessionId, args } = normalizeCallInput(input, maybeArgs)
+    const runId = args?.runId
+    if (typeof runId !== 'string' || runId.trim().length === 0) {
+      return makeToolError('runId 必须是非空字符串', 'INVALID_ARGS')
+    }
+    pruneSettledHandles()
+    const handle = handles.get(runId)
+    if (!handle) return makeToolError(`未找到 agy 运行句柄：${runId}（若运行已终态并回收，结果请从审计视图获取）`, 'AGY_RUN_NOT_FOUND')
+    if (handle.parentSessionId !== parentSessionId) {
+      return makeToolError('该 agy 运行不属于当前会话，拒绝取消', 'AGY_OWNERSHIP_DENIED')
+    }
+    if (isSettled(handle) || TERMINAL_STATUSES.has(handle.status)) {
+      return makeJsonToolResult({ runId, status: handle.status, terminal: true, canceled: false, idempotent: true })
+    }
+
+    handle.cancelRequested = true
+    handle.overrideStatus = 'canceled'
+    try { handle.client.cancel() } catch { /* best-effort */ }
+    await Promise.race([handle.settled, sleep(cancelGraceMs)])
+    if (!isSettled(handle)) {
+      try { handle.client.forceKill() } catch { /* best-effort */ }
+      settle(handle, 'canceled')
+    }
+    return makeJsonToolResult({ runId, status: 'canceled', terminal: true, canceled: true })
+  }
+
+  const listActiveHandles = () => {
+    const out = []
+    const nowMs = now()
+    for (const handle of handles.values()) {
+      if (isSettled(handle) || TERMINAL_STATUSES.has(handle.status)) continue
+      out.push({
+        runId: handle.runId,
+        role: handle.role,
+        parentSessionId: handle.parentSessionId,
+        model: handle.model,
+        startedAt: handle.startedAt,
+        elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
+        toolCallCount: handle.client?.state?.toolCallCount ?? 0,
+      })
+    }
+    return out
+  }
+
+  const disposeAll = () => {
+    for (const handle of handles.values()) {
+      if (isSettled(handle)) {
+        disposeClient(handle.client)
+        continue
+      }
+      handle.overrideStatus = 'failed'
+      try { handle.client.cancel() } catch { /* best-effort */ }
+      try { handle.client.forceKill() } catch { /* best-effort */ }
+      settle(handle, 'failed', '插件卸载，运行已终止')
+    }
+  }
+
+  return { dispatchAgy, handleAgyWait, handleAgyCancel, listActiveHandles, disposeAll, abortAll: disposeAll }
+}

@@ -12,10 +12,10 @@ import { STORAGE_DOMAIN } from './lib/shared.js'
  *       sessions can be restored via unarchiveSession).
  *     - 7-day lazy GC ONLY cleans `aborted` records and records whose session
  *       is truly permanently deleted/unrecoverable (never a live handle).
- *  2. pureagy run records (`runId` -> runDir, parentSessionId, role, runner, model, status)
- *     - Pre-reserved as `starting` BEFORE `agy_run.py start` is invoked.
- *     - Transitions: starting -> running / aborted; running -> completed / failed / canceled / timed_out.
- *     - `running` never GC'd; terminal/aborted retained 7 days for idempotent wait/cancel.
+ *  2. agy run records (`runId` -> parentSessionId, role, provider, model, status)
+ *     - Pre-reserved as `running` before the ACP session starts; settled by the in-memory provider.
+ *     - Non-terminal records are marked `failed` (`host_restart`) at plugin startup.
+ *     - Non-terminal records are never GC'd; terminal records are retained 7 days.
  *  3. Per-instance in-process `activeHandles: Map<childId, SubagentActivation>`
  *     shared between `role-delegation.js` and the state store through
  *     the `pureStateStore` service (never a module-level singleton).
@@ -34,9 +34,9 @@ export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
 // DSH per-record storage keys must be path-safe (/^[a-zA-Z0-9_-]+$/);
 // no colon (or other separator outside that set) may appear in the prefix.
 const SUBAGENT_PREFIX = 'subagent-'
-const PUREAGY_PREFIX = 'pureagy-'
+const AGY_PREFIX = 'agy-'
 
-export const TERMINAL_PUREAGY_STATUSES = Object.freeze(new Set([
+export const TERMINAL_AGY_STATUSES = Object.freeze(new Set([
   'completed', 'failed', 'canceled', 'timed_out', 'aborted',
 ]))
 
@@ -70,7 +70,7 @@ const STORAGE_DOMAIN_SPEC = Object.freeze({
 /**
  * Adapt a DSH `Domain` handle to the small async KV surface used internally.
  * A single `records` table keeps the record key space
- * (`subagent-` / `pureagy-`) and lets the backend use
+ * (`subagent-` / `agy-`) and lets the backend use
  * per-record storage for sparse, long-lived records.
  */
 function createDshDomainAdapter(domain) {
@@ -351,30 +351,28 @@ export function createStateStore(ctx, options = {}) {
       return records.filter(rec => rec && (!parentSessionId || rec.parentSessionId === parentSessionId))
     },
 
-    // --- pureagy Run Records ---
+    // --- agy Run Records ---
 
-    async reservePureagyRun(record) {
-      if (!record?.runId || !record?.runDir) {
-        throw new TypeError('reservePureagyRun requires runId and runDir')
+    async reserveAgyRun(record) {
+      if (!record?.runId || typeof record.runId !== 'string') {
+        throw new TypeError('reserveAgyRun requires a non-empty runId')
       }
-      const key = `${PUREAGY_PREFIX}${record.runId}`
+      const key = `${AGY_PREFIX}${record.runId}`
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
         if (existing) {
-          throw new Error(`dsh-pure state-store: pureagy run already exists for ${record.runId}; refusing to overwrite`)
+          throw new Error(`dsh-pure state-store: agy run already exists for ${record.runId}; refusing to overwrite`)
         }
         const ts = now()
+        const createdAt = Number.isFinite(record.createdAt) ? record.createdAt : ts
         const payload = {
           runId: record.runId,
-          runDir: record.runDir,
           parentSessionId: record.parentSessionId ?? null,
           role: record.role,
-          runner: 'pureagy',
-          model: record.model ?? null,
-          status: 'starting',
-          hasSpecRef: Boolean(record.hasSpecRef),
-          hardDeadlineAt: Number.isFinite(record.hardDeadlineAt) ? record.hardDeadlineAt : null,
-          createdAt: ts,
+          provider: 'agy',
+          model: record.model ?? '',
+          status: 'running',
+          createdAt,
           updatedAt: ts,
           endedAt: null,
         }
@@ -382,22 +380,22 @@ export function createStateStore(ctx, options = {}) {
       })
     },
 
-    async getPureagyRun(runId) {
+    async getAgyRun(runId) {
       if (typeof runId !== 'string' || runId.length === 0) return undefined
-      return readJson(`${PUREAGY_PREFIX}${runId}`)
+      return readJson(`${AGY_PREFIX}${runId}`)
     },
 
-    async updatePureagyRun(runId, patch, { onlyIfNonTerminal = false } = {}) {
-      const key = `${PUREAGY_PREFIX}${runId}`
+    async updateAgyRun(runId, patch, { onlyIfNonTerminal = false } = {}) {
+      const key = `${AGY_PREFIX}${runId}`
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
-        if (!existing) throw new Error(`pureagy run record not found: ${runId}`)
-        if (onlyIfNonTerminal && TERMINAL_PUREAGY_STATUSES.has(existing.status)) {
+        if (!existing) throw new Error(`agy run record not found: ${runId}`)
+        if (onlyIfNonTerminal && TERMINAL_AGY_STATUSES.has(existing.status)) {
           return existing
         }
         const ts = now()
         const nextStatus = patch.status ?? existing.status
-        const endedAt = TERMINAL_PUREAGY_STATUSES.has(nextStatus)
+        const endedAt = TERMINAL_AGY_STATUSES.has(nextStatus)
           ? (patch.endedAt ?? existing.endedAt ?? ts)
           : existing.endedAt
         const next = {
@@ -411,21 +409,46 @@ export function createStateStore(ctx, options = {}) {
       })
     },
 
-    async listPureagyRunsByParent(parentSessionId) {
-      const keys = await listKeys(PUREAGY_PREFIX)
+    async listAgyRunsByParent(parentSessionId) {
+      const keys = await listKeys(AGY_PREFIX)
       // shortcut: see listSubagentsByParent — real DSH domain reads are in-memory;
       // legacy shims fetch concurrently.
       const records = await Promise.all(keys.map(key => readJson(key)))
       return records.filter(rec => rec && (!parentSessionId || rec.parentSessionId === parentSessionId))
     },
 
+    async abortStaleAgyRuns() {
+      let keys
+      try {
+        keys = await listKeys(AGY_PREFIX)
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure state-store: abortStaleAgyRuns could not list agy runs: ${error instanceof Error ? error.message : String(error)}`)
+        return { scanned: 0, aborted: 0 }
+      }
+      let scanned = 0
+      let aborted = 0
+      for (const key of keys) {
+        try {
+          const rec = await readJson(key)
+          if (!rec) continue
+          scanned++
+          if (TERMINAL_AGY_STATUSES.has(rec.status)) continue
+          await store.updateAgyRun(rec.runId, { status: 'failed', stopReason: 'host_restart' }, { onlyIfNonTerminal: true })
+          aborted++
+        } catch (error) {
+          ctx.logger?.warn?.(`dsh-pure state-store: abortStaleAgyRuns skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      return { scanned, aborted }
+    },
+
     // --- Lazy 7-day GC ---
 
     async runLazyGc({ force = false } = {}) {
       const ts = now()
-      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, pureagyRemoved: 0 }
+      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, agyRemoved: 0 }
       let subagentsRemoved = 0
-      let pureagyRemoved = 0
+      let agyRemoved = 0
 
       // 1. Subagent records: NEVER delete active/completed records for live or
       // archived sessions. Only delete `aborted` records, or records whose session
@@ -455,19 +478,19 @@ export function createStateStore(ctx, options = {}) {
         }
       }
 
-      // 2. pureagy runs: NEVER delete `running` (or unhealed `starting`).
-      // Delete terminal / `aborted` records after 7 days.
-      const agyKeys = await listKeys(PUREAGY_PREFIX)
+      // 2. agy runs: NEVER delete non-terminal (`running`) records.
+      // Delete terminal (including `aborted`) records after 7 days.
+      const agyKeys = await listKeys(AGY_PREFIX)
       for (const key of agyKeys) {
         try {
           await withKeyLock(key, async () => {
             const rec = await readJson(key)
             if (!rec) return
-            if (!TERMINAL_PUREAGY_STATUSES.has(rec.status)) return
+            if (!TERMINAL_AGY_STATUSES.has(rec.status)) return
             const refTime = rec.endedAt ?? rec.updatedAt ?? rec.createdAt ?? 0
             if (ts - refTime >= SEVEN_DAYS_MS) {
               await deleteKey(key)
-              pureagyRemoved++
+              agyRemoved++
             }
           })
         } catch (error) {
@@ -476,7 +499,7 @@ export function createStateStore(ctx, options = {}) {
       }
 
       lastGcAt = ts
-      return { subagentsRemoved, pureagyRemoved }
+      return { subagentsRemoved, agyRemoved }
     },
 
     /** Release the opened DSH domain (if any). Idempotent. */

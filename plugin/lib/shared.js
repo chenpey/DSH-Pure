@@ -13,12 +13,6 @@ import { fileURLToPath } from 'node:url'
 /** Package root (the directory holding package.json). */
 export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
-/** The trusted pureagy runner this package ships. */
-export const BUNDLED_AGY_RUNNER = join(PACKAGE_ROOT, 'skills', 'pureagy', 'scripts', 'agy_run.py')
-
-/** Package-relative POSIX directory of the bundled runner (used to derive guard regexes). */
-export const AGY_RUNNER_REL_DIR = relative(PACKAGE_ROOT, dirname(BUNDLED_AGY_RUNNER)).split(sep).join('/')
-
 /** DSH storage domain name (underscores only: DSH UNIT_NAME_RE forbids hyphens). */
 export const STORAGE_DOMAIN = 'dsh_pure'
 

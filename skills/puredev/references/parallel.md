@@ -15,9 +15,9 @@
 | 只读片 `R` | `Q≤1` ／ `Q≥2` | `0` ／ `min(Q, C)` |
 | 初审片 `Rev` | `M≤1 且 F≤5` ／ `M≥2 或 F≥6` | `1` ／ `min(max(M, ceil(F/4)), C)` |
 
-复审与提前送审取 `min(待审片数, C)`（同快照并发审只 `bump r` 1 次；提前送审须 `max(0, r上限-2-已用r)>0`）；`full` 终审有跨片/集成改收敛为 `Rev=1` 整包；同刻活跃 `W+R+Rev≤C`（含 `N`），超额按 `保 Rev→已启 W→延后/缩 R` 仲裁，不嵌套倍增。pureagy design/review 分片同样计入上述 `C` 片在途上限（无独立串行桥），用 `pureagy_wait` 轮询。
+复审与提前送审取 `min(待审片数, C)`（同快照并发审只 `bump r` 1 次；提前送审须 `max(0, r上限-2-已用r)>0`）；`full` 终审有跨片/集成改收敛为 `Rev=1` 整包；同刻活跃 `W+R+Rev≤C`（含 `N`），超额按 `保 Rev→已启 W→延后/缩 R` 仲裁，不嵌套倍增。`agy` 与 DSH 委派分片同样计入上述 `C` 片在途上限（按内存活跃句柄合并计数，终态结算即释放槽位），`agy` 分片用 `agy_wait` 收取结果。
 
-**超限退避（`CONCURRENCY_LIMIT_REACHED`）**：遇 `CONCURRENCY_LIMIT_REACHED` 严禁立即空转重试；必须先调用 `wait_agent` / `pureagy_wait` 等待在途分片完成（或 `interrupt_agent` / `pureagy_cancel` 清理冗余片）释放槽位，或将待派任务合并为更少分片后再续派。
+**超限退避（`CONCURRENCY_LIMIT_REACHED`）**：遇 `CONCURRENCY_LIMIT_REACHED` 严禁立即空转重试；必须先调用 `wait_agent` / `agy_wait` 等待在途分片完成（或 `interrupt_agent` / `agy_cancel` 清理冗余片）释放槽位，或将待派任务合并为更少分片后再续派。
 
 **并发质量闸**（跨档不降级）：写集白名单互斥，共享写点归主代理；契约预冻结；无未完片间依赖；子代理禁改共享 Git 索引。
 

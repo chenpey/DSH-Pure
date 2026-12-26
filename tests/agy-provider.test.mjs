@@ -1,0 +1,703 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import * as providerModule from '../plugin/lib/agy-provider.js'
+import {
+  AGY_RUN_DEFAULTS,
+  SETTLED_MAX_HANDLES,
+  SETTLED_RETENTION_MS,
+  createAgyProvider,
+  extractAgyStructuredOutput,
+} from '../plugin/lib/agy-provider.js'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
+import { validateAgyStructuredShape } from '../plugin/lib/role-prompt.js'
+import { createAgyAcpClient } from '../plugin/lib/agy-acp-client.js'
+
+function makeToolError(message, code = 'DELEGATION_ERROR') {
+  return {
+    isError: true,
+    content: [{ type: 'text', text: `Error: ${message}` }],
+    error: { message, info: { name: 'DshPureDelegationError', code } },
+  }
+}
+
+function makeJsonToolResult(payload) {
+  return { isError: false, value: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] }
+}
+
+function createFakeStore({ failReserve = false } = {}) {
+  const records = new Map()
+  return {
+    records,
+    async reserveAgyRun(record) {
+      if (failReserve) throw new Error('storage full')
+      records.set(record.runId, { ...record })
+    },
+    async updateAgyRun(runId, patch) {
+      const existing = records.get(runId)
+      if (!existing) throw new Error(`record not found: ${runId}`)
+      records.set(runId, { ...existing, ...patch })
+    },
+    async getAgyRun(runId) {
+      return records.get(runId)
+    },
+  }
+}
+
+function createFakeClient(behavior = {}) {
+  const state = {
+    sessionId: 'sess-1',
+    text: '',
+    toolCallCount: 0,
+    deniedPermissionCount: 0,
+    currentModeId: null,
+    warnings: [],
+    lastActivityAt: Date.now(),
+    toolCalls: [],
+  }
+  const calls = { start: 0, setMode: [], setModel: [], prompt: [], cancel: 0, forceKill: 0, dispose: 0 }
+  let resolvePrompt
+  let rejectPrompt
+  const promptGate = new Promise((resolve, reject) => { resolvePrompt = resolve; rejectPrompt = reject })
+  promptGate.catch(() => {})
+
+  const client = {
+    state,
+    calls,
+    finish(text = '', extra = {}, stopReason = 'end_turn') {
+      state.text = text
+      Object.assign(state, extra)
+      resolvePrompt({ stopReason })
+    },
+    failPrompt(error) {
+      rejectPrompt(error)
+    },
+    async start() {
+      calls.start++
+      if (behavior.startError) throw behavior.startError
+      return { sessionId: 'sess-1' }
+    },
+    async setMode(mode) {
+      calls.setMode.push(mode)
+      if (behavior.setModeNeverResolves) return new Promise(() => {})
+      if (behavior.setModeError) throw behavior.setModeError
+      state.currentModeId = behavior.omitModeId ? null : (behavior.modeAfterSet ?? mode)
+      return {}
+    },
+    async setModel(slug) {
+      calls.setModel.push(slug)
+      if (behavior.setModelError) throw behavior.setModelError
+      return behavior.setModelResult ?? { model: slug, thoughtLevel: 'high', requested: slug, matched: true }
+    },
+    async prompt(text) {
+      calls.prompt.push(text)
+      if (behavior.autoFinish) return behavior.autoFinish(client)
+      return promptGate
+    },
+    cancel() {
+      calls.cancel++
+      if (behavior.cancelSettles !== false) client.finish(state.text, {}, 'cancelled')
+    },
+    forceKill() {
+      calls.forceKill++
+    },
+    dispose() {
+      calls.dispose++
+    },
+  }
+  return client
+}
+
+function setup(t, { clientBehavior = {}, providerOptions = {}, storeOptions = {} } = {}) {
+  const ws = mkdtempSync(join(tmpdir(), 'dsh-agy-prov-'))
+  t.after(() => rmSync(ws, { recursive: true, force: true }))
+  const store = createFakeStore(storeOptions)
+  const clients = []
+  const clientFactory = (opts) => {
+    const client = createFakeClient(clientBehavior)
+    client.factoryOpts = opts
+    clients.push(client)
+    return client
+  }
+  const provider = createAgyProvider({
+    getStore: () => store,
+    agyBin: 'agy-test',
+    clientFactory,
+    permissionPolicyFor: ({ role }) => () => ({ action: 'allow', reason: String(role) }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: (_agent, rawCwd) => rawCwd === 'bad'
+      ? { ok: false, reason: 'cwd escapes workspace' }
+      : { ok: true, cwd: ws },
+    roleModelOf: (roleCfg) => roleCfg?.model || 'default-agy-model',
+    reviewRoles: new Set(['review', 'designReview', 'standaloneReview']),
+    ...providerOptions,
+  })
+  const agent = { session: { id: 'parent-1', header: { cwd: ws } } }
+  return { ws, store, clients, provider, agent }
+}
+
+const nextTick = () => new Promise(resolve => setImmediate(resolve))
+
+test('1. normal dispatch pins default mode, runs prompt, and agy_wait returns terminal payload', async t => {
+  const { store, clients, provider, agent } = setup(t)
+  const res = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev',
+    roleCfg: { model: 'gemini-test-high', totalTimeoutSec: 60 },
+    args: {}, promptText: 'do the work', writeSet: ['src/a.js'],
+  })
+  assert.equal(res.isError, false)
+  assert.match(res.value.runId, /^agy-dev-/)
+  assert.equal(res.value.provider, 'agy')
+  assert.equal(res.value.timeoutSec, 60)
+  assert.equal(res.value.hardDeadlineSec, 60)
+  assert.equal(store.records.get(res.value.runId).status, 'running')
+  assert.equal(provider.listActiveHandles().length, 1)
+
+  const client = clients[0]
+  assert.deepEqual(client.calls.setMode, ['default'])
+  assert.deepEqual(client.calls.setModel, ['gemini-test-high'])
+  assert.equal(client.factoryOpts.agyBin, 'agy-test')
+  assert.equal(typeof client.factoryOpts.permissionPolicy, 'function')
+
+  await nextTick()
+  assert.deepEqual(client.calls.prompt, ['do the work'])
+  const waitPromise = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 5 } })
+  client.finish('```json\n{"verdict":"ok"}\n```', { toolCallCount: 3, deniedPermissionCount: 1 })
+  const waited = await waitPromise
+  assert.equal(waited.isError, false)
+  assert.equal(waited.value.terminal, true)
+  assert.equal(waited.value.status, 'completed')
+  assert.equal(waited.value.text, '```json\n{"verdict":"ok"}\n```')
+  assert.equal(waited.value.structured.ok, true)
+  assert.deepEqual(waited.value.structured.value, { verdict: 'ok' })
+  assert.equal(waited.value.toolCallCount, 3)
+  assert.equal(waited.value.deniedPermissionCount, 1)
+  assert.equal(provider.listActiveHandles().length, 0, 'slot released at settlement')
+  assert.equal(store.records.get(res.value.runId).status, 'completed')
+
+  // Terminal result remains retrievable after settlement.
+  const again = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  assert.equal(again.value.terminal, true)
+})
+
+test('2. startup failures return AGY_START_FAILED with info.runId, clean store and release slots', async t => {
+  const authErr = Object.assign(new Error('请先在终端运行 `agy` 或 `agy acp --login` 完成登录。'), { code: 'AGY_NOT_AUTHENTICATED' })
+  const { store, clients, provider, agent } = setup(t, { clientBehavior: { startError: authErr } })
+  const res = await provider.dispatchAgy({
+    agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'hi',
+  })
+  assert.equal(res.isError, true)
+  assert.equal(res.error.info.code, 'AGY_START_FAILED')
+  assert.equal(typeof res.error.info.runId, 'string')
+  assert.equal(res.error.info.runId, res.runId)
+  const record = store.records.get(res.runId)
+  assert.equal(record.status, 'failed')
+  assert.equal([...store.records.values()].filter(r => r.status === 'running').length, 0)
+  assert.equal(provider.listActiveHandles().length, 0)
+
+  // Storage reservation failure never spawns a client.
+  const failingStore = setup(t, { storeOptions: { failReserve: true } })
+  const storageErr = await failingStore.provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'hi',
+  })
+  assert.equal(storageErr.error.info.code, 'STORAGE_ERROR')
+  assert.equal(failingStore.clients.length, 0)
+
+  // Boundary failures.
+  const { provider: p2, clients: c2 } = setup(t)
+  assert.equal((await p2.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: { cwd: 'bad' }, promptText: 'x' })).error.info.code, 'INVALID_CWD')
+  assert.equal((await p2.dispatchAgy({ agent: {}, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })).error.info.code, 'MISSING_PARENT_SESSION')
+  assert.equal(c2.length, 0)
+})
+
+test('3. deadline timeout marks timed_out, defers forceKill by 2x cancelGraceMs, and releases slot (F9)', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { provider, clients, agent } = setup(t, { clientBehavior: { cancelSettles: false } })
+  const res = await provider.dispatchAgy({
+    agent, role: 'design', mode: 'design',
+    roleCfg: { totalTimeoutSec: 1 }, args: {}, promptText: 'slow',
+  })
+  assert.equal(res.value.timeoutSec, 30, 'totalTimeoutSec clamped to minTimeoutSec 30')
+  const client = clients[0]
+  await nextTick()
+  t.mock.timers.tick(30_000)
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  assert.equal(waited.value.status, 'timed_out')
+  assert.equal(waited.value.terminal, true)
+  assert.equal(client.calls.cancel, 1)
+  assert.equal(client.calls.forceKill, 0, 'deadline must not forceKill immediately; give cancel grace time')
+  assert.equal(provider.listActiveHandles().length, 0)
+  t.mock.timers.tick(10_000)
+  assert.equal(client.calls.forceKill, 1, 'forceKill fires after cancelGraceMs * 2 if still running')
+})
+
+test('4. wait dedup within 15s, dedup never masks terminal, and 6 KiB budget holds', async t => {
+  const { provider, clients, agent } = setup(t)
+  const res = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work',
+  })
+  const runId = res.value.runId
+  await nextTick()
+
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  assert.equal(w1.value.status, 'running')
+  assert.equal(w1.value.terminal, false)
+  assert.equal(w1.value.progress.toolCallCount, 0)
+  assert.equal(w1.value.deduped, undefined)
+
+  const w2 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  assert.equal(w2.value.deduped, true)
+  assert.equal(w2.value.status, 'running')
+  assert.equal(w2.value.terminal, false)
+
+  // Dedup window has not elapsed, but run finished: must return terminal, not deduped.
+  clients[0].finish('done text')
+  await nextTick()
+  const w3 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  assert.equal(w3.value.terminal, true)
+  assert.equal(w3.value.deduped, undefined)
+  assert.equal(w3.value.text, 'done text')
+
+  // Oversized payload compacts to <= 6 KiB while preserving identity fields and valid JSON.
+  const big = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'big',
+  })
+  await nextTick()
+  clients[1].finish('中文字符😀\\"\n'.repeat(6000))
+  const bw = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: big.value.runId } })
+  const bytes = Buffer.byteLength(JSON.stringify(bw.value), 'utf8')
+  assert.ok(bytes <= AGY_RUN_DEFAULTS.resultMaxBytes, `expected <= 6144 bytes, got ${bytes}`)
+  assert.equal(bw.value.truncated, true)
+  assert.equal(bw.value.runId, big.value.runId)
+  assert.equal(bw.value.status, 'completed')
+  assert.equal(bw.value.terminal, true)
+  assert.doesNotThrow(() => JSON.parse(bw.content[0].text))
+})
+
+test('5. ownership, run-not-found and invalid args error codes', async t => {
+  const { provider, agent } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  const runId = res.value.runId
+
+  assert.equal((await provider.handleAgyWait({ parentSessionId: 'other', args: { runId } })).error.info.code, 'AGY_OWNERSHIP_DENIED')
+  assert.equal((await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: 'agy-nope' } })).error.info.code, 'AGY_RUN_NOT_FOUND')
+  assert.equal((await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: '' } })).error.info.code, 'INVALID_ARGS')
+  assert.equal((await provider.handleAgyCancel({ parentSessionId: 'other', args: { runId } })).error.info.code, 'AGY_OWNERSHIP_DENIED')
+  assert.equal((await provider.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId: 'agy-nope' } })).error.info.code, 'AGY_RUN_NOT_FOUND')
+})
+
+test('6. cancel settles running runs and is idempotent once terminal; abortAll fails active runs', async t => {
+  const { provider, clients, agent } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  const runId = res.value.runId
+  const c1 = await provider.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId } })
+  assert.deepEqual(c1.value, { runId, status: 'canceled', terminal: true, canceled: true })
+  assert.equal(provider.listActiveHandles().length, 0)
+
+  const c2 = await provider.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId } })
+  assert.deepEqual(c2.value, { runId, status: 'canceled', terminal: true, canceled: false, idempotent: true })
+
+  // Non-terminal after grace triggers forceKill and bounded return.
+  const { provider: p2, clients: c2List, agent: a2 } = setup(t, { clientBehavior: { cancelSettles: false }, providerOptions: { cancelGraceMs: 10 } })
+  const r2 = await p2.dispatchAgy({ agent: a2, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  const c3 = await p2.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+  assert.equal(c3.value.status, 'canceled')
+  assert.equal(c3.value.canceled, true)
+  assert.equal(c2List[0].calls.forceKill, 1)
+
+  // Completed run cancel returns its terminal status idempotently.
+  const done = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  clients[1].finish('ok')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: done.value.runId } })
+  const cd = await provider.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId: done.value.runId } })
+  assert.deepEqual(cd.value, { runId: done.value.runId, status: 'completed', terminal: true, canceled: false, idempotent: true })
+
+  // abortAll terminates every in-flight handle with failed status.
+  const a = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'a' })
+  const b = await provider.dispatchAgy({ agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'b' })
+  provider.abortAll()
+  assert.equal(provider.listActiveHandles().length, 0)
+  for (const id of [a.value.runId, b.value.runId]) {
+    const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: id } })
+    assert.equal(w.value.status, 'failed')
+  }
+})
+
+test('7. outOfSpecCount counted only for review role with specRef, structured.ok and out-of-spec findings', async t => {
+  const findingsJson = JSON.stringify({
+    findings: [
+      { id: 1, specScope: 'out-of-spec' },
+      { id: 2, specScope: 'in-spec' },
+      { id: 3, specScope: 'out-of-spec' },
+    ],
+  })
+  const runOnce = async (opts, behaviorText) => {
+    const { provider, clients, agent } = setup(t, { providerOptions: { reviewRoles: new Set(['review']) } })
+    const res = await provider.dispatchAgy({
+      agent, role: opts.role, mode: opts.mode ?? opts.role,
+      roleCfg: {}, args: {}, promptText: 'review', ...opts.specOpts,
+    })
+    await nextTick()
+    clients[0].finish(behaviorText)
+    return provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  }
+
+  const hit = await runOnce({ role: 'review', specOpts: { specRef: 'SPEC.md#1' } }, `\`\`\`json\n${findingsJson}\n\`\`\``)
+  assert.equal(hit.value.outOfSpecCount, 2)
+  assert.equal(typeof hit.value.outOfSpecNotice, 'string')
+  assert.ok(hit.value.outOfSpecNotice.length > 0)
+
+  const explicitFlag = await runOnce({ role: 'review', specOpts: { hasSpecRef: true } }, findingsJson)
+  assert.equal(explicitFlag.value.outOfSpecCount, 2)
+
+  const noSpec = await runOnce({ role: 'review', specOpts: {} }, findingsJson)
+  assert.equal('outOfSpecCount' in noSpec.value, false)
+
+  const nonReview = await runOnce({ role: 'design', specOpts: { specRef: 'SPEC.md#1' } }, findingsJson)
+  assert.equal('outOfSpecCount' in nonReview.value, false)
+
+  const badJson = await runOnce({ role: 'review', specOpts: { specRef: 'SPEC.md#1' } }, 'sorry, no structured output')
+  assert.equal(badJson.value.structured.ok, false)
+  assert.equal('outOfSpecCount' in badJson.value, false)
+})
+
+test('8. extractAgyStructuredOutput handles fences, bare objects, braces in strings and garbage', () => {
+  assert.deepEqual(extractAgyStructuredOutput('```json\n{"a":1}\n```'), { ok: true, value: { a: 1 } })
+  const multi = extractAgyStructuredOutput('```json\n{"v":1}\n```\ntext\n```json\n{"v":2}\n```')
+  assert.deepEqual(multi, { ok: true, value: { v: 2 } })
+  assert.deepEqual(extractAgyStructuredOutput('前言 {"x":[1,2]} 后记'), { ok: true, value: { x: [1, 2] } })
+  const bracesInStr = extractAgyStructuredOutput('结果：{"s":"a } { \\" {","n":{"k":"}"}} 完毕')
+  assert.equal(bracesInStr.ok, true)
+  assert.deepEqual(bracesInStr.value, { s: 'a } { " {', n: { k: '}' } })
+
+  const garbage = extractAgyStructuredOutput('完全不是 JSON，也没有对象')
+  assert.equal(garbage.ok, false)
+  assert.equal(typeof garbage.error, 'string')
+  const brokenFence = extractAgyStructuredOutput('```json\n{broken\n```')
+  assert.equal(brokenFence.ok, false)
+})
+
+test('9. nextRequiredStep mapping for design / dev / review modes', async t => {
+  for (const [mode, expected] of [
+    ['design', 'delegate_review(stage:"design")'],
+    ['dev', 'delegate_review(stage:"dev")'],
+    ['review', undefined],
+  ]) {
+    const { provider, clients, agent } = setup(t)
+    const role = mode
+    const res = await provider.dispatchAgy({ agent, role, mode, roleCfg: {}, args: {}, promptText: mode })
+    await nextTick()
+    clients[0].finish('plain text')
+    const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+    assert.equal(w.value.nextRequiredStep, expected, `mode=${mode}`)
+  }
+})
+
+test('10. setModel matched=false produces warning and exposes effectModel/effectThoughtLevel', async t => {
+  const { provider, clients, agent } = setup(t, {
+    clientBehavior: {
+      setModelResult: { model: 'gemini-base', thoughtLevel: 'medium', requested: 'gemini-base-xhigh', matched: false },
+    },
+  })
+  const res = await provider.dispatchAgy({
+    agent, role: 'design', mode: 'design',
+    roleCfg: { model: 'gemini-base-xhigh', totalTimeoutSec: 99999 }, args: {}, promptText: 'design',
+  })
+  assert.deepEqual(clients[0].calls.setMode, ['default'])
+  assert.deepEqual(clients[0].calls.setModel, ['gemini-base-xhigh'])
+  assert.equal(res.value.effectModel, 'gemini-base')
+  assert.equal(res.value.effectThoughtLevel, 'medium')
+  assert.equal(res.value.timeoutSec, 7200, 'totalTimeoutSec clamped to maxTimeoutSec 7200')
+
+  await nextTick()
+  clients[0].finish('result text')
+  const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  assert.equal(w.value.effectModel, 'gemini-base')
+  assert.equal(w.value.effectThoughtLevel, 'medium')
+  assert.ok(w.value.warnings.some(warning => warning.includes('模型档位未完全匹配')))
+})
+
+test('F3: hung setMode RPC during startup times out at deadline with AGY_START_FAILED and frees slot', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { provider, clients, store, agent } = setup(t, { clientBehavior: { setModeNeverResolves: true } })
+  const pendingDispatch = provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { totalTimeoutSec: 60 }, args: {}, promptText: 'hang in setMode',
+  })
+  await nextTick()
+  assert.equal(clients[0].calls.setMode.length, 1)
+  assert.equal(provider.listActiveHandles().length, 1, 'handle is active during startup before deadline')
+  t.mock.timers.tick(60_000)
+  const res = await pendingDispatch
+  assert.equal(res.isError, true)
+  assert.equal(res.error.info.code, 'AGY_START_FAILED')
+  assert.equal(provider.listActiveHandles().length, 0)
+  assert.ok(clients[0].calls.dispose >= 1)
+  assert.equal(store.records.get(res.runId).status, 'failed')
+})
+
+test('F7: setMode default pin verification fails non-default and warns on missing currentModeId', async t => {
+  const mismatched = setup(t, { clientBehavior: { modeAfterSet: 'auto' } })
+  const bad = await mismatched.provider.dispatchAgy({
+    agent: mismatched.agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'x',
+  })
+  assert.equal(bad.isError, true)
+  assert.equal(bad.error.info.code, 'AGY_START_FAILED')
+  assert.match(bad.error.message, /agy 未接受 default 权限模式/)
+  assert.equal(mismatched.provider.listActiveHandles().length, 0)
+  assert.equal(mismatched.store.records.get(bad.runId).status, 'failed')
+
+  const omitted = setup(t, { clientBehavior: { omitModeId: true } })
+  const ok = await omitted.provider.dispatchAgy({
+    agent: omitted.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x',
+  })
+  assert.equal(ok.isError, false)
+  await nextTick()
+  omitted.clients[0].finish('done')
+  const w = await omitted.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: ok.value.runId } })
+  assert.equal(w.value.status, 'completed')
+  assert.ok(w.value.warnings.some(warning => warning.includes('currentModeId')))
+})
+
+test('F4: settle disposes client exactly once; disposeAll/abortAll also dispose settled handles', async t => {
+  const { provider, clients, agent } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  clients[0].finish('all done')
+  const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  assert.equal(w.value.status, 'completed')
+  assert.equal(clients[0].calls.dispose, 1, 'normal settlement disposes client exactly once')
+
+  // Still-running handle for abortAll, and settled handle must also receive dispose.
+  const running = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'y' })
+  assert.equal(clients[1].calls.dispose, 0)
+  assert.equal(typeof provider.disposeAll, 'function')
+  provider.disposeAll()
+  assert.equal(clients[0].calls.dispose, 2, 'disposeAll disposes already-settled handle again')
+  assert.equal(clients[1].calls.dispose, 1)
+  assert.equal(provider.listActiveHandles().length, 0)
+  const rw = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: running.value.runId } })
+  assert.equal(rw.value.status, 'failed')
+  assert.equal(provider.abortAll, provider.disposeAll)
+})
+
+test('F5: settled handles are bounded by SETTLED_MAX_HANDLES and SETTLED_RETENTION_MS without touching active runs', async t => {
+  let clock = 1_000_000
+  const { provider, clients, agent } = setup(t, { providerOptions: { now: () => clock } })
+  const ids = []
+  for (let i = 0; i < SETTLED_MAX_HANDLES + 3; i++) {
+    const r = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: `run-${i}` })
+    ids.push(r.value.runId)
+    clock += 10
+    clients[i].finish(`done-${i}`)
+    await nextTick()
+  }
+  // One extra run stays running and must never be evicted.
+  const active = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'active' })
+  clock += 10
+  assert.equal(provider.listActiveHandles().length, 1)
+  assert.equal(provider.listActiveHandles()[0].runId, active.value.runId)
+
+  // Oldest 3 settled runs must be evicted; newest SETTLED_MAX_HANDLES remain retrievable.
+  for (const oldId of ids.slice(0, 3)) {
+    const missing = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: oldId } })
+    assert.equal(missing.error.info.code, 'AGY_RUN_NOT_FOUND')
+    assert.match(missing.error.message, /运行已终态并回收，结果请从审计视图获取/)
+  }
+  for (const keptId of ids.slice(3)) {
+    const kept = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: keptId } })
+    assert.equal(kept.isError, false, `recent settled run ${keptId} must still be retrievable`)
+    assert.equal(kept.value.terminal, true)
+  }
+
+  // TTL eviction: advance clock beyond retention -> old settled handles reclaimed, active untouched.
+  clock += SETTLED_RETENTION_MS + 1000
+  const probe = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: ids[ids.length - 1] } })
+  assert.equal(probe.error.info.code, 'AGY_RUN_NOT_FOUND')
+  assert.equal(provider.listActiveHandles().length, 1)
+  assert.equal(provider.listActiveHandles()[0].runId, active.value.runId)
+})
+
+test('F5: TTL reclaims settled handles and cleans their waitDedup entries lazily', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let clock = 5_000_000
+  const { provider, clients, agent } = setup(t, { providerOptions: { now: () => clock } })
+  const r = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  const runId = r.value.runId
+  const waiting = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 1 } })
+  t.mock.timers.tick(1000)
+  const interim = await waiting
+  assert.equal(interim.value.terminal, false, 'waitDedup entry now cached for running handle')
+  clients[0].finish('done')
+  await nextTick()
+
+  clock += SETTLED_RETENTION_MS + 1
+  const gone = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId } })
+  assert.equal(gone.error.info.code, 'AGY_RUN_NOT_FOUND')
+})
+
+test('F8/F10: injected validateAgyStructuredShape wires structured.shape and warnings merge client warnings', async t => {
+  assert.equal(providerModule.mapStopReasonToStatus, undefined, 'mapStopReasonToStatus exported only by client module')
+
+  const { provider, clients, agent } = setup(t, { providerOptions: { validateAgyStructuredShape } })
+  const runAndFinish = async (role, text, extraState = {}, stopReason = 'end_turn') => {
+    const r = await provider.dispatchAgy({ agent, role, mode: role, roleCfg: {}, args: {}, promptText: 'x' })
+    await nextTick()
+    clients[clients.length - 1].finish(text, extraState, stopReason)
+    const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r.value.runId } })
+    return w.value
+  }
+
+  const good = await runAndFinish('design', '{"summary":"s","recommendation":"r"}')
+  assert.equal(good.structured.ok, true)
+  assert.deepEqual(good.structured.shape, { ok: true, missing: [] })
+
+  const badShape = await runAndFinish('design', '{"foo":1}')
+  assert.equal(badShape.structured.ok, true, 'shape validation does not drop structured.ok/value contract')
+  assert.deepEqual(badShape.structured.value, { foo: 1 })
+  assert.equal(badShape.structured.shape.ok, false)
+  assert.ok(badShape.warnings.some(warning => warning.includes('结构化输出')))
+
+  const unparsed = await runAndFinish('design', 'no json here', { warnings: ['client-warn-a', 'client-warn-a', 'client-warn-b'] })
+  assert.equal(unparsed.structured.ok, false)
+  assert.deepEqual(unparsed.structured.shape, { ok: false, missing: ['<unparsed>'] })
+  assert.deepEqual(unparsed.warnings.filter(w => w.startsWith('client-warn')), ['client-warn-a', 'client-warn-b'], 'client warnings merged and deduped')
+
+  const unknownStop = await runAndFinish('design', 'partial', { warnings: ['Unknown ACP stopReason: strange_end'] }, 'strange_end')
+  assert.equal(unknownStop.status, 'failed')
+  assert.ok(unknownStop.warnings.includes('agy 结束原因异常：strange_end'))
+  assert.equal(unknownStop.warnings.filter(w => w.includes('strange_end')).length, 1, 'stopReason warning must not be duplicated')
+
+  // R7: non-schema roles never emit structured.shape or shape-missing noise on prose output.
+  for (const role of ['dev', 'scout', 'research']) {
+    const prose = await runAndFinish(role, 'plain prose findings without json')
+    assert.equal('shape' in prose.structured, false, `${role} must not carry structured.shape`)
+    assert.equal(prose.warnings.some(w => w.includes('结构化输出字段缺失')), false, `${role} must not get shape warning`)
+  }
+
+  // Without injection (default null), shape is omitted.
+  const plain = setup(t)
+  const r = await plain.provider.dispatchAgy({ agent: plain.agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  plain.clients[0].finish('{"summary":"s","recommendation":"r"}')
+  const pw = await plain.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r.value.runId } })
+  assert.equal('shape' in pw.value.structured, false)
+})
+
+test('F11: runId uses role slug instead of review mode for designReview / standaloneReview', async t => {
+  const { provider, agent } = setup(t)
+  for (const [role, mode, prefix] of [
+    ['designReview', 'review', 'agy-design-review-'],
+    ['standaloneReview', 'review', 'agy-standalone-review-'],
+    ['review', 'review', 'agy-review-'],
+    ['design', 'design', 'agy-design-'],
+    ['dev', 'dev', 'agy-dev-'],
+    ['scout', 'scout', 'agy-scout-'],
+    ['research', 'research', 'agy-research-'],
+  ]) {
+    const res = await provider.dispatchAgy({ agent, role, mode, roleCfg: {}, args: {}, promptText: 'x' })
+    assert.equal(res.isError, false)
+    assert.ok(res.value.runId.startsWith(prefix), `${role} runId ${res.value.runId} must start with ${prefix}`)
+  }
+})
+
+
+function realClientFactoryWithMode(observedMode, { includeModeInReply = true, clients = [] } = {}) {
+  return (opts) => {
+    const child = new EventEmitter()
+    child.pid = undefined // avoid real OS process-group signals; child.kill is a stub
+    child.stdin = new PassThrough()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.signals = []
+    child.kill = signal => { child.signals.push(signal); return true }
+    let buf = ''
+    child.stdin.on('data', chunk => {
+      buf += chunk.toString('utf8')
+      let idx
+      while ((idx = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, idx)
+        buf = buf.slice(idx + 1)
+        if (!line.trim()) continue
+        const msg = JSON.parse(line)
+        if (msg.id === undefined) continue
+        const reply = result => child.stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result })}\n`)
+        if (msg.method === 'initialize') reply({ protocolVersion: 1 })
+        else if (msg.method === 'session/new') {
+          reply({
+            sessionId: 's-real',
+            modes: { currentModeId: observedMode },
+            configOptions: [{ id: 'mode', type: 'select', currentValue: observedMode }],
+          })
+        } else if (msg.method === 'session/set_config_option') {
+          reply(includeModeInReply ? { configOptions: [{ id: 'mode', type: 'select', currentValue: observedMode }] } : {})
+        } else if (msg.method === 'session/set_mode') {
+          reply(includeModeInReply ? { currentModeId: observedMode } : {})
+        } else if (msg.method === 'session/prompt') {
+          reply({ stopReason: 'end_turn', usage: { totalTokens: 3 } })
+        } else reply({})
+      }
+    })
+    const client = createAgyAcpClient({ ...opts, spawn: () => child })
+    clients.push(client)
+    return client
+  }
+}
+
+test('R5: real client + provider fail AGY_START_FAILED when server reports mode auto, succeed on default', async t => {
+  const autoClients = []
+  const bad = setup(t, {
+    providerOptions: { clientFactory: realClientFactoryWithMode('auto', { clients: autoClients }) },
+  })
+  const badRes = await bad.provider.dispatchAgy({
+    agent: bad.agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'x',
+  })
+  assert.equal(badRes.isError, true)
+  assert.equal(badRes.error.info.code, 'AGY_START_FAILED')
+  assert.match(badRes.error.message, /agy 未接受 default 权限模式/)
+  assert.equal(autoClients[0].state.currentModeId, 'auto')
+  assert.equal(bad.provider.listActiveHandles().length, 0)
+
+  const defaultClients = []
+  const good = setup(t, {
+    providerOptions: { clientFactory: realClientFactoryWithMode('default', { clients: defaultClients }) },
+  })
+  const goodRes = await good.provider.dispatchAgy({
+    agent: good.agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'x',
+  })
+  assert.equal(goodRes.isError, false)
+  assert.equal(defaultClients[0].state.currentModeId, 'default')
+  const w = await good.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: goodRes.value.runId } })
+  assert.equal(w.value.status, 'completed')
+
+  // Reply omits mode info: observed session/new mode stays default and run proceeds.
+  const omitted = setup(t, {
+    providerOptions: { clientFactory: realClientFactoryWithMode('default', { includeModeInReply: false }) },
+  })
+  const omRes = await omitted.provider.dispatchAgy({
+    agent: omitted.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x',
+  })
+  assert.equal(omRes.isError, false)
+})
+
+test('P2: a failed/canceled design run does not advertise nextRequiredStep', async t => {
+  const { provider, clients, agent } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'design' })
+  await nextTick()
+  clients[0].failPrompt(new Error('boom'))
+  const w = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  assert.equal(w.value.status, 'failed')
+  assert.equal(w.value.nextRequiredStep, undefined)
+
+  // dev keeps the hint even on failure: partial edits may still be on disk.
+  const devRun = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'dev' })
+  await nextTick()
+  clients[1].failPrompt(new Error('boom'))
+  const dw = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: devRun.value.runId } })
+  assert.equal(dw.value.status, 'failed')
+  assert.equal(dw.value.nextRequiredStep, 'delegate_review(stage:"dev")')
+})

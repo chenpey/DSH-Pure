@@ -8,7 +8,7 @@ export interface SettingsStatusBannersProps {
   notice: { kind: 'success' | 'warn'; text: string } | null
   invalidNumericKeys: string[]
   modelsError: string | null
-  agyError: string | null
+  agyStatus: { available: boolean; models?: string[]; error?: string | null } | null
   hasConfig: boolean
   loading: boolean
   hasModels: boolean
@@ -23,7 +23,7 @@ export function SettingsStatusBanners({
   notice,
   invalidNumericKeys,
   modelsError,
-  agyError,
+  agyStatus,
   hasConfig,
   loading,
   hasModels,
@@ -52,12 +52,12 @@ export function SettingsStatusBanners({
       )}
       {modelsError && (hasConfig || !error) && (
         <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          模型目录加载失败：{modelsError}。PureAGY 模型名仍可在卡片中手动填写。
+          模型目录加载失败：{modelsError}。Antigravity (agy) 模型名仍可在卡片中手动填写。
         </div>
       )}
-      {agyError && (
+      {agyStatus && (agyStatus.available === false || agyStatus.error) && (
         <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
-          Antigravity CLI（<code>agy models</code>）不可用：{agyError}。PureAGY 角色的模型名可手动填写。
+          Antigravity（<code>agy models</code>）不可用：{agyStatus.error ?? '未安装或未登录'}。Antigravity (agy) 角色的模型名可手动填写。
         </div>
       )}
       {hasModels && dshSelectionEnabled === false && (

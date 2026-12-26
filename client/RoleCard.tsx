@@ -4,7 +4,6 @@
 import React from 'react'
 import type { RoleMeta } from './role-meta.ts'
 import {
-  PUREAGY_EFFORT,
   encodeDshRoute,
   decodeDshRoute,
   dshReasoningOptions,
@@ -19,8 +18,8 @@ export interface RoleCardProps {
   dshCatalog: any[]
   dshAuthorizedKeys: Set<string>
   dshGroups: DshModelGroup[]
-  agyModels: string[]
-  agyError: string | null
+  agyCatalog: Array<{ model: string; modelName?: string }>
+  agyStatus: { available: boolean; models?: string[]; error?: string | null } | null
   numericDrafts: Record<string, string>
   modelsReady: boolean
   numericInvalid: (key: string) => boolean
@@ -34,8 +33,8 @@ export function RoleCard({
   dshCatalog,
   dshAuthorizedKeys,
   dshGroups,
-  agyModels,
-  agyError,
+  agyCatalog,
+  agyStatus,
   numericDrafts,
   modelsReady,
   numericInvalid,
@@ -57,9 +56,30 @@ export function RoleCard({
     )
   }
 
-  const allowPureagy = meta.pureagy
-  const isDshInherit = rc.provider === 'inherit' && rc.model === 'inherit'
+  const isAgy = rc.provider === 'agy'
+  const providerValue = rc.provider ?? 'inherit'
+  const dshProviders: Array<{ provider: string; providerName: string }> = []
+  const seenProviders = new Set<string>()
+  for (const entry of dshCatalog) {
+    const provider = String(entry?.provider ?? '')
+    if (!provider || provider === 'inherit' || provider === 'agy' || seenProviders.has(provider)) continue
+    seenProviders.add(provider)
+    dshProviders.push({ provider, providerName: String(entry?.providerName ?? provider) || provider })
+  }
+  const providerKnown = providerValue === 'inherit' || providerValue === 'agy'
+    || dshProviders.some(item => item.provider === providerValue)
+
+  const isDshInherit = rc.model === 'inherit' || rc.model === ''
   const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ''), String(rc.model ?? ''))
+  // Only a provider of `'inherit'` carries inherit semantics; a concrete DSH
+  // provider with a stale `'inherit'`/`''` model falls back to the provider's
+  // first catalog model for display (never shows the inherit option).
+  const fallbackDshModel = dshGroups.find(group => group.provider === providerValue)?.models[0]?.model ?? ''
+  const dshSelectValue = providerValue === 'inherit'
+    ? 'inherit'
+    : isDshInherit
+      ? (fallbackDshModel ? encodeDshRoute(String(rc.provider ?? ''), fallbackDshModel) : '')
+      : dshCurrentRouteKey
   const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey)
   const dshCurrentRouteInGroups = dshGroups.some(group => (
     group.provider === rc.provider && group.models.some(item => item.model === rc.model)
@@ -73,6 +93,8 @@ export function RoleCard({
     : [...dshEffortOptions, currentEffort]
   const dshEffortValue = currentEffort
 
+  const agyModels = agyCatalog.map(item => String(item.model))
+
   return (
     <article className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
       <header className="dsh-pure-card-head">
@@ -82,42 +104,98 @@ export function RoleCard({
       </header>
       <p className="dsh-pure-role-desc">{meta.desc}</p>
 
-      <div className="dsh-pure-runner-line">
-        <span className="dsh-pure-label" id={`dsh-pure-runner-${meta.key}`}>执行器</span>
-        {allowPureagy ? (
-          <div className="dsh-pure-segmented" role="group" aria-labelledby={`dsh-pure-runner-${meta.key}`}>
-            <button
-              type="button"
-              className="dsh-pure-seg"
-              aria-pressed={rc.runner === 'dsh_subagent'}
-              onClick={() => onUpdateRoleField(meta.key, { runner: 'dsh_subagent' })}
-            >
-              DSH 子代理
-            </button>
-            <button
-              type="button"
-              className="dsh-pure-seg"
-              aria-pressed={rc.runner === 'pureagy'}
-              onClick={() => onUpdateRoleField(meta.key, { runner: 'pureagy' })}
-            >
-              PureAGY
-            </button>
-          </div>
-        ) : (
-          <div>
-            <span className="dsh-pure-static-tag">DSH 子代理</span>
-            <span className="dsh-pure-static-note">固定</span>
-          </div>
-        )}
-      </div>
+      <label className="dsh-pure-field">
+        <span className="dsh-pure-label">Provider</span>
+        <select
+          className="dsh-pure-input"
+          value={providerValue}
+          onChange={e => onUpdateRoleField(meta.key, { provider: e.target.value })}
+        >
+          <option value="inherit">继承父会话</option>
+          <option value="agy">Antigravity (agy)</option>
+          {dshProviders.map(item => (
+            <option key={item.provider} value={item.provider}>{item.providerName}</option>
+          ))}
+          {!providerKnown && <option value={providerValue}>{providerValue}（当前配置）</option>}
+        </select>
+      </label>
 
-      {rc.runner === 'dsh_subagent' ? (
+      {isAgy ? (
+        <>
+          <label className="dsh-pure-field">
+            <span className="dsh-pure-label">模型</span>
+            {/* A datalist filters its options by the current input value (Chromium
+                splits it into word tokens), so an already-filled slug hides the rest
+                of the catalog. A `<select>` lists every slug; without a catalog
+                fall back to the free-text input. */}
+            {agyModels.length > 0 ? (
+              <select
+                className="dsh-pure-input"
+                value={rc.model}
+                onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
+              >
+                <option value="">留空使用 agy 默认模型</option>
+                {/* Keep a configured value that is not in the catalog selectable (and
+                    visible) instead of silently showing the first option. */}
+                {rc.model && !agyModels.includes(rc.model) && (
+                  <option value={rc.model}>{rc.model}（不在当前模型目录）</option>
+                )}
+                {agyCatalog.map(item => (
+                  <option key={item.model} value={item.model}>{item.modelName || item.model}</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="dsh-pure-input"
+                type="text"
+                value={rc.model}
+                placeholder="留空使用 agy 默认模型"
+                onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
+              />
+            )}
+            {/* Only meaningful while the free-text fallback is rendered. */}
+            {agyModels.length === 0 && (
+              <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
+                {agyStatus?.error || agyStatus?.available === false
+                  ? '模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。'
+                  : '未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。'}
+              </span>
+            )}
+          </label>
+          {agyStatus?.available === false && (
+            <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+              Antigravity (agy) 当前不可用{agyStatus.error ? `：${agyStatus.error}` : '（未安装或未登录）'}。
+              请先在终端运行 `agy` 或 `agy acp --login` 完成登录。
+            </div>
+          )}
+          <label className="dsh-pure-field">
+            <span className="dsh-pure-label">推理深度</span>
+            <input className="dsh-pure-input" value="随模型档位" disabled readOnly />
+          </label>
+          <label className="dsh-pure-field">
+            <span className="dsh-pure-label">超时（秒）</span>
+            <input
+              className="dsh-pure-input"
+              type="number"
+              min={30}
+              max={7200}
+              aria-invalid={numericInvalid(`roles.${meta.key}.totalTimeoutSec`)}
+              value={numericDrafts[`roles.${meta.key}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec ?? 1200)}
+              onChange={e => onUpdateNumericDraft(
+                `roles.${meta.key}.totalTimeoutSec`,
+                e.target.value,
+                value => onUpdateRoleField(meta.key, { totalTimeoutSec: value }),
+              )}
+            />
+          </label>
+        </>
+      ) : (
         <>
           <label className="dsh-pure-field">
             <span className="dsh-pure-label">模型</span>
             <select
               className="dsh-pure-input"
-              value={isDshInherit ? 'inherit' : dshCurrentRouteKey}
+              value={dshSelectValue}
               onChange={e => {
                 const route = decodeDshRoute(e.target.value)
                 if (!route) return
@@ -126,7 +204,10 @@ export function RoleCard({
                 onUpdateRoleField(meta.key, { provider: route.provider, model: route.model, reasoningEffort: nextEffort })
               }}
             >
-              <option value="inherit">与父 Agent 相同（inherit，继承主代理）</option>
+              {providerValue === 'inherit' && <option value="inherit">与父 Agent 相同（inherit，继承主代理）</option>}
+              {providerValue !== 'inherit' && isDshInherit && !fallbackDshModel && (
+                <option value="">未选择模型（当前厂商目录为空）</option>
+              )}
               {dshGroups.map(group => (
                 <optgroup key={group.provider} label={group.providerName}>
                   {group.models.map(item => {
@@ -163,72 +244,6 @@ export function RoleCard({
                 </option>
               ))}
             </select>
-          </label>
-        </>
-      ) : (
-        <>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">PureAGY 模型</span>
-            {/* A datalist filters its options by the current input value (Chromium
-                splits it into word tokens), so an already-filled slug hides the rest
-                of the catalog. A `<select>` lists every slug; without a catalog
-                (`agy` not installed / offline) fall back to the free-text input. */}
-            {agyModels.length > 0 ? (
-              <select
-                className="dsh-pure-input"
-                value={rc.model}
-                onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
-              >
-                <option value="">留空使用 agy 默认模型</option>
-                {/* Keep a configured value that is not in the catalog selectable (and
-                    visible) instead of silently showing the first option. */}
-                {rc.model && !agyModels.includes(rc.model) && (
-                  <option value={rc.model}>{rc.model}（不在当前模型目录）</option>
-                )}
-                {agyModels.map((slug: string) => (
-                  <option key={slug} value={slug}>{slug}</option>
-                ))}
-              </select>
-            ) : (
-              <input
-                className="dsh-pure-input"
-                type="text"
-                value={rc.model}
-                placeholder="留空使用 agy 默认模型"
-                onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
-              />
-            )}
-            {/* Only meaningful while the free-text fallback is rendered. */}
-            {agyModels.length === 0 && (
-              <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
-                {agyError
-                  ? '模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。'
-                  : '未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。'}
-              </span>
-            )}
-          </label>
-          <div className="dsh-pure-runner-line">
-            <span className="dsh-pure-label">推理深度</span>
-            <div>
-              <span className="dsh-pure-static-tag">{PUREAGY_EFFORT}</span>
-              <span className="dsh-pure-static-note">随模型名后缀（如 -high）</span>
-            </div>
-          </div>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">超时（秒）</span>
-            <input
-              className="dsh-pure-input"
-              type="number"
-              min={30}
-              max={7200}
-              aria-invalid={numericInvalid(`roles.${meta.key}.totalTimeoutSec`)}
-              value={numericDrafts[`roles.${meta.key}.totalTimeoutSec`] ?? String(rc.totalTimeoutSec)}
-              onChange={e => onUpdateNumericDraft(
-                `roles.${meta.key}.totalTimeoutSec`,
-                e.target.value,
-                value => onUpdateRoleField(meta.key, { totalTimeoutSec: value }),
-              )}
-            />
           </label>
         </>
       )}

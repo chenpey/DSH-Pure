@@ -5,7 +5,6 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClientBundle } from '../scripts/build-client.mjs'
 import { composeRulesText } from '../scripts/compose-rules.mjs'
-import { ROLE_TOOL_ALLOWLISTS } from '../plugin/role-delegation.js'
 import {
   numericRuleFor,
   isActiveNumericDraft,
@@ -309,7 +308,8 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   for (const [name, text] of [['RoleModelSettings.tsx', settings], ['RoleCard.tsx', roleCard]]) {
     assert.ok(!text.includes('Number(e.target.value)'), `${name} must not write 0/NaN on clear`)
   }
-  assert.match(settings, /if \(patch\.runner !== undefined && patch\.runner !== 'pureagy'\)/u)
+  assert.match(settings, /normalizeProviderSwitch\(\{\s*nextProvider: String\(patch\.provider\),\s*roleConfig: current,\s*agyModels,\s*dshCatalog: dshCatalogForSwitch,?\s*\}\)/u)
+  assert.ok(!settings.includes('patch.runner') && !roleCard.includes('rc.runner'), 'client must not read or write role.runner')
   // Role labels are shared by the settings page and the audit table, so they
   // live in client/role-meta.ts; the settings page must import them from there.
   assert.match(settings, /import \{ ROLE_META, type RoleMeta \} from '\.\/role-meta\.ts'/u)
@@ -348,38 +348,22 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(bundle, /与父 Agent 相同（inherit，继承主代理）/u)
 
   // Three core scenarios grouped as 设计 / 开发 / 独立审查; the circuit-breaker
-  // budget section is gone and pureagy effort is pinned to inherit.
+  // budget section is gone and agy effort is pinned to inherit.
   assert.match(settings, /title: '设计', hint: '设计模型 \+ 对应的设计审查模型'/u)
   assert.match(settings, /title: '开发', hint: '开发模型 \+ 对应的开发审查模型'/u)
   assert.match(settings, /title: '独立审查'/u)
   assert.ok(!settings.includes('熔断预算'), 'budget section must be removed')
   assert.ok(!/config\?\.budgets|saved\.budgets|budgets\./u.test(settings), 'client must not read or write config.budgets')
   assert.ok(!settings.includes('modelTierConflict'), 'the tier conflict gate is gone with coupled agy model/effort')
-  // `off` is retired (the Host migrates it to `high` before config/get) and
-  // DSH roles start from the high default effort.
+  // `off` is retired (the Host migrates it to `high` before config/get).
   assert.ok(
     !settings.includes("rc.reasoningEffort === 'off'") && !roleCard.includes("rc.reasoningEffort === 'off'"),
     'the client must not special-case the retired off effort',
   )
   const dshEffortsLine = modelHelpers.split('\n').find(line => line.startsWith('export const DSH_EFFORTS ='))
   assert.ok(dshEffortsLine && !dshEffortsLine.includes("'off'"), 'DSH_EFFORTS must not offer off')
-  // Both DSH-effort fallbacks (switching in, and an unrecognized value) must be high.
-  assert.match(
-    settings,
-    /patch\.reasoningEffort \?\? \(rememberedDsh \? rememberedDsh\.reasoningEffort : 'high'\)/u,
-    'switching to dsh_subagent must start from the remembered or high default effort',
-  )
-  assert.match(
-    settings,
-    /DSH_EFFORTS\.includes\(rawEffort\) \? rawEffort : 'high'/u,
-    'an unrecognized effort must fall back to high',
-  )
-  // The pureagy branch itself (not some unrelated default) must pin inherit.
-  const pureagyBranch = settings.slice(
-    settings.indexOf("if (nextRunner === 'pureagy') {"),
-    settings.indexOf('} else {', settings.indexOf("if (nextRunner === 'pureagy') {")),
-  )
-  assert.ok(pureagyBranch.includes("reasoningEffort: 'inherit'"), 'switching a role to pureagy must pin reasoningEffort to inherit')
+  assert.match(modelHelpers, /reasoningEffort: 'inherit'/u, 'agy switch helper must pin reasoningEffort to inherit')
+  assert.ok(!settings.includes('lastPureagyRef') && !settings.includes('lastDshRef'), 'dual runner memory refs must be removed')
   assert.ok(!bundle.includes('熔断预算'), 'generated bundle must not contain the budget section')
   assert.ok(bundle.includes('独立审查'), 'generated bundle must carry the standalone review profile')
 
@@ -404,13 +388,13 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
 
-test('hidden non-pureagy timeout drafts no longer lock Save', () => {
+test('hidden non-agy timeout drafts no longer lock Save', () => {
   const config = {
     roles: {
-      design: { runner: 'pureagy', totalTimeoutSec: 1200 },
-      designReview: { runner: 'pureagy', totalTimeoutSec: 1200 },
-      standaloneReview: { runner: 'pureagy', totalTimeoutSec: 1200 },
-      review: { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit' },
+      design: { provider: 'agy', totalTimeoutSec: 1200 },
+      designReview: { provider: 'agy', totalTimeoutSec: 1200 },
+      standaloneReview: { provider: 'agy', totalTimeoutSec: 1200 },
+      review: { provider: 'inherit', model: 'inherit' },
     },
   }
   const drafts = {
@@ -427,13 +411,13 @@ test('hidden non-pureagy timeout drafts no longer lock Save', () => {
     listInvalidNumericDrafts(drafts, config),
     ['roles.design.totalTimeoutSec', 'roles.designReview.totalTimeoutSec', 'roles.standaloneReview.totalTimeoutSec'],
   )
-  // Switching roles away from pureagy hides their timeout drafts.
+  // Switching roles away from agy hides their timeout drafts.
   const switched = {
     roles: {
       ...config.roles,
-      design: { runner: 'dsh_subagent' },
-      designReview: { runner: 'dsh_subagent' },
-      standaloneReview: { runner: 'dsh_subagent' },
+      design: { provider: 'inherit', model: 'inherit' },
+      designReview: { provider: 'openai', model: 'gpt-5' },
+      standaloneReview: { provider: 'inherit', model: 'inherit' },
     },
   }
   assert.deepEqual(listInvalidNumericDrafts(drafts, switched), [])
@@ -444,8 +428,8 @@ test('hidden non-pureagy timeout drafts no longer lock Save', () => {
 test('the per-field invalid flag and the Save gate share one predicate', () => {
   const config = {
     roles: {
-      design: { runner: 'pureagy', totalTimeoutSec: 1200 },
-      review: { runner: 'dsh_subagent', provider: 'inherit', model: 'inherit' },
+      design: { provider: 'agy', totalTimeoutSec: 1200 },
+      review: { provider: 'inherit', model: 'inherit' },
     },
   }
   const drafts = {
@@ -454,7 +438,7 @@ test('the per-field invalid flag and the Save gate share one predicate', () => {
     'workflow.defaultDesignRounds': '0',
   }
   assert.equal(isInvalidNumericDraft(drafts, 'roles.design.totalTimeoutSec', config), true)
-  // Hidden pureagy timeout draft: neither flagged nor blocking.
+  // Hidden agy timeout draft: neither flagged nor blocking.
   assert.equal(isInvalidNumericDraft(drafts, 'roles.review.totalTimeoutSec', config), false)
   // In-range workflow rounds are valid; out-of-range is not.
   assert.equal(isInvalidNumericDraft(drafts, 'workflow.defaultDesignRounds', config), true)
@@ -503,7 +487,9 @@ test('audit panel renders delegation records and the missing independent review 
   // Rows show the shared role label, the runner, `model || '—'` (null and empty
   // string both fall back) and the status.
   assert.match(auditPanel, /<td>\{roleLabel\(String\(item\?\.role \?\? ''\)\)\}<\/td>/u)
-  assert.match(auditPanel, /<td>\{item\?\.runner \?\? '—'\}<\/td>/u)
+  assert.match(auditPanel, /<td>\{item\?\.provider \?\? '—'\}<\/td>/u)
+  assert.ok(auditPanel.includes('audit.agy') && auditPanel.includes('Antigravity (agy) 委派'))
+  assert.ok(!auditPanel.includes('audit.pureagy') && !bundle.includes('audit.pureagy'))
   assert.match(auditPanel, /<td>\{item\?\.model \|\| '—'\}<\/td>/u)
   assert.match(auditPanel, /<td>\{item\?\.status \?\? '—'\}<\/td>/u)
   assert.match(auditPanel, /const delegations: any\[\] = Array\.isArray\(audit\.delegations\) \? audit\.delegations : \[\]/u)
@@ -516,7 +502,7 @@ test('persona, base rules and puredev skill require an independent review before
   assert.match(yaml, /design work is reviewed with stage: "design"/u)
   assert.match(yaml, /pasted by the user or an external source are reference only and never replace `delegate_review`/u)
   assert.match(yaml, /`nextRequiredStep`/u)
-  assert.match(yaml, /`PUREAGY_WAIT_ERROR`, retry the same `runId` instead of starting a new run/u)
+  assert.match(yaml, /poll the same `runId` with `agy_wait` until `terminal:true`/u)
   // The new bullets must keep the persona `prefix: |-` block indentation intact
   // and must not close the block early (`complete: true` stays after them).
   const lines = yaml.split('\n')
@@ -551,7 +537,8 @@ test('persona, base rules and puredev skill require an independent review before
   )
 })
 
-test('persona, rules, puredev references and allowlists enforce research-before-design and web tool containment', () => {
+test('persona, rules, puredev references and allowlists enforce research-before-design and web tool containment', async () => {
+  const { ROLE_TOOL_ALLOWLISTS } = await import('../plugin/role-delegation.js')
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.match(yaml, /Research-before-design & proactive web lookup/u)
   assert.match(yaml, /proactively dispatch `delegate_research` first \(do not wait for 3 failed fix attempts\)/u)
@@ -636,7 +623,7 @@ test('puredev full.md documents spec-out-of-form freeze gate and evidence/doc ca
 })
 
 test('review prompting tells the reviewer to mark specScope so out-of-spec findings are machine-visible', () => {
-  const reviewPrompt = readFileSync(join(ROOT, 'skills', 'pureagy', 'assets', 'review-prompt.md'), 'utf8')
+  const reviewPrompt = readFileSync(join(ROOT, 'plugin', 'lib', 'prompts', 'review-prompt.md'), 'utf8')
   const roleReview = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'review-bar.md'), 'utf8')
   for (const phrase of ['specScope', 'out-of-spec', 'in-spec']) {
     assert.ok(reviewPrompt.includes(phrase), `review-prompt.md must mention ${phrase}`)
@@ -661,7 +648,7 @@ test('client model helpers are unit-tested directly', async () => {
   // P1-5: equivalent numeric drafts ("1200"/"01200") are cleaned up without
   // leaving phantom unsaved changes, while invalid or differing drafts stay.
   const numericCfg = {
-    roles: { design: { runner: 'pureagy', model: 'gemini-pro-high', totalTimeoutSec: 1200 } },
+    roles: { design: { provider: 'agy', model: 'gemini-pro-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 } },
     workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 },
   }
   assert.deepEqual(helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '01200' }, numericCfg), {})
@@ -680,15 +667,112 @@ test('client model helpers are unit-tested directly', async () => {
   )
   assert.deepEqual(helpers.filterEquivalentDrafts({ 'roles.design.totalTimeoutSec': '1200' }, numericCfg), {})
 
-  // Runner memory and effort fallbacks.
-  const memory = helpers.collectRunnerMemory({
-    roles: {
-      design: { runner: 'pureagy', model: 'gemini-pro-high', totalTimeoutSec: 1800 },
-      review: { runner: 'dsh_subagent', provider: 'p', model: 'm', reasoningEffort: '' },
-    },
+  // normalizeProviderSwitch: pure function, schema-exact in both directions.
+  assert.equal(helpers.collectRunnerMemory, undefined, 'collectRunnerMemory must be removed')
+  const fromDsh = { provider: 'openai', model: 'inherit', reasoningEffort: 'high' }
+  const toAgy = helpers.normalizeProviderSwitch({ nextProvider: 'agy', roleConfig: fromDsh, agyModels: ['gemini-x-high'] })
+  assert.deepEqual(toAgy, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  // Catalog-matching slug and existing timeout are kept when switching to agy.
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({
+      nextProvider: 'agy',
+      roleConfig: { provider: 'p', model: 'gemini-x-high', totalTimeoutSec: 1800 },
+      agyModels: ['gemini-x-high'],
+    }),
+    { provider: 'agy', model: 'gemini-x-high', reasoningEffort: 'inherit', totalTimeoutSec: 1800 },
+  )
+  // Leaving agy drops totalTimeoutSec as an own key (not undefined) and maps '' -> 'inherit'.
+  const agyTerminal = { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1800 }
+  const leftAgy = helpers.normalizeProviderSwitch({ nextProvider: 'inherit', roleConfig: agyTerminal })
+  assert.deepEqual(leftAgy, { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
+  assert.equal(Object.hasOwn(leftAgy, 'totalTimeoutSec'), false)
+  assert.equal(Object.hasOwn(helpers.normalizeProviderSwitch({ nextProvider: 'p', roleConfig: agyTerminal }), 'totalTimeoutSec'), false)
+  // Already in terminal provider state: idempotent and non-mutating.
+  assert.deepEqual(helpers.normalizeProviderSwitch({ nextProvider: 'agy', roleConfig: agyTerminal, agyModels: ['gemini-x-high'] }), agyTerminal)
+  assert.deepEqual(helpers.normalizeProviderSwitch({ nextProvider: 'inherit', roleConfig: leftAgy }), leftAgy)
+  assert.deepEqual(agyTerminal, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1800 })
+  assert.deepEqual(fromDsh, { provider: 'openai', model: 'inherit', reasoningEffort: 'high' })
+
+  // Cross-provider switching never carries a stale model across providers.
+  const magpieCatalog = [
+    { provider: 'magpie', model: 'deepseek-v4' },
+    { provider: 'magpie', model: 'deepseek-r1' },
+    { provider: 'other', model: 'other-model' },
+  ]
+  // 1. DSH -> agy: stale DSH model not in agyModels falls back to agy default ''.
+  const magpieRole = { provider: 'magpie', model: 'deepseek-v4', reasoningEffort: 'high' }
+  const magpieToAgy = helpers.normalizeProviderSwitch({
+    nextProvider: 'agy',
+    roleConfig: magpieRole,
+    agyModels: ['gemini-2.5-pro-high'],
+    dshCatalog: magpieCatalog,
   })
-  assert.deepEqual(memory.pureagy, { design: { model: 'gemini-pro-high', totalTimeoutSec: 1800 } })
-  assert.deepEqual(memory.dsh, { review: { provider: 'p', model: 'm', reasoningEffort: 'high' } })
+  assert.deepEqual(magpieToAgy, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  assert.ok(Object.hasOwn(magpieToAgy, 'totalTimeoutSec'))
+  // 2. agy -> concrete DSH provider: stale agy slug replaced by first model of that provider.
+  const staleAgyRole = { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 1500 }
+  const agyToMagpie = helpers.normalizeProviderSwitch({
+    nextProvider: 'magpie',
+    roleConfig: staleAgyRole,
+    agyModels: ['gemini-4-neon-high'],
+    dshCatalog: magpieCatalog,
+  })
+  assert.deepEqual(agyToMagpie, { provider: 'magpie', model: 'deepseek-v4', reasoningEffort: 'inherit' })
+  assert.equal(Object.hasOwn(agyToMagpie, 'totalTimeoutSec'), false)
+  // Existing DSH model already belonging to the target provider is preserved.
+  assert.equal(
+    helpers.normalizeProviderSwitch({
+      nextProvider: 'magpie',
+      roleConfig: { provider: 'other', model: 'deepseek-r1', reasoningEffort: 'low' },
+      dshCatalog: magpieCatalog,
+    }).model,
+    'deepseek-r1',
+  )
+  // 3. inherit -> concrete DSH provider: model leaves 'inherit' for first catalog model;
+  //    empty/missing catalog for that provider fails safe to 'inherit'.
+  const inheritRole = { provider: 'inherit', model: 'inherit', reasoningEffort: 'medium' }
+  const inheritToMagpie = helpers.normalizeProviderSwitch({
+    nextProvider: 'magpie',
+    roleConfig: inheritRole,
+    dshCatalog: magpieCatalog,
+  })
+  assert.deepEqual(inheritToMagpie, { provider: 'magpie', model: 'deepseek-v4', reasoningEffort: 'medium' })
+  assert.notEqual(inheritToMagpie.model, 'inherit')
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({ nextProvider: 'magpie', roleConfig: inheritRole, dshCatalog: [] }),
+    { provider: 'magpie', model: 'inherit', reasoningEffort: 'medium' },
+  )
+  assert.equal(helpers.normalizeProviderSwitch({ nextProvider: 'magpie', roleConfig: inheritRole }).model, 'inherit')
+  // 4. DSH -> agy where old model hits agyModels keeps the original slug.
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({
+      nextProvider: 'agy',
+      roleConfig: { provider: 'magpie', model: 'gemini-2.5-pro-high', reasoningEffort: 'high' },
+      agyModels: ['gemini-2.5-pro-high'],
+    }),
+    { provider: 'agy', model: 'gemini-2.5-pro-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 },
+  )
+  // 5. Idempotency: applying the same provider switch again yields the same object.
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({ nextProvider: 'agy', roleConfig: magpieToAgy, agyModels: ['gemini-2.5-pro-high'] }),
+    magpieToAgy,
+  )
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({ nextProvider: 'magpie', roleConfig: agyToMagpie, dshCatalog: magpieCatalog }),
+    agyToMagpie,
+  )
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({ nextProvider: 'magpie', roleConfig: inheritToMagpie, dshCatalog: magpieCatalog }),
+    inheritToMagpie,
+  )
+  // 6. Inputs are never mutated (even when frozen).
+  const frozenRole = Object.freeze({ provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 900 })
+  const frozenCatalog = Object.freeze(magpieCatalog.map(entry => Object.freeze(entry)))
+  helpers.normalizeProviderSwitch({ nextProvider: 'magpie', roleConfig: frozenRole, dshCatalog: frozenCatalog })
+  assert.deepEqual(staleAgyRole, { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 1500 })
+  assert.deepEqual(magpieRole, { provider: 'magpie', model: 'deepseek-v4', reasoningEffort: 'high' })
+  assert.deepEqual(inheritRole, { provider: 'inherit', model: 'inherit', reasoningEffort: 'medium' })
+
   assert.equal(helpers.resolveDshEffort(''), 'high')
   assert.equal(helpers.resolveDshEffort(null), 'high')
   assert.equal(helpers.resolveDshEffort('medium'), 'medium')
@@ -696,11 +780,10 @@ test('client model helpers are unit-tested directly', async () => {
   assert.equal(helpers.effortForRouteOptions(['inherit', 'low', 'high'], 'medium'), 'high')
   assert.equal(helpers.effortForRouteOptions(['inherit', 'low', 'high'], 'low'), 'low')
 
-  // Source contracts: loadConfig resets both runner refs and numeric draft edits clear stale banners.
+  // Source contracts: loadConfig no longer hydrates runner memory and numeric draft edits clear stale banners.
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   const loadSlice = settings.slice(settings.indexOf('const loadConfig ='), settings.indexOf('const loadModels ='))
-  assert.match(loadSlice, /lastPureagyRef\.current = memory\.pureagy/u)
-  assert.match(loadSlice, /lastDshRef\.current = memory\.dsh/u)
+  assert.ok(!loadSlice.includes('Memory') && !loadSlice.includes('Ref.current ='))
   const draftFnSlice = settings.slice(settings.indexOf('const updateNumericDraft ='), settings.indexOf('const handleSave ='))
   assert.match(draftFnSlice, /setError\(null\)/u)
 })
@@ -720,9 +803,18 @@ test('RoleCard gates unauthorized-model warning on modelsReady', () => {
   assert.match(roleCard, /!isDshInherit && modelsReady && !dshCurrentRouteAuthorized/u)
 })
 
-test('RoleCard lists the whole PureAGY catalog in a select and falls back to free text when empty', () => {
+test('RoleCard lists the agyCatalog in a select and falls back to free text when empty', () => {
   const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const banners = readFileSync(join(ROOT, 'client', 'SettingsStatusBanners.tsx'), 'utf8')
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  assert.match(settings, /models\?\.agyCatalog/u)
+  assert.match(settings, /models\?\.agyStatus/u)
+  assert.ok(!settings.includes('pureagyCli') && !banners.includes('pureagyCli'))
+  assert.match(banners, /agyStatus/u)
+  assert.match(roleCard, /value="inherit">继承父会话<\/option>/u)
+  assert.match(roleCard, /value="agy">Antigravity \(agy\)<\/option>/u)
+  assert.ok(!roleCard.includes('aria-pressed'), 'runner segmented toggle must be gone')
   // A datalist filters options by the current value in Chromium, hiding the catalog.
   assert.equal(roleCard.includes('<datalist'), false, 'the agy model field must not use a value-filtered datalist')
   assert.equal(bundle.includes('<datalist'), false, 'the built bundle must not ship a datalist for the agy model field')

@@ -32,10 +32,10 @@ import { basename } from 'node:path'
 import { isPlainObject, isRecord } from './lib/shared.js'
 import { loadRulePack, redactText } from './guard/rules.js'
 import { cwdOf, isSensitivePath } from './guard/path-guard.js'
-import { checkCommand, checkWritePayload, isDirectAgyRunnerBashCommand } from './guard/command-guard.js'
+import { checkCommand, checkWritePayload } from './guard/command-guard.js'
 import { evaluateToolResult } from './guard/result-guard.js'
 
-export { checkCommand, checkWritePayload, isDirectAgyRunnerBashCommand, isSensitivePath, loadRulePack, redactText }
+export { checkCommand, checkWritePayload, isSensitivePath, loadRulePack, redactText }
 
 export const name = 'dsh-pure-guard'
 export const inject = ['tools']
@@ -144,20 +144,6 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.on('tools/execute', async (exec, next) => {
     const result = await next()
     return sanitizeToolResult(exec, result, pack, logger)
-  })
-
-  // DSH-Pure exclusive bash pre-execute guardrail: reject direct agy_run.py invocation
-  ctx.on('tools/pre-execute', async (exec, next) => {
-    if (exec?.name === 'bash') {
-      const cmd = isRecord(exec?.arguments) ? exec.arguments.command : ''
-      if (isDirectAgyRunnerBashCommand(cmd)) {
-        return {
-          kind: 'deny',
-          reason: 'DSH-Pure 护栏拒绝经 bash 直接执行 agy_run.py。请改用角色委派工具 delegate_design / delegate_review 与 pureagy_wait / pureagy_cancel。',
-        }
-      }
-    }
-    return next()
   })
 
   // Sensitive path pre-execute guardrail for file/search tools

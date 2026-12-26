@@ -18,8 +18,8 @@
  *  3. `$DSH_HOME/storages/dsh_pure` (state domain), `$DSH_HOME/.dsh-pure-backups`,
  *     `$DSH_HOME/cache/dsh-pure` (model catalog cache),
  *     `$DSH_HOME/AGENTS.md` while it still carries the ownership marker.
- *  4. temp artifacts: `dsh-pure-pureagy/`, `pureagy-*` run dirs,
- *     `pureagy-detached-*.log`.
+ *  4. legacy pureagy temp artifacts (removed in v0.18): `dsh-pure-pureagy/`,
+ *     `pureagy-*` run dirs, `pureagy-detached-*.log`.
  *
  * Usage (cwd = the profile directory, as `dsh plugin exec` provides):
  *   dsh-pure-uninstall [--check | --apply] [--profile-dir <dir>] [--dsh-home <dir>] [--tmp-dir <dir>]
@@ -47,6 +47,7 @@ export { OWNED_ROW_IDS, rewritePatch }
 
 const PACKAGE_NAME = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).name
 const UNINSTALL_WRITE_OPTIONS = { tempTag: 'dsh-pure-uninstall', preserveMode: true }
+// legacy pureagy temp artifacts (removed in v0.18)
 const TEMP_RUN_ROOT = 'dsh-pure-pureagy'
 const TEMP_RUN_DIR_RE = /^pureagy-[A-Za-z0-9_]+$/u
 const TEMP_DETACHED_LOG_RE = /^pureagy-detached-[A-Za-z0-9_]+\.log$/u
@@ -137,16 +138,16 @@ function planPaths(dshHome, tmpDir) {
   }
   const runRoot = join(tmpDir, TEMP_RUN_ROOT)
   if (lstatOrUndefined(runRoot)?.isDirectory()) {
-    actions.push({ type: 'remove_path', target: runRoot, detail: 'temp run root' })
+    actions.push({ type: 'remove_path', target: runRoot, detail: 'legacy pureagy temp artifacts (removed in v0.18)' })
   }
   for (const name of readdirOrEmpty(tmpDir)) {
     const target = join(tmpDir, name)
     const stat = lstatOrUndefined(target)
     if (stat === undefined) continue
     if (TEMP_DETACHED_LOG_RE.test(name) && stat.isFile()) {
-      actions.push({ type: 'remove_path', target, detail: 'detached runner log' })
+      actions.push({ type: 'remove_path', target, detail: 'legacy pureagy temp artifacts (removed in v0.18): detached runner log' })
     } else if (TEMP_RUN_DIR_RE.test(name) && stat.isDirectory()) {
-      actions.push({ type: 'remove_path', target, detail: 'temp run dir' })
+      actions.push({ type: 'remove_path', target, detail: 'legacy pureagy temp artifacts (removed in v0.18): run dir' })
     }
   }
   return actions

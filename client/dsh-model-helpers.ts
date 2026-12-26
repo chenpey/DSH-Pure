@@ -5,7 +5,7 @@
 import { numericRuleFor, isValidNumericText, isActiveNumericDraft } from './numeric-drafts.js'
 
 export const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-export const PUREAGY_EFFORT = 'inherit'
+export const AGY_EFFORT = 'inherit'
 
 export interface DshModelOption {
   model: string
@@ -146,27 +146,48 @@ export function filterEquivalentDrafts(
   return next
 }
 
-/** Snapshot the last-seen pureagy and DSH role settings after a Host reload. */
-export function collectRunnerMemory(config: any): {
-  pureagy: Record<string, { model: string; totalTimeoutSec: number }>
-  dsh: Record<string, { provider: string; model: string; reasoningEffort: string }>
-} {
-  const entries = Object.entries(config?.roles ?? {})
+/**
+ * Normalize one role config for a provider switch. Returns a fresh 4-field role
+ * object (never mutates `roleConfig`) so non-`agy` roles never carry the
+ * `totalTimeoutSec` field and `agy` roles never carry `'inherit'` as model.
+ */
+export function normalizeProviderSwitch(
+  { nextProvider, roleConfig, agyModels, dshCatalog }: {
+    nextProvider: string
+    roleConfig: any
+    agyModels?: string[]
+    dshCatalog?: any[]
+  },
+): Record<string, unknown> {
+  const current = roleConfig ?? {}
+  const currentModel = typeof current.model === 'string' ? current.model : ''
+  const reasoningEffort = current.reasoningEffort ?? 'inherit'
+  if (nextProvider === 'agy') {
+    const slugs = Array.isArray(agyModels) ? agyModels : []
+    return {
+      provider: 'agy',
+      model: currentModel !== '' && currentModel !== 'inherit' && slugs.includes(currentModel) ? currentModel : '',
+      reasoningEffort: 'inherit',
+      totalTimeoutSec: current.totalTimeoutSec ?? 1200,
+    }
+  }
+  if (nextProvider === 'inherit') {
+    return {
+      provider: 'inherit',
+      model: 'inherit',
+      reasoningEffort,
+    }
+  }
+  const catalog = Array.isArray(dshCatalog) ? dshCatalog : []
+  const providerModels = catalog
+    .filter(entry => entry?.provider === nextProvider && typeof entry?.model === 'string' && entry.model !== '')
+    .map(entry => entry.model)
   return {
-    pureagy: Object.fromEntries(
-      entries
-        .filter(([, r]: any) => r?.runner === 'pureagy')
-        .map(([k, r]: any) => [k, { model: String(r.model ?? ''), totalTimeoutSec: r.totalTimeoutSec ?? 1200 }]),
-    ),
-    dsh: Object.fromEntries(
-      entries
-        .filter(([, r]: any) => r?.runner === 'dsh_subagent')
-        .map(([k, r]: any) => [k, {
-          provider: String(r.provider ?? 'inherit'),
-          model: String(r.model ?? 'inherit'),
-          reasoningEffort: r.reasoningEffort ? String(r.reasoningEffort) : 'high',
-        }]),
-    ),
+    provider: nextProvider,
+    model: currentModel !== '' && currentModel !== 'inherit' && providerModels.includes(currentModel)
+      ? currentModel
+      : (providerModels[0] ?? 'inherit'),
+    reasoningEffort,
   }
 }
 

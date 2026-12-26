@@ -345,31 +345,30 @@ export function createAuditAggregator(ctx, internals = {}) {
           roleStats[role] = bucket
         }
 
-        const pureagyRuns = store && sessionId ? await store.listPureagyRunsByParent(sessionId) : []
-        const pureagySummary = {
-          total: pureagyRuns.length,
-          starting: pureagyRuns.filter(r => r.status === 'starting').length,
-          running: pureagyRuns.filter(r => r.status === 'running').length,
-          completed: pureagyRuns.filter(r => r.status === 'completed').length,
-          failed: pureagyRuns.filter(r => r.status === 'failed' || r.status === 'timed_out' || r.status === 'aborted').length,
-          canceled: pureagyRuns.filter(r => r.status === 'canceled').length,
+        const agyRuns = store && sessionId ? await store.listAgyRunsByParent(sessionId) : []
+        const agySummary = {
+          total: agyRuns.length,
+          running: agyRuns.filter(r => r.status === 'running').length,
+          completed: agyRuns.filter(r => r.status === 'completed').length,
+          failed: agyRuns.filter(r => r.status === 'failed' || r.status === 'timed_out' || r.status === 'aborted').length,
+          canceled: agyRuns.filter(r => r.status === 'canceled').length,
         }
 
-        // Delegation rows: the authoritative "which runner/model did this session
-        // delegate to" record, merged from subagent and pureagy state records.
+        // Delegation rows: the authoritative "which provider/model did this session
+        // delegate to" record, merged from subagent and agy state records.
         const delegationRecords = [
           ...childRecords.map(rec => ({
             id: rec.childId,
             role: rec.role ?? 'unknown',
-            runner: rec.runner ?? 'dsh_subagent',
+            provider: 'dsh_subagent',
             model: rec.model ?? null,
             status: rec.status ?? 'unknown',
             createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : null,
           })),
-          ...pureagyRuns.map(rec => ({
+          ...agyRuns.map(rec => ({
             id: rec.runId,
             role: rec.role ?? 'unknown',
-            runner: rec.runner ?? 'pureagy',
+            provider: rec.provider ?? 'agy',
             model: rec.model ?? null,
             status: rec.status ?? 'unknown',
             createdAt: typeof rec.createdAt === 'number' ? rec.createdAt : null,
@@ -385,13 +384,13 @@ export function createAuditAggregator(ctx, internals = {}) {
             return b.createdAt - a.createdAt
           })
           .slice(0, AUDIT_DELEGATION_LIMIT)
-          .map(({ id, role, runner, model, status }) => ({ id, role, runner, model, status }))
+          .map(({ id, role, provider, model, status }) => ({ id, role, provider, model, status }))
 
         // Pairing check — contract text for SpecDesign.md:
         //  1. Ignored delegations never need a review: any `aborted` record (any
-        //     role/runner) — a dispatch that failed or rolled back produced nothing —
-        //     and a `pureagy` `design` run that ended `failed`/`canceled`/`timed_out`,
-        //     which produced no design to review (`pureagy_wait` likewise only asks
+        //     role/provider) — a dispatch that failed or rolled back produced nothing —
+        //     and an `agy` `design` run that ended `failed`/`canceled`/`timed_out`,
+        //     which produced no design to review (`agy_wait` likewise only asks
         //     for `delegate_review(stage:"design")` once the run is `completed`).
         //     `dev` failures are NOT ignored: partial edits still need a review.
         //  2. `maxCreatedAt` is the greatest `createdAt` among the remaining
@@ -411,7 +410,7 @@ export function createAuditAggregator(ctx, internals = {}) {
         // It is computed from the full record list before any payload trimming, so
         // dropping delegation rows below never changes the flag.
         const isIgnoredDelegation = rec => rec.status === 'aborted'
-          || (rec.role === 'design' && rec.runner === 'pureagy'
+          || (rec.role === 'design' && rec.provider === 'agy'
             && (rec.status === 'failed' || rec.status === 'canceled' || rec.status === 'timed_out'))
         const completedReviews = delegationRecords.filter(
           rec => rec.status === 'completed' && AUDIT_REVIEW_ROLES.has(rec.role),
@@ -442,7 +441,7 @@ export function createAuditAggregator(ctx, internals = {}) {
           turnsCount: mainTokens.turnsCount,
           mainTools,
           byRole: roleStats,
-          pureagy: pureagySummary,
+          agy: agySummary,
           delegations,
           hasDevWithoutReview,
         }
