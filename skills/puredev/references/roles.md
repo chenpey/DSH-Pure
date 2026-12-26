@@ -10,7 +10,7 @@
 | reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `pureagy` / `dsh_subagent` | [review-bar.md](review-bar.md) |
 | researcher（调研） | `delegate_research`（`roles.research`） | 仅 `dsh_subagent` | 只读联网调研（`web_search`/`web_fetch`） |
 
-- `dsh_subagent` 由 `send_message`/`list_agents`/`interrupt_agent`/`wait_agent` 监督，按角色白名单 `tools.restrict` 隔离；无步数/调用数熔断上限。
+- `dsh_subagent` 由 `send_message`/`list_agents`/`interrupt_agent`/`wait_agent` 监督，按角色白名单 `tools.restrict` 隔离。
 - `pureagy` 由受信任 Host Runner 启动，`pureagy_wait`/`pureagy_cancel` 管理，禁经 `bash` 直启 `agy_run.py`；推理深度固定 `inherit`（模型名后缀即档位）。
 - 7 个配置档与工作流软预算（默认 `defaultDesignRounds: 2` / `defaultReviewRounds: 2`）在插件页配置卡实时热更新，详见 [environment.md](environment.md#模型与运行配置)。
 
@@ -33,6 +33,6 @@
 - 按冻结设计与 `AGENTS.md` §5 做最小完整改动，同步调用方与文档；刻意简化留 `shortcut: <上限>, <升级条件>` 注释。
 - 用仓库脚本验证，阻塞设硬超时，记命令、退出码、关键输出与版本；建树片仅报片内验证（轻量隔离禁构建/测试），[整仓检查](engineering.md#验证调度与证据)由主代理停写后协调。
 - 权限被拒不绕过；不提交/推送/改索引、不触生产数据；并行片严守写集；修复上限遵 `AGENTS.md` §1，到限即停。
-- 范围外不动，不擅改设计；设计阻塞或新风险报主代理。送审前自检未改调用方、0/负/limit±1 边界、错误分支、新增导出测试与文档校准，成组修完一次送审。
+- 范围外不动，不擅改设计；设计阻塞或新风险报主代理。送审前自检未改调用方、外部输入/配置边界（0/负/limit±1）、常见错误分支、新增对外入口测试与文档校准，成组修完一次送审。
 
 **返回**：实际写入文件清单（核写集不越白名单）、改动与路径、验证证据、失败尝试/剩余问题、范围/契约变化；完成后停写供审。

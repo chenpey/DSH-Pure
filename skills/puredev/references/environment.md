@@ -8,7 +8,7 @@
 
 - `runner: "dsh_subagent"`：`{ runner, provider, model, reasoningEffort }`，派发前自动预检 Host `subagentModelSelection` 白名单。
 - `runner: "pureagy"`：`{ runner, model, reasoningEffort, totalTimeoutSec }`（无 DSH `provider` 字段，不走 Host allowlist）；`reasoningEffort` 固定 `inherit`（模型名后缀即档位）。
-- 无步数/工具调用/连续同错熔断预算（无 `budgets` 字段）；失控子代理由主代理 `interrupt_agent` 终止。
+- 无步数/工具调用硬熔断；失控子代理由主代理 `interrupt_agent` 终止。
 - 工作流默认软预算（`workflow`）：`defaultDesignRounds: 2`、`defaultReviewRounds: 2`（用户或任务显式指定时可覆盖）。主代理在委派前与建账前调用只读工具 `pure_get_config` 读取当前生效的 `{ roles, workflow }`，建账时传入 `ledger.py init --d-max <defaultDesignRounds> --r-max <defaultReviewRounds>`（未读取时按默认 2 轮）。
 - 单会话在途并发分片硬上限：`workflow.maxActiveShards`（`pure_get_config` 返回，默认 6），编排与退避规程见 [parallel](parallel.md#并行执行)。
 
