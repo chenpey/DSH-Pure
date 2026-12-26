@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.21.0 更新说明（2026-12-26）
+
+按中版本升级：`@local/dsh-pure` 0.20.0→0.21.0（**无破坏性变更**：配置 schema、既有工具与 RPC 契约全部保持兼容，本次只新增能力与 UI 调整）。
+
+- **新增「Agy 智能体」会话侧边栏卡片**：注册 `conversation.session.panel.section`（`id: 'dsh-pure-agy'`、`order: 55`），复刻原生「子智能体」行样式（状态点、角色中文名、模型、已耗时、工具调用数）；展开可见 `effectModel` / `effectThoughtLevel`、`deniedPermissionCount`、`errorCode`、`runId`、起止时间与输出摘要（≤400 字符，超出标「摘要已截断」），运行中行内可一键取消。仅在存在在途运行时每 4 秒轮询，全部终态自动停止轮询；不使用 `/command` 通道，不写会话日志，也不受子会话 `session/agent-busy` 限制。
+- **`/dsh-pure` RPC 新增 `agy/list` 与 `agy/cancel`**（沿用 owner-only、64 KiB 请求 / 512 KiB 响应上限与既有错误信封）：`agy/list { sessionId }` 返回 `{ sessionId, available, running[], history[] }`（`history` 按 `endedAt ?? createdAt` 降序、最多 20 条并带 `truncated`，不外泄完整 `text` / `structured`）；`agy/cancel { sessionId, runId }` 复用 `agy_cancel` 的归属校验，runId 不存在返回 `dsh-pure/not-found`。数据来源：在途读 `agyProvider.listActiveHandles()`（新增 `lastToolLabel` / `effectModel` / `effectThoughtLevel` / `deniedPermissionCount`），历史读 `pureStateStore.listAgyRunsByParent`；因 `pureStateStore` / `pureRoleDelegation` 隔离在 preset 域而 RPC handler 在 root 域，preset 侧通过 `plugin/lib/agy-feeds.js` 的模块级只读 feed 注册表把数据交给 handler。
+- **设置页分区重排**：Plugins 页配置卡自上而下改为「工作流软预算与并发上限 → 模型路由 → 核心场景（设计 / 开发 / 独立审查）→ 辅助角色 → Provider 说明」，字段内容与保存门控不变。
+- **插件说明精简**：`DETAIL.md` 删除「模型路由配置（可选）」章节，字段语义与最小示例仍保留在 `README.md`「模型路由（可选）」。
+
 ## 0.20.0 更新说明（2026-12-27）
 
 按中版本升级：`@local/dsh-pure` 0.19.1→0.20.0（含破坏性配置 schema 变更，见下）。模型路由从三层（`models.<逻辑模型>` → `routes[]` → `candidates[]`）扁平化为两层（`models.<路由名>` → 有序 `entries[]`），用户面向术语统一为「路由」。
