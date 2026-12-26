@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.21.1 更新说明（2026-12-26）
+
+按小版本（修订）升级：`@local/dsh-pure` 0.21.0→0.21.1。无配置 schema / 工具 / RPC 破坏性变更，只提升 `agy_wait` 终态载荷的可用性。
+
+- **`agy_wait` 终态预算 6 KiB → 16 KiB**（`AGY_RUN_DEFAULTS.resultMaxBytes = 16384`），压缩改为两级降级：① `structured.ok === true` 时先只丢弃与 `structured.value` 重复的 `text`（零写盘），完整保留结构化结果；② 仍超预算（或未解析出 JSON）时才把 `structured` 换成省略说明，并把完整输出**按需**落盘到 `<tmpdir>/dsh-pure-agy-overflow[-<uid>]/<runId>.{json,txt}`（目录 `0700` / 文件 `0600`、`wx` 不覆盖既有文件、`AGY_OVERFLOW_RETENTION_MS` 24 小时惰性清理），随二分截断后的 `text` 返回 `overflowPath` 与 `overflowBytes`——主代理用内置 `read` 分段读取 `overflowPath` 即得完整结果，不再凭截断前缀拼凑规格。同一句柄的溢出一旦落盘即按 `handle.overflowSpill` 记忆，重复 `agy_wait` 不重写；落盘失败降级为 `warnings` 提示，不影响等待本身返回。
+- `createAgyProvider({ overflowDir })` 可注入溢出目录（测试/嵌入方隔离用），缺省 `defaultOverflowDir()`。
+- 文档校准：`SpecDesign.md` §3.3、`AGY_ACP_MIGRATION_DESIGN.md`、`skills/puredev/references/agy.md`（新预算、两级降级与 `overflowPath`、agy 运行是一次性外部进程不支持 `send_message` 续聊）。
+- **回滚**：无配置与 RPC schema 变化；回退到 0.21.0 会忽略 `overflowPath` / `overflowBytes` 并按 6 KiB 重新压缩，已落盘文件由 24 小时惰性清理回收。
+
 ## 0.21.0 更新说明（2026-12-26）
 
 按中版本升级：`@local/dsh-pure` 0.20.0→0.21.0（**无破坏性变更**：配置 schema、既有工具与 RPC 契约全部保持兼容，本次只新增能力与 UI 调整）。
