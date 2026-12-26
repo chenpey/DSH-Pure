@@ -22,7 +22,7 @@
  *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
  */
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
-import type { HostSettingsRpcClient } from './index.tsx'
+import type { HostSettingsRpcClient } from './types.ts'
 
 import { ROLE_META, type RoleMeta } from './role-meta.ts'
 import {

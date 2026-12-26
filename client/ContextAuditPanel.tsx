@@ -7,7 +7,7 @@
  * renders raw prompts or tool outputs.
  */
 import React, { useState, useCallback, useEffect, useRef } from 'react'
-import type { PureRpcClient } from './index.tsx'
+import type { PureRpcClient } from './types.ts'
 import { roleLabel } from './role-meta.ts'
 
 function numberText(value: unknown): string {

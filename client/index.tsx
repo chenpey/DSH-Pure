@@ -3,8 +3,8 @@
  *
  * Entry point of the Web client; `scripts/build-client.mjs` compiles this file
  * with its sibling modules (`RoleModelSettings.tsx`, `ContextAuditPanel.tsx`,
- * `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`, `styles.ts`) into
- * `client/bundle.js`.
+ * `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`, `styles.ts`,
+ * `types.ts`) into `client/bundle.js`.
  *
  * Surfaces:
  *  - `plugins.bundle.config` keyed by `@local/dsh-pure`: the global role/model
@@ -16,6 +16,7 @@
  *    `pure-audit` command envelope (manual refresh, never polled).
  */
 import React, { useState, useCallback, useMemo, useEffect } from 'react'
+import type { HostSettingsRpcClient, PureRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
 import { PURE_STYLES } from './styles.ts'
@@ -26,18 +27,9 @@ const SCHEMA_VERSION = 1
 export const BUNDLE_ID = '@local/dsh-pure'
 export const SETTINGS_RPC_CHANNEL = '/dsh-pure'
 
-/** Host RPC face consumed by the Plugins-page settings card. */
-export interface HostSettingsRpcClient {
-  transport: 'connection-rpc'
-  getConfig(): Promise<any>
-  saveConfig(config: any): Promise<any>
-  listModels(options?: { refresh?: boolean }): Promise<any>
-}
-
-/** Session-scoped command RPC face consumed by the Context Audit view. */
-export interface PureRpcClient {
-  getAudit(): Promise<any>
-}
+// The RPC faces live in `./types.ts` (types only) so sibling components never
+// import this entry module back; re-exported here to keep the existing surface.
+export type { HostSettingsRpcClient, PureRpcClient }
 
 function parseEnvelopeText(text: string): any {
   const parsed = JSON.parse(text)
