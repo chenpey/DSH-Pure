@@ -285,17 +285,26 @@ window.__ModuleLoader__.load({
           onChange: (e) => onUpdateRoleField(meta.key, { reasoningEffort: e.target.value })
         },
         dshEffortChoices.map((effort) => /* @__PURE__ */ import_react.default.createElement("option", { key: effort, value: effort }, dshEffortOptions.includes(effort) ? effort : `${effort}（当前模型不支持）`))
-      ))) : /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "PureAGY 模型"), /* @__PURE__ */ import_react.default.createElement(
+      ))) : /* @__PURE__ */ import_react.default.createElement(import_react.default.Fragment, null, /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "PureAGY 模型"), agyModels.length > 0 ? /* @__PURE__ */ import_react.default.createElement(
+        "select",
+        {
+          className: "dsh-pure-input",
+          value: rc.model,
+          onChange: (e) => onUpdateRoleField(meta.key, { model: e.target.value })
+        },
+        /* @__PURE__ */ import_react.default.createElement("option", { value: "" }, "留空使用 agy 默认模型"),
+        rc.model && !agyModels.includes(rc.model) && /* @__PURE__ */ import_react.default.createElement("option", { value: rc.model }, rc.model, "（不在当前模型目录）"),
+        agyModels.map((slug) => /* @__PURE__ */ import_react.default.createElement("option", { key: slug, value: slug }, slug))
+      ) : /* @__PURE__ */ import_react.default.createElement(
         "input",
         {
           className: "dsh-pure-input",
           type: "text",
           value: rc.model,
           placeholder: "留空使用 agy 默认模型",
-          list: `dsh-pure-agy-models-${meta.key}`,
           onChange: (e) => onUpdateRoleField(meta.key, { model: e.target.value })
         }
-      ), /* @__PURE__ */ import_react.default.createElement("datalist", { id: `dsh-pure-agy-models-${meta.key}` }, agyModels.map((slug) => /* @__PURE__ */ import_react.default.createElement("option", { key: slug, value: slug }))), agyError && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, "模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-tag" }, PUREAGY_EFFORT), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-note" }, "随模型名后缀（如 -high）"))), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "超时（秒）"), /* @__PURE__ */ import_react.default.createElement(
+      ), agyModels.length === 0 && /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, agyError ? "模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。" : "未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。")), /* @__PURE__ */ import_react.default.createElement("div", { className: "dsh-pure-runner-line" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement("div", null, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-tag" }, PUREAGY_EFFORT), /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-static-note" }, "随模型名后缀（如 -high）"))), /* @__PURE__ */ import_react.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "dsh-pure-label" }, "超时（秒）"), /* @__PURE__ */ import_react.default.createElement(
         "input",
         {
           className: "dsh-pure-input",

@@ -169,20 +169,41 @@ export function RoleCard({
         <>
           <label className="dsh-pure-field">
             <span className="dsh-pure-label">PureAGY 模型</span>
-            <input
-              className="dsh-pure-input"
-              type="text"
-              value={rc.model}
-              placeholder="留空使用 agy 默认模型"
-              list={`dsh-pure-agy-models-${meta.key}`}
-              onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
-            />
-            <datalist id={`dsh-pure-agy-models-${meta.key}`}>
-              {agyModels.map((slug: string) => <option key={slug} value={slug} />)}
-            </datalist>
-            {agyError && (
+            {/* A datalist filters its options by the current input value (Chromium
+                splits it into word tokens), so an already-filled slug hides the rest
+                of the catalog. A `<select>` lists every slug; without a catalog
+                (`agy` not installed / offline) fall back to the free-text input. */}
+            {agyModels.length > 0 ? (
+              <select
+                className="dsh-pure-input"
+                value={rc.model}
+                onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
+              >
+                <option value="">留空使用 agy 默认模型</option>
+                {/* Keep a configured value that is not in the catalog selectable (and
+                    visible) instead of silently showing the first option. */}
+                {rc.model && !agyModels.includes(rc.model) && (
+                  <option value={rc.model}>{rc.model}（不在当前模型目录）</option>
+                )}
+                {agyModels.map((slug: string) => (
+                  <option key={slug} value={slug}>{slug}</option>
+                ))}
+              </select>
+            ) : (
+              <input
+                className="dsh-pure-input"
+                type="text"
+                value={rc.model}
+                placeholder="留空使用 agy 默认模型"
+                onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
+              />
+            )}
+            {/* Only meaningful while the free-text fallback is rendered. */}
+            {agyModels.length === 0 && (
               <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
-                模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。
+                {agyError
+                  ? '模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。'
+                  : '未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。'}
               </span>
             )}
           </label>

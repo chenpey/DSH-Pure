@@ -720,6 +720,21 @@ test('RoleCard gates unauthorized-model warning on modelsReady', () => {
   assert.match(roleCard, /!isDshInherit && modelsReady && !dshCurrentRouteAuthorized/u)
 })
 
+test('RoleCard lists the whole PureAGY catalog in a select and falls back to free text when empty', () => {
+  const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  // A datalist filters options by the current value in Chromium, hiding the catalog.
+  assert.equal(roleCard.includes('<datalist'), false, 'the agy model field must not use a value-filtered datalist')
+  assert.equal(bundle.includes('<datalist'), false, 'the built bundle must not ship a datalist for the agy model field')
+  assert.match(roleCard, /<option value="">留空使用 agy 默认模型<\/option>/u)
+  // A configured value outside the catalog keeps its own option instead of
+  // silently rendering the first entry (the pre-select datalist-era bug).
+  assert.match(roleCard, /rc\.model && !agyModels\.includes\(rc\.model\)[\s\S]*?不在当前模型目录/u)
+  assert.match(roleCard, /agyModels\.length > 0 \? \([\s\S]*?<select[\s\S]*?\) : \([\s\S]*?<input/u)
+  assert.ok(bundle.includes('不在当前模型目录'), 'the built bundle must carry the out-of-catalog option')
+  assert.ok(bundle.includes('未读取到 agy 模型目录'), 'the built bundle must explain the empty-catalog fallback')
+})
+
 test('handleSave updates baseline to saved config even when editedDuringSave is true', () => {
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   const saveSlice = settings.slice(settings.indexOf('const handleSave ='), settings.indexOf('const dshAuthorized ='))
