@@ -6,6 +6,9 @@
  */
 import { randomUUID } from 'node:crypto'
 import { Buffer } from 'node:buffer'
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createAgyAcpClient, mapStopReasonToStatus } from './agy-acp-client.js'
 
 export const AGY_RUN_DEFAULTS = Object.freeze({
@@ -14,12 +17,13 @@ export const AGY_RUN_DEFAULTS = Object.freeze({
   maxTimeoutSec: 7200,
   waitMaxSec: 300,
   waitDedupMs: 15000,
-  resultMaxBytes: 6144,
+  resultMaxBytes: 16384,
 })
 
 // shortcut: 32 条/10 分钟上限, 若单会话长时间驻留并频繁调度再调参
 export const SETTLED_RETENTION_MS = 10 * 60_000
 export const SETTLED_MAX_HANDLES = 32
+export const AGY_OVERFLOW_RETENTION_MS = 24 * 60 * 60_000
 // shortcut: 最近 20 条, 升级触发为需要分页
 export const AGY_UI_HISTORY_LIMIT = 20
 // 侧边栏卡片只显示纯文本摘要，完整 text 留在 agy_wait 结果里。
@@ -123,22 +127,93 @@ function byteLength(value) {
   return Buffer.byteLength(JSON.stringify(value), 'utf8')
 }
 
+function defaultOverflowDir() {
+  const uid = typeof process.getuid === 'function' ? `-${process.getuid()}` : ''
+  return join(tmpdir(), `dsh-pure-agy-overflow${uid}`)
+}
+
+function pruneOverflowDir(dir, nowMs) {
+  try {
+    const cutoff = nowMs - AGY_OVERFLOW_RETENTION_MS
+    for (const name of readdirSync(dir)) {
+      const fullPath = join(dir, name)
+      try {
+        const st = statSync(fullPath)
+        if (st.isFile() && st.mtimeMs < cutoff) rmSync(fullPath, { force: true })
+      } catch { /* best-effort */ }
+    }
+  } catch { /* best-effort */ }
+}
+
+function spillOverflowOutput(payload, { overflowDir, nowMs }) {
+  try {
+    const isJson = payload.structured?.ok === true
+    const content = isJson
+      ? JSON.stringify(payload.structured.value, null, 2)
+      : (typeof payload.text === 'string' ? payload.text : '')
+    const ext = isJson ? 'json' : 'txt'
+    const safeId = String(payload.runId ?? 'agy-run').replace(/[^a-zA-Z0-9._-]/g, '_')
+    mkdirSync(overflowDir, { recursive: true, mode: 0o700 })
+    const filePath = join(overflowDir, `${safeId}.${ext}`)
+    const overflowBytes = Buffer.byteLength(content, 'utf8')
+    try {
+      writeFileSync(filePath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error
+    }
+    pruneOverflowDir(overflowDir, nowMs)
+    return { overflowPath: filePath, overflowBytes }
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 /** Fit a terminal payload into the wait byte budget without losing runId/status/terminal. */
-function compactTerminalForWait(payload, maxBytes = AGY_RUN_DEFAULTS.resultMaxBytes) {
+function compactTerminalForWait(payload, maxBytes = AGY_RUN_DEFAULTS.resultMaxBytes, { spill } = {}) {
   if (byteLength(payload) <= maxBytes) return payload
-  const withTruncated = (text) => ({ ...payload, text, truncated: true })
+  // Stage 1: when structured JSON parsed cleanly, `text` is a duplicate copy of
+  // `structured.value`. Drop `text` first so the structured result stays intact
+  // without touching disk.
+  if (payload.structured?.ok === true) {
+    const withoutText = { ...payload, text: '', truncated: true }
+    if (byteLength(withoutText) <= maxBytes) return withoutText
+  }
+  // Stage 2: data must be omitted/truncated. Spill full output on demand before
+  // fitting the truncated prefix into `maxBytes`, so large outputs (e.g. 512 KiB)
+  // remain fully readable via `read(overflowPath)`.
+  const spilled = typeof spill === 'function' ? spill() : null
+  const warnings = Array.isArray(payload.warnings) ? [...payload.warnings] : []
+  if (spilled?.error) {
+    const msg = `溢出落盘失败：${spilled.error}`
+    if (!warnings.includes(msg)) warnings.push(msg)
+  }
+  const hasOverflow = typeof spilled?.overflowPath === 'string' && spilled.overflowPath.length > 0
+  const base = {
+    ...payload,
+    warnings,
+    structured: {
+      ok: false,
+      error: hasOverflow
+        ? '结果超出预算已省略，完整内容已落盘至 overflowPath，请用 read 分段读取'
+        : '结果超出预算已省略',
+    },
+    ...(hasOverflow ? { overflowPath: spilled.overflowPath, overflowBytes: spilled.overflowBytes } : {}),
+    truncated: true,
+  }
+  const rawText = typeof payload.text === 'string' ? payload.text : ''
+  const withTruncated = (text) => ({ ...base, text })
   let lo = 0
-  let hi = payload.text.length
+  let hi = rawText.length
   let best = withTruncated('')
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2)
     // Avoid splitting a surrogate pair at the cut point.
     let end = mid
-    if (end > 0 && end < payload.text.length) {
-      const code = payload.text.charCodeAt(end - 1)
+    if (end > 0 && end < rawText.length) {
+      const code = rawText.charCodeAt(end - 1)
       if (code >= 0xd800 && code <= 0xdbff) end--
     }
-    const candidate = withTruncated(payload.text.slice(0, end))
+    const candidate = withTruncated(rawText.slice(0, end))
     if (byteLength(candidate) <= maxBytes) {
       best = candidate
       lo = mid + 1
@@ -147,9 +222,15 @@ function compactTerminalForWait(payload, maxBytes = AGY_RUN_DEFAULTS.resultMaxBy
     }
   }
   if (byteLength(best) <= maxBytes) return best
-  const slim = { ...payload, text: '', warnings: [], structured: { ok: false, error: '结果超出预算已省略' }, truncated: true }
+  const slim = { ...base, text: '', warnings: [] }
   if (byteLength(slim) <= maxBytes) return slim
-  return { runId: payload.runId, status: payload.status, terminal: true, truncated: true }
+  return {
+    runId: payload.runId,
+    status: payload.status,
+    terminal: true,
+    truncated: true,
+    ...(hasOverflow ? { overflowPath: spilled.overflowPath, overflowBytes: spilled.overflowBytes } : {}),
+  }
 }
 
 function lastToolLabelOf(client) {
@@ -182,6 +263,7 @@ export function createAgyProvider(options = {}) {
     roleModelOf,
     reviewRoles = new Set(),
     validateAgyStructuredShape = null,
+    overflowDir = defaultOverflowDir(),
   } = options
 
   const handles = new Map()
@@ -191,6 +273,19 @@ export function createAgyProvider(options = {}) {
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
   const isSettled = handle => handle.result !== null
+
+  const compactForHandle = (handle) => compactTerminalForWait(
+    handle.result,
+    AGY_RUN_DEFAULTS.resultMaxBytes,
+    {
+      spill: () => {
+        if (!handle.overflowSpill) {
+          handle.overflowSpill = spillOverflowOutput(handle.result, { overflowDir, nowMs: now() })
+        }
+        return handle.overflowSpill
+      },
+    },
+  )
 
   // Lazy bounded reclamation (no timers to leak). Only terminal handles are
   // evicted; running handles are never touched.
@@ -473,7 +568,7 @@ export function createAgyProvider(options = {}) {
       return makeToolError('该 agy 运行不属于当前会话，拒绝访问', 'AGY_OWNERSHIP_DENIED')
     }
 
-    if (isSettled(handle)) return makeJsonToolResult(compactTerminalForWait(handle.result))
+    if (isSettled(handle)) return makeJsonToolResult(compactForHandle(handle))
 
     const dedupPayload = hint => makeJsonToolResult({
       runId,
@@ -509,7 +604,7 @@ export function createAgyProvider(options = {}) {
     }
     if (isSettled(handle)) {
       waitDedup.delete(runId)
-      return makeJsonToolResult(compactTerminalForWait(handle.result))
+      return makeJsonToolResult(compactForHandle(handle))
     }
 
     const payload = {

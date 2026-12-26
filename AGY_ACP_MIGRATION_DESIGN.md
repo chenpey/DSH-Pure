@@ -181,7 +181,7 @@ get state() // { sessionId, phase, text, toolCalls[], toolCallCount, deniedPermi
 
 #### 导出
 ```js
-export const AGY_RUN_DEFAULTS = Object.freeze({ timeoutSec: 1200, minTimeoutSec: 30, maxTimeoutSec: 7200, waitMaxSec: 300, waitDedupMs: 15000, resultMaxBytes: 6144 })
+export const AGY_RUN_DEFAULTS = Object.freeze({ timeoutSec: 1200, minTimeoutSec: 30, maxTimeoutSec: 7200, waitMaxSec: 300, waitDedupMs: 15000, resultMaxBytes: 16384 })
 export function extractAgyStructuredOutput(text)   // → { ok, value, error }  (容错 JSON 围栏提取)
 export function mapStopReasonToStatus(stopReason)  // → 'completed'|'failed'|'canceled'|'timed_out'
 export function createAgyProvider(options)         // → { dispatchAgy, handleAgyWait, handleAgyCancel, listActiveHandles, abortAll }
@@ -236,7 +236,7 @@ handle = {
 - 已结算 → 直接返回终态 payload；否则等待 `Promise.race([settlePromise, sleep(timeoutSec)])`。
 - 非终态返回 `{ runId, status:'running', terminal:false, progress:{ elapsedSec, lastActivityAt, toolCallCount, lastToolLabel } }`。
 - **15 秒同 `(runId, timeoutSec)` 去重**：窗口按该次等待**起始**时刻计（长超时返回 `running` 后可立即续等；同一 runId 有在途等待时并发重复等待直接去重；已终态则直接返回终态，不被去重遮蔽），去重时返回 `{ deduped:true, hint }`。
-- 结果体积预算 **6 KiB**（沿用 `PUREAGY_WAIT_RESULT_MAX_BYTES`）。
+- 结果体积预算 **16 KiB**（两级降级：先丢弃重复 `text` 保留 `structured.value`；仍超预算时按需将完整输出落盘至临时目录并返回 `overflowPath`/`overflowBytes`，同时二分截断 `text`）。
 
 #### 终态 payload（统一形状）
 ```js

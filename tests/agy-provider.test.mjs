@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import * as providerModule from '../plugin/lib/agy-provider.js'
 import {
+  AGY_OVERFLOW_RETENTION_MS,
   AGY_RUN_DEFAULTS,
   AGY_UI_HISTORY_LIMIT,
   AGY_UI_OUTPUT_SUMMARY_CHARS,
@@ -127,6 +128,7 @@ function setup(t, { clientBehavior = {}, providerOptions = {}, storeOptions = {}
     clients.push(client)
     return client
   }
+  const overflowDir = join(ws, 'overflow')
   const provider = createAgyProvider({
     getStore: () => store,
     agyBin: 'agy-test',
@@ -139,10 +141,11 @@ function setup(t, { clientBehavior = {}, providerOptions = {}, storeOptions = {}
       : { ok: true, cwd: ws },
     roleModelOf: (roleCfg) => roleCfg?.model || 'default-agy-model',
     reviewRoles: new Set(['review', 'designReview', 'standaloneReview']),
+    overflowDir,
     ...providerOptions,
   })
   const agent = { session: { id: 'parent-1', header: { cwd: ws } } }
-  return { ws, store, clients, provider, agent }
+  return { ws, overflowDir, store, clients, provider, agent }
 }
 
 const nextTick = () => new Promise(resolve => setImmediate(resolve))
@@ -240,7 +243,7 @@ test('3. deadline timeout marks timed_out, defers forceKill by 2x cancelGraceMs,
   assert.equal(client.calls.forceKill, 1, 'forceKill fires after cancelGraceMs * 2 if still running')
 })
 
-test('4. wait dedup within 15s, dedup never masks terminal, and 6 KiB budget holds', async t => {
+test('4. wait dedup within 15s, dedup never masks terminal, and 16 KiB budget holds', async t => {
   const { provider, clients, agent } = setup(t)
   const res = await provider.dispatchAgy({
     agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work',
@@ -267,7 +270,7 @@ test('4. wait dedup within 15s, dedup never masks terminal, and 6 KiB budget hol
   assert.equal(w3.value.deduped, undefined)
   assert.equal(w3.value.text, 'done text')
 
-  // Oversized payload compacts to <= 6 KiB while preserving identity fields and valid JSON.
+  // Oversized payload compacts to <= 16 KiB while preserving identity fields and valid JSON.
   const big = await provider.dispatchAgy({
     agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'big',
   })
@@ -275,7 +278,7 @@ test('4. wait dedup within 15s, dedup never masks terminal, and 6 KiB budget hol
   clients[1].finish('中文字符😀\\"\n'.repeat(6000))
   const bw = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: big.value.runId } })
   const bytes = Buffer.byteLength(JSON.stringify(bw.value), 'utf8')
-  assert.ok(bytes <= AGY_RUN_DEFAULTS.resultMaxBytes, `expected <= 6144 bytes, got ${bytes}`)
+  assert.ok(bytes <= AGY_RUN_DEFAULTS.resultMaxBytes, `expected <= ${AGY_RUN_DEFAULTS.resultMaxBytes} bytes, got ${bytes}`)
   assert.equal(bw.value.truncated, true)
   assert.equal(bw.value.runId, big.value.runId)
   assert.equal(bw.value.status, 'completed')
@@ -983,4 +986,104 @@ test('S7: cancelRun reuses agy_cancel and rethrows its codes as Error.code', asy
     error => error.code === 'INVALID_ARGS',
   )
   provider.abortAll()
+})
+
+test('S8: compactTerminalForWait uses 2-stage degradation and on-demand overflow spill', async t => {
+  let clock = Date.now()
+  const { ws, overflowDir, provider, clients, agent } = setup(t, { providerOptions: { now: () => clock } })
+  assert.equal(AGY_RUN_DEFAULTS.resultMaxBytes, 16384)
+
+  // (a) Stage 1: raw text + structured.value together exceed 16 KiB, but
+  // structured.value alone fits -> drop duplicate text, preserve structured.value,
+  // and do NOT write any overflow file to disk.
+  const stage1Obj = { verdict: 'approve', summary: 'ok', payload: 'a'.repeat(11_000) }
+  const stage1Text = JSON.stringify(stage1Obj)
+  const r1 = await provider.dispatchAgy({ agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'r1' })
+  await nextTick()
+  clients[0].finish(stage1Text)
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId } })
+  const w1Bytes = Buffer.byteLength(JSON.stringify(w1.value), 'utf8')
+  assert.ok(w1Bytes <= AGY_RUN_DEFAULTS.resultMaxBytes, `expected <= 16384 bytes, got ${w1Bytes}`)
+  assert.equal(w1.value.truncated, true)
+  assert.equal(w1.value.text, '')
+  assert.equal(w1.value.structured.ok, true)
+  assert.deepEqual(w1.value.structured.value, stage1Obj)
+  assert.equal(w1.value.overflowPath, undefined)
+  assert.equal(existsSync(overflowDir), false, 'Stage 1 must not touch disk')
+
+  // Seed a stale >24h file in overflowDir to verify lazy cleanup on next spill.
+  mkdirSync(overflowDir, { recursive: true })
+  const stalePath = join(overflowDir, 'agy-stale-old.txt')
+  writeFileSync(stalePath, 'stale')
+  const oldTime = new Date(clock - AGY_OVERFLOW_RETENTION_MS - 60_000)
+  utimesSync(stalePath, oldTime, oldTime)
+
+  // (b) Stage 2 (512 KiB JSON): structured.value alone exceeds 16 KiB -> spill
+  // full formatted JSON to overflowPath, omit structured in wait payload, and
+  // retain truncated text prefix inside 16 KiB budget.
+  const stage2Obj = { verdict: 'approve', summary: 'huge-512k', payload: 'b'.repeat(512 * 1024) }
+  const stage2Text = JSON.stringify(stage2Obj)
+  const r2 = await provider.dispatchAgy({ agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'r2' })
+  await nextTick()
+  clients[1].finish(stage2Text)
+  const w2 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+  const w2Bytes = Buffer.byteLength(JSON.stringify(w2.value), 'utf8')
+  assert.ok(w2Bytes <= AGY_RUN_DEFAULTS.resultMaxBytes, `expected <= 16384 bytes, got ${w2Bytes}`)
+  assert.equal(w2.value.truncated, true)
+  assert.equal(w2.value.structured.ok, false)
+  assert.match(w2.value.structured.error, /overflowPath/u)
+  assert.equal(typeof w2.value.overflowPath, 'string')
+  assert.ok(w2.value.overflowPath.endsWith('.json'))
+  assert.ok(existsSync(w2.value.overflowPath))
+  const spilledJson = readFileSync(w2.value.overflowPath, 'utf8')
+  assert.equal(w2.value.overflowBytes, Buffer.byteLength(spilledJson, 'utf8'))
+  assert.deepEqual(JSON.parse(spilledJson), stage2Obj, 'spilled JSON must preserve full 512 KiB object')
+  assert.ok(w2.value.text.length > 0, 'Stage 2 must retain truncated readable text instead of clearing it')
+  assert.ok(stage2Text.startsWith(w2.value.text), 'retained text must be a prefix of original text')
+  assert.ok(w2.value.text.length < stage2Text.length)
+  assert.equal(existsSync(stalePath), false, 'stale >24h overflow file should be pruned lazily')
+
+  // Repeated agy_wait on same settled handle reuses the cached overflowPath.
+  const w2Again = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+  assert.equal(w2Again.value.overflowPath, w2.value.overflowPath)
+  assert.equal(w2Again.value.overflowBytes, w2.value.overflowBytes)
+
+  // (c) Stage 2 (oversized plain text / broken JSON) -> spills raw text as .txt.
+  const bigPlain = 'RAW-LINE\n'.repeat(4000)
+  const r3 = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'r3' })
+  await nextTick()
+  clients[2].finish(bigPlain)
+  const w3 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r3.value.runId } })
+  assert.equal(w3.value.truncated, true)
+  assert.ok(w3.value.overflowPath.endsWith('.txt'))
+  assert.equal(readFileSync(w3.value.overflowPath, 'utf8'), bigPlain)
+  assert.equal(w3.value.overflowBytes, Buffer.byteLength(bigPlain, 'utf8'))
+
+  // (d) Within 16 KiB (even above the old 6 KiB cap) -> returned intact, no spill.
+  const beforeFiles = readdirSync(overflowDir).length
+  const midObj = { verdict: 'approve', summary: 'mid', payload: 'c'.repeat(5_000) }
+  const midText = JSON.stringify(midObj)
+  const r4 = await provider.dispatchAgy({ agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'r4' })
+  await nextTick()
+  clients[3].finish(midText)
+  const w4 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r4.value.runId } })
+  assert.equal(w4.value.truncated, undefined)
+  assert.equal(w4.value.overflowPath, undefined)
+  assert.equal(w4.value.text, midText)
+  assert.deepEqual(w4.value.structured.value, midObj)
+  assert.equal(readdirSync(overflowDir).length, beforeFiles)
+
+  // (e) Graceful degradation when overflowDir is not writable (file blocking dir).
+  const blocker = join(ws, 'not-a-dir')
+  writeFileSync(blocker, 'block')
+  const blocked = setup(t, { providerOptions: { overflowDir: blocker } })
+  const r5 = await blocked.provider.dispatchAgy({ agent: blocked.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'r5' })
+  await nextTick()
+  blocked.clients[0].finish('z'.repeat(25_000))
+  const w5 = await blocked.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r5.value.runId } })
+  assert.equal(w5.isError, false)
+  assert.equal(w5.value.truncated, true)
+  assert.equal(w5.value.overflowPath, undefined)
+  assert.ok(w5.value.text.length > 0)
+  assert.ok(w5.value.warnings.some(w => w.includes('溢出落盘失败')))
 })
