@@ -173,8 +173,11 @@ export function apply(ctx) {
       if (parsed.envelope.op !== 'list') {
         return errorResult(`Unsupported pure-models op: ${parsed.envelope.op}`)
       }
+      if (parsed.envelope.refresh !== undefined && typeof parsed.envelope.refresh !== 'boolean') {
+        return errorResult('pure-models "refresh" must be a boolean')
+      }
       try {
-        return okResult(await service.listModels())
+        return okResult(await service.listModels({ refresh: parsed.envelope.refresh === true }))
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }

@@ -27,7 +27,7 @@ dsh plugin --profile desktop exec dsh-pure-uninstall --apply
 安装、更新、卸载后重启 DSH，新会话生效：
 
 - **规则自动同步与回滚**：每次 profile 加载时，`plugin/rules-sync.js` 自动把内置规则合成写入带托管标记的 `$DSH_HOME/AGENTS.md`（更新前自动备份至 `$DSH_HOME/.dsh-pure-backups`），未托管文件与符号链接保持原样。显式运行 `dsh plugin --profile desktop exec dsh-pure-sync --apply`（或 `dsh-pure-update`）时还会将 `~/.agents/skills/` 中旧版遮蔽内置技能（`puredev` / `pureagy` / `easyresearch`）的托管副本备份后移除，使零复制挂载的内置技能生效。预览或回滚请运行 `dsh plugin --profile desktop exec dsh-pure-sync --check|--rollback`：回滚会核验当前文件哈希与目标目录，若用户改动过 `AGENTS.md` 或重建了技能目录会拒绝覆盖以防误删；`--apply` 中途失败会自动撤销已完成动作并以退出码 1 报错；旧格式备份降级校验、告警或回滚标记写回失败会通过 stderr 输出 `warning`。
-- **完整卸载**：`dsh-pure-uninstall`（默认 `--check` 仅预览，加 `--apply` 执行）会一并清理包依赖、`dsh.profile.bundles` 条目、profile `cordis.patch.yml` 中的本包配置、`$DSH_HOME/storages/dsh_pure`、备份、托管 `AGENTS.md` 及临时运行目录。
+- **完整卸载**：`dsh-pure-uninstall`（默认 `--check` 仅预览，加 `--apply` 执行）会一并清理包依赖、`dsh.profile.bundles` 条目、profile `cordis.patch.yml` 中的本包配置、`$DSH_HOME/storages/dsh_pure`、备份、模型目录缓存（`$DSH_HOME/cache/dsh-pure`）、托管 `AGENTS.md` 及临时运行目录。
 
 完整架构与接口规格见 [SpecDesign.md](./SpecDesign.md)。
 

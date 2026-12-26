@@ -102,11 +102,13 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     }
   }, [rpc])
 
-  const loadModels = useCallback(async () => {
+  const loadModels = useCallback(async (refresh = false) => {
     setModelsLoading(true)
     setModelsError(null)
     try {
-      const mdl = await rpc.listModels()
+      // Cached reads return immediately; only the explicit refresh button pays
+      // for a fresh `agy models` network probe (~4s).
+      const mdl = await rpc.listModels(refresh ? { refresh: true } : undefined)
       setModels(mdl)
     } catch (err: any) {
       setModelsError(err?.message ?? String(err))
@@ -121,6 +123,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     void loadConfig()
     void loadModels()
   }, [loadConfig, loadModels])
+
+  const refreshModels = useCallback(() => {
+    void loadModels(true)
+  }, [loadModels])
 
   useEffect(() => {
     void loadConfig()
@@ -333,6 +339,17 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           {!loading && modelsLoading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载模型目录…</span>}
           {config && !loading && dirty && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
           {config && !loading && !dirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
+          <button
+            type="button"
+            className="dsh-pure-btn"
+            onClick={refreshModels}
+            disabled={saving || modelsLoading}
+            aria-busy={modelsLoading}
+            title="重新执行 agy models 并更新本地模型缓存（约 4 秒）"
+          >
+            {modelsLoading ? <span className="dsh-pure-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
+            刷新模型列表
+          </button>
           <button type="button" className="dsh-pure-btn" onClick={refreshAll} disabled={loading || saving} aria-busy={loading}>
             {loading ? <span className="dsh-pure-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
             重新加载

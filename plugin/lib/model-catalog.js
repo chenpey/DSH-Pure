@@ -7,13 +7,21 @@
  * full PureService.
  */
 import { execFile } from 'node:child_process'
+import { mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { normalizePureConfig } from '../config.js'
 import { getService } from '../ctx-service.js'
+import { resolveDshHome, writeFileAtomic } from './shared.js'
 
 const execFileAsync = promisify(execFile)
 
-const AGY_HEADER_WORD_RE = /^(?:models?|name|available|usage|default|provider|id)$/iu
+// Status/progress words `agy models` prints before the catalog
+// (`Fetching available models...`) are never model slugs.
+const AGY_HEADER_WORD_RE = /^(?:models?|name|available|usage|default|provider|id|fetching|loading)$/iu
+const AGY_MODEL_SLUG_RE = /^[a-z0-9][a-z0-9._:/@+-]*$/iu
+// `shortcut: 500 cached slugs; 升级触发为 agy 目录超过该规模或单条超长`.
+const MAX_AGY_CACHED_MODELS = 500
 
 export function parseAgyModelsOutput(stdout) {
   const models = []
@@ -25,7 +33,7 @@ export function parseAgyModelsOutput(stdout) {
     const body = line.replace(/^[*•-]\s+/u, '')
     const token = body.split(/\s+/u)[0]
     if (!token || token.endsWith(':') || token.endsWith('.') || AGY_HEADER_WORD_RE.test(token)) continue
-    if (/^[a-z0-9][a-z0-9._:/@+-]*$/iu.test(token) && !models.includes(token)) {
+    if (AGY_MODEL_SLUG_RE.test(token) && !models.includes(token)) {
       models.push(token)
     }
   }
@@ -33,6 +41,46 @@ export function parseAgyModelsOutput(stdout) {
 }
 
 const MAX_AGY_ERROR_CHARS = 1024
+
+// `agy models` fetches its catalog over the network (~4s) while the catalog
+// changes rarely, so a successful probe is persisted under `$DSH_HOME/cache`
+// and reused across Host restarts with NO expiry: the file is a plain local
+// cache, and the only way to renew it is the explicit
+// `models/list { refresh: true }` call behind the settings card's
+// 「刷新模型列表」button.
+function defaultAgyModelsCachePath() {
+  return join(resolveDshHome(), 'cache', 'dsh-pure', 'agy-models.json')
+}
+
+/**
+ * Read the persisted catalog; a missing/corrupt file is just `null`. Entries
+ * are re-validated against the parser's slug charset and capped, so a
+ * hand-edited cache can never inject arbitrary strings into the RPC response.
+ */
+function readAgyModelsCacheFile(path) {
+  if (!path) return null
+  try {
+    const parsed = JSON.parse(readFileSync(path, 'utf8'))
+    const models = Array.isArray(parsed?.models)
+      ? [...new Set(parsed.models.filter(model => typeof model === 'string' && AGY_MODEL_SLUG_RE.test(model)))]
+        .slice(0, MAX_AGY_CACHED_MODELS)
+      : []
+    return models.length > 0 ? models : null
+  } catch {
+    return null
+  }
+}
+
+function writeAgyModelsCacheFile(path, models, savedAt, onError) {
+  if (!path || !Array.isArray(models) || models.length === 0) return
+  try {
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
+    writeFileAtomic(path, `${JSON.stringify({ savedAt, models })}\n`, { tempTag: 'dsh-pure-agy-models', mode: 0o600 })
+  } catch (error) {
+    // A cache write failure must never break models/list, but it must stay visible.
+    onError?.(error)
+  }
+}
 
 function boundAgyError(error) {
   const text = error instanceof Error ? error.message : String(error)
@@ -123,27 +171,48 @@ const DEFAULT_AGY_MODELS_TTL_MS = 30_000
 // Shared default `agy models` cache across `createModelCatalog` instances
 // (root `settings-rpc` + preset-scoped `pure-service`) so opening the Plugins
 // page and querying models inside a session do not spawn duplicate probes.
-// Callers injecting custom `listAgyModels`/`now`/`agyModelsTtlMs` (tests) keep
-// an isolated per-instance cache.
+// Callers injecting custom `listAgyModels`/`now`/`agyModelsTtlMs` — or an
+// explicit `agyModelsCachePath` — keep an isolated per-instance cache and never
+// touch the on-disk catalog.
 const sharedAgyModelsState = { cache: null, inFlight: null }
 
 export function createModelCatalog(ctx, internals = {}) {
   const listAgyModelsFn = internals.listAgyModels ?? defaultListAgyModels
   const now = internals.now ?? (() => Date.now())
   const agyModelsTtlMs = internals.agyModelsTtlMs ?? DEFAULT_AGY_MODELS_TTL_MS
-  const useSharedCache = internals.listAgyModels === undefined
+  // Tests/embedders that inject their own probe/clock/TTLs stay hermetic: no
+  // module-level cache and no disk cache unless they pass `agyModelsCachePath`.
+  const usesDefaultProbe = internals.listAgyModels === undefined
     && internals.now === undefined
     && internals.agyModelsTtlMs === undefined
-  const agyState = useSharedCache ? sharedAgyModelsState : { cache: null, inFlight: null }
+  const agyModelsCachePath = internals.agyModelsCachePath !== undefined
+    ? internals.agyModelsCachePath
+    : (usesDefaultProbe ? defaultAgyModelsCachePath() : null)
+  const agyState = (usesDefaultProbe && internals.agyModelsCachePath === undefined)
+    ? sharedAgyModelsState
+    : { cache: null, inFlight: null }
+  // `agyModelsTtlMs: 0` keeps its historical meaning — no caching at all, so
+  // every models/list re-probes. Otherwise the in-memory TTL only throttles
+  // re-reading the expiry-free disk cache inside one Host process.
+  const agyCaching = agyModelsTtlMs > 0
 
-  // `pure-models` is user-refreshed, never polled. A short TTL plus in-flight
-  // de-duplication prevents repeated `agy models` subprocesses when the panel
-  // is refreshed or several tabs ask at once.
-  const listAgyModelsCached = () => {
-    if (agyModelsTtlMs > 0 && agyState.cache && now() < agyState.cache.expiresAt) {
+  const rememberAgyModels = value => {
+    if (agyCaching) agyState.cache = { value, expiresAt: now() + agyModelsTtlMs }
+    return value
+  }
+
+  // `pure-models` is user-refreshed, never polled. The disk cache plus in-flight
+  // de-duplication keep `agy models` (a ~4s network probe) off the
+  // settings-page load path; `{ refresh: true }` re-probes and rewrites it.
+  const listAgyModelsCached = ({ refresh = false } = {}) => {
+    if (!refresh && agyCaching && agyState.cache && now() < agyState.cache.expiresAt) {
       return Promise.resolve(agyState.cache.value)
     }
     if (agyState.inFlight) return agyState.inFlight
+    if (!refresh && agyCaching) {
+      const diskModels = readAgyModelsCacheFile(agyModelsCachePath)
+      if (diskModels) return Promise.resolve(rememberAgyModels({ available: true, models: diskModels, error: null }))
+    }
     agyState.inFlight = Promise.resolve()
       .then(() => listAgyModelsFn())
       .then(result => {
@@ -151,9 +220,14 @@ export function createModelCatalog(ctx, internals = {}) {
           ? result
           : { available: false, models: [], error: 'listAgyModels returned an invalid result' }
         // Cache only non-empty successful catalog reads: a transient `agy` timeout,
-        // warning-only empty output, or just-fixed PATH/login must not stick for 30s.
-        if (agyModelsTtlMs > 0 && value.available === true && Array.isArray(value.models) && value.models.length > 0) {
-          agyState.cache = { value, expiresAt: now() + agyModelsTtlMs }
+        // warning-only empty output, or just-fixed PATH/login must not stick.
+        if (value.available === true && Array.isArray(value.models) && value.models.length > 0) {
+          if (agyCaching) {
+            writeAgyModelsCacheFile(agyModelsCachePath, value.models, now(), error => {
+              ctx.logger?.warn?.(`dsh-pure model-catalog: failed to persist agy models cache: ${error instanceof Error ? error.message : String(error)}`)
+            })
+          }
+          return rememberAgyModels(value)
         }
         return value
       })
@@ -305,10 +379,11 @@ export function createModelCatalog(ctx, internals = {}) {
       return { ...saved, persisted: Boolean(cfgSvc.lastPersisted) }
     },
 
-    async listModels() {
+    async listModels(options = {}) {
+      const refresh = options?.refresh === true
       const [dshAuth, agy, dshCatalog] = await Promise.all([
         getDshAuthorizedModels({ allowCatalogFallback: true }),
-        listAgyModelsCached(),
+        listAgyModelsCached({ refresh }),
         getDshModelCatalog(),
       ])
       const dshModels = dshAuth.models

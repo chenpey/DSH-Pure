@@ -62,6 +62,8 @@ function makeFixture({ agents = '<!-- dsh-pure:managed source=rules/base.md -->\
   writeFileSync(join(dshHome, 'storages', 'workspace', 'keep.json'), '{}')
   mkdirSync(join(dshHome, '.dsh-pure-backups', 'stamp'), { recursive: true })
   writeFileSync(join(dshHome, '.dsh-pure-backups', 'stamp', 'manifest.json'), '{}')
+  mkdirSync(join(dshHome, 'cache', 'dsh-pure'), { recursive: true })
+  writeFileSync(join(dshHome, 'cache', 'dsh-pure', 'agy-models.json'), '{"savedAt":1,"models":["agy-1"]}\n')
   mkdirSync(join(tmpDir, 'dsh-pure-pureagy', 'run-1'), { recursive: true })
   mkdirSync(join(tmpDir, 'pureagy-abcdef12'), { recursive: true })
   writeFileSync(join(tmpDir, 'pureagy-detached-abc123.log'), 'log')
@@ -156,6 +158,7 @@ test('planUninstall is read-only and lists every trace an uninstall removes', ()
       'remove_path',
       'remove_path',
       'remove_path',
+      'remove_path',
     ])
     assert.deepEqual(plan.actions[0].keys, ['@local/dsh-pure'])
     assert.deepEqual(plan.actions[1].names, ['@local/dsh-pure'])
@@ -188,6 +191,7 @@ test('applyUninstall removes the package, its profile rows, its state, backups, 
     assert.equal(existsSync(join(fixture.dshHome, 'storages', 'dsh_pure')), false)
     assert.equal(existsSync(join(fixture.dshHome, 'storages', 'workspace', 'keep.json')), true, 'other storage domains are untouched')
     assert.equal(existsSync(join(fixture.dshHome, '.dsh-pure-backups')), false)
+    assert.equal(existsSync(join(fixture.dshHome, 'cache', 'dsh-pure')), false, 'the agy models cache is removed too')
     assert.equal(existsSync(join(fixture.dshHome, 'AGENTS.md')), false)
     assert.equal(existsSync(join(fixture.tmpDir, 'dsh-pure-pureagy')), false)
     assert.equal(existsSync(join(fixture.tmpDir, 'pureagy-abcdef12')), false)
@@ -624,8 +628,9 @@ test('CLI --apply cleans the fixture and a second --check reports nothing to rem
     const args = ['--profile-dir', fixture.profileDir, '--dsh-home', fixture.dshHome, '--tmp-dir', fixture.tmpDir]
     const apply = spawnSync(process.execPath, [SCRIPT, '--apply', ...args], { encoding: 'utf8' })
     assert.equal(apply.status, 0, apply.stderr)
-    assert.match(apply.stdout, /removed 9 item\(s\)\. Restart DSH\./u)
+    assert.match(apply.stdout, /removed 10 item\(s\)\. Restart DSH\./u)
     assert.equal(existsSync(join(fixture.dshHome, 'storages', 'dsh_pure')), false)
+    assert.equal(existsSync(join(fixture.dshHome, 'cache', 'dsh-pure')), false)
     const check = spawnSync(process.execPath, [SCRIPT, '--check', ...args], { encoding: 'utf8' })
     assert.equal(check.status, 0)
     assert.match(check.stdout, /nothing to remove/u)

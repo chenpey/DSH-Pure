@@ -121,6 +121,27 @@ test('settings RPC rejects oversized requests/responses and reports handler fail
   assert.match(failed.error.message, /pureConfig unavailable/)
 })
 
+test('models/list forwards refresh and rejects a non-boolean refresh', async () => {
+  const seen = []
+  const handler = createSettingsRpcHandler({
+    async listModels(options) {
+      seen.push(options)
+      return { dshAuthorizedSource: 'allowlist', dshAuthorized: [], pureagyCli: { available: true, models: [], error: null } }
+    },
+  })
+
+  const plain = await handler('models/list', {}, new AbortController().signal, ownerPeer)
+  assert.equal(plain.ok, true)
+  const forced = await handler('models/list', { refresh: true }, new AbortController().signal, ownerPeer)
+  assert.equal(forced.ok, true)
+  assert.deepEqual(seen, [{ refresh: false }, { refresh: true }])
+
+  const bad = await handler('models/list', { refresh: 'yes' }, new AbortController().signal, ownerPeer)
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error.code, 'dsh-pure/invalid-args')
+  assert.match(bad.error.message, /refresh must be a boolean/u)
+})
+
 test('config/save distinguishes non-object payload, bad config field, and extra keys', async () => {
   const service = fakeService()
   const handler = createSettingsRpcHandler(service)

@@ -107,7 +107,9 @@ test('client bundle registers the Plugins settings card and the session audit se
   assert.deepEqual(saved, { channel: '/dsh-pure', endpoint: 'config/save', payload: { config: { roles: {} } } })
   const models = await hostRpc.listModels()
   assert.deepEqual(models, { channel: '/dsh-pure', endpoint: 'models/list', payload: {} })
-  assert.equal(calls.filter(item => item.kind === 'host').length, 3)
+  const refreshedModels = await hostRpc.listModels({ refresh: true })
+  assert.deepEqual(refreshedModels, { channel: '/dsh-pure', endpoint: 'models/list', payload: { refresh: true } })
+  assert.equal(calls.filter(item => item.kind === 'host').length, 4)
   assert.equal(calls.filter(item => item.kind === 'command').length, 0)
 
   const failingHost = {

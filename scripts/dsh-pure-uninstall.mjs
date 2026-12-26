@@ -16,6 +16,7 @@
  *     `@local/dsh-pure`, or one of this package's row ids with no `name`);
  *     every other row, comment and blank line is kept byte for byte.
  *  3. `$DSH_HOME/storages/dsh_pure` (state domain), `$DSH_HOME/.dsh-pure-backups`,
+ *     `$DSH_HOME/cache/dsh-pure` (model catalog cache),
  *     `$DSH_HOME/AGENTS.md` while it still carries the ownership marker.
  *  4. temp artifacts: `dsh-pure-pureagy/`, `pureagy-*` run dirs,
  *     `pureagy-detached-*.log`.
@@ -115,6 +116,7 @@ function planPaths(dshHome, tmpDir) {
   }
   removableDir(join(dshHome, 'storages', STORAGE_DOMAIN), 'state domain records')
   removableDir(join(dshHome, '.dsh-pure-backups'), 'sync backups')
+  removableDir(join(dshHome, 'cache', 'dsh-pure'), 'model catalog cache')
   const agents = join(dshHome, 'AGENTS.md')
   const agentsStat = lstatOrUndefined(agents)
   if (agentsStat?.isFile()) {

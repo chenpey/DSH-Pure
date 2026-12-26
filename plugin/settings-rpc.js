@@ -72,7 +72,11 @@ export function createSettingsRpcHandler(service) {
         }
         value = await service.saveConfig(payload.config)
       } else if (method === 'models/list') {
-        value = await service.listModels()
+        if (payload?.refresh !== undefined && typeof payload.refresh !== 'boolean') {
+          return failure('dsh-pure/invalid-args', 'models/list payload.refresh must be a boolean')
+        }
+        // `refresh: true` forces a fresh `agy models` probe, bypassing the cache.
+        value = await service.listModels({ refresh: payload?.refresh === true })
       } else {
         return failure('dsh-pure/unknown-method', `Unknown DSH-Pure settings method: ${String(method)}`)
       }

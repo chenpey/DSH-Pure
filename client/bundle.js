@@ -378,11 +378,11 @@ window.__ModuleLoader__.load({
           setLoading(false);
         }
       }, [rpc]);
-      const loadModels = (0, import_react3.useCallback)(async () => {
+      const loadModels = (0, import_react3.useCallback)(async (refresh = false) => {
         setModelsLoading(true);
         setModelsError(null);
         try {
-          const mdl = await rpc.listModels();
+          const mdl = await rpc.listModels(refresh ? { refresh: true } : void 0);
           setModels(mdl);
         } catch (err) {
           setModelsError(err?.message ?? String(err));
@@ -394,6 +394,9 @@ window.__ModuleLoader__.load({
         void loadConfig();
         void loadModels();
       }, [loadConfig, loadModels]);
+      const refreshModels = (0, import_react3.useCallback)(() => {
+        void loadModels(true);
+      }, [loadModels]);
       (0, import_react3.useEffect)(() => {
         void loadConfig();
         void loadModels();
@@ -564,7 +567,19 @@ window.__ModuleLoader__.load({
           onUpdateNumericDraft: updateNumericDraft
         }
       );
-      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-page" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-hero" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-hero-main" }, /* @__PURE__ */ import_react3.default.createElement("h4", { className: "dsh-pure-title" }, "模型与运行配置"), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-subtitle" }, "按设计、开发、独立审查三个场景指定模型与执行器：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-actions" }, loading && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && dirty && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && notice === null && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react3.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "保存更改"))), /* @__PURE__ */ import_react3.default.createElement(
+      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-page" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-hero" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-hero-main" }, /* @__PURE__ */ import_react3.default.createElement("h4", { className: "dsh-pure-title" }, "模型与运行配置"), /* @__PURE__ */ import_react3.default.createElement("p", { className: "dsh-pure-subtitle" }, "按设计、开发、独立审查三个场景指定模型与执行器：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-actions" }, loading && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && dirty && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && notice === null && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react3.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "dsh-pure-btn",
+          onClick: refreshModels,
+          disabled: saving || modelsLoading,
+          "aria-busy": modelsLoading,
+          title: "重新执行 agy models 并更新本地模型缓存（约 4 秒）"
+        },
+        modelsLoading ? /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react3.default.createElement("span", { "aria-hidden": "true" }, "↻"),
+        "刷新模型列表"
+      ), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react3.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react3.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "保存更改"))), /* @__PURE__ */ import_react3.default.createElement(
         SettingsStatusBanners,
         {
           error,
@@ -1135,7 +1150,7 @@ window.__ModuleLoader__.load({
         transport: "connection-rpc",
         getConfig: () => invoke("config/get", {}),
         saveConfig: (config) => invoke("config/save", { config }),
-        listModels: () => invoke("models/list", {})
+        listModels: (options) => invoke("models/list", options?.refresh ? { refresh: true } : {})
       };
     }
     var SUBAGENT_BUSY_CODE = "session/agent-busy";

@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createStateStore } from '../plugin/state-store.js'
 import { createPureService, AUDIT_TARGET_BYTES } from '../plugin/pure-service.js'
@@ -60,6 +63,10 @@ test('commands register legal names, set recordInput=false on all three, and enf
   assert.equal(mdlParsed.ok, true)
   assert.equal(mdlParsed.data.dshAuthorized[0].model, 'deepseek-flash')
   assert.deepEqual(mdlParsed.data.pureagyCli.models, ['gemini-helium-high'])
+  // `refresh` must be a boolean, same contract as `models/list`.
+  const badRefresh = JSON.parse((await registered.get('pure-models').execute(null, JSON.stringify({ schemaVersion: 1, op: 'list', refresh: 'yes' }))).text)
+  assert.equal(badRefresh.ok, false)
+  assert.match(badRefresh.error, /refresh/u)
 })
 
 test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristic breakdown, omits raw text, and stays <=4 KiB', async () => {
@@ -393,6 +400,8 @@ test('pure-models returns the full model catalog without truncating and bounds a
     'gemini-x@1.6.2',
     'model-x',
     '1. ignore bare index',
+    'Fetching available models...',
+    'Loading catalog…',
     'Usage: agy models',
   ].join('\n'))
   assert.deepEqual(parsedEdges, ['gemini-helium-high', 'opendesign/kimi-k3.2-flash', 'gemini-x@1.6.2', 'model-x'])
@@ -638,6 +647,105 @@ test('pure-models retries after an unavailable agy result instead of caching the
   const cached = await svc.listModels()
   assert.equal(calls, 2, 'a successful result is cached for the TTL')
   assert.deepEqual(cached.pureagyCli.models, ['agy-ready'])
+})
+
+test('pure-models persists agy models to disk, skips the probe across instances, and re-probes on refresh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-agy-'))
+  const cachePath = join(dir, 'cache', 'dsh-pure', 'agy-models.json')
+  const ctxFor = () => {
+    const services = new Map([['storage', createMemoryStorage()]])
+    return { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  }
+  const makeService = ({ now, calls }) => {
+    const ctx = ctxFor()
+    applyConfig(ctx, DEFAULT_CONFIG)
+    return createPureService(ctx, {
+      now,
+      agyModelsTtlMs: 30_000,
+      agyModelsCachePath: cachePath,
+      listAgyModels: async () => {
+        calls.n++
+        return { available: true, models: [`agy-${calls.n}`], error: null }
+      },
+    })
+  }
+  try {
+    const calls = { n: 0 }
+    let clock = 2_000_000
+    const first = makeService({ now: () => clock, calls })
+    const probed = await first.listModels()
+    assert.equal(calls.n, 1)
+    assert.deepEqual(probed.pureagyCli.models, ['agy-1'])
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), { savedAt: clock, models: ['agy-1'] })
+
+    // A fresh service (new Host process) never spawns agy while the cache exists.
+    clock += 31_000
+    const second = makeService({ now: () => clock, calls })
+    const fromDisk = await second.listModels()
+    assert.equal(calls.n, 1, 'disk cache must serve models/list without re-running agy models')
+    assert.equal(fromDisk.pureagyCli.available, true)
+    assert.deepEqual(fromDisk.pureagyCli.models, ['agy-1'])
+
+    // Explicit refresh bypasses the cache, re-probes, and rewrites the file.
+    const refreshed = await second.listModels({ refresh: true })
+    assert.equal(calls.n, 2)
+    assert.deepEqual(refreshed.pureagyCli.models, ['agy-2'])
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), { savedAt: clock, models: ['agy-2'] })
+
+    // The disk cache has no expiry: an ancient savedAt is still served as-is.
+    writeFileSync(cachePath, JSON.stringify({ savedAt: 1, models: ['agy-ancient'] }), 'utf8')
+    clock += 365 * 24 * 60 * 60 * 1000
+    const third = makeService({ now: () => clock, calls })
+    const ancient = await third.listModels()
+    assert.equal(calls.n, 2, 'only an explicit refresh re-probes; the cache never expires')
+    assert.deepEqual(ancient.pureagyCli.models, ['agy-ancient'])
+
+    // A corrupt cache file is a cache miss, never an error.
+    writeFileSync(cachePath, '{not json', 'utf8')
+    clock += 1_000
+    const fourth = makeService({ now: () => clock, calls })
+    const recovered = await fourth.listModels()
+    assert.equal(calls.n, 3)
+    assert.deepEqual(recovered.pureagyCli.models, ['agy-3'])
+
+    // A hand-edited cache is re-validated: non-slug entries are dropped, dupes collapse.
+    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-3', 'bad slug', 42, 'agy-3'] }), 'utf8')
+    clock += 1_000
+    const fifth = makeService({ now: () => clock, calls })
+    const sanitized = await fifth.listModels()
+    assert.equal(calls.n, 3, 'a valid cache entry must not re-probe')
+    assert.deepEqual(sanitized.pureagyCli.models, ['agy-3'], 'cached entries are slug-validated and de-duplicated')
+    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: Array.from({ length: 600 }, (_, i) => `agy-cap-${i}`) }), 'utf8')
+    const capped = await makeService({ now: () => clock, calls }).listModels()
+    assert.equal(calls.n, 3)
+    assert.equal(capped.pureagyCli.models.length, 500, 'cached catalogs are capped on read')
+    assert.equal(capped.pureagyCli.models[0], 'agy-cap-0')
+
+    // A failed probe never overwrites the cached catalog.
+    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-last-good'] }), 'utf8')
+    const broken = createPureService(ctxFor(), {
+      now: () => clock,
+      agyModelsTtlMs: 30_000,
+      agyModelsCachePath: cachePath,
+      listAgyModels: async () => ({ available: false, models: [], error: 'agy models timed out' }),
+    })
+    const degraded = await broken.listModels({ refresh: true })
+    assert.equal(degraded.pureagyCli.available, false)
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')).models, ['agy-last-good'], 'a failed refresh keeps the last good cache')
+
+    // `agyModelsTtlMs: 0` disables caching entirely (no read, no write).
+    const cacheless = join(dir, 'cache', 'dsh-pure', 'cacheless.json')
+    const noCache = createPureService(ctxFor(), {
+      now: () => clock,
+      agyModelsTtlMs: 0,
+      agyModelsCachePath: cacheless,
+      listAgyModels: async () => ({ available: true, models: ['agy-fresh'], error: null }),
+    })
+    assert.deepEqual((await noCache.listModels()).pureagyCli.models, ['agy-fresh'])
+    assert.equal(existsSync(cacheless), false, 'agyModelsTtlMs: 0 must not persist a cache file')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test('pure-audit reads DSH SessionEvent shapes, sessionProjections usage, and cold sessions via sessionQuery', async () => {
@@ -1176,7 +1284,9 @@ test('subagentModelSelection.allowedRoutes takes priority over legacy subagents 
     ])
     const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
     applyConfig(ctx, DEFAULT_CONFIG)
-    return createPureService(ctx)
+    // Stub the agy probe: this case only asserts the DSH allowlist, and a real
+    // `agy models` run would spawn a ~4s network probe against the user's cache.
+    return createPureService(ctx, { listAgyModels: async () => ({ available: true, models: ['agy-stub'], error: null }) })
   }
 
   const svcEnabled = makeCtx(() => [{ provider: 'official', model: 'only-authorized' }])

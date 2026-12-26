@@ -31,7 +31,7 @@ export interface HostSettingsRpcClient {
   transport: 'connection-rpc'
   getConfig(): Promise<any>
   saveConfig(config: any): Promise<any>
-  listModels(): Promise<any>
+  listModels(options?: { refresh?: boolean }): Promise<any>
 }
 
 /** Session-scoped command RPC face consumed by the Context Audit view. */
@@ -72,7 +72,7 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
     transport: 'connection-rpc',
     getConfig: () => invoke('config/get', {}),
     saveConfig: (config: any) => invoke('config/save', { config }),
-    listModels: () => invoke('models/list', {}),
+    listModels: (options?: { refresh?: boolean }) => invoke('models/list', options?.refresh ? { refresh: true } : {}),
   }
 }
 
