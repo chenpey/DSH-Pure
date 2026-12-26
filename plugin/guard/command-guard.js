@@ -24,7 +24,7 @@
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, relative, resolve } from 'node:path'
-import { AGY_RUNNER_REL_DIR, BUNDLED_AGY_RUNNER, isPlainObject } from '../lib/shared.js'
+import { AGY_RUNNER_REL_DIR, BUNDLED_AGY_RUNNER, isRecord } from '../lib/shared.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, loadRulePack, testRegex } from './rules.js'
 import { cwdOf, isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
 
@@ -791,7 +791,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
  * Known boundary: `bash` redirection / heredoc overwrites never reach `checkWritePayload`.
  */
 export function checkWritePayload(exec, pack) {
-  const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
+  const args = isRecord(exec?.arguments) ? exec.arguments : {}
   // Skip-only branch: disk stat/read failures or files >2MB never short-circuit the checks below.
   if (exec?.name === 'write'
     && typeof args.content === 'string'
@@ -839,7 +839,7 @@ export function checkWritePayload(exec, pack) {
   }
   if (Array.isArray(args.edits)) {
     for (const item of args.edits) {
-      if (!isPlainObject(item)) continue
+      if (!isRecord(item)) continue
       for (const key of ['new_string', 'newText', 'content', 'ReplacementContent']) {
         if (typeof item[key] === 'string') texts.push(item[key])
       }

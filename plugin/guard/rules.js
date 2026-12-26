@@ -8,7 +8,7 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { isPlainObject } from '../lib/shared.js'
+import { isPlainObject, isRecord } from '../lib/shared.js'
 
 const PACK_FILE = fileURLToPath(new URL('../../guards/redaction-rules.json', import.meta.url))
 const HASH_FILE = fileURLToPath(new URL('../../guards/redaction-rules.sha256', import.meta.url))
@@ -483,7 +483,132 @@ function redactPemBlocks(text, rule) {
   return output + text.slice(cursor)
 }
 
-function isContextualSecretValue(value, rule) {
+// Unquoted source-code expressions on JS/TS code lines that are never bare secret literals.
+// A bare value is exempted only when BOTH hold:
+//  1. the match head — line prefix + bare key + separator — is a JS/TS declaration,
+//     typed field, parameter default or object-literal property, e.g. `const apiKey =`,
+//     `private apiKey:`, `function f(apiKey =`, `return { apiKey:`, or an indented
+//     `apiKey: expr,` property of a camelCase key (value lower-case, or a `Type<Arg>` generic); and
+//  2. the value is a complete expression: a digit-free identifier, dotted member chain,
+//     call whose `(` closes again on the same line, or `Type<Arg>` generic, all under 64
+//     chars and pure `[A-Za-z_$.]`, on a line whose `(`/`)` count is balanced, with
+//     nothing word-like trailing the value.
+// Deliberate boundaries (kept redacted): quoted keys, keys that are not JS identifiers,
+// snake_case keys and upper-case or non-identifier values in indented properties
+// (`  api_key: <secret>,`; a `Type<Arg>` generic is the one upper-case exception), unclosed calls (`const apiKey = Foo(Bar`), stray `)`,
+// `declare const x = …`, bash `export`/`declare -x`/`readonly VAR=…`, YAML/env
+// assignments and log lines — including prose that merely starts with a JS keyword
+// (`return error from auth api_key=…`, `public endpoint failed token=…`).
+const CODE_KEY_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
+// JS object keys are camelCase; a snake_case key is YAML/JSON/env shape.
+const CODE_CAMEL_KEY_RE = /^[a-z][A-Za-z0-9]*$/u
+// Every shape is digit-free on purpose: a digit-bearing token is a secret shape, so it
+// stays redacted even on a code line.
+const CODE_CALL_RE = /^[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][A-Za-z_$]*)*\((?:[A-Za-z_$][A-Za-z_$.]*)?$/u
+const CODE_MEMBER_CHAIN_RE = /^[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][A-Za-z_$]*)+$/u
+const CODE_GENERIC_TYPE_RE = /^[A-Za-z_$][A-Za-z_$]*(?:\.[A-Za-z_$][A-Za-z_$]*)*<[A-Za-z_$][A-Za-z_$.]*>$/u
+const CODE_PURE_IDENT_RE = /^[A-Za-z_$][A-Za-z_$]*$/u
+// Heads: the text between the line start and the matched key, keyed by the separator.
+const CODE_HEAD_DECL_RE = /^\s*(?:export\s+)?(?:const|let|var)\s+$/u
+const CODE_HEAD_PARAM_RE = /^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*(?:[A-Za-z_$][A-Za-z0-9_$]*)?\s*\([^;]*$/u
+const CODE_HEAD_FIELD_RE = /^\s*(?:constructor\s*\(\s*)?(?:(?:public|private|protected|static|abstract|override|readonly|declare)[ \t]+)+$/u
+const CODE_HEAD_OBJECT_RE = /^\s*(?:return|export\s+default)\s*\{[^};=]*$/u
+const CODE_HEAD_INDENT_RE = /^[ \t]+$/u
+// Nothing word-like may follow the value, and an indented property line must continue
+// like an object literal (`,`/`;`/`)`/`//` right after the value) instead of ending in
+// prose — `  api_key: value` without a delimiter stays redacted.
+const CODE_STMT_TRAILING_RE = /^[ \t]*(?:$|[^\sA-Za-z0-9_$'"])/u
+const CODE_PROP_TAIL_START_RE = /^[ \t]*(?:[,;)]|\/\/)/u
+const CODE_PREFIX_MAX_SCAN = 1024
+// Only the first non-space char within this many chars after the value is inspected.
+const CODE_TAIL_SCAN = 64
+
+function isCodeExpressionShape(value) {
+  return value.length < 64
+    && (CODE_CALL_RE.test(value) || CODE_MEMBER_CHAIN_RE.test(value)
+      || CODE_GENERIC_TYPE_RE.test(value) || CODE_PURE_IDENT_RE.test(value))
+}
+
+/** JS/TS context of a match head, or `null` when the head is not code. */
+function codeHeadKind(linePrefix, key, separator) {
+  if (!CODE_KEY_RE.test(key)) return null
+  if (separator.includes(':')) {
+    if (CODE_HEAD_FIELD_RE.test(linePrefix)) return 'field'
+    // `const apiKey: SomeType` — a declaration carrying a type annotation.
+    if (CODE_HEAD_DECL_RE.test(linePrefix)) return 'declaration'
+    if (CODE_HEAD_OBJECT_RE.test(linePrefix)) return 'property'
+    if (CODE_HEAD_INDENT_RE.test(linePrefix) && CODE_CAMEL_KEY_RE.test(key)) return 'indent-property'
+    return null
+  }
+  if (CODE_HEAD_DECL_RE.test(linePrefix)) return 'declaration'
+  // A parameter default must still be inside the parameter list: `function f(x = a(b(c)), `.
+  // Once that list's `(` closes again, later calls on the same line are not parameter defaults.
+  const match = CODE_HEAD_PARAM_RE.exec(linePrefix)
+  if (match) {
+    const { depth, closed } = scanCodeParens(linePrefix, match[0].indexOf('('), true)
+    if (!closed && depth > 0) return 'param-default'
+  }
+  return null
+}
+
+/**
+ * Scan `(`/`)` outside string literals (with backslash escapes), `//` line comments and
+ * `/* … *\/` block comments. `stopAtZero` halts once `)` closes back to depth 0 (parameter
+ * list closed); negative depth always stops early so `)(` never counts as balanced.
+ * Known boundary: a regex literal is not a lexer state here, so `(`/`)` inside `/…/` are
+ * counted like code, and a `)` there can under-count depth. Any exemption that slips
+ * through still has to pass the value-shape gate (only `[A-Za-z_$.]`, never `/` or `)`),
+ * so it stays inside the documented digit-free identifier boundary.
+ * Callers must pass a single line: an unterminated comment swallows the rest of `text`.
+ * Note: on an early return the reported `depth` only marks "not balanced", not the net depth.
+ */
+function scanCodeParens(text, start = 0, stopAtZero = false) {
+  let depth = 0
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === '/' && text[i + 1] === '/') break
+    if (ch === '/' && text[i + 1] === '*') {
+      // An unterminated block comment swallows the rest of the line.
+      const end = text.indexOf('*/', i + 2)
+      if (end === -1) break
+      i = end + 1
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      for (i++; i < text.length; i++) {
+        if (text[i] === '\\') i++
+        else if (text[i] === ch) break
+      }
+      continue
+    }
+    if (ch === '(') depth++
+    else if (ch === ')') {
+      depth--
+      if (depth < 0 || (stopAtZero && depth === 0)) return { depth, closed: true }
+    }
+  }
+  return { depth, closed: false }
+}
+
+/** `(`/`)` outside strings and comments must balance: an unclosed call or stray `)` is not code. */
+function hasBalancedParens(line) {
+  return scanCodeParens(line).depth === 0
+}
+
+function isCodeContextMatch(kind, value, { balanced, tail }) {
+  if (!isCodeExpressionShape(value)) return false
+  if (kind === 'indent-property') {
+    // YAML keeps snake_case keys and upper-case/random values, so only a camelCase key
+    // with a lower-case identifier value — or a `Type<Arg>` generic, which is unambiguously
+    // a type — that continues like an object literal counts.
+    if (!(/^[a-z]/u.test(value) || CODE_GENERIC_TYPE_RE.test(value)) || !CODE_PROP_TAIL_START_RE.test(tail)) return false
+  } else if (!CODE_STMT_TRAILING_RE.test(tail)) {
+    return false
+  }
+  return balanced
+}
+
+function isContextualSecretValue(value, rule, { quoted = false, codeContext = false } = {}) {
   if (value.length < rule.minLength) return false
   if (!/\d/u.test(value) && !(/[a-z]/u.test(value) && /[A-Z]/u.test(value))) return false
   const lower = value.toLowerCase()
@@ -492,6 +617,9 @@ function isContextualSecretValue(value, rule) {
   // as a bcrypt digest (`$2b$12$…`) is a real secret and must still be redacted.
   if (VARIABLE_REF_RE.test(value) || URL_RE.test(value)) return false
   if (UUID_RE.test(value) || PATH_PREFIX_RE.test(value) || PATH_SEGMENTS_RE.test(value)) return false
+  if (!quoted && codeContext && isCodeExpressionShape(value)) {
+    return false
+  }
   return true
 }
 
@@ -499,9 +627,37 @@ function isContextualSecretValue(value, rule) {
 function redactContextualSecretValues(text, rule) {
   const flags = rule.regex.flags.includes('g') ? rule.regex.flags : `${rule.regex.flags}g`
   const scan = new RegExp(rule.regex.source, flags)
-  return text.replace(scan, (match, quote, key, separator, single, double, bare) => {
+  // Track the active line bounds monotonically so repeated matches on a very long
+  // single line stay O(N) instead of rescanning back to the previous newline each time.
+  let lineStart = 0
+  let lineEnd = -1
+  let lineBalanced = false
+  return text.replace(scan, (match, quote, key, separator, single, double, bare, offset, fullText) => {
     const value = single ?? double ?? bare
-    if (typeof value !== 'string' || !isContextualSecretValue(value, rule)) return match
+    const quoted = single !== undefined || double !== undefined
+    let codeContext = false
+    if (!quoted && quote === '' && typeof value === 'string' && typeof offset === 'number' && typeof fullText === 'string' && isCodeExpressionShape(value)) {
+      if (offset > lineEnd) {
+        lineStart = fullText.lastIndexOf('\n', offset - 1) + 1
+        const nextNl = fullText.indexOf('\n', offset)
+        lineEnd = nextNl === -1 ? fullText.length : nextNl
+        // Paren balance is a per-line property, so compute it once per line (O(line)) and
+        // reuse it for every match on that line.
+        lineBalanced = hasBalancedParens(fullText.slice(lineStart, lineEnd))
+      }
+      if (offset - lineStart <= CODE_PREFIX_MAX_SCAN) {
+        const kind = codeHeadKind(fullText.slice(lineStart, offset), key, separator)
+        if (kind !== null) {
+          const scanEnd = Math.min(lineEnd, offset + match.length + CODE_TAIL_SCAN)
+          const rawTail = fullText.slice(offset + match.length, scanEnd)
+          codeContext = isCodeContextMatch(kind, value, {
+            balanced: lineBalanced,
+            tail: rawTail.endsWith('\r') ? rawTail.slice(0, -1) : rawTail,
+          })
+        }
+      }
+    }
+    if (typeof value !== 'string' || !isContextualSecretValue(value, rule, { quoted, codeContext })) return match
     const delimiter = single !== undefined ? "'" : double !== undefined ? '"' : ''
     return `${quote}${key}${quote}${separator}${delimiter}[REDACTED:${rule.name}]${delimiter}`
   })
@@ -595,28 +751,80 @@ export function redactText(text, patterns) {
 }
 
 export function sanitizeJson(value, patterns) {
+  return sanitizeJsonValue(value, patterns, {
+    active: new Set(),
+    shells: new Map(),
+    results: new Map(),
+  })
+}
+
+function sanitizeJsonValue(value, patterns, state) {
   if (typeof value === 'string') {
     const text = redactText(value, patterns)
     return { value: text, changed: text !== value }
   }
-  if (Array.isArray(value)) {
-    let changed = false
-    const items = value.map(item => {
-      const result = sanitizeJson(item, patterns)
-      if (result.changed) changed = true
-      return result.value
-    })
-    return { value: changed ? items : value, changed }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return { value, changed: false }
   }
-  if (isPlainObject(value)) {
-    let changed = false
-    const output = {}
-    for (const [key, child] of Object.entries(value)) {
-      const result = sanitizeJson(child, patterns)
-      if (result.changed) changed = true
-      output[key] = result.value
+  const { active, shells, results } = state
+  if (Array.isArray(value)) {
+    if (active.has(value)) return { value: shells.get(value), changed: true }
+    if (results.has(value)) return results.get(value)
+    const shell = []
+    shell.length = value.length
+    shells.set(value, shell)
+    active.add(value)
+    try {
+      let changed = false
+      value.forEach((item, index) => {
+        const result = sanitizeJsonValue(item, patterns, state)
+        if (result.changed) changed = true
+        shell[index] = result.value
+      })
+      const result = changed ? { value: shell, changed: true } : { value, changed: false }
+      results.set(value, result)
+      return result
+    } finally {
+      active.delete(value)
     }
-    return { value: changed ? output : value, changed }
+  }
+  if (isRecord(value)) {
+    if (active.has(value)) return { value: shells.get(value), changed: true }
+    if (results.has(value)) return results.get(value)
+    const shell = {}
+    shells.set(value, shell)
+    active.add(value)
+    try {
+      let changed = false
+      for (const [key, child] of Object.entries(value)) {
+        const result = sanitizeJsonValue(child, patterns, state)
+        if (result.changed) changed = true
+        shell[key] = result.value
+      }
+      if (value instanceof Error || Object.prototype.toString.call(value) === '[object Error]') {
+        for (const field of ['name', 'message']) {
+          const current = value[field]
+          if (typeof current !== 'string') continue
+          const text = redactText(current, patterns)
+          if (text !== current) changed = true
+          shell[field] = text
+        }
+        // Unchanged stacks carry local file paths and must not leak into an Error envelope.
+        const stack = value.stack
+        if (typeof stack === 'string') {
+          const text = redactText(stack, patterns)
+          if (text !== stack) {
+            changed = true
+            shell.stack = text
+          }
+        }
+      }
+      const result = changed ? { value: shell, changed: true } : { value, changed: false }
+      results.set(value, result)
+      return result
+    } finally {
+      active.delete(value)
+    }
   }
   return { value, changed: false }
 }
@@ -625,7 +833,7 @@ export function sanitizeContent(content, patterns) {
   if (!Array.isArray(content)) return { content, changed: false }
   let changed = false
   const output = content.map(block => {
-    if (isPlainObject(block) && block.type === 'text' && typeof block.text === 'string') {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') {
       const text = redactText(block.text, patterns)
       if (text !== block.text) {
         changed = true
@@ -638,7 +846,7 @@ export function sanitizeContent(content, patterns) {
 }
 
 export function sanitizeErrorObject(error, patterns) {
-  if (!isPlainObject(error)) return error
+  if (!isRecord(error)) return error
   const sanitized = sanitizeJson(error, patterns)
   return sanitized.changed ? sanitized.value : error
 }

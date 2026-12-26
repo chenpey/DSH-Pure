@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test from 'node:test'
+import { extractReviewBar, isReviewBarInSync, normalizeLineEndings, REVIEW_BAR_ASSET, REVIEW_BAR_SOURCE } from '../scripts/sync-review-bar.mjs'
+import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
+
+const REFS = join(PACKAGE_ROOT, 'skills', 'puredev', 'references')
+const CATEGORIES = ['functional', 'data', 'reliability', 'security', 'performance', 'architecture', 'compatibility', 'safeguard']
+
+test('pureagy review-bar asset is a verbatim copy of the puredev source region', () => {
+  const source = readFileSync(REVIEW_BAR_SOURCE, 'utf8')
+  const asset = readFileSync(REVIEW_BAR_ASSET, 'utf8')
+  const expected = extractReviewBar(source)
+  assert.equal(normalizeLineEndings(asset), expected, 'run node scripts/sync-review-bar.mjs')
+  assert.equal(isReviewBarInSync(source, asset), true)
+  assert.equal(isReviewBarInSync(source, expected.replace(/\n/g, '\r\n')), true, 'CRLF checkout must remain in sync')
+  assert.doesNotMatch(expected, /\]\([^)]*\.md/u, 'shared region must not contain relative links')
+  const gitattributes = readFileSync(join(PACKAGE_ROOT, '.gitattributes'), 'utf8')
+  assert.match(gitattributes, /^skills\/pureagy\/assets\/review-bar\.md\s+.*eol=lf/m)
+})
+
+test('extractReviewBar rejects missing, duplicated, or empty markers', () => {
+  assert.throws(() => extractReviewBar('no markers'))
+  assert.throws(() => extractReviewBar('<!-- review-bar:end --> x <!-- review-bar:begin -->'))
+  assert.throws(() => extractReviewBar('<!-- review-bar:begin -->a<!-- review-bar:end --><!-- review-bar:begin -->b<!-- review-bar:end -->'))
+  assert.throws(() => extractReviewBar('<!-- review-bar:begin --> \n <!-- review-bar:end -->'))
+  assert.equal(extractReviewBar('pre\r\n<!-- review-bar:begin -->\r\n body \r\n<!-- review-bar:end -->post'), 'body\n')
+})
+
+test('review standard defines the blocking bar, 8 categories and the explicit do-not-report list', () => {
+  const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
+  for (const heading of ['## 1. 审查目标', '## 2. 阻断门槛', '## 3. 定级', '## 4. 缺陷类别', '## 5. 明确不报', '## 6. 发现必填项']) {
+    assert.ok(bar.includes(heading), heading)
+  }
+  for (const category of CATEGORIES) assert.ok(bar.includes(`\`${category}\``), category)
+  for (const phrase of ['可维护性与代码风格', '精简与重构', '可观测性', '文档', '测试风格与覆盖率数字', '无失败路径的加固', 'shortcut:', '削减校验、安全或护栏不算', '并发不单独成类']) {
+    assert.ok(bar.includes(phrase), phrase)
+  }
+  for (const phrase of ['reachability', 'e2eImpact', '"edge"', '"low"']) assert.ok(bar.includes(phrase), phrase)
+})
+
+test('full.md and triage.md align P2 residual-risk handling with review-bar.md', () => {
+  const full = readFileSync(join(REFS, 'full.md'), 'utf8')
+  const triage = readFileSync(join(REFS, 'triage.md'), 'utf8')
+  assert.doesNotMatch(full, /有失败路径 P2/u)
+  assert.ok(full.includes('未转残余风险的 P2') && full.includes('review-bar.md#3-定级'))
+  assert.ok(triage.includes('需修复的非局部 P2') && triage.includes('review-bar.md#3-定级') && triage.includes('记入残余风险后交付'))
+})
+
+test('pureagy review template injects the shared standard instead of its own severity rubric', () => {
+  const prompt = readFileSync(join(PACKAGE_ROOT, 'skills', 'pureagy', 'assets', 'review-prompt.md'), 'utf8')
+  assert.ok(prompt.includes('{{REVIEW_BAR}}'))
+  assert.doesNotMatch(prompt, /P1 — major|P2 — minor|# Severity/u)
+  const schema = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'skills', 'pureagy', 'assets', 'review.schema.json'), 'utf8'))
+  const item = schema.properties.findings.items
+  assert.deepEqual(item.properties.reachability.enum, ['common', 'plausible', 'edge'])
+  assert.equal(item.properties.e2eImpact.type, 'string')
+  assert.ok(!item.required.includes('reachability') && !item.required.includes('e2eImpact'))
+})
+
+test('role-review.md is merged into review-bar.md and no reference is left dangling', () => {
+  assert.equal(existsSync(join(REFS, 'role-review.md')), false)
+  const docs = [...readdirSync(REFS).map(name => join(REFS, name)), join(PACKAGE_ROOT, 'skills', 'puredev', 'README.md'), join(PACKAGE_ROOT, 'skills', 'puredev', 'SKILL.md')]
+  for (const file of docs) {
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /role-review\.md/u, file)
+  }
+  const reviewBar = readFileSync(REVIEW_BAR_SOURCE, 'utf8')
+  assert.ok(reviewBar.includes('## 审查角色'), 'anchor #审查角色 must exist')
+})

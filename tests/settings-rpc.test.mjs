@@ -121,6 +121,35 @@ test('settings RPC rejects oversized requests/responses and reports handler fail
   assert.match(failed.error.message, /pureConfig unavailable/)
 })
 
+test('config/save distinguishes non-object payload, bad config field, and extra keys', async () => {
+  const service = fakeService()
+  const handler = createSettingsRpcHandler(service)
+
+  const nonObjectPayload = await handler('config/save', 'nope', new AbortController().signal, ownerPeer)
+  const missingConfig = await handler('config/save', {}, new AbortController().signal, ownerPeer)
+  const nonObjectConfig = await handler('config/save', { config: 'nope' }, new AbortController().signal, ownerPeer)
+  const extraKeys = await handler('config/save', { config: {}, extra: 1, other: 2 }, new AbortController().signal, ownerPeer)
+
+  for (const res of [nonObjectPayload, missingConfig, nonObjectConfig, extraKeys]) {
+    assert.equal(res.ok, false)
+    assert.equal(res.error.code, 'dsh-pure/invalid-args')
+  }
+  assert.notEqual(nonObjectPayload.error.message, missingConfig.error.message)
+  assert.equal(missingConfig.error.message, nonObjectConfig.error.message)
+  assert.notEqual(missingConfig.error.message, extraKeys.error.message)
+  assert.notEqual(nonObjectPayload.error.message, extraKeys.error.message)
+  assert.match(extraKeys.error.message, /extra/u)
+  assert.match(extraKeys.error.message, /other/u)
+  assert.equal(service.calls.includes('saveConfig'), false)
+
+  // Offending key names in errors are bounded so hostile keys cannot flood logs/UI.
+  const giantKey = `${'k'.repeat(5000)}secret-suffix`
+  const manyExtra = await handler('config/save', { config: {}, [giantKey]: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: 1 }, new AbortController().signal, ownerPeer)
+  assert.equal(manyExtra.error.code, 'dsh-pure/invalid-args')
+  assert.ok(manyExtra.error.message.length < 500, 'extra key message must stay bounded')
+  assert.ok(!manyExtra.error.message.includes('secret-suffix'))
+})
+
 test('settings RPC plugin registers the authenticated channel on connection.rpc.handle', async () => {
   const registered = []
   const rootConfig = normalizePureConfig({})

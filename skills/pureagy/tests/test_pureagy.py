@@ -2803,6 +2803,28 @@ def test_publish_final_never_overwrites_dangling_symlink_and_propagates_errors()
         _assert_no_temp_residue(td)
 
 
+def test_review_prompt_injects_shared_review_bar():
+    with _module_tempdir() as (module, td):
+        prompt = module._compose_prompt("review", "Review the fixture.")
+        bar = (ROOT / "assets" / "review-bar.md").read_text(encoding="utf-8").strip()
+        assert bar and bar in prompt
+        assert "{{REVIEW_BAR}}" not in prompt and "{{COMMON_" not in prompt
+        for needle in ("## 2. 阻断门槛", "## 3. 定级", "## 5. 明确不报", "`safeguard`", "reachability", "e2eImpact"):
+            assert needle in prompt, needle
+        assert "{{REVIEW_BAR}}" not in (ROOT / "assets" / "design-prompt.md").read_text(encoding="utf-8")
+        assets = td / "assets"
+        assets.mkdir()
+        for name in ("review-prompt.md", "common-prompt.md"):
+            shutil.copy(str(ROOT / "assets" / name), str(assets / name))
+        with _patch(module, ASSETS_DIR=assets):
+            exc = _assert_raises(module._StartupError, module._compose_prompt, "review", "Review the fixture.")
+        assert "review standard not found" in str(exc)
+        (assets / "review-bar.md").write_text("   \n\t\n", encoding="utf-8")
+        with _patch(module, ASSETS_DIR=assets):
+            exc = _assert_raises(module._StartupError, module._compose_prompt, "review", "Review the fixture.")
+        assert "review standard is empty" in str(exc)
+
+
 def test_schema_loader_rejects_bad_schemas_before_run_dir():
     with _module_tempdir() as (module, td):
         assets = td / "assets"
@@ -3481,6 +3503,27 @@ def test_detached_start_fails_synchronously_without_identity_and_requires_run_di
         assert proc.returncode == 2 and "requires an explicit --run-dir" in proc.stderr
         missing = _supervisor(td, [sys.executable, "-B", str(RUNNER), "wait", "--run-dir", str(td), "--timeout", "1s"])
         assert missing.returncode == 2 and "no readable .pureagy-supervisor.json" in missing.stderr
+
+
+def test_wait_and_cancel_return_exit_usage_on_lock_probe_rundir_error():
+    """_runner_lock_held raising _RunDirError must return EXIT_USAGE (2), not uncaught exit 1."""
+    mod = _runner_module()
+    with tempfile.TemporaryDirectory() as td:
+        run_dir = Path(td)
+        (run_dir / mod.SUPERVISOR_IDENTITY).write_text(
+            json.dumps({"runner_pid": 99999, "pgid": 99999}), encoding="utf-8"
+        )
+        orig = mod._runner_lock_held
+        try:
+            def _boom(_dirfd):
+                raise mod._RunDirError("simulated flock EIO")
+            mod._runner_lock_held = _boom
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert mod._wait_run_dir(str(run_dir), "1s") == mod.EXIT_USAGE
+                assert mod._cancel_run_dir(str(run_dir), "1s") == mod.EXIT_USAGE
+        finally:
+            mod._runner_lock_held = orig
+
 
 def load_tests(loader, standard_tests, pattern):
     suite = unittest.TestSuite()

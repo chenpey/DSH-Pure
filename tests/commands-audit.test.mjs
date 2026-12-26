@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createStateStore } from '../plugin/state-store.js'
 import { createPureService, AUDIT_TARGET_BYTES } from '../plugin/pure-service.js'
-import { apply as applyCommands, COMMAND_NAME_RE, MAX_RESULT_BYTES } from '../plugin/commands.js'
+import { apply as applyCommands, COMMAND_NAME_RE, MAX_INPUT_BYTES, MAX_RESULT_BYTES } from '../plugin/commands.js'
 
 function createMemoryStorage() {
   const map = new Map()
@@ -1160,4 +1160,73 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
   assert.equal(trimmed.mainTools.totalCalls, 0)
   assert.equal(trimmed.hasDevWithoutReview, false, 'the pairing flag is computed before trimming')
   assert.ok(Buffer.byteLength(JSON.stringify(trimmed), 'utf8') <= AUDIT_TARGET_BYTES)
+})
+
+test('subagentModelSelection.allowedRoutes takes priority over legacy subagents shims (including when disabled)', async () => {
+  let shimCalls = 0
+  const makeCtx = allowedRoutesImpl => {
+    const services = new Map([
+      ['subagentModelSelection', { allowedRoutes: allowedRoutesImpl }],
+      ['subagents', {
+        listAuthorizedModels: async () => {
+          shimCalls += 1
+          return [{ provider: 'shim', model: 'overly-broad' }]
+        },
+      }],
+    ])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    return createPureService(ctx)
+  }
+
+  const svcEnabled = makeCtx(() => [{ provider: 'official', model: 'only-authorized' }])
+  const models = await svcEnabled.listModels()
+  assert.equal(models.dshAuthorizedSource, 'allowlist')
+  assert.equal(models.dshSelectionEnabled, true)
+  assert.deepEqual(models.dshAuthorized.map(m => `${m.provider}/${m.model}`), ['official/only-authorized'])
+  assert.equal((await svcEnabled.validateDshModelAllowlist('shim', 'overly-broad')).ok, false)
+  assert.equal((await svcEnabled.validateDshModelAllowlist('official', 'only-authorized')).ok, true)
+
+  // When official selection is disabled (`allowedRoutes() === undefined`), the shim must stay masked.
+  const svcDisabled = makeCtx(() => undefined)
+  const disabledModels = await svcDisabled.listModels()
+  assert.equal(disabledModels.dshAuthorizedSource, 'allowlist')
+  assert.equal(disabledModels.dshSelectionEnabled, false)
+  assert.deepEqual(disabledModels.dshAuthorized, [])
+  assert.equal((await svcDisabled.validateDshModelAllowlist('shim', 'overly-broad')).ok, false)
+  assert.equal(shimCalls, 0, 'legacy subagents shim must never be consulted when subagentModelSelection is present')
+})
+
+test('commands enforce MAX_INPUT_BYTES UTF-8 byte cap before JSON.parse with structured schemaVersion:1 envelope', async () => {
+  const registered = new Map()
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['commands', { register: def => { registered.set(def.name, def); return () => registered.delete(def.name) } }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('pureStateStore', createStateStore(ctx))
+  services.set('pureService', createPureService(ctx))
+  applyCommands(ctx)
+
+  const cmd = registered.get('pure-config')
+  // Exactly MAX_INPUT_BYTES UTF-8 (multi-byte CJK padding inside valid JSON) is accepted.
+  const baseObj = '{"schemaVersion":1,"op":"get","pad":""}'
+  const baseBytes = Buffer.byteLength(baseObj, 'utf8')
+  const cjkCount = Math.floor((MAX_INPUT_BYTES - baseBytes) / 3)
+  const asciiPad = (MAX_INPUT_BYTES - baseBytes) - cjkCount * 3
+  const exactInput = `{"schemaVersion":1,"op":"get","pad":"${'中'.repeat(cjkCount)}${'a'.repeat(asciiPad)}"}`
+  assert.equal(Buffer.byteLength(exactInput, 'utf8'), MAX_INPUT_BYTES)
+  const okRes = JSON.parse((await cmd.execute(null, exactInput)).text)
+  assert.equal(okRes.schemaVersion, 1)
+  assert.equal(okRes.ok, true)
+
+  // MAX_INPUT_BYTES + 1 byte (even invalid JSON, via multi-byte UTF-8 whose char length < MAX_INPUT_BYTES) is rejected pre-parse.
+  const overMultibyte = '中'.repeat(Math.floor(MAX_INPUT_BYTES / 3) + 1)
+  assert.ok(overMultibyte.length < MAX_INPUT_BYTES, 'char length is below cap while UTF-8 byte length exceeds cap')
+  assert.ok(Buffer.byteLength(overMultibyte, 'utf8') > MAX_INPUT_BYTES)
+  const badRes = JSON.parse((await cmd.execute(null, overMultibyte)).text)
+  assert.equal(badRes.schemaVersion, 1)
+  assert.equal(badRes.ok, false)
+  assert.match(badRes.error, new RegExp(`exceeded ${MAX_INPUT_BYTES} bytes`))
 })

@@ -6,7 +6,7 @@
  * delegation/review coverage, and pureagy run summary. Never fetches or
  * renders raw prompts or tool outputs.
  */
-import React, { useState, useCallback } from 'react'
+import React, { useState, useCallback, useEffect, useRef } from 'react'
 import type { PureRpcClient } from './index.tsx'
 import { roleLabel } from './role-meta.ts'
 
@@ -24,17 +24,25 @@ export function ContextAuditPanel({
 }) {
   const [audit, setAudit] = useState<any>(null)
   const [busy, setBusy] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   const refresh = useCallback(async () => {
     setBusy(true)
     onError(null)
     try {
       const data = await rpc.getAudit()
+      if (!mountedRef.current) return
       setAudit(data)
     } catch (err: any) {
+      if (!mountedRef.current) return
       onError(err?.message ?? String(err))
     } finally {
-      setBusy(false)
+      if (mountedRef.current) setBusy(false)
     }
   }, [rpc, onError])
 

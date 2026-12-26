@@ -55,8 +55,20 @@ export function createSettingsRpcHandler(service) {
       if (method === 'config/get') {
         value = service.getConfig()
       } else if (method === 'config/save') {
-        if (!isPlainObject(payload) || !isPlainObject(payload.config)) {
-          return failure('dsh-pure/invalid-args', 'config/save requires a { config } object')
+        if (!isPlainObject(payload)) {
+          return failure('dsh-pure/invalid-args', 'config/save payload must be an object')
+        }
+        if (!isPlainObject(payload.config)) {
+          return failure('dsh-pure/invalid-args', 'config/save requires payload.config to be an object')
+        }
+        const extraKeys = Object.keys(payload).filter(k => k !== 'config')
+        if (extraKeys.length > 0) {
+          const shown = extraKeys.slice(0, 5).map(key => {
+            const clean = key.replace(/[\u0000-\u001f\u007f-\u009f]+/gu, ' ').slice(0, 64)
+            return key.length > 64 ? `${clean}…` : clean
+          })
+          const more = extraKeys.length > shown.length ? ` (+${extraKeys.length - shown.length} more)` : ''
+          return failure('dsh-pure/invalid-args', `config/save unexpected top-level key(s): ${shown.join(', ')}${more}`)
         }
         value = await service.saveConfig(payload.config)
       } else if (method === 'models/list') {

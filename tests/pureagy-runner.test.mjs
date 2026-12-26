@@ -13,6 +13,7 @@ import {
 } from '../plugin/role-delegation.js'
 import { apply as applyConfig, DEFAULT_CONFIG, normalizePureConfig } from '../plugin/config.js'
 import { createPureService } from '../plugin/pure-service.js'
+import { createPureagyRunner } from '../plugin/lib/pureagy-runner.js'
 
 function createMemoryStorage({ failOnSet = false } = {}) {
   const map = new Map()
@@ -87,6 +88,50 @@ test('pureagy formats --timeout as Go duration ${sec}s and pre-reserves starting
     const badCwd = await delegation.dispatchRole(parentAgent, 'design', { prompt: 'Design', cwd: '/etc' })
     assert.equal(badCwd.isError, true)
     assert.equal(badCwd.error.info.code, 'INVALID_CWD')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy runner bounds long runId and storage error text in ownership and dispatch errors', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-test-bounded-ids-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: () => ({ status: 0, stdout: '[pureagy] STARTED', stderr: '' }),
+    })
+    const agent = { id: 'sess-bounded', session: { id: 'sess-bounded', header: { cwd: pureagyRoot }, events: [] } }
+    const longRunId = `agy-missing-${'x'.repeat(4096)}`
+
+    const missing = await delegation.handlePureagyWait(agent, { runId: longRunId })
+    assert.equal(missing.isError, true)
+    assert.equal(missing.error.info.code, 'RUN_NOT_FOUND')
+    assert.ok(missing.error.message.length < 1024, `RUN_NOT_FOUND message must be bounded (got ${missing.error.message.length})`)
+
+    const dir = join(pureagyRoot, 'run-owned-by-other')
+    mkdirSync(dir, { recursive: true })
+    const otherAgent = { id: 'sess-other', session: { id: 'sess-other', header: { cwd: pureagyRoot }, events: [] } }
+    const wrongRunId = `${longRunId}-other`
+    await store.reservePureagyRun({ runId: wrongRunId, runDir: dir, parentSessionId: 'sess-bounded', role: 'design', mode: 'design' })
+    const denied = await delegation.handlePureagyWait(otherAgent, { runId: wrongRunId })
+    assert.equal(denied.isError, true)
+    assert.equal(denied.error.info.code, 'OWNERSHIP_DENIED')
+    assert.ok(denied.error.message.length < 1024, `OWNERSHIP_DENIED message must be bounded (got ${denied.error.message.length})`)
+
+    const longMessage = `STORAGE_BOOM ${'e'.repeat(4096)}`
+    storage.set = async () => { throw new Error(longMessage) }
+    const reserveFailed = await delegation.dispatchRole(agent, 'design', { prompt: 'Design module' })
+    assert.equal(reserveFailed.isError, true)
+    assert.equal(reserveFailed.error.info.code, 'STORAGE_ERROR')
+    assert.ok(reserveFailed.error.message.length < 1024, `STORAGE_ERROR message must be bounded (got ${reserveFailed.error.message.length})`)
+    assert.ok(reserveFailed.error.message.includes('STORAGE_BOOM'))
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
   }
@@ -652,6 +697,107 @@ test('pureagy_wait omits the design pairing reminder for non-completed terminal 
     assert.equal(canceled.value.status, 'canceled')
     assert.equal(canceled.value.model, 'design-w-high')
     assert.equal(Object.hasOwn(canceled.value, 'nextRequiredStep'), false, 'a canceled design run has no design to review')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy runner bounds long host error messages in tool results', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-test-long-err-'))
+  try {
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const longMessage = `HOST_ERR_PREFIX spawn failed: ${'/very/long/path/segment'.repeat(1500)}`
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: () => ({ status: null, stdout: '', stderr: '', error: new Error(longMessage) }),
+    })
+    const agent = { id: 'sess-long-err', session: { id: 'sess-long-err', header: { cwd: pureagyRoot }, events: [] } }
+
+    const dir = join(pureagyRoot, 'run-long-err')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, '.pureagy-supervisor.json'), JSON.stringify({ runner_pid: 321, pgid: 321 }))
+    await store.reservePureagyRun({ runId: 'run-long-err', runDir: dir, parentSessionId: 'sess-long-err', role: 'review', mode: 'review' })
+    await store.updatePureagyRun('run-long-err', { status: 'running' })
+    const waited = await delegation.handlePureagyWait(agent, { runId: 'run-long-err' })
+    assert.equal(waited.isError, true)
+    assert.equal(waited.error.info.code, 'PUREAGY_WAIT_ERROR')
+    assert.ok(waited.content[0].text.length < 8192, `wait result must stay below pruner threshold (got ${waited.content[0].text.length})`)
+    assert.ok(waited.error.message.startsWith('pureagy wait did not complete: HOST_ERR_PREFIX spawn failed: '))
+    assert.ok(waited.error.message.includes(longMessage.slice(0, 200)), 'message prefix must survive truncation')
+
+    const started = await delegation.dispatchRole(agent, 'design', { prompt: 'Design module' })
+    assert.equal(started.isError, true)
+    assert.equal(started.error.info.code, 'PUREAGY_START_FAILED')
+    assert.ok(started.content[0].text.length < 8192, `start result must stay below pruner threshold (got ${started.content[0].text.length})`)
+    assert.ok(started.error.message.includes('HOST_ERR_PREFIX spawn failed: '))
+
+    const originalGet = store.getPureagyRun.bind(store)
+    store.getPureagyRun = async () => { throw new Error(longMessage) }
+    try {
+      const storageErr = await delegation.handlePureagyWait(agent, { runId: 'run-long-err' })
+      assert.equal(storageErr.isError, true)
+      assert.equal(storageErr.error.info.code, 'STORAGE_ERROR')
+      assert.ok(storageErr.content[0].text.length < 8192)
+      assert.ok(storageErr.error.message.startsWith('Storage unavailable: HOST_ERR_PREFIX spawn failed: '))
+    } finally {
+      store.getPureagyRun = originalGet
+    }
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('pureagy runner bounds oversized role and tampered stored runId in error messages', async () => {
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-test-bounded-runner-fields-'))
+  try {
+    const makeToolError = (message, code) => ({
+      isError: true,
+      content: [{ type: 'text', text: `Error: ${message}` }],
+      error: { message, info: { code } },
+    })
+    const runner = createPureagyRunner({
+      ctx: {},
+      getStore: () => ({}),
+      pureagyRoot,
+      makeToolError,
+      makeJsonToolResult: value => ({ isError: false, value }),
+      reviewRoles: new Set(),
+    })
+    const invalidRole = await runner.dispatchPureagy({ id: 'p' }, 'r'.repeat(8192), {}, { prompt: 'hi' })
+    assert.equal(invalidRole.error.info.code, 'INVALID_ROLE')
+    assert.ok(invalidRole.error.message.length < 256, `INVALID_ROLE message must be bounded (got ${invalidRole.error.message.length})`)
+
+    const storage = createMemoryStorage()
+    const services = new Map([['storage', storage]])
+    const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+    applyConfig(ctx, DEFAULT_CONFIG)
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('pureStateStore', store)
+    services.set('pureService', createPureService(ctx))
+    const delegation = createRoleDelegation(ctx, {
+      pureagyRoot,
+      spawnRunner: () => ({ status: null, stdout: '', stderr: '', error: new Error('probe failed') }),
+    })
+    const runDir = join(pureagyRoot, 'run-tampered-id')
+    mkdirSync(runDir, { recursive: true })
+    await store.reservePureagyRun({ runId: 'real-run-id', runDir, parentSessionId: 'sess-tampered', role: 'design', mode: 'design' })
+    await store.updatePureagyRun('real-run-id', { status: 'running' })
+    const tamperedRunId = `tampered-${'z'.repeat(8192)}`
+    const originalGet = store.getPureagyRun.bind(store)
+    store.getPureagyRun = async id => ({ ...(await originalGet(id)), runId: tamperedRunId })
+
+    const agent = { id: 'sess-tampered', session: { id: 'sess-tampered', events: [] } }
+    const waited = await delegation.handlePureagyWait(agent, { runId: 'real-run-id' })
+    assert.equal(waited.isError, true)
+    assert.equal(waited.error.info.code, 'PUREAGY_WAIT_ERROR')
+    assert.ok(waited.error.message.length < 1024, `tampered runId interpolation must be bounded (got ${waited.error.message.length})`)
+    assert.ok(waited.error.message.includes(tamperedRunId.slice(0, 256)))
   } finally {
     rmSync(pureagyRoot, { recursive: true, force: true })
   }

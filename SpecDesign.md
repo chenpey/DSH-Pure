@@ -106,7 +106,7 @@ DSH-Pure/
 ├── rules/                          # 规则源（base.md + profile-fullstack.md → AGENTS.md）
 ├── guards/                         # codebase-map.mjs 与 redaction-rules.json (+ sha256 / golden)
 ├── skills/                         # 零复制挂载的内置技能（puredev / pureagy / easyresearch）
-├── scripts/                        # build-client / compose-rules / dsh-pure-sync / update / uninstall / sdk-smoke
+├── scripts/                        # build-client / compose-rules / sync-review-bar / dsh-pure-sync / update / uninstall / sdk-smoke
 └── tests/                          # Node 回归测试（Python 测试在 skills/*/tests/）
 ```
 
@@ -130,8 +130,8 @@ DSH-Pure/
 3. **只读配置查询 `pure_get_config`**：仅暴露给主会话，实时返回脱敏的 `{ roles, workflow }`，供主代理在委派前核验角色路由/推理深度，并在初始化 `puredev` 账本时读取 `workflow.defaultDesignRounds`、`defaultReviewRounds` 与 `maxActiveShards`。
 4. **`agent/created` 单一真理表**：
    - 无 `subagent/descriptor` → 主会话，按主模式白名单放行；
-   - 有 `subagent/descriptor` 且匹配已验证的用户 fork 独立根会话元数据（`isSeeded`、`inheritedEventCount > 0` 且无 `origin: "subagent"`）→ 作为独立根会话放行；
-   - 其余带 `subagent/descriptor` 的会话一律按受管子会话执行 fail-closed 校验：查询 `storage(childId)`，缺记录、存储故障或 `status === "aborted"` 立即锁定，有效记录则施加角色白名单 `tools.restrict`。
+   - 有 `subagent/descriptor` 且同时满足：① `header.origin` 为空（任何非空 `origin`，包括 `subagent`、`side`、`rewind` 等一律直接拒斥）；② descriptor 的 `childId` 不等于当前会话 ID，且非本会话自有事件（优先扫描事件取 `seq`：`session.isOwnSeq(seq) === true` 视为自有；显式 `false` 视为权威的继承证据；其余结论不明时才回退到 `seq < inheritedEventCount`，且 `inheritedEventCount` 缺失即判为自有；`isOwnSeq` 仅在 `seq` 存在时调用；仅当 `seq` 缺失时要求显式 verified fork 元数据，此时以属性回退取得的 descriptor 不算继承证据）；③ 匹配已验证的用户 fork 独立根会话条件（显式 verified 元数据或 `isSeeded === true && inheritedEventCount > 0`）→ 作为独立根会话放行；
+   - 其余带 `subagent/descriptor` 的会话一律按受管子会话执行 fail-closed 校验：若 `descriptor.childId !== sessionId`、`childId` 缺失、查询 `storage(childId)` 故障/缺记录、`status === "aborted"` 或 `record.role` 非法，立即锁定（deny-all）并抛错；`record.allowedTools` 非法类型（既非数组也非 `null`/`undefined`）同样立即锁定并抛错；有效记录按 `record.allowedTools ∩ ROLE_TOOL_ALLOWLISTS[record.role]`（缺省或为 `null` 时取完整角色白名单，空数组保持空集不回退扩权）施加 `tools.restrict`。主策略（`policy.js`）在预设探针或会话分类异常时同样 fail-closed 锁定。
 5. **Delivery 与返回语义**：`delegate_*` 统一使用 `startActivation(..., { delivery: "parent" })`，立即返回 JSON `{ childId, name, role, runner, model }`，完成结果通过 DSH completion notice 异步投递。`dev` 返回附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`；`design`（以及 `pureagy_wait` 终态 `completed` 的 `design` 运行）附带 `nextRequiredStep: 'delegate_review(stage:"design")'`。
 6. **状态持久化与 GC**：子代理记录状态流转为 `active` → `aborted` / `completed` / `failed`。有效且可恢复的 Session（含归档会话）永久保留角色记录；7 天惰性 GC 仅清理 `aborted` 记录及已永久删除、无在线 handle 的 Session 记录。
 
@@ -155,8 +155,9 @@ DSH-Pure/
 - **角色与工作流 Config（`.volatile()`）**：顶层字段为 `roles`（7 个角色档：`scout` / `design` / `designReview` / `dev` / `review` / `standaloneReview` / `research`）与 `workflow`（`defaultDesignRounds`、`defaultReviewRounds`、`maxActiveShards`，均为 `1..20` 整数）。
   - `runner: "dsh_subagent"`：`{ runner, provider, model, reasoningEffort }`，派发前经 Host `subagentModelSelection` 白名单预检；`reasoningEffort` 支持 `inherit|none|minimal|low|medium|high|xhigh|max`（默认 `high`）。
   - `runner: "pureagy"`：`{ runner, model, reasoningEffort: "inherit", totalTimeoutSec }`，推理档位随模型名后缀传递。
+  - **加载恢复与写入严格边界**：Cordis Loader `Schema.transform`、`apply()` 启动加载及热更新（`loader/volatile-update` / `config/update`）对持久化中的旧版/未知/越界字段按字段回退默认并输出告警（跨角色非法 `runner` 整角色回退默认），避免升级阻断插件启动；所有写入路径（`normalizePureConfig`、`updateWithMeta`、`/dsh-pure` `config/save`、`/pure-config save`）始终严格校验并拒绝未知或非法键。
 - **Plugins 页配置卡（`plugins.bundle.config`）**：通过 `plugin/settings-rpc.js` 在 `connection.rpc.handle('/dsh-pure', ...)` 提供 owner-only RPC（`config/get`、`config/save`、`models/list`，请求上限 64 KiB、响应上限 512 KiB，不写会话日志）。按「设计 / 开发 / 独立审查」三场景与辅助角色分组；模型下拉与官方子智能体设置同源（`modelController.catalog()` + `subagentModelSelection.allowedRoutes()`，`catalog_fallback` 仅作未授权预览）。
-- **会话审计与命令（`plugin/commands.js`）**：注册 `pure-config`、`pure-models`、`pure-audit`，全部设 `recordInput: false`、采用 `schemaVersion: 1` JSON 输入/输出信封并限长 32 KiB。会话面板仅在手动刷新时调用 `pure-audit`（目标 ≤4 KiB）：优先读取 `ctx.sessionProjections`（回退 `ctx.tokenMeter`）统计启发式 token/上下文分布，以受限并发（4）读取子 Session 并释放 `SessionObservation` 租约，输出最近 ≤12 条 `delegations` 摘要与 `hasDevWithoutReview` 告警；子代理会话返回 `session/agent-busy` 时由客户端映射为父会话查看提示。
+- **会话审计与命令（`plugin/commands.js`）**：注册 `pure-config`、`pure-models`、`pure-audit`，全部设 `recordInput: false`、采用 `schemaVersion: 1` JSON 输入/输出信封，入参在 `JSON.parse` 前硬限 64 KiB UTF-8 字节、输出硬限 32 KiB。会话面板仅在手动刷新时调用 `pure-audit`（目标 ≤4 KiB）：优先读取 `ctx.sessionProjections`（回退 `ctx.tokenMeter`）统计启发式 token/上下文分布，以受限并发（4）读取子 Session 并释放 `SessionObservation` 租约，输出最近 ≤12 条 `delegations` 摘要与 `hasDevWithoutReview` 告警；子代理会话返回 `session/agent-busy` 时由客户端映射为父会话查看提示。
 - **Web 客户端构建**：`client/index.tsx` 及兄弟模块经 `scripts/build-client.mjs`（esbuild）生成 `client/bundle.js`，由 `npm run check:client` 与 `npm test` 校验同步。
 
 ### 3.5 运行期护栏与 Preset 参数
@@ -171,6 +172,6 @@ DSH-Pure/
 ## 4. 安全边界与联动建议
 
 - **护栏与沙箱分工**：`command-guard.js` 定位为低延迟启发式防呆与防卡死护栏，对抗性执行隔离由 DSH OS 沙箱承担。
-- **脱敏分工**：本地守卫提供不可逆 `[REDACTED:<Rule>]` 脱敏（PEM 块、固定前缀、上下文键名、`.env` 赋值，fail-closed）；网关侧（Magpie）负责可逆占位符代换（`/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与出网 PII/NER/OCR/流式还原；Web 侧（`web_search`/`web_fetch`）执行 PEM 块与固定前缀脱敏。未知键名或无模式随机密钥属于残余边界。
+- **脱敏分工**：本地守卫提供不可逆 `[REDACTED:<Rule>]` 脱敏（PEM 块、固定前缀、上下文键名、`.env` 赋值，fail-closed）；网关侧（Magpie）负责可逆占位符代换（`/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与出网 PII/NER/OCR/流式还原；Web 侧（`web_search`/`web_fetch`）执行 PEM 块与固定前缀脱敏。未知键名与无模式随机密钥属于残余边界。此外，仅当匹配头（行前缀 + 裸键名 + 分隔符）确实是 JS/TS 结构、且整行 `(`/`)` 配平（字符串与注释内的括号不计）时，未加引号的值才按源码标识符处理而不脱敏：`const`/`let`/`var` 声明（含 `: 类型` 注解形态，不含 `declare const x = …`）、`function <name>(` 参数列表内的默认值、`return {` / `export default {` 对象字面量属性、仅由修饰符（`public`/`private`/`protected`/`static`/`abstract`/`override`/`readonly`/`declare`，可带 `constructor(`）引出的字段，以及缩进的属性行（要求 camelCase 键、值小写字母开头或为 `Type<Arg>` 泛型，且行内以 `,`/`;`/`)`/`//` 续行）。值本身须是不含数字、`<64` 字符、仅 `[A-Za-z_$.]`（限定名用 `.` 连接）的标识符 / 成员链 / 括号在本行闭合的调用 / `Type<Arg>` 泛型，且其后不得紧跟单词字符。该残余边界因此只影响「仅 `[A-Za-z_$]`、不含数字、大小写混合」的密钥令牌。含数字令牌、加引号的值与键、非标识符键、未配平括号行（含远处多余 `)`）、值后跟散文、`declare const x = …`、bash `export`/`declare -x`/`readonly VAR=…`、`;`/转义 `\n` 之后的赋值、缩进属性中的 snake_case 键或大写/非标识符值（`Type<Arg>` 泛型除外；声明与字段位置的 snake_case 键仍按源码标识符处理），以及以 JS 关键字开头的 YAML/日志散文赋值（如 `return error from auth api_key=…`）仍然脱敏（仅上述缩进属性行按所列条件例外）；CRLF 行尾视为行终止符。`function` 参数位置可省略函数名（`function (apiKey = …)`）。
 - **CUA 与高敏会话**：高敏任务建议关闭 `ui-cua` 或使用独立 profile。
 - **Magpie 联动建议**：保持 `Redact: true`，关闭 `RedactShape`；启用 `RedactPersonal` 或本地守卫模型时，将角色委派使用的 `custom/<provider>/<model>` 加入 `RedactAllow`；`SkipsRedaction` 仅授予可信本机/内网模型。

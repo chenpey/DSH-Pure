@@ -29,7 +29,7 @@
  * This file only wires the four `tools/*` hooks and adapts their envelopes.
  */
 import { basename } from 'node:path'
-import { isPlainObject } from './lib/shared.js'
+import { isPlainObject, isRecord } from './lib/shared.js'
 import { loadRulePack, redactText } from './guard/rules.js'
 import { cwdOf, isSensitivePath } from './guard/path-guard.js'
 import { checkCommand, checkWritePayload, isDirectAgyRunnerBashCommand } from './guard/command-guard.js'
@@ -149,7 +149,7 @@ export function apply(ctx, config = {}, internals = {}) {
   // DSH-Pure exclusive bash pre-execute guardrail: reject direct agy_run.py invocation
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (exec?.name === 'bash') {
-      const cmd = isPlainObject(exec?.arguments) ? exec.arguments.command : ''
+      const cmd = isRecord(exec?.arguments) ? exec.arguments.command : ''
       if (isDirectAgyRunnerBashCommand(cmd)) {
         return {
           kind: 'deny',
@@ -169,7 +169,7 @@ export function apply(ctx, config = {}, internals = {}) {
         reason: 'dsh-pure guard: static redaction rules unavailable; path access is fail-closed.',
       }
     }
-    const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
+    const args = isRecord(exec?.arguments) ? exec.arguments : {}
     const value = exec.name === 'read' || exec.name === 'read_image' || exec.name === 'write' || exec.name === 'edit'
       ? args.file_path
       : args.path
@@ -206,7 +206,7 @@ export function apply(ctx, config = {}, internals = {}) {
     if (pack === undefined) {
       return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
     }
-    const cmd = isPlainObject(exec?.arguments) ? exec.arguments.command : ''
+    const cmd = isRecord(exec?.arguments) ? exec.arguments.command : ''
     const denied = checkCommand(cmd, { cwd: cwdOf(exec), pack })
     if (denied) return { kind: 'deny', reason: denied }
     return next()

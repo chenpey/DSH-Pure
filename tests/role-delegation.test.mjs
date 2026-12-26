@@ -11,7 +11,7 @@ import {
   createRoleDelegation,
   ROLE_TOOL_ALLOWLISTS,
 } from '../plugin/role-delegation.js'
-import { isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
+import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createPureService } from '../plugin/pure-service.js'
 
@@ -383,6 +383,295 @@ test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-sub
   assert.equal(isVerifiedUserForkRoot({ session: { header: { isSeeded: true }, inheritedEventCount: 0 } }), false)
   assert.equal(isVerifiedUserForkRoot({ session: { header: { isSeeded: true }, inheritedEventCount: 1 } }), true)
   assert.equal(isVerifiedUserForkRoot({ session: { header: { isSeeded: true, origin: 'subagent' }, inheritedEventCount: 1 } }), false)
+
+  // Real DSH rc.5 descriptor shape (no childId in payload): if the descriptor
+  // event sits in the session's own suffix (`seq >= inheritedEventCount` or
+  // `isOwnSeq(seq) === true`), it is the managed subagent itself, never a user fork.
+  const ownDescriptorSubagent = {
+    id: 'own-desc-child-1',
+    session: {
+      id: 'own-desc-child-1',
+      header: { version: 4, id: 'own-desc-child-1', createdAt: 4, isSeeded: true },
+      inheritedEventCount: 3,
+      snapshotEvents: () => [{
+        type: 'subagent/descriptor',
+        seq: 3,
+        time: 2000,
+        data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'DSH-Pure dev' },
+      }],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: ownDescriptorSubagent }), /no role record found/)
+
+  // Any non-null origin (e.g. `side` or `rewind`) is never exempted as a user fork root.
+  const sideOriginAgent = {
+    id: 'side-origin-1',
+    session: {
+      id: 'side-origin-1',
+      header: { version: 4, id: 'side-origin-1', createdAt: 5, isSeeded: true, origin: 'side' },
+      inheritedEventCount: 1,
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  assert.equal(isVerifiedUserForkRoot(sideOriginAgent), false)
+  await assert.rejects(() => delegation.onAgentCreated({ agent: sideOriginAgent }), /no role record found/)
+
+  // Authoritative `origin: 'subagent'` must override even legacy verified fork metadata.
+  const forgedFork = {
+    id: 'forged-fork-1',
+    session: {
+      id: 'forged-fork-1',
+      header: {
+        origin: 'subagent',
+        isSeeded: true,
+        userForkRoot: { verified: true, isIndependentRoot: true },
+      },
+      inheritedEventCount: 2,
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  assert.equal(isVerifiedUserForkRoot(forgedFork), false)
+  assert.equal(isVerifiedUserForkRoot({ session: { header: { isSeeded: true }, inheritedEventCount: Infinity } }), false)
+
+  // Missing seq on descriptor without event or explicit verified fork meta stays fail-closed.
+  const noSeqSeeded = {
+    id: 'no-seq-seeded-1',
+    session: {
+      id: 'no-seq-seeded-1',
+      header: { isSeeded: true },
+      inheritedEventCount: 2,
+      subagentDescriptor: { version: 3, mode: 'continuable' },
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: noSeqSeeded }), /no role record found/)
+
+  // Real user fork that exposes BOTH `session.subagentDescriptor` AND the inherited
+  // `subagent/descriptor` event (seq < inheritedEventCount) must preserve `seq` and be exempted.
+  const fastPathUserFork = {
+    id: 'fast-path-user-fork-1',
+    session: {
+      id: 'fast-path-user-fork-1',
+      header: { version: 4, id: 'fast-path-user-fork-1', createdAt: 7, isSeeded: true },
+      inheritedEventCount: 2,
+      subagentDescriptor: { version: 3, mode: 'continuable', provider: 'spawn', label: 'DSH-Pure dev' },
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  const fastPathRes = await delegation.onAgentCreated({ agent: fastPathUserFork })
+  assert.deepEqual(fastPathRes, { action: 'allow', kind: 'user_fork_root' })
+
+  // `session.isOwnSeq(seq) === true` marks the descriptor as created by this session (never exempted).
+  const ownSeqFnAgent = {
+    id: 'own-seq-fn-1',
+    session: {
+      id: 'own-seq-fn-1',
+      header: { isSeeded: true },
+      inheritedEventCount: 5,
+      isOwnSeq: seq => seq === descriptorEvent.seq,
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: ownSeqFnAgent }), /no role record found/)
+
+  // When an inherited ancestor descriptor (seq 0) is followed by an own appended descriptor (seq 3),
+  // reverse scan must pick the latest (own) descriptor: never fail-open as user_fork_root, and
+  // never falsely trigger childIdMismatch on a valid managed subagent.
+  const multiDescriptorForkShim = {
+    id: 'multi-desc-unregistered-1',
+    session: {
+      id: 'multi-desc-unregistered-1',
+      header: { isSeeded: true },
+      inheritedEventCount: 2,
+      snapshotEvents: () => [
+        { type: 'subagent/descriptor', seq: 0, data: { childId: 'ancestor-child' } },
+        { type: 'subagent/descriptor', seq: 3, data: { childId: 'multi-desc-unregistered-1' } },
+      ],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: multiDescriptorForkShim }), /no role record found/)
+
+  await store.reserveSubagent({ childId: 'multi-desc-valid-1', parentSessionId: 'p1', role: 'scout', allowedTools: ROLE_TOOL_ALLOWLISTS.scout })
+  let multiDescAllow = null
+  const multiDescriptorValid = {
+    id: 'multi-desc-valid-1',
+    session: {
+      id: 'multi-desc-valid-1',
+      header: { isSeeded: true, origin: 'subagent' },
+      inheritedEventCount: 2,
+      snapshotEvents: () => [
+        { type: 'subagent/descriptor', seq: 0, data: { childId: 'ancestor-child' } },
+        { type: 'subagent/descriptor', seq: 3, data: { childId: 'multi-desc-valid-1' } },
+      ],
+    },
+    ctx: { tools: { restrict: spec => { multiDescAllow = spec.allow } }, on() {} },
+  }
+  const multiDescRes = await delegation.onAgentCreated({ agent: multiDescriptorValid })
+  assert.equal(multiDescRes.action, 'restricted')
+  assert.deepEqual(multiDescAllow, ['read', 'glob', 'grep'])
+
+  // Non-integer / NaN seq must be treated as absent (null) and remain fail-closed without explicit verified fork meta.
+  const nanSeqAgent = {
+    id: 'nan-seq-1',
+    session: {
+      id: 'nan-seq-1',
+      header: { isSeeded: true },
+      inheritedEventCount: 2,
+      snapshotEvents: () => [{ type: 'subagent/descriptor', seq: Number.NaN, data: { version: 3 } }],
+    },
+    ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: nanSeqAgent }), /no role record found/)
+
+  // A descriptor event with `seq` needs a numeric `inheritedEventCount` to prove it was
+  // inherited: without one, even explicit verified fork metadata stays on the managed side.
+  for (const inheritedEventCount of [undefined, Number.NaN]) {
+    const unprovenInheritance = {
+      id: `unproven-inherited-${String(inheritedEventCount)}`,
+      session: {
+        id: `unproven-inherited-${String(inheritedEventCount)}`,
+        header: { isSeeded: true, userForkRoot: { verified: true, isIndependentRoot: true } },
+        inheritedEventCount,
+        snapshotEvents: () => [descriptorEvent],
+      },
+      ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
+    }
+    await assert.rejects(
+      () => delegation.onAgentCreated({ agent: unprovenInheritance }),
+      /no role record found/,
+      `inheritedEventCount=${String(inheritedEventCount)} must not exempt an own-unknown descriptor`,
+    )
+  }
+
+  // Tampered storage allowedTools cannot escalate a role beyond ROLE_TOOL_ALLOWLISTS.
+  await store.reserveSubagent({ childId: 'tampered-scout-1', parentSessionId: 'p1', role: 'scout', allowedTools: ['read', 'bash', 'write'] })
+  let restrictedAllow = null
+  const tamperedScout = {
+    id: 'tampered-scout-1',
+    session: {
+      id: 'tampered-scout-1',
+      inheritedEventCount: 0,
+      header: { version: 4, id: 'tampered-scout-1', createdAt: 6, isSeeded: false, origin: 'subagent', parentSession: 'p1' },
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: { tools: { restrict: spec => { restrictedAllow = spec.allow } }, on() {} },
+  }
+  const tamperedRes = await delegation.onAgentCreated({ agent: tamperedScout })
+  assert.equal(tamperedRes.action, 'restricted')
+  assert.deepEqual(restrictedAllow, ['read'])
+
+  // Empty stored `allowedTools: []` stays empty (strict intersection, never falls back to full roleAllow).
+  await store.reserveSubagent({ childId: 'empty-allow-scout-1', parentSessionId: 'p1', role: 'scout', allowedTools: [] })
+  let emptyRestrictedAllow = null
+  const emptyAllowScout = {
+    id: 'empty-allow-scout-1',
+    session: {
+      id: 'empty-allow-scout-1',
+      inheritedEventCount: 0,
+      header: { version: 4, id: 'empty-allow-scout-1', createdAt: 8, isSeeded: false, origin: 'subagent', parentSession: 'p1' },
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: { tools: { restrict: spec => { emptyRestrictedAllow = spec.allow } }, on() {} },
+  }
+  const emptyAllowRes = await delegation.onAgentCreated({ agent: emptyAllowScout })
+  assert.equal(emptyAllowRes.action, 'restricted')
+  assert.deepEqual(emptyRestrictedAllow, [])
+
+  // Unknown/corrupt `record.role` must fail closed with lockdown + throw (never silently restrict to []).
+  await store.reserveSubagent({ childId: 'bad-role-1', parentSessionId: 'p1', role: 'bogus_role', allowedTools: ['read'] })
+  let badRoleLocked = false
+  const badRoleAgent = {
+    id: 'bad-role-1',
+    session: {
+      id: 'bad-role-1',
+      inheritedEventCount: 0,
+      header: { version: 4, id: 'bad-role-1', createdAt: 9, isSeeded: false, origin: 'subagent', parentSession: 'p1' },
+      snapshotEvents: () => [descriptorEvent],
+    },
+    ctx: {
+      tools: { restrict: spec => { if (Array.isArray(spec?.allow) && spec.allow.length === 0) badRoleLocked = true } },
+      on() {},
+    },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: badRoleAgent }), /unknown or invalid role/)
+  assert.equal(badRoleLocked, true, 'invalid record.role must trigger fail-closed lockDownSubagent')
+
+  // If session classification throws, onAgentCreated must still lock down the agent fail-closed.
+  let locked = false
+  const throwingAgent = {
+    id: 'throw-child-1',
+    session: {
+      get events() { throw new Error('corrupt session events') },
+    },
+    ctx: {
+      tools: { restrict: opts => { if (Array.isArray(opts?.allow) && opts.allow.length === 0) locked = true } },
+      on() {},
+    },
+  }
+  await assert.rejects(() => delegation.onAgentCreated({ agent: throwingAgent }), /session classification failed/)
+  assert.equal(locked, true, 'throwing classification must trigger fail-closed lockDownSubagent')
+})
+
+test('lockDownSubagent warns per failed layer and emits a summary warning when all three layers fail', async () => {
+  const { delegation, ctx } = makeHarness()
+  const warnings = []
+  ctx.logger = { warn: msg => warnings.push(String(msg)) }
+  const agent = {
+    id: 'lockdown-all-fail-1',
+    session: {
+      get events() { throw new Error('corrupt session events') },
+    },
+    ctx: {
+      tools: {
+        getAll: () => [{ name: 'read' }, { name: 'bash' }],
+        restrict: () => { throw new Error('restrict unavailable') },
+      },
+      on: () => { throw new Error('on unavailable') },
+    },
+  }
+
+  await assert.rejects(() => delegation.onAgentCreated({ agent }), /session classification failed/)
+  assert.ok(
+    warnings.some(w => /layer 1/.test(w) && /allow/.test(w) && w.includes('restrict unavailable') && w.includes('session classification failed')),
+    `expected layer 1 failure warning with reason, got: ${JSON.stringify(warnings)}`,
+  )
+  assert.ok(
+    warnings.some(w => /layer 2/.test(w) && /deny/.test(w) && w.includes('restrict unavailable') && w.includes('session classification failed')),
+    `expected layer 2 failure warning with reason, got: ${JSON.stringify(warnings)}`,
+  )
+  assert.ok(
+    warnings.some(w => /layer 3/.test(w) && /pre-execute/.test(w) && w.includes('on unavailable') && w.includes('session classification failed')),
+    `expected layer 3 failure warning with reason, got: ${JSON.stringify(warnings)}`,
+  )
+  assert.ok(
+    warnings.some(w => /all three lockdown layers failed/.test(w) && w.includes('lockdown-all-fail-1') && w.includes('session classification failed')),
+    `expected summary warning when all three layers fail, got: ${JSON.stringify(warnings)}`,
+  )
+})
+
+test('lockDownSubagent treats missing restrict and on hooks as failed layers and still throws fail-closed', async () => {
+  const { delegation, ctx } = makeHarness()
+  const warnings = []
+  ctx.logger = { warn: msg => warnings.push(String(msg)) }
+  const agent = {
+    id: 'lockdown-missing-stubs-1',
+    session: {
+      get events() { throw new Error('corrupt session events') },
+    },
+    ctx: {},
+  }
+
+  await assert.rejects(() => delegation.onAgentCreated({ agent }), /session classification failed/)
+  assert.ok(warnings.some(w => w.includes('layer 1') && w.includes('tools.restrict is not available')), `expected layer 1 missing-stub warning, got: ${JSON.stringify(warnings)}`)
+  assert.ok(warnings.some(w => w.includes('layer 2') && w.includes('tools.restrict is not available')), `expected layer 2 missing-stub warning, got: ${JSON.stringify(warnings)}`)
+  assert.ok(warnings.some(w => w.includes('layer 3') && w.includes('ctx.on is not available')), `expected layer 3 missing-stub warning, got: ${JSON.stringify(warnings)}`)
+  assert.ok(warnings.some(w => w.includes('all three lockdown layers failed')), `expected summary warning, got: ${JSON.stringify(warnings)}`)
 })
 
 test('dispatchDshSubagent passes signal/cwd/agentOptions and honors DSH rc.5 startActivation contract', async () => {
@@ -2086,4 +2375,180 @@ test('dsh_subagent review injects normalized specRef header into prompt without 
   })
   assert.equal(resPlain.isError, false)
   assert.equal(capturedPrompts[1], 'Check plain diff')
+})
+
+test('pureagy runner bounds oversized model slugs, keeps fallback status non-empty, slices surrogates safely, and never prematurely expires timestamp-less legacy runs', async () => {
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const { compactPureagyFinalJson } = await import('../plugin/lib/pureagy-runner.js')
+
+  // 1. compactPureagyFinalJson fallback preserves status: 'unknown' when finalJson.status is null or non-scalar.
+  for (const badStatus of [null, { raw: 'weird' }]) {
+    const compacted = compactPureagyFinalJson({
+      status: badStatus,
+      structured_output: { blob: 'x'.repeat(10_000) },
+    }, '/tmp/final.json')
+    assert.equal(compacted.status, 'unknown')
+    assert.equal(compacted.result_truncated, true)
+  }
+
+  // 2. Oversized record.model (40 KiB) is bounded in pureagy_wait terminal payload, cancel output preserves surrogate pairs,
+  //    and legacy pureagy run missing both hardDeadlineAt and createdAt still occupies a concurrency slot.
+  const pureagyRoot = mkdtempSync(join(tmpdir(), 'dsh-pure-runner-bounds-'))
+  try {
+    const hugeModel = 'm'.repeat(40_000)
+    const runDir = join(pureagyRoot, 'run-huge-model')
+    mkdirSync(runDir, { recursive: true })
+    writeFileSync(join(runDir, 'final.json'), JSON.stringify({
+      status: 'SUCCESS',
+      structured_output: { summary: 'ok' },
+      pureagy: { structured_output_valid: true, runner_exit_code: 0 },
+    }))
+    const emojiOut = `x${'🚀'.repeat(300)}`
+    const storage = createMemoryStorage()
+    const { ctx, store } = makeHarness({ storage })
+    const delegation = createRoleDelegation(ctx, {
+      activeHandles: store.activeHandles,
+      pureagyRoot,
+      maxActiveShards: 1,
+      spawnRunner: async (_bin, _path, args) => {
+        if (args[0] === 'cancel') return { status: 0, stdout: emojiOut, stderr: '' }
+        return { status: 0, stdout: '', stderr: '' }
+      },
+    })
+    const agent = { id: 'p-bounds', session: { id: 'p-bounds', header: { cwd: pureagyRoot }, events: [] } }
+
+    await store.reservePureagyRun({
+      runId: 'agy-huge-model',
+      runDir,
+      parentSessionId: 'p-bounds',
+      role: 'design',
+      model: hugeModel,
+    })
+    await store.updatePureagyRun('agy-huge-model', { status: 'completed' })
+    const waitRes = await delegation.handlePureagyWait(agent, { runId: 'agy-huge-model' })
+    assert.equal(waitRes.isError, false)
+    assert.equal(waitRes.value.model.length, 128)
+    assert.ok(JSON.stringify(waitRes.value).length < 8192, 'wait payload with huge model must stay well below 8192')
+
+    // Cancel with astral-plane stdout across the 500-char boundary must not leave a lone high surrogate.
+    const cancelDir = join(pureagyRoot, 'run-cancel-emoji')
+    mkdirSync(cancelDir, { recursive: true })
+    await store.reservePureagyRun({
+      runId: 'agy-cancel-emoji',
+      runDir: cancelDir,
+      parentSessionId: 'p-bounds',
+      role: 'design',
+      model: 'des-high',
+    })
+    await store.updatePureagyRun('agy-cancel-emoji', { status: 'running' })
+    const cancelRes = await delegation.handlePureagyCancel(agent, { runId: 'agy-cancel-emoji' })
+    assert.equal(cancelRes.isError, false)
+    assert.equal(cancelRes.value.output.isWellFormed(), true, 'cancel output must not split surrogate pairs')
+
+    // Legacy running pureagy record missing both hardDeadlineAt and createdAt must NOT prematurely expire and bypass maxActiveShards.
+    const legacyDir = join(pureagyRoot, 'run-legacy-notime')
+    mkdirSync(legacyDir, { recursive: true })
+    await store.reservePureagyRun({
+      runId: 'agy-legacy-notime',
+      runDir: legacyDir,
+      parentSessionId: 'p-bounds',
+      role: 'design',
+      model: 'des-high',
+    })
+    const legacyKey = [...storage.map.keys()].find(k => k.includes('agy-legacy-notime'))
+    assert.ok(legacyKey, 'legacy record key must exist in storage')
+    const storedRec = { ...storage.map.get(legacyKey), status: 'running' }
+    delete storedRec.hardDeadlineAt
+    delete storedRec.createdAt
+    storage.map.set(legacyKey, storedRec)
+
+    const blocked = await delegation.dispatchRole(agent, 'design', { prompt: 'should hit cap' })
+    assert.equal(blocked.isError, true)
+    assert.equal(blocked.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+    assert.equal((await store.getPureagyRun('agy-legacy-notime')).status, 'running')
+  } finally {
+    rmSync(pureagyRoot, { recursive: true, force: true })
+  }
+})
+
+test('classifySession never calls isOwnSeq with null when descriptor comes from property fallback', () => {
+  const calls = []
+  const agent = {
+    id: 'prop-fork-1',
+    session: {
+      id: 'prop-fork-1',
+      events: [],
+      subagentDescriptor: { version: 3, mode: 'continuable', provider: 'spawn' },
+      header: { userForkRoot: { verified: true, isIndependentRoot: true } },
+      isOwnSeq(seq) {
+        calls.push(seq)
+        if (seq === null || typeof seq !== 'number') throw new TypeError('isOwnSeq requires a number')
+        return false
+      },
+    },
+  }
+  const result = classifySession(agent)
+  assert.equal(result.kind, 'user_fork_root')
+  assert.ok(!calls.includes(null), 'isOwnSeq must not be called with null')
+})
+
+test('handleParents cache is not populated for children that settle during getSubagent lookup', async () => {
+  const resolvers = new Map()
+  const storage = createMemoryStorage()
+  const services = new Map([
+    ['storage', storage],
+    ['subagents', {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, normalizePureConfig({}))
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('pureStateStore', store)
+  services.set('pureService', createPureService(ctx))
+  const delegation = createRoleDelegation(ctx, {
+    activeHandles: store.activeHandles,
+    maxActiveShards: 1,
+  })
+
+  const agentA = { id: 'parent-a', session: { id: 'parent-a', header: { cwd: '/tmp' }, events: [] } }
+  const agentB = { id: 'parent-b', session: { id: 'parent-b', header: { cwd: '/tmp' }, events: [] } }
+
+  // Seed an untracked active handle (absent from this delegation's handleParents cache).
+  store.activeHandles.set('race-child', { dispose: async () => {} })
+  let lookupCount = 0
+  store.getSubagent = async id => {
+    if (id === 'race-child') {
+      lookupCount++
+      if (lookupCount === 1) {
+        // Child settles and leaves activeHandles while getSubagent is in flight.
+        store.activeHandles.delete('race-child')
+        return { childId: id, parentSessionId: 'parent-a', status: 'completed' }
+      }
+      return { childId: id, parentSessionId: 'parent-b', status: 'active' }
+    }
+    return undefined
+  }
+
+  // Dispatching from parent-b triggers countActiveShards over the unknown handle.
+  const first = await delegation.dispatchRole(agentB, 'scout', { prompt: 'trigger count' })
+  assert.equal(first.isError, false)
+  resolvers.get(first.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(store.activeHandles.size, 0)
+
+  // Reuse the id for a NEW live handle owned by parent-b (per stub above).
+  store.activeHandles.set('race-child', { dispose: async () => {} })
+
+  // parent-a owns nothing now: a stale cached handleParents entry ('race-child' -> 'parent-a')
+  // would wrongly charge parent-a a phantom active shard and reject at maxActiveShards: 1.
+  const second = await delegation.dispatchRole(agentA, 'scout', { prompt: 'no phantom shard' })
+  assert.equal(second.isError, false, JSON.stringify(second.error ?? null))
 })

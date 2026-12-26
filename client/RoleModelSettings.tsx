@@ -22,8 +22,9 @@
  *  - `delegate_review` selects `designReview` (stage "design"), `review`
  *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
  */
-import React, { useState, useCallback, useEffect, useRef } from 'react'
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import type { HostSettingsRpcClient } from './index.tsx'
+
 import { ROLE_META, type RoleMeta } from './role-meta.ts'
 import {
   numericRuleFor,
@@ -42,6 +43,7 @@ import {
 import { RoleCard } from './RoleCard.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
 
+const EMPTY_LIST: any[] = []
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
 
 interface ScenarioMeta {
@@ -273,17 +275,23 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     }
   }
 
-  const dshAuthorized = Array.isArray(models?.dshAuthorized) ? models.dshAuthorized : []
-  const dshCatalog = Array.isArray(models?.dshCatalog) ? models.dshCatalog : []
+  const dshAuthorized = Array.isArray(models?.dshAuthorized) ? models.dshAuthorized : EMPTY_LIST
+  const dshCatalog = Array.isArray(models?.dshCatalog) ? models.dshCatalog : EMPTY_LIST
   const dshAuthorizedSource = models?.dshAuthorizedSource ?? 'unknown'
   const dshSelectionEnabled: boolean | null = typeof models?.dshSelectionEnabled === 'boolean' ? models.dshSelectionEnabled : null
-  const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : []
+  const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : EMPTY_LIST
   const agyError = models?.pureagyCli?.error ?? null
   // `catalog_fallback` is an unverified preview list: dispatch still fail-closes
   // against the subagentModelSelection allowlist, so those entries must never be
   // rendered as selectable authorized routes.
-  const dshAuthorizedSelectable = dshAuthorizedSource === 'catalog_fallback' ? [] : dshAuthorized
-  const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorizedSelectable)
+  const dshAuthorizedSelectable = useMemo(
+    () => (dshAuthorizedSource === 'catalog_fallback' ? [] : dshAuthorized),
+    [dshAuthorizedSource, dshAuthorized],
+  )
+  const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = useMemo(
+    () => buildDshModelGroups(dshCatalog, dshAuthorizedSelectable),
+    [dshCatalog, dshAuthorizedSelectable],
+  )
 
   const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 }
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline

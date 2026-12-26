@@ -256,18 +256,39 @@ export function createRoleDelegation(ctx, internals = {}) {
    * Fail-closed lockdown for an unverified or aborted subagent.
    */
   const lockDownSubagent = (agent, reason) => {
+    let allowFailed = false
+    let denyFailed = false
+    let hookFailed = false
+    const restrict = agent.ctx?.tools?.restrict
+    const on = agent.ctx?.on
     try {
-      agent.ctx?.tools?.restrict?.({ allow: [] })
-    } catch {
+      if (typeof restrict !== 'function') throw new Error('tools.restrict is not available')
+      restrict.call(agent.ctx.tools, { allow: [] })
+    } catch (error) {
+      allowFailed = true
+      ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 1 restrict({ allow: [] }) failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
       try {
+        if (typeof restrict !== 'function') throw new Error('tools.restrict is not available')
         const visible = agent.ctx?.tools?.getAll?.(agent)?.map(t => t.name) ?? []
-        if (visible.length > 0) agent.ctx?.tools?.restrict?.({ deny: visible })
-      } catch { /* pre-execute guard below still blocks everything */ }
+        if (visible.length > 0) restrict.call(agent.ctx.tools, { deny: visible })
+      } catch (denyError) {
+        denyFailed = true
+        ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 2 restrict({ deny }) failed for subagent ${agent?.id}: ${denyError instanceof Error ? denyError.message : String(denyError)} (reason: ${reason})`)
+      }
     }
-    agent.ctx?.on?.('tools/pre-execute', async () => ({
-      kind: 'deny',
-      reason: `dsh-pure fail-closed: ${reason}`,
-    }))
+    try {
+      if (typeof on !== 'function') throw new Error('ctx.on is not available')
+      on.call(agent.ctx, 'tools/pre-execute', async () => ({
+        kind: 'deny',
+        reason: `dsh-pure fail-closed: ${reason}`,
+      }))
+    } catch (error) {
+      hookFailed = true
+      ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 3 tools/pre-execute hook failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
+    }
+    if (allowFailed && denyFailed && hookFailed) {
+      ctx.logger?.warn?.(`dsh-pure role-delegation: all three lockdown layers failed for subagent ${agent?.id} (reason: ${reason}); subagent may remain unlocked`)
+    }
   }
 
   /**
@@ -277,15 +298,26 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!agent || typeof agent !== 'object') return { action: 'ignore' }
 
     // Scope to dsh-pure preset when host exposes agentPresets.composedPreset
-    const presets = getService(ctx, 'agentPresets')
-    if (presets && typeof presets.composedPreset === 'function' && agent.ctx) {
-      const activePreset = presets.composedPreset(agent.ctx)
-      if (activePreset && activePreset !== presetId) {
-        return { action: 'ignore', reason: `different preset (${activePreset})` }
+    try {
+      const presets = getService(ctx, 'agentPresets')
+      if (presets && typeof presets.composedPreset === 'function' && agent.ctx) {
+        const activePreset = presets.composedPreset(agent.ctx)
+        if (activePreset && activePreset !== presetId) {
+          return { action: 'ignore', reason: `different preset (${activePreset})` }
+        }
       }
+    } catch (error) {
+      ctx.logger?.warn?.(`dsh-pure role-delegation: composedPreset probe failed, continuing fail-closed: ${error instanceof Error ? error.message : String(error)}`)
     }
 
-    const classification = classifySession(agent)
+    let classification
+    try {
+      classification = classifySession(agent)
+    } catch (error) {
+      const reason = `session classification failed: ${error instanceof Error ? error.message : String(error)}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
     if (classification.kind === 'main' || classification.kind === 'user_fork_root') {
       return { action: 'allow', kind: classification.kind }
     }
@@ -324,10 +356,24 @@ export function createRoleDelegation(ctx, internals = {}) {
       throw new Error(`dsh-pure fail-closed: ${reason}`)
     }
 
-    // Valid managed subagent: immediately restrict tools to role allowlist
-    const allow = Array.isArray(record.allowedTools) && record.allowedTools.length > 0
-      ? record.allowedTools
-      : (ROLE_TOOL_ALLOWLISTS[record.role] ?? [])
+    // Valid managed subagent: require a known role and restrict tools to the
+    // strict intersection of stored allowedTools (when present) and the static
+    // role allowlist so tampered or empty records never widen privileges.
+    if (typeof record.role !== 'string' || !Object.hasOwn(ROLE_TOOL_ALLOWLISTS, record.role)) {
+      const reason = `subagent ${childId} has unknown or invalid role "${String(record.role)}"`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    if (record.allowedTools !== undefined && record.allowedTools !== null && !Array.isArray(record.allowedTools)) {
+      const reason = `subagent ${childId} has invalid allowedTools shape`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    const roleAllow = ROLE_TOOL_ALLOWLISTS[record.role]
+    const roleAllowSet = new Set(roleAllow)
+    const allow = Array.isArray(record.allowedTools)
+      ? record.allowedTools.filter(tool => typeof tool === 'string' && roleAllowSet.has(tool))
+      : roleAllow
 
     try {
       agent.ctx.tools.restrict({ allow: [...allow] })
@@ -522,23 +568,43 @@ export function createRoleDelegation(ctx, internals = {}) {
     const store = getStore()
     const handlesMap = getHandles()
     let activeDsh = 0
+    const unknownChildIds = []
     for (const childId of handlesMap.keys()) {
-      let owner = handleParents.get(childId)
+      const owner = handleParents.get(childId)
       if (owner === undefined) {
-        const rec = await store.getSubagent(childId)
-        owner = rec?.parentSessionId ?? null
-        if (owner) handleParents.set(childId, owner)
+        unknownChildIds.push(childId)
+      } else if (owner === parentSessionId) {
+        activeDsh++
       }
-      if (owner === parentSessionId) activeDsh++
+    }
+    if (unknownChildIds.length > 0) {
+      const records = await Promise.all(unknownChildIds.map(id => store.getSubagent(id)))
+      for (let i = 0; i < unknownChildIds.length; i++) {
+        const owner = records[i]?.parentSessionId ?? null
+        if (owner && handlesMap.has(unknownChildIds[i])) handleParents.set(unknownChildIds[i], owner)
+        if (owner === parentSessionId) activeDsh++
+      }
     }
     const pureagyRuns = await store.listPureagyRunsByParent(parentSessionId)
     const ts = now()
     let activePureagy = 0
     for (const rec of pureagyRuns) {
       if (!rec || TERMINAL_PUREAGY_STATUSES.has(rec.status)) continue
-      const deadline = Number.isFinite(rec.hardDeadlineAt)
-        ? rec.hardDeadlineAt
-        : (rec.createdAt ?? 0) + LEGACY_PUREAGY_TTL_MS
+      const hasDeadline = Number.isFinite(rec.hardDeadlineAt)
+      const hasCreatedAt = Number.isFinite(rec.createdAt)
+      if (!hasDeadline && !hasCreatedAt) {
+        // Never assume epoch 0 for legacy records missing both timestamps: only
+        // settle if a terminal `final.json` is already on disk, else fail-closed
+        // and keep counting the slot as active.
+        const settledStatus = readPureagyFinalStatus(rec.runDir)
+        if (settledStatus !== null) {
+          try { await store.updatePureagyRun(rec.runId, { status: settledStatus }, { onlyIfNonTerminal: true }) } catch {}
+          continue
+        }
+        activePureagy++
+        continue
+      }
+      const deadline = hasDeadline ? rec.hardDeadlineAt : rec.createdAt + LEGACY_PUREAGY_TTL_MS
       if (ts > deadline) {
         // Check `final.json` first so a run that actually succeeded on disk is
         // settled to its true status rather than blindly overwritten as `timed_out`.

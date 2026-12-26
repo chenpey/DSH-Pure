@@ -53,5 +53,10 @@ export function apply(ctx, config) {
   } catch (error) {
     // A rules-sync failure must never stop the preset from loading.
     ctx.logger?.warn?.(`dsh-pure-rules-sync: 全局规则同步失败：${error instanceof Error ? error.message : String(error)}`)
+    if (Array.isArray(error?.undoWarnings)) {
+      for (const warning of error.undoWarnings) {
+        ctx.logger?.warn?.(`dsh-pure-rules-sync: 全局规则同步 undo 警告：${warning}`)
+      }
+    }
   }
 }

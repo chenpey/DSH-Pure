@@ -501,7 +501,19 @@ def _compose_prompt(mode: str, brief: str) -> str:
             ("common-web-search-outro", "{{COMMON_WEB_SEARCH_OUTRO}}"),
         ):
             if placeholder in template:
+                if key not in sections:
+                    raise _StartupError("common-prompt.md is missing required section %r" % key)
                 template = template.replace(placeholder, sections[key])
+    if "{{REVIEW_BAR}}" in template:
+        # Shared review standard, synced verbatim from puredev/references/review-bar.md
+        # by scripts/sync-review-bar.mjs so every reviewer uses one rubric.
+        bar_path = ASSETS_DIR / "review-bar.md"
+        if not bar_path.is_file():
+            raise _StartupError("review standard not found: %s" % bar_path)
+        bar_text = bar_path.read_text(encoding="utf-8").strip()
+        if not bar_text:
+            raise _StartupError("review standard is empty: %s" % bar_path)
+        template = template.replace("{{REVIEW_BAR}}", bar_text)
     nonce = _new_nonce(brief)
     body = brief if brief.endswith("\n") else brief + "\n"
     return (
@@ -2339,7 +2351,11 @@ def _wait_run_dir(run_dir: str, timeout_raw: str) -> int:
             final = _read_run_json(dirfd, "final.json")
             if final is not None:
                 return _report_terminal_run(path, final, identity)
-            held = _runner_lock_held(dirfd)
+            try:
+                held = _runner_lock_held(dirfd)
+            except _RunDirError as exc:
+                print("pureagy: %s" % exc, file=sys.stderr)
+                return EXIT_USAGE
             if not held:
                 # One last look closes the race where final.json was published
                 # immediately before the runner released its lock.
@@ -2379,14 +2395,19 @@ def _cancel_run_dir(run_dir: str, timeout_raw: Optional[str]) -> int:
             print("pureagy: %s" % exc, file=sys.stderr)
             return EXIT_USAGE
         final = _read_run_json(dirfd, "final.json")
-        if final is not None or not _runner_lock_held(dirfd):
-            if final is None:
-                print("[pureagy] ERROR runner is gone without final.json (run_dir=%s)" % path)
-                return EXIT_ERROR
+        if final is not None:
             _print_result_brief(final)
             print("[pureagy] CANCEL already-finished run_dir=%s" % path)
             _cleanup_supervisor_log(identity)
             return 0
+        try:
+            lock_held = _runner_lock_held(dirfd)
+        except _RunDirError as exc:
+            print("pureagy: %s" % exc, file=sys.stderr)
+            return EXIT_USAGE
+        if not lock_held:
+            print("[pureagy] ERROR runner is gone without final.json (run_dir=%s)" % path)
+            return EXIT_ERROR
         pgid = identity["pgid"]
         try:
             os.killpg(pgid, signal.SIGTERM)

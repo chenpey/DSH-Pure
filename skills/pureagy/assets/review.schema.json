@@ -32,7 +32,9 @@
           "impact": { "type": "string" },
           "recommendation": { "type": "string" },
           "confidence": { "type": "string", "enum": ["high", "medium", "low"] },
-          "specScope": { "type": "string", "enum": ["in-spec", "out-of-spec"] }
+          "specScope": { "type": "string", "enum": ["in-spec", "out-of-spec"] },
+          "reachability": { "type": "string", "enum": ["common", "plausible", "edge"] },
+          "e2eImpact": { "type": "string" }
         }
       }
     },

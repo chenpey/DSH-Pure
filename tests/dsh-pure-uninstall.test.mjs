@@ -769,8 +769,7 @@ test('a shim symlinked straight into the pnpm store is removed while the store c
   }
 })
 
-test('an unreadable AGENTS.md or cordis.patch.yml is reported and left untouched', () => {
-  if (process.getuid?.() === 0) return
+test('an unreadable AGENTS.md or cordis.patch.yml is reported and left untouched', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
   const fixture = makeFixture()
   try {
     const agents = join(fixture.dshHome, 'AGENTS.md')

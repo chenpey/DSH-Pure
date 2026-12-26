@@ -60,6 +60,12 @@
       "input": "API_KEY=",
       "localOutput": "API_KEY=",
       "webOutput": "API_KEY="
+    },
+    {
+      "name": "contextual-code-declaration",
+      "input": "const apiKey = defaultApiKeyProviderInstance",
+      "localOutput": "const apiKey = defaultApiKeyProviderInstance",
+      "webOutput": "const apiKey = defaultApiKeyProviderInstance"
     }
   ]
 }

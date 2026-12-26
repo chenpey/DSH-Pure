@@ -1,3 +1,9 @@
 # Generated esbuild output of `npm run build:client` (client/*.tsx + client/*.ts).
 # Marked generated so diffs, review surfaces and language stats ignore it.
 client/bundle.js linguist-generated=true -diff -text
+
+# Generated rules composition output of `npm run compose-rules` (rules/base.md + rules/profile-fullstack.md).
+rules/AGENTS.md linguist-generated=true
+
+# Generated review standard copy of `node scripts/sync-review-bar.mjs` (`skills/puredev/references/review-bar.md`).
+skills/pureagy/assets/review-bar.md linguist-generated=true text eol=lf

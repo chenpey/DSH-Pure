@@ -414,6 +414,7 @@ if (isMainModule(import.meta.url)) {
     process.exit(2)
   }
   const removable = plan.actions.filter(action => action.type !== 'keep')
+  console.log(`${apply ? '' : '[check] '}target  profile=${plan.profileDir} dshHome=${plan.dshHome}`)
   for (const action of plan.actions) console.log(`${apply ? '' : '[check] '}${formatAction(action)}`)
   if (removable.length === 0) {
     console.log('dsh-pure-uninstall: nothing to remove.')

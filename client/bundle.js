@@ -333,6 +333,7 @@ window.__ModuleLoader__.load({
     }
 
     // client/RoleModelSettings.tsx
+    var EMPTY_LIST = [];
     var AUX_ROLES = ROLE_META.filter((role) => !role.core);
     function roleMeta(key) {
       return ROLE_META.find((meta) => meta.key === key);
@@ -526,14 +527,20 @@ window.__ModuleLoader__.load({
           setSaving(false);
         }
       };
-      const dshAuthorized = Array.isArray(models?.dshAuthorized) ? models.dshAuthorized : [];
-      const dshCatalog = Array.isArray(models?.dshCatalog) ? models.dshCatalog : [];
+      const dshAuthorized = Array.isArray(models?.dshAuthorized) ? models.dshAuthorized : EMPTY_LIST;
+      const dshCatalog = Array.isArray(models?.dshCatalog) ? models.dshCatalog : EMPTY_LIST;
       const dshAuthorizedSource = models?.dshAuthorizedSource ?? "unknown";
       const dshSelectionEnabled = typeof models?.dshSelectionEnabled === "boolean" ? models.dshSelectionEnabled : null;
-      const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : [];
+      const agyModels = Array.isArray(models?.pureagyCli?.models) ? models.pureagyCli.models : EMPTY_LIST;
       const agyError = models?.pureagyCli?.error ?? null;
-      const dshAuthorizedSelectable = dshAuthorizedSource === "catalog_fallback" ? [] : dshAuthorized;
-      const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = buildDshModelGroups(dshCatalog, dshAuthorizedSelectable);
+      const dshAuthorizedSelectable = (0, import_react3.useMemo)(
+        () => dshAuthorizedSource === "catalog_fallback" ? [] : dshAuthorized,
+        [dshAuthorizedSource, dshAuthorized]
+      );
+      const { authorizedKeys: dshAuthorizedKeys, groups: dshGroups } = (0, import_react3.useMemo)(
+        () => buildDshModelGroups(dshCatalog, dshAuthorizedSelectable),
+        [dshCatalog, dshAuthorizedSelectable]
+      );
       const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 };
       const dirty = Boolean(config) && snapshotConfig(config) !== baseline;
       const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : [];
@@ -621,16 +628,25 @@ window.__ModuleLoader__.load({
     }) {
       const [audit, setAudit] = (0, import_react4.useState)(null);
       const [busy, setBusy] = (0, import_react4.useState)(false);
+      const mountedRef = (0, import_react4.useRef)(true);
+      (0, import_react4.useEffect)(() => {
+        mountedRef.current = true;
+        return () => {
+          mountedRef.current = false;
+        };
+      }, []);
       const refresh = (0, import_react4.useCallback)(async () => {
         setBusy(true);
         onError(null);
         try {
           const data = await rpc.getAudit();
+          if (!mountedRef.current) return;
           setAudit(data);
         } catch (err) {
+          if (!mountedRef.current) return;
           onError(err?.message ?? String(err));
         } finally {
-          setBusy(false);
+          if (mountedRef.current) setBusy(false);
         }
       }, [rpc, onError]);
       if (!audit) {

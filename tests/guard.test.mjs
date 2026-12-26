@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync,
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 import {
   apply as applyGuard,
   checkCommand,
@@ -14,7 +15,7 @@ import {
   loadRulePack,
   redactText,
 } from '../plugin/guard.js'
-import { GATEWAY_PLACEHOLDER_RE, findFixedSecret } from '../plugin/guard/rules.js'
+import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, sanitizeErrorObject, sanitizeJson } from '../plugin/guard/rules.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -1877,4 +1878,378 @@ test('checkCommand handles |& pipelines, sh -ce, and sensitive input redirects',
   const t0 = performance.now()
   isDirectAgyRunnerBashCommand('A="x" '.repeat(30) + 'foo')
   assert.ok(performance.now() - t0 < 100, 'PYTHON_INTERPRETER_RE must stay linear-time')
+})
+
+test('contextual-secret preserves source code expressions while still redacting bare/quoted secrets', () => {
+  const pack = loadRulePack()
+  const codeLines = [
+    'const contextualSecret = compileContextualSecret(data.contextualSecret)',
+    'const apiKey = config.auth.clientSecretKey',
+    'const accessToken = store.getAccessTokenValue()',
+    'const apiKey = defaultApiKeyProviderInstance',
+    'export const refreshToken = currentSessionRefreshTokenValue',
+    'return { apiKey: someLongCamelIdentifierName }',
+    'private apiKey: SomeVeryLongTypeName',
+    'public static readonly apiKey: SomeVeryLongTypeName',
+    'readonly apiKey: SomeVeryLongTypeName',
+    'function f(apiKey = someLongDefaultValueName) {}',
+    'export async function init({ apiKey = someLongDefaultValueName } = {}) {}',
+    'const cfg = {\n  apiKey: someLongCamelIdentifierName,\n  accessToken: getAccessToken(config.auth),\n}',
+  ]
+  for (const line of codeLines) {
+    assert.equal(redactText(line, pack.local), line, `source code must stay intact: ${line}`)
+  }
+  // Quoted pure-alpha strings on declaration lines are real string literals and stay redacted.
+  assert.equal(
+    redactText('const apiKey = "defaultApiKeyProviderInstance"', pack.local),
+    'const apiKey = "[REDACTED:contextual-secret]"',
+  )
+  assert.equal(
+    redactText("const apiKey = 'defaultApiKeyProviderInstance'", pack.local),
+    "const apiKey = '[REDACTED:contextual-secret]'",
+  )
+  // Real bare and quoted secrets (including paren, ::, dotted high-entropy tokens) are still redacted.
+  assert.equal(
+    redactText('clientSecret = AbCdEfGhIjKlMnOpQrSt1234', pack.local),
+    'clientSecret = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('clientSecret = AbCdEfGhIjKl(MnOpQrSt1234', pack.local),
+    'clientSecret = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('apiKey = prod::Ab12Cd34ef56Gh78', pack.local),
+    'apiKey = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('api_key = k9Xm2.Qp7Lr4.Tv8Wz1Xq9', pack.local),
+    'api_key = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('token = App.Web.ClientSecret9Xy2', pack.local),
+    'token = [REDACTED:contextual-secret]',
+  )
+  // Pure-alpha secrets outside JS/TS code lines (shell/YAML/logs/after `;`/escaped `\n`) must stay redacted.
+  assert.equal(
+    redactText('token = AbCdEfGhIj.KlMnOpQrSt.UvWxYzAbCd', pack.local),
+    'token = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('token = AbCdEfGhIjKl(MnOpQrStUvWx', pack.local),
+    'token = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('readonly API_TOKEN = AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'readonly API_TOKEN = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('export apiKey = AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'export apiKey = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('declare -x apiKey = AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'declare -x apiKey = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('api_key: AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'api_key: [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('api_key: AbCdEfGhIjKlMnOpQrStUvWx,', pack.local),
+    'api_key: [REDACTED:contextual-secret],',
+  )
+  assert.equal(
+    redactText('secret: AbCdEfGhIjKlMnOpQrStUvWx;', pack.local),
+    'secret: [REDACTED:contextual-secret];',
+  )
+  assert.equal(
+    redactText('INFO apiKey: AbCdEfGhIjKlMnOpQrStUvWx, user=bob', pack.local),
+    'INFO apiKey: [REDACTED:contextual-secret], user=bob',
+  )
+  assert.equal(
+    redactText('const x = 1; apiKey = AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'const x = 1; apiKey = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('const x = 1\\napiKey = AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'const x = 1\\napiKey = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('function f() {} apiKey = AbCdEfGhIjKlMnOpQrStUvWx', pack.local),
+    'function f() {} apiKey = [REDACTED:contextual-secret]',
+  )
+  assert.equal(
+    redactText('password = "P@ss(w0rd)1234567890Secret"', pack.local),
+    'password = "[REDACTED:contextual-secret]"',
+  )
+})
+
+test('contextual-secret does not exempt non-code heads, indented YAML, or unbalanced expressions', () => {
+  const pack = loadRulePack()
+  const secret = 'AbCdEfGhIjKlMnOpQrStUv'
+  const mustRedact = [
+    // Lines that merely start with a JS keyword word are shell/YAML/log prose, not code.
+    `declare const API_KEY=${secret}`,
+    `export const a=1 apiKey=${secret}`,
+    `export default API_KEY=${secret}`,
+    `return error from auth api_key=${secret}`,
+    `public endpoint failed token=${secret}`,
+    `private config loaded: secret=${secret}`,
+    `static fallback api_key: ${secret}`,
+    `override header bearer: ${secret}`,
+    `function call failed (api_key=${secret})`,
+    `readonly env loaded, api_key: ${secret}`,
+    // Indented YAML: snake_case key, no object-literal delimiter, or an upper-case value.
+    `  api_key: ${secret},`,
+    `  apiKey: ${secret}`,
+    // Incomplete expressions: unclosed `(`, stray `)`, word-like continuation.
+    'const apiKey = AbCdEfGhIjKl(MnOpQrStUvWx',
+    '  apiKey: AbCdEfGhIjKl(MnOpQrStUvWx,',
+    `  apiKey: ${secret}),`,
+    `const apiKey = ${secret} trailing prose`,
+  ]
+  for (const line of mustRedact) {
+    const out = redactText(line, pack.local)
+    assert.ok(out.includes('[REDACTED:'), `must be redacted: ${line} -> ${out}`)
+    assert.equal(out.includes(secret), false, `secret value must not survive: ${out}`)
+  }
+  // Complete JS/TS expressions on real declaration/field/property heads stay intact.
+  const mustKeep = [
+    '  accessToken: getAccessToken(config.auth, opts),',
+    '  apiKey: someLongCamelIdentifierName // note',
+    'function f(x = getDefault(), apiKey = someLongDefaultValueName) {}',
+    'constructor(private apiKey: SomeVeryLongTypeName) {}',
+    'declare apiKey: SomeVeryLongTypeName',
+    'const cfg = {\n  apiKey: someLongCamelIdentifierName,\n  accessToken: store.getAccessToken(config.auth),\n}',
+  ]
+  for (const line of mustKeep) {
+    assert.equal(redactText(line, pack.local), line, `source code must stay intact: ${line}`)
+  }
+})
+
+test('contextual-secret keeps digit-bearing tokens redacted on code lines, keeps CRLF code, and rejects unbalanced lines', () => {
+  const pack = loadRulePack()
+  const alnum = 'Xy8N1sQ0zLs2Th0Rt4Mx9Gv'
+  for (const line of [
+    `const apiKey = ${alnum}`,
+    `private apiKey: ${alnum}`,
+    `return { apiKey: ${alnum} }`,
+    `function f(apiKey = ${alnum}) {}`,
+    '  accessToken: Xy8N1sQ0zLs2Th0Rt4Mx9Gv,',
+  ]) {
+    assert.ok(redactText(line, pack.local).includes('[REDACTED:'), `digit-bearing token must stay redacted: ${line}`)
+  }
+  const alpha = 'QwErTyUiOpAsDfGhJkLzXc'
+  // A CRLF terminator is not a word character: code lines stay intact on Windows endings.
+  assert.equal(redactText(`const apiKey = ${alpha}\r\n`, pack.local), `const apiKey = ${alpha}\r\n`)
+  // A stray `)` anywhere on the line disqualifies the expression, however far away it is.
+  const stray = `const apiKey = ${alpha}${' '.repeat(300)})`
+  assert.ok(redactText(stray, pack.local).includes('[REDACTED:'), 'unbalanced line must be redacted')
+})
+
+test('contextual-secret keeps typed declarations and parameter defaults (anonymous or nested) intact', () => {
+  const pack = loadRulePack()
+  const alpha = 'QwErTyUiOpAsDfGhJkLzXc'
+  for (const line of [
+    'const apiKey: SomeVeryLongTypeName',
+    `function (apiKey = ${alpha}) {}`,
+    `function f(x = a(b(c)), apiKey = ${alpha}) {}`,
+  ]) {
+    assert.equal(redactText(line, pack.local), line, `source code must stay intact: ${line}`)
+  }
+})
+
+test('contextual-secret exempts an indented generic type but not an upper-case indented value', () => {
+  const pack = loadRulePack()
+  const keep = '  accessToken: Readonly<AccessTokenPayloadData>,'
+  assert.equal(redactText(keep, pack.local), keep, 'a generic type annotation is unambiguous code')
+  const yamlUpper = '  apiKey: AbCdEfGhIjKlMnOpQrStUv,'
+  assert.ok(redactText(yamlUpper, pack.local).includes('[REDACTED:'), 'an upper-case indented value stays redacted')
+})
+
+test('contextual-secret rejects parameter defaults once the function parameter list has closed', () => {
+  const pack = loadRulePack()
+  const value = 'default' + 'SecretValueForKey'
+  for (const line of [
+    `function f() { send(apiKey = ${value}) }`,
+    `function init() { auth(token = ${value}) }`,
+    `function f(a = b) && log(apiKey = ${value})`,
+    `function failed() (api_key=${value})`,
+  ]) {
+    assert.ok(redactText(line, pack.local).includes('[REDACTED:'), `must be redacted outside parameters: ${line}`)
+  }
+  for (const keep of [
+    'function f(apiKey = defaultSecretValueForKey) {',
+    `function f(x = a(b(c)), y = apiKey = ${value})`,
+  ]) {
+    assert.equal(redactText(keep, pack.local), keep, `parameter default must stay intact: ${keep}`)
+  }
+})
+
+test('contextual-secret paren balance ignores strings and comments', () => {
+  const pack = loadRulePack()
+  const call = 'lookupLongFunction(' + 'environment'
+  for (const line of [
+    `const apiKey = ${call} // )`,
+    `const apiKey = ${call}; console.log(")")`,
+    `const apiKey = ${call}; console.log(')')`,
+    `const apiKey = ${call}; console.log(\`)\`)`,
+    `const apiKey = ${call}; console.log("escaped \\" )")`,
+  ]) {
+    assert.ok(redactText(line, pack.local).includes('[REDACTED:'), `unbalanced code outside strings must be redacted: ${line}`)
+  }
+  assert.ok(call.length >= 20, 'call token must clear minLength so only paren balance decides')
+  const keep = `const apiKey = ${call})`
+  assert.equal(redactText(keep, pack.local), keep, 'balanced code expression must stay intact')
+  assert.ok(redactText(`const apiKey = ${call}`, pack.local).includes('[REDACTED:'), 'unbalanced code expression must be redacted')
+})
+
+test('contextual-secret rejects parameter defaults when strings and comments hide parens in the list', () => {
+  const pack = loadRulePack()
+  const value = 'default' + 'SecretValueForKey'
+  for (const line of [
+    // String literals and block comments are skipped by the paren scan, so the list closes
+    // right where it really closes and the later `send(` call is no longer a parameter default.
+    `function f(a = "(") { send(apiKey = ${value}) }`,
+    `function f(a = "escaped \\" (") { send(apiKey = ${value}) }`,
+    `function f(a /* ( */ = b) { send(apiKey = ${value}) }`,
+    // Regex literals are not a lexer state here: this one is kept redacted by the whole-line
+    // balance check (an extra `(` inside `/…/` leaves the line unbalanced), i.e. fail-closed.
+    `function f(re = /\\(/) { send(apiKey = ${value}) }`,
+  ]) {
+    const out = redactText(line, pack.local)
+    assert.ok(out.includes('[REDACTED:'), `must be redacted outside parameters: ${line}`)
+    assert.equal(out.includes(value), false, `token must not survive: ${out}`)
+  }
+  for (const keep of [
+    `function f(apiKey = ${value}) {}`,
+    `function f(x = a(b(c)), y = apiKey = ${value}) {}`,
+    `function f(a = "(", apiKey = ${value}) {}`,
+    `function (apiKey = ${value}) {}`,
+  ]) {
+    assert.equal(redactText(keep, pack.local), keep, `parameter default must stay intact: ${keep}`)
+  }
+})
+
+test('sanitizeJson and sanitizeErrorObject handle cycles without dropping sibling redaction', () => {
+  const pack = loadRulePack()
+  const token = 'Hz0I8zG9' + 'wWj0Ks7Qc8Uv4Rm'
+  const record = { detail: `token=${token}`, self: null }
+  record.self = record
+  const result = sanitizeJson(record, pack.local)
+  assert.equal(result.changed, true)
+  assert.notEqual(result.value, record)
+  assert.equal(result.value.self, result.value)
+  assert.ok(result.value.detail.includes('[REDACTED:'))
+  assert.equal(result.value.detail.includes(token), false)
+  const errorResult = sanitizeErrorObject(record, pack.local)
+  assert.notEqual(errorResult, record)
+  assert.equal(errorResult.self, errorResult)
+  assert.ok(errorResult.detail.includes('[REDACTED:'))
+  assert.equal(errorResult.detail.includes(token), false)
+  // Mutual and nested cycles must produce an all-copy graph with no plaintext back-edge.
+  const a = { label: `token=${token}` }
+  const b = { label: 'ok' }
+  a.peer = b
+  b.peer = a
+  b.self = b
+  const cycled = sanitizeJson(a, pack.local)
+  assert.equal(cycled.changed, true)
+  assert.notEqual(cycled.value, a)
+  assert.notEqual(cycled.value.peer, b)
+  assert.equal(cycled.value.peer.peer, cycled.value)
+  assert.equal(cycled.value.peer.self, cycled.value.peer)
+  const reachable = new Set()
+  const stack = [cycled.value]
+  while (stack.length > 0) {
+    const node = stack.pop()
+    if (node === null || typeof node !== 'object' || reachable.has(node)) continue
+    reachable.add(node)
+    for (const child of Object.values(node)) stack.push(child)
+  }
+  assert.equal(reachable.has(a), false)
+  assert.equal(reachable.has(b), false)
+  for (const node of reachable) {
+    for (const value of Object.values(node)) {
+      assert.ok(typeof value !== 'string' || !value.includes(token), 'no plaintext token reachable from copy graph')
+    }
+  }
+  // Acyclic unchanged inputs still return the original reference.
+  const acyclic = { nested: { label: 'ok' } }
+  assert.equal(sanitizeJson(acyclic, pack.local).value, acyclic)
+  // Shared redacted DAG nodes are memoized into one sanitized copy.
+  const shared = { label: `token=${token}` }
+  const dag = sanitizeJson({ left: shared, right: shared }, pack.local)
+  assert.equal(dag.changed, true)
+  assert.equal(dag.value.left, dag.value.right)
+  assert.equal(dag.value.left.label.includes(token), false)
+})
+
+test('sanitizeJson and sanitizeErrorObject leave binary views and buffers unexpanded', () => {
+  const pack = loadRulePack()
+  const token = 'Hz0I8zG9' + 'wWj0Ks7Qc8Uv4Rm'
+  const buf = Buffer.from('0123456789', 'utf8')
+  const typed = new Uint8Array([1, 2, 3, 4])
+  const arrayBuffer = new ArrayBuffer(16)
+  for (const binary of [buf, typed, arrayBuffer]) binary.extra = `token=${token}`
+  const record = { buf, typed, arrayBuffer, detail: `token=${token}` }
+  const result = sanitizeJson(record, pack.local)
+  assert.equal(result.changed, true)
+  assert.equal(result.value.buf, buf)
+  assert.equal(result.value.typed, typed)
+  assert.equal(result.value.arrayBuffer, arrayBuffer)
+  assert.ok(result.value.detail.includes('[REDACTED:'))
+  for (const binary of [buf, typed, arrayBuffer]) {
+    assert.deepEqual(sanitizeJson(binary, pack.local), { value: binary, changed: false })
+  }
+})
+
+test('sanitizeJson and sanitizeErrorObject redact Error name, message, and stack', () => {
+  const pack = loadRulePack()
+  const token = 'Hz0I8zG9' + 'wWj0Ks7Qc8Uv4Rm'
+  const error = new Error(`token=${token} failed`)
+  error.name = `TokenError token=${token}`
+  error.stack = `Error: token=${token}\n    at run (index.js:1:1)`
+  for (const out of [
+    sanitizeErrorObject(error, pack.local),
+    sanitizeJson(error, pack.local).value,
+  ]) {
+    assert.equal(Object.getPrototypeOf(out), Object.prototype)
+    for (const field of ['name', 'message', 'stack']) {
+      assert.equal(typeof out[field], 'string')
+      assert.equal(out[field].includes(token), false, `${field} must be redacted`)
+    }
+    assert.ok(out.message.includes('[REDACTED:'))
+    assert.ok(out.stack.includes('[REDACTED:'))
+    assert.ok(out.name.includes('[REDACTED:'), 'name must be redacted, not dropped')
+  }
+  const withExtra = new Error('clean message')
+  withExtra.stack = 'Error: clean message\n    at run (index.js:1:1)'
+  withExtra.extra = `token=${token}`
+  const out = sanitizeErrorObject(withExtra, pack.local)
+  assert.equal(out.message, 'clean message')
+  assert.ok(out.extra.includes('[REDACTED:'))
+  assert.equal('stack' in out, false, 'unchanged stack paths must not leak into a changed Error envelope')
+  const clean = new Error('clean message')
+  clean.stack = 'Error: clean message\n    at run (index.js:1:1)'
+  assert.equal(sanitizeErrorObject(clean, pack.local), clean)
+})
+
+test('sanitizeJson omits undefined Error fields, handles cross-realm Error, and keeps 2-arg signature', () => {
+  const pack = loadRulePack()
+  const token = 'Hz0I8zG9' + 'wWj0Ks7Qc8Uv4Rm'
+  const noStack = new Error('clean message')
+  noStack.stack = undefined
+  noStack.extra = `token=${token}`
+  for (const out of [sanitizeJson(noStack, pack.local).value, sanitizeErrorObject(noStack, pack.local)]) {
+    assert.equal('stack' in out, false, 'undefined stack must not be written')
+    assert.ok(Object.values(out).every(value => value !== undefined), 'no undefined value may be written')
+  }
+  const crossRealm = runInNewContext(`new Error("token=${token} failed")`)
+  assert.equal(crossRealm instanceof Error, false)
+  const crossOut = sanitizeErrorObject(crossRealm, pack.local)
+  assert.notEqual(crossOut, crossRealm)
+  assert.ok(crossOut.message.includes('[REDACTED:'))
+  assert.equal(crossOut.message.includes(token), false)
+  assert.equal(sanitizeJson.length, 2)
 })

@@ -7,7 +7,7 @@
 | scout（侦察） | `delegate_scout`（`roles.scout`） | 仅 `dsh_subagent` | 本地只读侦察（`read`/`glob`/`grep`） |
 | designer（设计） | `delegate_design`（`roles.design`） | `pureagy` / `dsh_subagent` | 见下方「设计角色」 |
 | developer（开发） | `delegate_dev`（`roles.dev`） | 仅 `dsh_subagent` | 见下方「开发角色」 |
-| reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `pureagy` / `dsh_subagent` | [role-review.md](role-review.md) |
+| reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `pureagy` / `dsh_subagent` | [review-bar.md](review-bar.md) |
 | researcher（调研） | `delegate_research`（`roles.research`） | 仅 `dsh_subagent` | 只读联网调研（`web_search`/`web_fetch`） |
 
 - `dsh_subagent` 由 `send_message`/`list_agents`/`interrupt_agent`/`wait_agent` 监督，按角色白名单 `tools.restrict` 隔离；无步数/调用数熔断上限。

@@ -26,7 +26,7 @@
 
 ## 设计者与隔离
 
-按 [模型配置](environment.md#模型与运行配置) 核 `designer`（`roles.design`，默认 `runner: "pureagy"` Host Runner；`dsh_subagent` 且 `provider`/`model` 为 `inherit` 时走主代理路由）；不可用按 [能力降级](workspace.md#能力降级与审查包) 停闸。前序 `design`/`demo` 落 `design.md` v1（已独立审计 `d=1`，否则补审）。走 [pureagy](pureagy.md) 只按模板落盘不改写。隔离见 [role-review](role-review.md#审查角色)；`designer` 为 `runner: "dsh_subagent"`、`reasoningEffort` 为 `inherit` 且 `provider`/`model` 均 `inherit`（同主代理路由与深度；深度默认 `high`，不显式配 `inherit` 即不算同路由）时主代理可续施工（标「设计者=主代理」）。
+按 [模型配置](environment.md#模型与运行配置) 核 `designer`（`roles.design`，默认 `runner: "pureagy"` Host Runner；`dsh_subagent` 且 `provider`/`model` 为 `inherit` 时走主代理路由）；不可用按 [能力降级](workspace.md#能力降级与审查包) 停闸。前序 `design`/`demo` 落 `design.md` v1（已独立审计 `d=1`，否则补审）。走 [pureagy](pureagy.md) 只按模板落盘不改写。隔离见 [review-bar](review-bar.md#审查角色)；`designer` 为 `runner: "dsh_subagent"`、`reasoningEffort` 为 `inherit` 且 `provider`/`model` 均 `inherit`（同主代理路由与深度；深度默认 `high`，不显式配 `inherit` 即不算同路由）时主代理可续施工（标「设计者=主代理」）。
 
 **外部终审设计**：外部交付的设计方案视为已终审定稿，按风险归入 `normal` 或 `full`，豁免设计门控与 `d/2`，直接进入施工与内部独立代码审查（除非用户明确要求按 [设计审查](#设计审查与建议通道) 复审）。已有设计文件直接引用原文件不另存副本，仅文本传入时落盘为任务目录 `design.md`（首行 `外部终审设计｜来源: <来源>｜时间: <时间>`，不套用下方 `vN` 版本行）。施工前核对仓库现状；遇前提错误、契约冲突或不可行时立即停写回报，不擅自修改设计契约。
 

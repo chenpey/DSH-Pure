@@ -2,7 +2,7 @@
  * Output redaction and sensitive-path filtering for tool results, shared by
  * the `tools/execute` and `tools/post-execute` hooks.
  */
-import { isPlainObject } from '../lib/shared.js'
+import { isRecord } from '../lib/shared.js'
 import { sanitizeContent, sanitizeErrorObject, sanitizeJson } from './rules.js'
 import { cwdOf, isSensitivePath } from './path-guard.js'
 
@@ -12,12 +12,12 @@ const LOCAL_CONTENT_TOOLS = new Set([
 const WEB_CONTENT_TOOLS = new Set(['web_search', 'web_fetch'])
 
 function filterSensitivePaths(tool, value, cwd, pack) {
-  if ((tool !== 'grep' && tool !== 'glob') || !isPlainObject(value)) return { value, changed: false }
+  if ((tool !== 'grep' && tool !== 'glob') || !isRecord(value)) return { value, changed: false }
   let changed = false
   const clone = structuredClone(value)
   if (tool === 'grep' && Array.isArray(clone.matches)) {
     const matches = clone.matches.filter(match =>
-      !(isPlainObject(match) && typeof match.path === 'string' && isSensitivePath(match.path, cwd, pack)))
+      !(isRecord(match) && typeof match.path === 'string' && isSensitivePath(match.path, cwd, pack)))
     if (matches.length !== clone.matches.length) {
       clone.matches = matches
       changed = true
@@ -59,7 +59,7 @@ export function evaluateToolResult({ exec, result, candidate, pack, logger, mode
   const patterns = isLocal ? pack.local : pack.web
   const cwd = cwdOf(exec)
   try {
-    const args = isPlainObject(exec?.arguments) ? exec.arguments : {}
+    const args = isRecord(exec?.arguments) ? exec.arguments : {}
     if (tool === 'read' || tool === 'read_image') {
       const value = candidate.hasValue ? candidate.value : result?.value
       const inputPath = typeof value?.path === 'string' ? value.path : args.file_path

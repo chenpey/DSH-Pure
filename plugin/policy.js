@@ -58,14 +58,27 @@ export function apply(ctx, config) {
   let globalSyncing = 0
   const pendingGlobalTasks = []
   let drainingPending = false
+  let pendingSync = false
+  let toolsChangeDepth = 0
 
   const drainPending = () => {
     if (drainingPending) return
     drainingPending = true
+    // shortcut: 32 sync passes per drain, raise if real external tool bursts exceed it
+    let syncBudget = 32
     try {
-      while (globalSyncing === 0 && pendingGlobalTasks.length > 0) {
-        const { task, fail } = pendingGlobalTasks.shift()
-        runGlobal(task, fail)
+      while (globalSyncing === 0 && (pendingGlobalTasks.length > 0 || (pendingSync && syncBudget > 0))) {
+        if (pendingGlobalTasks.length > 0) {
+          const { task, fail } = pendingGlobalTasks.shift()
+          runGlobal(task, fail)
+        } else {
+          pendingSync = false
+          syncBudget--
+          if (!disposed) runGlobal(runSyncPass, error => reportFailure('sync', error))
+        }
+      }
+      if (pendingSync && syncBudget === 0) {
+        ctx.logger?.warn?.(`dsh-pure policy (${presetId}): sync deferred for this instance; external tools/change is still pending after sync budget exhausted`)
       }
     } finally {
       drainingPending = false
@@ -91,8 +104,8 @@ export function apply(ctx, config) {
     }
     runGlobal(task, fail)
   }
-  // cua_run_code is a host-level CUA tool: excluded from tools.restrict({allow}) but
-  // intentionally permitted in deny/pre-execute fallbacks (consistent with the design allowlist).
+  // cua_run_code is a host-level CUA tool: excluded from tools.restrict({allow});
+  // the deny and pre-execute fallbacks filter on `allow` directly.
   const restrictAllow = allow.filter(name => name !== CUA_HOST_TOOL)
   if (restrictAllow.length === 0) {
     throw new TypeError('dsh-pure policy allow must name at least one restrictable tool')
@@ -105,6 +118,10 @@ export function apply(ctx, config) {
   const reportFailure = (label, error) => {
     ctx.logger?.warn?.(`dsh-pure policy (${presetId}): ${label} failed: ${messageOf(error)}`)
   }
+  const suppressToolsChange = fn => {
+    toolsChangeDepth++
+    try { return fn() } finally { toolsChangeDepth-- }
+  }
 
   const entries = new WeakMap()
   const live = new Set()
@@ -115,13 +132,14 @@ export function apply(ctx, config) {
   const drop = entry => {
     if (entry.removed) return
     entry.removed = true
+    entry.installed = false
     live.delete(entry)
     const agent = entry.ref.deref()
     if (agent !== undefined && entries.get(agent) === entry) entries.delete(agent)
     const dispose = entry.dispose
     entry.dispose = null
     if (typeof dispose === 'function') {
-      try { dispose() } catch {}
+      try { suppressToolsChange(() => dispose()) } catch {}
     }
   }
 
@@ -131,13 +149,27 @@ export function apply(ctx, config) {
   }
 
   /**
-   * Apply main-session allowlist only to main sessions (and verified user fork
-   * root sessions). Managed subagents are governed by `role-delegation.js`.
+   * Determine governance mode for an agent:
+   *  - `'govern'`: main session or verified user fork root under this preset
+   *  - `'ignore'`: different preset or managed subagent (governed by `role-delegation.js`)
+   *  - `'lockdown'`: fail-closed deny-all when preset/session classification throws
    */
-  const shouldGovernAgent = agent => {
-    if (presets.composedPreset(agent.ctx) !== presetId) return false
-    const kind = classifySession(agent).kind
-    return kind === 'main' || kind === 'user_fork_root'
+  const classifyGovernance = agent => {
+    let activePreset
+    try {
+      activePreset = presets.composedPreset(agent.ctx)
+    } catch (error) {
+      reportFailure(`composedPreset probe for ${agent?.id} (failing closed)`, error)
+      return 'lockdown'
+    }
+    if (activePreset !== presetId) return 'ignore'
+    try {
+      const kind = classifySession(agent).kind
+      return kind === 'main' || kind === 'user_fork_root' ? 'govern' : 'ignore'
+    } catch (error) {
+      reportFailure(`session classification for ${agent?.id} (failing closed)`, error)
+      return 'lockdown'
+    }
   }
 
   const registerScopeCleanup = agent => {
@@ -154,9 +186,7 @@ export function apply(ctx, config) {
 
   const installPreExecuteFallback = (agent, entry) => {
     if (typeof agent.ctx?.on !== 'function') return false
-    // `cua_run_code` is a host-level CUA tool that is permitted in the main allowlist
-    // (see SpecDesign.md §4: CUA read-through is closed by disabling ui-cua or a
-    // separate profile). It is intentionally allowed here to match the deny path.
+    // Filter on the configured allowlist directly, matching the deny fallback.
     const allowedSet = new Set(allow)
     const disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {
       const toolName = exec?.name
@@ -174,43 +204,56 @@ export function apply(ctx, config) {
     return true
   }
 
-  const installFallback = (agent, entry, allowError, inheritedDeny = []) => {
+  const installFallback = (agent, entry, allowError, inheritedDeny = [], replacing = null) => {
+    // A live restriction layer filters `tools.getAll()`, so probing while the entry
+    // being replaced is still active would see too few tools — a needlessly narrow
+    // allow set, or a deny set that lets non-allowlist tools through. Release that
+    // layer for the probe and put it back when nothing could be installed.
+    const restoreReplaced = replacing ? releaseLayer(agent, replacing) : null
     let lastError = allowError
+    let installed = false
     try {
-      const visible = agent.ctx.tools.getAll(agent).map(tool => tool.name)
-      const ownVisible = restrictAllow.filter(name => visible.includes(name))
       try {
-        entry.dispose = agent.ctx.tools.restrict({ allow: ownVisible })
-        entry.kind = ownVisible.length === restrictAllow.length ? 'allow' : 'subset'
-        entry.installed = true
-        return
-      } catch (error) {
-        lastError = error
-      }
-      const nonOwn = [...new Set([
-        ...inheritedDeny,
-        ...FORBIDDEN_TOOLS,
-        ...visible.filter(name => name !== CUA_HOST_TOOL && !allow.includes(name)),
-      ])]
-      if (nonOwn.length > 0) {
+        const visible = agent.ctx.tools.getAll(agent).map(tool => tool.name)
+        const ownVisible = restrictAllow.filter(name => visible.includes(name))
         try {
-          entry.dispose = agent.ctx.tools.restrict({ deny: nonOwn })
-          entry.deny = nonOwn
-          entry.kind = 'deny'
+          applyLayer(agent, entry, { allow: ownVisible })
+          entry.kind = ownVisible.length === restrictAllow.length ? 'allow' : 'subset'
           entry.installed = true
+          installed = true
           return
         } catch (error) {
           lastError = error
         }
+        const nonOwn = [...new Set([
+          ...inheritedDeny,
+          ...FORBIDDEN_TOOLS,
+          ...visible.filter(name => !allow.includes(name)),
+        ])]
+        if (nonOwn.length > 0) {
+          try {
+            applyLayer(agent, entry, { deny: nonOwn })
+            entry.deny = nonOwn
+            entry.kind = 'deny'
+            entry.installed = true
+            installed = true
+            return
+          } catch (error) {
+            lastError = error
+          }
+        }
+      } catch (error) {
+        lastError = error
       }
-    } catch (error) {
-      lastError = error
-    }
-    ctx.logger?.warn?.(`dsh-pure policy (${presetId}) could not restrict tools for ${agent.id}, installing pre-execute fail-closed guard: ${messageOf(lastError)}`)
-    if (!installPreExecuteFallback(agent, entry)) {
-      const reason = `dsh-pure policy (${presetId}) could not restrict tools or install pre-execute fail-closed guard for ${agent.id}: ${messageOf(lastError)}`
-      ctx.logger?.warn?.(reason)
-      throw new Error(reason)
+      ctx.logger?.warn?.(`dsh-pure policy (${presetId}) could not restrict tools for ${agent.id}, installing pre-execute fail-closed guard: ${messageOf(lastError)}`)
+      if (!installPreExecuteFallback(agent, entry)) {
+        const reason = `dsh-pure policy (${presetId}) could not restrict tools or install pre-execute fail-closed guard for ${agent.id}: ${messageOf(lastError)}`
+        ctx.logger?.warn?.(reason)
+        throw new Error(reason)
+      }
+      installed = true
+    } finally {
+      if (!installed) restoreReplaced?.()
     }
   }
 
@@ -221,33 +264,119 @@ export function apply(ctx, config) {
     removed: false,
     dispose: null,
     deny: [],
+    layer: null,
   })
 
-  const buildEntry = (agent, entry, inheritedDeny = []) => {
-    try {
-      entry.dispose = agent.ctx.tools.restrict({ allow: restrictAllow })
-      entry.kind = 'allow'
-      entry.installed = true
-    } catch (allowError) {
-      installFallback(agent, entry, allowError, inheritedDeny)
+  // Apply one restriction layer and remember what was applied so the layer can be
+  // released for a probe and re-applied if the replacement fails.
+  const applyLayer = (agent, entry, spec) => {
+    entry.dispose = suppressToolsChange(() => agent.ctx.tools.restrict(spec))
+    entry.layer = spec
+  }
+
+  /**
+   * Temporarily release a restriction layer, returning a callback that re-applies it
+   * (or `null` when that entry owns no layer). The callback returns whether restoring
+   * succeeded; the caller must invoke it if it could not install a replacement.
+   */
+  const releaseLayer = (agent, entry) => {
+    const spec = entry.layer
+    const dispose = entry.dispose
+    if (!spec || typeof dispose !== 'function') return null
+    entry.dispose = null
+    entry.installed = false
+    try { suppressToolsChange(() => dispose()) } catch { /* the layer is already gone */ }
+    return () => {
+      try {
+        entry.dispose = suppressToolsChange(() => agent.ctx.tools.restrict(spec))
+        entry.layer = spec
+        entry.installed = true
+        return true
+      } catch (error) {
+        entry.layer = null
+        entry.installed = false
+        reportFailure(`layer restore for ${agent.id}`, error)
+        return false
+      }
     }
   }
 
-  const install = (agent, inheritedDeny = []) => {
-    if (installing.has(agent) || entries.has(agent)) return
+  const installPreExecuteDenyAll = (agent, entry) => {
+    if (typeof agent.ctx?.on !== 'function') return false
+    const disposer = agent.ctx.on('tools/pre-execute', async exec => ({
+      kind: 'deny',
+      reason: `dsh-pure policy (${presetId}) fail-closed lockdown denied tool "${String(exec?.name)}"`,
+    }))
+    entry.dispose = typeof disposer === 'function' ? disposer : null
+    entry.kind = 'lockdown'
+    entry.installed = true
+    return true
+  }
+
+  const buildLockdownEntry = (agent, entry) => {
+    try {
+      applyLayer(agent, entry, { allow: [] })
+      entry.kind = 'lockdown'
+      entry.installed = true
+      return
+    } catch (restrictError) {
+      ctx.logger?.warn?.(`dsh-pure policy (${presetId}) lockdown restrict failed for ${agent.id}, installing pre-execute deny-all guard: ${messageOf(restrictError)}`)
+      if (!installPreExecuteDenyAll(agent, entry)) {
+        const reason = `dsh-pure policy (${presetId}) could not lock down tools for ${agent.id}: ${messageOf(restrictError)}`
+        ctx.logger?.warn?.(reason)
+        throw new Error(reason)
+      }
+    }
+  }
+
+  const buildEntry = (agent, entry, inheritedDeny = [], replacing = null) => {
+    try {
+      applyLayer(agent, entry, { allow: restrictAllow })
+      entry.kind = 'allow'
+      entry.installed = true
+    } catch (allowError) {
+      installFallback(agent, entry, allowError, inheritedDeny, replacing)
+    }
+  }
+
+  // Release the failed replacement and keep (or restore) the entry it was meant to
+  // replace, so a failing install never leaves an agent without a restriction.
+  const abandonReplacement = (agent, entry, replacing) => {
+    drop(entry)
+    if (!replacing) return
+    if (replacing.installed) entries.set(agent, replacing)
+    else drop(replacing)
+  }
+
+  /**
+   * Install a restriction entry. `replacing` swaps an existing entry: the new
+   * restriction is applied *before* the old one is released, because DSH
+   * `tools.restrict()` layers intersect (and are removed by identity), so a
+   * failing install can never leave the agent unrestricted. The one exception is
+   * `installFallback`'s probe, which must run against an unfiltered `tools.getAll()`
+   * and therefore releases the old layer first — restoring it if it still fails.
+   */
+  const install = (agent, inheritedDeny = [], { lockdown = false, replacing = null } = {}) => {
+    if (installing.has(agent)) return
+    if (entries.has(agent) && entries.get(agent) !== replacing) return
     installing.add(agent)
     const entry = makeEntry(agent)
     entries.set(agent, entry)
     live.add(entry)
     try {
-      buildEntry(agent, entry, inheritedDeny)
+      if (lockdown) {
+        buildLockdownEntry(agent, entry)
+      } else {
+        buildEntry(agent, entry, inheritedDeny, replacing)
+      }
       if (!entry.installed) {
-        drop(entry)
+        abandonReplacement(agent, entry, replacing)
         return
       }
+      if (replacing) drop(replacing)
       registerScopeCleanup(agent)
     } catch (error) {
-      drop(entry)
+      abandonReplacement(agent, entry, replacing)
       throw error
     } finally {
       installing.delete(agent)
@@ -255,55 +384,69 @@ export function apply(ctx, config) {
   }
 
   const refreshIfNeeded = (agent, entry) => {
-    if (entry.kind !== 'subset' && entry.kind !== 'deny') return
+    if (entry.kind !== 'subset' && entry.kind !== 'deny' && entry.kind !== 'pre-execute-fallback') return
+    // A fallback hook whose `ctx.on()` returned no disposer cannot be unregistered, so
+    // retrying would stack one leaked hook per pass; leave that agent on its hook.
+    if (entry.kind === 'pre-execute-fallback' && entry.dispose === null) return
     const prevDeny = [...entry.deny]
-    drop(entry)
-    install(agent, prevDeny)
+    install(agent, prevDeny, { replacing: entry })
   }
 
-  let pendingSync = false
-  const sync = () => {
-    if (disposed) return
-    if (globalSyncing > 0) {
-      pendingSync = true
+  /**
+   * Apply one agent's governance mode: install the main allowlist, upgrade to a
+   * fail-closed lockdown, or release the entry. Shared by `sync()` and
+   * `agent/created` so a lockdown always replaces an existing allow entry
+   * instead of being skipped when the entry is already present.
+   */
+  const governAgent = agent => {
+    const mode = classifyGovernance(agent)
+    if (mode === 'ignore') {
+      if (entries.has(agent)) disposeFor(agent)
       return
     }
-    runGlobal(() => {
-      for (const entry of [...live]) {
-        if (entry.ref.deref() === undefined) drop(entry)
-      }
-      const agents = getService(ctx, 'agents')
-      if (agents === undefined) return
-      const list = agents.list()
-      const liveAgents = new Set(list)
-      for (const agent of list) {
-        if (installing.has(agent)) continue
-        try {
-          if (!shouldGovernAgent(agent)) {
-            if (entries.has(agent)) disposeFor(agent)
-            continue
-          }
-          const existing = entries.get(agent)
-          if (!existing) {
-            install(agent)
-          } else {
-            refreshIfNeeded(agent, existing)
-          }
-        } catch (error) {
-          ctx.logger?.warn?.(`dsh-pure policy (${presetId}): sync failed for agent ${agent?.id}: ${messageOf(error)}`)
-        }
-      }
-      for (const entry of [...live]) {
-        const agent = entry.ref.deref()
-        if (agent === undefined || (!liveAgents.has(agent) && !installing.has(agent))) {
-          drop(entry)
-        }
-      }
-    }, error => reportFailure('sync', error))
-    if (pendingSync) {
-      pendingSync = false
-      sync()
+    const existing = entries.get(agent)
+    if (mode === 'lockdown') {
+      if (existing && existing.kind === 'lockdown') return
+      install(agent, [], { lockdown: true, replacing: existing ?? null })
+      return
     }
+    if (!existing) {
+      install(agent)
+    } else if (existing.kind === 'lockdown') {
+      install(agent, [], { replacing: existing })
+    } else {
+      refreshIfNeeded(agent, existing)
+    }
+  }
+
+  const runSyncPass = () => {
+    for (const entry of [...live]) {
+      if (entry.ref.deref() === undefined) drop(entry)
+    }
+    const agents = getService(ctx, 'agents')
+    if (agents === undefined) return
+    const list = agents.list()
+    const liveAgents = new Set(list)
+    for (const agent of list) {
+      if (installing.has(agent)) continue
+      try {
+        governAgent(agent)
+      } catch (error) {
+        ctx.logger?.warn?.(`dsh-pure policy (${presetId}): sync failed for agent ${agent?.id}: ${messageOf(error)}`)
+      }
+    }
+    for (const entry of [...live]) {
+      const agent = entry.ref.deref()
+      if (agent === undefined || (!liveAgents.has(agent) && !installing.has(agent))) {
+        drop(entry)
+      }
+    }
+  }
+
+  const sync = () => {
+    if (disposed) return
+    pendingSync = true
+    if (globalSyncing === 0) drainPending()
   }
 
   ctx.effect?.(() => () => {
@@ -316,9 +459,8 @@ export function apply(ctx, config) {
   ctx.on('agent/created', ({ agent }) => {
     if (disposed || agent === null || typeof agent !== 'object') return
     runExclusive(() => {
-      if (disposed || !shouldGovernAgent(agent)) return
-      if (entries.has(agent) || installing.has(agent)) return
-      install(agent)
+      if (disposed || installing.has(agent)) return
+      governAgent(agent)
     }, error => reportFailure(`agent/created for ${agent?.id}`, error))
   })
 
@@ -327,6 +469,7 @@ export function apply(ctx, config) {
   })
 
   ctx.on('tools/change', () => {
+    if (toolsChangeDepth > 0) return
     sync()
   })
 

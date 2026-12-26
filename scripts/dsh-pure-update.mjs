@@ -12,9 +12,11 @@ import { existsSync, readFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { homedir } from 'node:os'
 import { PNPM_BINARY_RE, PNPM_CMD_LAUNCHER_RE, PNPM_JS_ENTRY_RE, resolveDshHome } from './lib/cli-utils.mjs'
+import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
 
+const PACKAGE_NAME = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).name
 const profileDir = process.cwd()
-const packageDir = join(profileDir, 'node_modules', '@local', 'dsh-pure')
+const packageDir = join(profileDir, 'node_modules', ...PACKAGE_NAME.split('/'))
 const packageFile = join(packageDir, 'package.json')
 
 function readVersion() {
@@ -47,17 +49,17 @@ if (!npmExecPath) {
 // pnpm's npm_execpath is a JS entry runnable via node; other launchers (native pnpm binary,
 // or npm/yarn exec paths) are rejected explicitly instead of being fed to node.
 let command = process.execPath
-let commandArgs = [npmExecPath, 'update', '@local/dsh-pure']
+let commandArgs = [npmExecPath, 'update', PACKAGE_NAME]
 if (!pnpmJsEntry) {
   const launcher = basename(npmExecPath)
   if (PNPM_BINARY_RE.test(launcher)) {
     command = npmExecPath
-    commandArgs = ['update', '@local/dsh-pure']
+    commandArgs = ['update', PACKAGE_NAME]
   } else if (PNPM_CMD_LAUNCHER_RE.test(launcher)) {
     // Windows `pnpm.cmd` is a shell wrapper: spawning it without a shell fails
     // (EINVAL on Node >= 22.19) and a shell would be an injection surface, so it is
     // reported instead of attempted. Other non-pnpm launchers keep the generic error.
-    console.error(`dsh-pure-update: 检测到 Windows pnpm.cmd（${npmExecPath}）：它是 shell 包装脚本，不经 shell 无法直接启动；请通过 pnpm 的 JS 入口（pnpm.cjs / pnpm.mjs）或合适的 shell 运行 dsh-pure-update，或直接运行 pnpm update @local/dsh-pure 后执行 dsh-pure-sync --apply`)
+    console.error(`dsh-pure-update: 检测到 Windows pnpm.cmd（${npmExecPath}）：它是 shell 包装脚本，不经 shell 无法直接启动；请通过 pnpm 的 JS 入口（pnpm.cjs / pnpm.mjs）或合适的 shell 运行 dsh-pure-update，或直接运行 pnpm update ${PACKAGE_NAME} 后执行 dsh-pure-sync --apply`)
     process.exit(1)
   } else {
     console.error(`dsh-pure-update: npm_execpath 不是 pnpm 入口（${npmExecPath}）；请通过 pnpm 执行 dsh-pure-update`)
@@ -78,7 +80,7 @@ if (result.status !== 0) process.exit(result.status ?? 1)
 
 const after = readVersion()
 if (after === '') {
-  console.log('DSH-Pure 版本：未知（未找到已安装的 @local/dsh-pure）')
+  console.log(`DSH-Pure 版本：未知（未找到已安装的 ${PACKAGE_NAME}）`)
 } else if (before === after) {
   console.log(`DSH-Pure 版本未变化：${after}`)
 } else {

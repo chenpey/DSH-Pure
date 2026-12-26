@@ -61,7 +61,12 @@ function errorResult(message) {
   })
 }
 
+export const MAX_INPUT_BYTES = 64 * 1024
+
 function parseCommandEnvelope(rawInput, { allowEmpty = false, defaultOp = null } = {}) {
+  if (typeof rawInput === 'string' && Buffer.byteLength(rawInput, 'utf8') > MAX_INPUT_BYTES) {
+    return { ok: false, error: `Input envelope exceeded ${MAX_INPUT_BYTES} bytes` }
+  }
   const trimmed = typeof rawInput === 'string' ? rawInput.trim() : ''
   if (trimmed === '') {
     if (allowEmpty) return { ok: true, envelope: { schemaVersion: SCHEMA_VERSION, op: defaultOp } }

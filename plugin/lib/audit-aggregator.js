@@ -5,7 +5,7 @@
  * services; never returns prompts, model output or tool output.
  */
 import { getService } from '../ctx-service.js'
-import { MAX_PAYLOAD_BYTES, isPlainObject, readSessionEvents } from './shared.js'
+import { MAX_PAYLOAD_BYTES, isRecord, readSessionEvents } from './shared.js'
 
 export const AUDIT_TARGET_BYTES = 4096
 // The `/pure-audit` command returns `{"schemaVersion":1,"ok":true,"data":…}`, and
@@ -36,7 +36,7 @@ function aggregateToolEvents(events) {
 
   for (const ev of events ?? []) {
     if (!ev || typeof ev !== 'object') continue
-    const data = isPlainObject(ev.data) ? ev.data : ev
+    const data = isRecord(ev.data) ? ev.data : ev
     const type = ev.type
     const timestamp = typeof ev.time === 'number'
       ? ev.time

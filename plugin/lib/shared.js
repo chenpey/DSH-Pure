@@ -32,6 +32,22 @@ export const COMMAND_NAME_RE = /^[a-z][a-z0-9_-]*$/
 export const MANAGED_MARKER = '<!-- dsh-pure:managed'
 
 export function isPlainObject(value) {
+  if (value === null || typeof value !== 'object') return false
+  try {
+    const proto = Object.getPrototypeOf(value)
+    return proto === Object.prototype || proto === null
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Lenient record check for host-supplied payloads (tool arguments, tool results,
+ * session events): any non-null, non-array object counts, so a class instance or a
+ * cross-realm object can never silently downgrade a guardrail or an audit count.
+ * Use `isPlainObject` for config/JSON validation instead.
+ */
+export function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 

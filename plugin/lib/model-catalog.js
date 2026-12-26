@@ -183,17 +183,8 @@ export function createModelCatalog(ctx, internals = {}) {
       return undefined
     }
     try {
-      // Compatibility with shims/tests that expose an explicit allowlist method.
-      if (subagents && typeof subagents.listAuthorizedModels === 'function') {
-        const list = await subagents.listAuthorizedModels()
-        return { models: Array.isArray(list) ? list : [], source: 'allowlist', enabled: true, defaultRoute: readDefaultRoute() }
-      }
-      if (subagents && typeof subagents.getModelSelectionAllowlist === 'function') {
-        const list = await subagents.getModelSelectionAllowlist()
-        return { models: Array.isArray(list) ? list : [], source: 'allowlist', enabled: true, defaultRoute: readDefaultRoute() }
-      }
-      // DSH 0.3.x Host setting service. `allowedRoutes()` returns the live
-      // authorized routes, or undefined when explicit selection is disabled.
+      // DSH 0.3.x Host setting service (authoritative). `allowedRoutes()` returns
+      // the live authorized routes, or undefined when explicit selection is disabled.
       if (selection && typeof selection.allowedRoutes === 'function') {
         const routes = selection.allowedRoutes()
         const defaultRoute = readDefaultRoute()
@@ -211,6 +202,15 @@ export function createModelCatalog(ctx, internals = {}) {
         // only parent inheritance is authorized. A generic catalog must never
         // be presented as an authorized allowlist.
         return { models: [], source: 'allowlist', enabled: false, defaultRoute }
+      }
+      // Compatibility fallback for shims/tests that expose an explicit allowlist method.
+      if (subagents && typeof subagents.listAuthorizedModels === 'function') {
+        const list = await subagents.listAuthorizedModels()
+        return { models: Array.isArray(list) ? list : [], source: 'allowlist', enabled: true, defaultRoute: readDefaultRoute() }
+      }
+      if (subagents && typeof subagents.getModelSelectionAllowlist === 'function') {
+        const list = await subagents.getModelSelectionAllowlist()
+        return { models: Array.isArray(list) ? list : [], source: 'allowlist', enabled: true, defaultRoute: readDefaultRoute() }
       }
       if (allowCatalogFallback && catalog && typeof catalog.list === 'function') {
         const list = await catalog.list()
