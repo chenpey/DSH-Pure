@@ -251,18 +251,19 @@ test('buildCordisConfigSchema supplies defaults for every provider shape and nev
   assert.ok(schema)
   assert.equal(requiredCalls, 0, 'provider fields must use defaults instead of required()')
   assert.deepEqual(schema._default, {})
-  assert.ok(schema._fields.roles._default && typeof schema._fields.roles._default === 'object')
-  assert.ok(schema._fields.workflow._default)
-  assert.equal(schema._fields.workflow._default.maxActiveShards, 6)
+  const rootFields = schema._inner._union[0]._fields
+  assert.ok(rootFields.roles._default && typeof rootFields.roles._default === 'object')
+  assert.ok(rootFields.workflow._default)
+  assert.equal(rootFields.workflow._default.maxActiveShards, 6)
   // Transform inners must be Schema.any(): Schemastery resolves the inner schema before
   // the callback, so an inner object would throw on legacy non-object values and block
   // plugin startup. `preserve` keeps the callback single-invocation (no duplicate warnings).
   // The `roles` container itself is a union whose first member resolves every role, so a
   // non-object container passes through untouched for `apply()` to report and recover.
-  const roleNodes = schema._fields.roles._union[0]._fields
-  assert.equal(schema._fields.roles._union[1]._any, true)
-  assert.equal(schema._fields.workflow._inner._any, true)
-  assert.equal(schema._fields.workflow._preserve, true)
+  const roleNodes = rootFields.roles._union[0]._fields
+  assert.equal(rootFields.roles._union[1]._any, true)
+  assert.equal(rootFields.workflow._inner._any, true)
+  assert.equal(rootFields.workflow._preserve, true)
   for (const role of ['scout', 'design', 'designReview', 'dev', 'review', 'standaloneReview', 'research']) {
     const roleNode = roleNodes[role]
     assert.equal(roleNode._inner._any, true, `role ${role} transform inner must accept any persisted value`)
@@ -294,12 +295,42 @@ test('buildCordisConfigSchema supplies defaults for every provider shape and nev
     assert.equal(Object.hasOwn(recoveredCross, 'maxSteps'), false)
   }
   // Workflow transform recovers out-of-range ints and drops unknown keys with warnings.
-  const wfNode = schema._fields.workflow
+  const wfNode = rootFields.workflow
   assert.equal(typeof wfNode._transform, 'function')
   const recoveredWf = wfNode._transform({ defaultReviewRounds: 0, defaultDesignRounds: 5, maxActiveShards: 99, retiredFlag: true })
   assert.deepEqual(recoveredWf, { defaultReviewRounds: 2, defaultDesignRounds: 5, maxActiveShards: 6 })
   assert.ok(loaderWarnings.some(w => /ignored unknown field\(s\): maxSteps/u.test(w)))
   assert.ok(loaderWarnings.some(w => /workflow\.defaultReviewRounds had invalid value 0/u.test(w)))
+  // `models` is recovered per entry (phase 1) and the root transform then applies phase 2.
+  const modelsNode = rootFields.models
+  assert.equal(modelsNode._inner._any, true)
+  assert.equal(modelsNode._preserve, true)
+  assert.deepEqual(modelsNode._default, {})
+  const recoveredModels = modelsNode._transform({
+    good: {
+      routes: [
+        { days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] },
+        { candidates: [{ provider: 'magpie', model: 'fb' }] },
+      ],
+    },
+    noFallback: { routes: [{ days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] }] },
+  })
+  assert.deepEqual(Object.keys(recoveredModels), ['good'])
+  assert.equal(recoveredModels.good.routes.length, 2)
+  assert.ok(loaderWarnings.some(w => /models\.noFallback dropped/u.test(w)))
+  // Root transform phase 2: a legal `auto` role survives, an unknown logical model falls back.
+  const rootTransform = schema._transform
+  const routed = rootTransform({
+    roles: {
+      dev: { provider: 'auto', model: 'good', reasoningEffort: 'high' },
+      scout: { provider: 'auto', model: 'gone' },
+    },
+    workflow: { defaultReviewRounds: 2, defaultDesignRounds: 2, maxActiveShards: 6 },
+    models: recoveredModels,
+  })
+  assert.deepEqual({ ...routed.roles.dev }, { provider: 'auto', model: 'good', reasoningEffort: 'high' })
+  assert.equal(routed.roles.scout.provider, 'inherit')
+  assert.ok(loaderWarnings.some(w => /roles\.scout fell back to defaults/u.test(w)))
   // Cordis schema transform must pass legal agy shapes and reject agy + non-inherit effort on strict writes.
   assert.deepEqual(designNode._transform({ provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }), {
     provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200,
@@ -819,7 +850,7 @@ test('loader warnings summarize invalid provider strings instead of echoing them
   }
   const schema = buildCordisConfigSchema(Schema, { warn: msg => warnings.push(msg) })
   const secretProvider = `1${secretRunner}`
-  const recovered = schema._fields.roles._union[0]._fields.dev._transform({ provider: secretProvider, model: 'deepseek-r1' })
+  const recovered = schema._inner._union[0]._fields.roles._union[0]._fields.dev._transform({ provider: secretProvider, model: 'deepseek-r1' })
   assert.equal(recovered.provider, 'inherit')
   assert.equal(recovered.model, 'deepseek-r1')
   assert.ok(warnings.some(w => w.includes('not a valid provider id') && w.includes(`length=${secretProvider.length}`)))
@@ -917,4 +948,189 @@ test('applyConfig load recovery summarizes dropped invalid fields in one warning
   assert.ok(warnings[0].includes(`string(length=${secret.length})`))
   assert.ok(warnings[0].includes('roles.dev.totalTimeoutSec'))
   assert.ok(!warnings[0].includes(secret) && !warnings[0].includes('sk-live-secret-effort'))
+})
+
+const ROUTED_MODELS = () => ({
+  'deepseek-v4.1-flash': {
+    timeZone: 'Asia/Shanghai',
+    routes: [
+      {
+        name: 'weekday-peak',
+        days: [1, 2, 3, 4, 5],
+        windows: [['09:00', '12:00'], ['22:00', '02:00']],
+        candidates: [
+          { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-eco-1214' },
+          { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 900 },
+        ],
+      },
+      { name: 'off-peak', candidates: [{ provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash' }] },
+    ],
+  },
+})
+
+test('models routing table enforces the frozen schema rules on write', () => {
+  const models = normalizePureConfig({ models: ROUTED_MODELS() }).models
+  const model = models['deepseek-v4.1-flash']
+  assert.equal(model.timeZone, 'Asia/Shanghai')
+  assert.deepEqual([...model.routes[0].days], [1, 2, 3, 4, 5])
+  assert.deepEqual(model.routes[0].windows.map(window => [...window]), [['09:00', '12:00'], ['22:00', '02:00']])
+  assert.deepEqual({ ...model.routes[0].candidates[1] }, {
+    provider: 'agy',
+    model: 'gemini-helium-high',
+    reasoningEffort: 'inherit',
+    totalTimeoutSec: 900,
+  })
+  assert.equal(model.routes[0].candidates[0].reasoningEffort, DEFAULT_ROLE_EFFORT)
+
+  const accept = mutate => {
+    const next = ROUTED_MODELS()
+    mutate(next['deepseek-v4.1-flash'])
+    return normalizePureConfig({ models: next })
+  }
+  // timeZone is optional (omitted = host local), days are deduped, and a
+  // cross-midnight window (start > end) is legal.
+  assert.equal(Object.hasOwn(accept(m => { delete m.timeZone }).models['deepseek-v4.1-flash'], 'timeZone'), false)
+  assert.deepEqual([...accept(m => { m.routes[0].days = [1, 1, 3] }).models['deepseek-v4.1-flash'].routes[0].days], [1, 3])
+
+  const reject = (mutate, pattern, label) => {
+    assert.throws(() => accept(mutate), pattern, label)
+  }
+  reject(m => { m.retries = 3 }, /models\.deepseek-v4\.1-flash has unknown field "retries"/u, 'unknown model field')
+  reject(m => { m.routes = [] }, /routes must be a non-empty array/u, 'empty routes')
+  reject(m => { delete m.routes }, /routes must be a non-empty array/u, 'missing routes')
+  reject(m => { m.routes = m.routes.slice(0, 1) }, /exactly one fallback route .* found 0/u, 'missing fallback route')
+  reject(m => { m.routes = [m.routes[1], m.routes[0]] }, /fallback route must be the last route/u, 'fallback not last')
+  reject(m => { m.routes.push({ name: 'second-fallback', candidates: [{ provider: 'magpie', model: 'x' }] }) }, /found 2/u, 'two fallback routes')
+  reject(m => { m.routes[0].days = [0, 1] }, /days must contain integers in 1\.\.7/u, 'day out of range')
+  reject(m => { m.routes[0].days = [] }, /days must be a non-empty array/u, 'empty days')
+  reject(m => { m.routes[0].windows = [['9:00', '12:00']] }, /windows entries must be "HH:MM"/u, 'window format')
+  reject(m => { m.routes[0].windows = [['09:00', '09:00']] }, /windows entries must have different start and end/u, 'equal start/end')
+  reject(m => { m.routes[0].windows = [['09:00']] }, /windows entries must be \[start, end\]/u, 'window arity')
+  reject(m => { m.routes[0].candidates = [] }, /candidates must be a non-empty array/u, 'empty candidates')
+  reject(m => { delete m.routes[0].candidates }, /candidates must be a non-empty array/u, 'missing candidates')
+  reject(m => { m.routes[0].candidates = [{ provider: 'auto', model: 'x' }] }, /provider must be a real provider, not "auto"/u, 'auto candidate')
+  reject(m => { m.routes[0].candidates = [{ provider: 'inherit', model: 'x' }] }, /provider must be a real provider, not "inherit"/u, 'inherit candidate provider')
+  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'inherit' }] }, /candidate.*model must not be "inherit"/u, 'inherit candidate model')
+  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'bad model' }] }, /must not contain whitespace or control characters/u, 'unsafe non-agy candidate model')
+  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'x', totalTimeoutSec: 600 }] }, /must not specify totalTimeoutSec/u, 'non-agy candidate timeout')
+  reject(m => { m.routes[0].candidates = [{ provider: 'agy', model: 'g', totalTimeoutSec: 10 }] }, /totalTimeoutSec must be an integer in 30\.\.7200/u, 'agy candidate timeout range')
+  reject(m => { m.routes[0].candidates = [{ provider: 'magpie', model: 'x', extra: 1 }] }, /has unknown field "extra"/u, 'unknown candidate field')
+  reject(m => { m.routes[0].extra = 1 }, /has unknown field "extra"/u, 'unknown route field')
+  reject(m => { m.timeZone = 'Mars/Olympus' }, /timeZone is not a valid IANA time zone/u, 'invalid timeZone')
+  reject(m => { m.timeZone = 8 }, /timeZone must be a string/u, 'non-string timeZone')
+  assert.throws(() => normalizePureConfig({ models: { inherit: ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not be "inherit"/u)
+  assert.throws(() => normalizePureConfig({ models: { 'bad name': ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not contain whitespace/u)
+  assert.throws(() => normalizePureConfig({ models: 'none' }), /models must be an object/u)
+  assert.throws(() => normalizePureConfig({ models: { m: {} } }), /models\.m\.routes must be a non-empty array/u)
+})
+
+test('provider "auto" roles validate syntax in validateRoleConfig and the model reference in normalizePureConfig', () => {
+  // Syntax-level: provider:auto only checks model shape (the loader and
+  // recoverRoleConfigOnLoad call validateRoleConfig without `models`, so a
+  // cross-field check here would silently reset valid routed roles).
+  assert.deepEqual({ ...validateRoleConfig('dev', { provider: 'auto', model: 'deepseek-v4.1-flash' }) }, {
+    provider: 'auto',
+    model: 'deepseek-v4.1-flash',
+    reasoningEffort: DEFAULT_ROLE_EFFORT,
+  })
+  assert.equal(validateRoleConfig('dev', { provider: 'auto', model: 'not-defined-yet' }).model, 'not-defined-yet')
+  assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: '' }), /model must be a non-empty string/u)
+  assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: 'inherit' }), /must not be "inherit" when provider is "auto"/u)
+  assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: 'bad model' }), /must not contain whitespace/u)
+  assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: 'm', totalTimeoutSec: 600 }), /must not specify totalTimeoutSec/u)
+  assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: 'm', reasoningEffort: 'turbo' }), /reasoningEffort must be one of/u)
+
+  // Cross-field: normalizePureConfig parses models first, then rejects an unknown logical model.
+  const ok = normalizePureConfig({
+    models: ROUTED_MODELS(),
+    roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } },
+  })
+  assert.equal(ok.roles.dev.provider, 'auto')
+  assert.equal(ok.roles.dev.model, 'deepseek-v4.1-flash')
+  assert.equal(ok.roles.dev.reasoningEffort, 'high')
+  assert.throws(
+    () => normalizePureConfig({ models: ROUTED_MODELS(), roles: { research: { provider: 'auto', model: 'missing' } } }),
+    /roles\.research\.model "missing" must reference a logical model defined in models/u,
+  )
+  assert.throws(
+    () => normalizePureConfig({ roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash' } } }),
+    /must reference a logical model defined in models/u,
+    'a routed role without any models block is rejected',
+  )
+})
+
+test('config without a models block keeps the pre-routing behavior 1:1', () => {
+  const defaults = normalizePureConfig({})
+  assert.deepEqual(defaults.models, {})
+  assert.deepEqual({ ...defaults.roles.standaloneReview }, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  assert.deepEqual({ ...defaults.roles.dev }, { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
+  assert.deepEqual({ ...defaults.workflow }, { defaultReviewRounds: 2, defaultDesignRounds: 2, maxActiveShards: DEFAULT_MAX_ACTIVE_SHARDS })
+  assert.deepEqual(DEFAULT_CONFIG.models, {})
+  // Direct roles ignore `models` entirely: a model table alone changes nothing.
+  const withModels = normalizePureConfig({ models: ROUTED_MODELS() })
+  assert.deepEqual({ ...withModels.roles }, { ...defaults.roles })
+  assert.deepEqual({ ...withModels.workflow }, { ...defaults.workflow })
+})
+
+test('apply() recovers models and auto roles in two phases and warns once without raw values', () => {
+  const warnings = []
+  const services = new Map()
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {},
+    logger: { warn: msg => warnings.push(msg) },
+  }
+  applyConfig(ctx, {
+    models: {
+      good: {
+        routes: [
+          { days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] },
+          { candidates: [{ provider: 'magpie', model: 'fallback' }] },
+        ],
+      },
+      // Route-level drop: the cross-midnight window is fine, the bogus one kills only its route.
+      partial: {
+        routes: [
+          { windows: [['22:00', '02:00']], candidates: [{ provider: 'magpie', model: 'night' }] },
+          { windows: [['25:00', '26:00']], candidates: [{ provider: 'magpie', model: 'bad' }] },
+          { candidates: [{ provider: 'magpie', model: 'partial-fallback' }] },
+        ],
+      },
+      // Candidate-level drop, then the route is dropped for having none left.
+      candidateDropped: {
+        routes: [
+          { candidates: [{ provider: 'auto', model: 'x' }, { provider: 'magpie', model: 'kept' }] },
+        ],
+      },
+      // Model-level drops: no fallback route / invalid timeZone / candidate-only routes.
+      noFallback: { routes: [{ days: [1], candidates: [{ provider: 'magpie', model: 'm1' }] }] },
+      badZone: { timeZone: 'Mars/Olympus', routes: [{ candidates: [{ provider: 'magpie', model: 'm1' }] }] },
+    },
+    roles: {
+      dev: { provider: 'auto', model: 'good', reasoningEffort: 'high' },
+      review: { provider: 'auto', model: 'noFallback' },
+      scout: { provider: 'auto', model: 'never-defined' },
+    },
+  })
+  const config = services.get('pureConfig').get()
+  assert.deepEqual(Object.keys(config.models).sort(), ['candidateDropped', 'good', 'partial'])
+  assert.equal(config.models.good.routes.length, 2)
+  assert.deepEqual(config.models.partial.routes.map(route => route.candidates[0].model), ['night', 'partial-fallback'])
+  assert.deepEqual(config.models.candidateDropped.routes[0].candidates.map(candidate => candidate.model), ['kept'])
+  // Phase 2: only the routed role whose logical model survived recovery keeps its
+  // routing; the other two fall back to their default role as a whole.
+  assert.equal(config.roles.dev.provider, 'auto')
+  assert.equal(config.roles.dev.model, 'good')
+  assert.equal(config.roles.dev.reasoningEffort, 'high')
+  assert.equal(config.roles.review.provider, DEFAULT_CONFIG.roles.review.provider)
+  assert.equal(config.roles.scout.provider, 'inherit')
+  assert.equal(warnings.length, 1, 'recovery notes are aggregated into one warning')
+  assert.match(warnings[0], /models\.noFallback dropped/u)
+  assert.match(warnings[0], /models\.badZone dropped/u)
+  assert.match(warnings[0], /models\.partial\.routes\[1\] dropped/u)
+  assert.match(warnings[0], /models\.candidateDropped\.routes\[0\]\.candidates\[0\] dropped/u)
+  assert.match(warnings[0], /roles\.review fell back to defaults/u)
+  assert.match(warnings[0], /roles\.scout fell back to defaults/u)
+  assert.ok(!warnings[0].includes('Mars/Olympus'), 'recovery notes never echo raw config values')
 })

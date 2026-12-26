@@ -12,6 +12,7 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { normalizePureConfig } from '../config.js'
 import { getService } from '../ctx-service.js'
+import { buildRoutingSummary } from './model-router.js'
 import { resolveDshHome, writeFileAtomic } from './shared.js'
 
 const execFileAsync = promisify(execFile)
@@ -403,12 +404,16 @@ export function createModelCatalog(ctx, internals = {}) {
     async saveConfig(nextConfig) {
       const cfgSvc = getService(ctx, 'pureConfig')
       if (!cfgSvc) throw new Error('dsh-pure config service is unavailable')
+      // The read-only routing summary rides along so the settings card keeps
+      // showing what is live after a save instead of blanking out. Clients strip
+      // it from their snapshot: `config/save` rejects unknown top-level keys.
+      const withSummary = config => ({ ...config, routing: buildRoutingSummary(config, Date.now()) })
       if (typeof cfgSvc.updateWithMeta === 'function') {
         const { config, persisted } = await cfgSvc.updateWithMeta(nextConfig, { persist: true })
-        return { ...config, persisted }
+        return { ...withSummary(config), persisted }
       }
       const saved = await cfgSvc.update(nextConfig, { persist: true })
-      return { ...saved, persisted: Boolean(cfgSvc.lastPersisted) }
+      return { ...withSummary(saved), persisted: Boolean(cfgSvc.lastPersisted) }
     },
 
     async listModels(options = {}) {

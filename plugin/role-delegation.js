@@ -10,11 +10,13 @@
  *  - `plugin/lib/agy-subagent-provider.js` — agy provider facade over the
  *    business-free `plugin/lib/agy-provider.js`.
  *
- * This module only routes a role to its provider by `provider`, enforces the
- * per-parent-session concurrency cap under a dispatch lock, and registers the
- * tools on the Cordis context.
+ * This module routes a role to its provider by `provider` (or, for
+ * `provider: 'auto'`, resolves the logical model through
+ * `plugin/lib/model-router.js` on every call and fails over between candidates),
+ * enforces the per-parent-session concurrency cap under a dispatch lock, and
+ * registers the tools on the Cordis context.
  */
-import { DEFAULT_MAX_ACTIVE_SHARDS } from './config.js'
+import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS } from './config.js'
 import { getService } from './ctx-service.js'
 import {
   REVIEW_ROLES,
@@ -24,6 +26,7 @@ import {
   makeToolError,
   resolveRoleForArgs,
 } from './lib/delegation-boundary.js'
+import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
 
@@ -117,26 +120,16 @@ export function createRoleDelegation(ctx, internals = {}) {
     return value
   }
 
-  const dispatchRole = async (agent, role, args, signal = null) => {
-    const resolved = resolveRoleForArgs(role, args)
-    if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
-    const effectiveRole = resolved.role
-    const roleCfg = getConfig().getRole(effectiveRole)
-    let maxActiveShards
-    try {
-      maxActiveShards = resolveMaxActiveShards()
-    } catch (error) {
-      return makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_CONFIG')
-    }
-    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
-    // Fail-closed: the active-shard cap is per parent session, so a dispatch without a
-    // parent session id has no attribution and is refused instead of skipping the cap.
-    if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
-      return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')
-    }
-
-    let releasePending = null
+  /**
+   * Reserve one in-flight shard slot for `parentSessionId` under the dispatch
+   * lock. Returns the fail-closed error (if any) plus an idempotent release.
+   * Routing takes one slot per attempt: `agy` registers its handle before
+   * `start()` and deletes it again when start fails, so without a fresh
+   * reservation a failover retry would break the `maxActiveShards` cap.
+   */
+  const reserveShardSlot = async (parentSessionId, maxActiveShards) => {
     let slotError = null
+    let releasePending = null
     await withDispatchLock(parentSessionId, async () => {
       let activeCount
       try {
@@ -167,13 +160,100 @@ export function createRoleDelegation(ctx, internals = {}) {
         else pendingDispatches.set(parentSessionId, next)
       }
     })
-    if (slotError) return slotError
+    return { slotError, releasePending }
+  }
 
-    try {
-      if (roleCfg.provider === 'agy') {
-        return await agy.dispatch(agent, effectiveRole, roleCfg, args, signal, releasePending)
+  // One dispatch attempt against one concrete binding (never `provider: 'auto'`).
+  const dispatchWithBinding = (agent, role, binding, args, signal, releasePending) => (
+    binding.provider === 'agy'
+      ? agy.dispatch(agent, role, binding, args, signal, releasePending)
+      : dsh.dispatch(agent, role, binding, args, signal, releasePending)
+  )
+
+  const describeFailure = input => {
+    if (input && typeof input === 'object') {
+      const code = input.error?.info?.code ?? input.code
+      const message = input.error?.message ?? input.message ?? ''
+      return [code, message].filter(Boolean).join(': ')
+    }
+    return String(input)
+  }
+
+  /**
+   * `provider: 'auto'`: resolve the logical model on this call, then try the
+   * sticky-ordered candidates in order. Each attempt gets its own reservation
+   * and a frozen provider-ready binding; a quota/unavailability failure moves on
+   * to the next candidate, anything else returns immediately. `agy` can only
+   * fail over on startup failures (`AGY_START_FAILED`): once it returns a
+   * success envelope the run settles asynchronously, so later runtime failures
+   * are not switchable within this call. Every call re-resolves, so the next
+   * delegation starts from the preferred (`ordered[0]`) candidate again.
+   */
+  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards) => {
+    const cfg = getConfig()
+    const plan = resolveRouting({
+      roleConfig: roleCfg,
+      models: cfg.get()?.models ?? {},
+      nowMs: now(),
+      sessionId: parentSessionId,
+      role: effectiveRole,
+    })
+    if (!plan.ok) {
+      return makeToolError(plan.message, `ROUTING_${plan.code}`)
+    }
+    const failures = []
+    for (const binding of plan.trace.ordered) {
+      const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards)
+      if (slotError) return slotError
+      try {
+        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending)
+        if (!result?.isError) return result
+        if (!isFailoverError(result)) return result
+        failures.push(`${binding.provider}/${binding.model} → ${describeFailure(result)}`)
+      } catch (error) {
+        if (!isFailoverError(error)) {
+          return makeToolError(
+            `角色 ${effectiveRole} 的候选 ${binding.provider}/${binding.model} 派发失败：${error instanceof Error ? error.message : String(error)}`,
+            'DELEGATION_ERROR',
+          )
+        }
+        failures.push(`${binding.provider}/${binding.model} → ${describeFailure(error)}`)
+      } finally {
+        releasePending?.()
       }
-      return await dsh.dispatch(agent, effectiveRole, roleCfg, args, signal, releasePending)
+    }
+    return makeToolError(
+      `模型路由：角色 ${effectiveRole} 的逻辑模型 "${roleCfg.model}" 全部候选均失败（${failures.join('；')}）`,
+      'ROUTING_ALL_CANDIDATES_FAILED',
+    )
+  }
+
+  const dispatchRole = async (agent, role, args, signal = null) => {
+    const resolved = resolveRoleForArgs(role, args)
+    if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
+    const effectiveRole = resolved.role
+    const roleCfg = getConfig().getRole(effectiveRole)
+    let maxActiveShards
+    try {
+      maxActiveShards = resolveMaxActiveShards()
+    } catch (error) {
+      return makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_CONFIG')
+    }
+    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
+    // Fail-closed: the active-shard cap is per parent session, so a dispatch without a
+    // parent session id has no attribution and is refused instead of skipping the cap.
+    if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
+      return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')
+    }
+
+    if (roleCfg.provider === 'auto') {
+      return dispatchRoutedRole(agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards)
+    }
+
+    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards)
+    if (slotError) return slotError
+    try {
+      return await dispatchWithBinding(agent, effectiveRole, roleCfg, args, signal, releasePending)
     } finally {
       releasePending?.()
     }
@@ -185,6 +265,8 @@ export function createRoleDelegation(ctx, internals = {}) {
       return makeJsonToolResult({
         roles: config.roles,
         workflow: config.workflow,
+        models: config.models,
+        routing: buildRoutingSummary(config, now()),
       })
     } catch (error) {
       return makeToolError(

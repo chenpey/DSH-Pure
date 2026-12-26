@@ -46,8 +46,15 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
   assert.equal(got.value.roles.designReview.provider, 'agy')
   assert.equal(got.value.roles.review.provider, 'agy')
 
+  // `routing` is a read-only Host summary in the `config/get` response so the
+  // settings card can show what is live now. `config/save` still rejects
+  // unknown top-level keys, so clients snapshot only roles/workflow/models and
+  // must strip `routing` before saving.
+  assert.equal(Object.hasOwn(got.value, 'routing'), true)
+  const { routing: _routing, ...roundTrippable } = got.value
+
   const next = {
-    ...got.value,
+    ...roundTrippable,
     roles: {
       ...got.value.roles,
       design: { provider: 'deepseek-official', model: 'deepseek-chat', reasoningEffort: 'high' },

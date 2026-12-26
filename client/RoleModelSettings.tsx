@@ -13,7 +13,9 @@
  * support roles (scout, research).
  *
  * Provider rules stay enforced here and on the Host:
- *  - All 7 roles accept `provider`: `'inherit'`, `'agy'`, or a DSH provider id.
+ *  - All 7 roles accept `provider`: `'inherit'`, `'auto'` (按模型路由), `'agy'`,
+ *    or a DSH provider id. `'auto'` roles name a logical model from
+ *    `config.models` instead of a concrete model and carry no timeout.
  *  - `agy` couples model and reasoning effort: the agy model slug carries its
  *    tier suffix, so `agy` roles are pinned to `reasoningEffort: inherit` and
  *    expose `totalTimeoutSec`; non-`agy` roles expose DSH effort and never send
@@ -36,8 +38,11 @@ import {
   snapshotConfig,
   filterEquivalentDrafts,
   normalizeProviderSwitch,
+  validateLogicalModels,
+  autoRoleModelErrors,
 } from './dsh-model-helpers.ts'
 import { RoleCard } from './RoleCard.tsx'
+import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
 
 const EMPTY_LIST: any[] = []
@@ -193,6 +198,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     }
   }
 
+  const updateModels = (nextModels: Record<string, any>) => {
+    setNotice(null)
+    setError(null)
+    setConfig((prev: any) => (prev ? { ...prev, models: nextModels } : prev))
+  }
+
   const handleSave = async () => {
     if (!config || saving) return
     const invalidKeys = listInvalidNumericDrafts(numericDrafts, config)
@@ -200,18 +211,29 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       setError(`存在未完成或非法的数字输入（${invalidKeys.join('、')}），请修正后再保存。`)
       return
     }
+    // Same §1.1 rules as the Host (`normalizePureConfig`), surfaced locally so a
+    // broken routing config never reaches `config/save` as a raw English error.
+    const routingIssues = [...validateLogicalModels(config.models), ...autoRoleModelErrors(config.roles, config.models)]
+    if (routingIssues.length > 0) {
+      setError(`模型路由配置有误，请修正后再保存：${routingIssues.map(issue => issue.message).join('；')}。`)
+      return
+    }
     setSaving(true)
     setError(null)
     setNotice(null)
     const submittedSnapshot = snapshotConfig(config)
     try {
+      // `models` must ride along: `config/save` replaces the whole config, so
+      // omitting it would wipe the routing block. `routing` is a read-only Host
+      // summary and is rejected by `config/save`, so it is never sent back.
       const saved = await rpc.saveConfig({
         roles: config.roles,
         workflow: config.workflow,
+        models: config.models ?? {},
       })
       const persisted = saved?.persisted === true
       let nextConfig: any = null
-      if (saved && typeof saved === 'object' && saved.roles && saved.workflow) {
+      if (saved && typeof saved === 'object' && saved.roles && saved.workflow && saved.models) {
         const { persisted: _p, ...rest } = saved
         nextConfig = rest
       }
@@ -272,6 +294,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   )
 
   const workflow = config?.workflow ?? { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 }
+  const configModels = config?.models && typeof config.models === 'object' && !Array.isArray(config.models) ? config.models : {}
+  const logicalModels: string[] = Object.keys(configModels)
   const dirty = Boolean(config) && snapshotConfig(config) !== baseline
   const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
   const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0
@@ -289,6 +313,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       dshGroups={dshGroups}
       agyCatalog={agyCatalog}
       agyStatus={agyStatus}
+      logicalModels={logicalModels}
       numericDrafts={numericDrafts}
       modelsReady={models !== null}
       numericInvalid={numericInvalid}
@@ -383,6 +408,16 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
             </section>
           ))}
 
+          <section className="dsh-pure-scenario" data-scenario="modelRouting">
+            <ModelRoutingSettings
+              models={configModels}
+              routing={config.routing ?? null}
+              dshCatalog={dshCatalog}
+              agyCatalog={agyCatalog}
+              onChange={updateModels}
+            />
+          </section>
+
           <article className="dsh-pure-workflow">
             <div className="dsh-pure-workflow-copy">
               <div className="dsh-pure-section-title">工作流软预算与并发上限</div>
@@ -435,7 +470,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <div className="dsh-pure-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
           <p className="dsh-pure-footnote">
-            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、Antigravity (agy) 或 DSH provider。agy 调用后返回 runId，用 agy_wait / agy_cancel 管理；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的逻辑模型名，派发时按该逻辑模型的 routes（时间段）与 candidates（provider/model）解析真实供应商；兜底路由（既无星期也无时间段）必须唯一且位于末位，候选耗尽不跨路由。agy 调用后返回 runId，用 agy_wait / agy_cancel 管理；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
           </p>
         </>
       )}

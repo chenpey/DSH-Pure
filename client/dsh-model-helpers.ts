@@ -3,6 +3,7 @@
  * `RoleModelSettings.tsx` and `RoleCard.tsx`.
  */
 import { numericRuleFor, isValidNumericText, isActiveNumericDraft } from './numeric-drafts.js'
+import { roleLabel } from './role-meta.ts'
 
 export const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const AGY_EFFORT = 'inherit'
@@ -109,6 +110,7 @@ export function snapshotConfig(config: any): string {
     return JSON.stringify({
       roles: config?.roles ?? {},
       workflow: config?.workflow ?? {},
+      models: config?.models ?? {},
     })
   } catch {
     return ''
@@ -162,6 +164,11 @@ export function normalizeProviderSwitch(
   const current = roleConfig ?? {}
   const currentModel = typeof current.model === 'string' ? current.model : ''
   const reasoningEffort = current.reasoningEffort ?? 'inherit'
+  if (nextProvider === 'auto') {
+    // `auto` routes through `config.models`, so the role model is a logical model
+    // name (picked in the routing panel next) — never the DSH `'inherit'` model.
+    return { provider: 'auto', model: '', reasoningEffort }
+  }
   if (nextProvider === 'agy') {
     const slugs = Array.isArray(agyModels) ? agyModels : []
     return {
@@ -202,4 +209,226 @@ export function effortForRouteOptions(options: string[], value: unknown): string
   if (options.includes(effort)) return effort
   if (options.includes('high')) return 'high'
   return options.includes('inherit') ? 'inherit' : (options[0] ?? 'high')
+}
+
+/**
+ * ISO weekday labels for `models.<name>.routes[].days` (index 0 = ISO day 1 = 周一).
+ */
+export const ROUTING_DAY_LABELS = ['一', '二', '三', '四', '五', '六', '日']
+
+export interface RoutingProviderOption {
+  provider: string
+  providerName: string
+  models: Array<{ model: string; modelName: string }>
+}
+
+/**
+ * Candidate `provider`/`model` choices for the routing editor, merged from the
+ * live `models/list` catalogs (`dshCatalog` + `agyCatalog`). No provider id is
+ * hardcoded: a provider is offered only when one of the catalogs reports it.
+ */
+export function buildRoutingProviderOptions(dshCatalog: any[], agyCatalog: any[]): RoutingProviderOption[] {
+  const byProvider = new Map<string, { provider: string; providerName: string; models: Map<string, string> }>()
+  const entries = [
+    ...(Array.isArray(dshCatalog) ? dshCatalog : []),
+    ...(Array.isArray(agyCatalog) ? agyCatalog : []),
+  ]
+  for (const entry of entries) {
+    const provider = String(entry?.provider ?? '')
+    const model = String(entry?.model ?? '')
+    if (!provider || !model) continue
+    let group = byProvider.get(provider)
+    if (!group) {
+      group = { provider, providerName: String(entry?.providerName ?? '') || provider, models: new Map() }
+      byProvider.set(provider, group)
+    }
+    if (group.models.has(model)) continue
+    group.models.set(model, String(entry?.modelName ?? '') || model)
+  }
+  return [...byProvider.values()].map(group => ({
+    provider: group.provider,
+    providerName: group.providerName,
+    models: [...group.models].map(([model, modelName]) => ({ model, modelName })),
+  }))
+}
+
+/** A route with neither `days` nor `windows` is the always-on 兜底 route. */
+export function routingRouteIsFallback(route: any): boolean {
+  const days = Array.isArray(route?.days) ? route.days : []
+  const windows = Array.isArray(route?.windows) ? route.windows : []
+  return days.length === 0 && windows.length === 0
+}
+
+/** Rename one logical model, keeping the entry order; unknown names are a no-op. */
+export function renameLogicalModel(models: any, from: string, to: string): Record<string, any> {
+  const source = models && typeof models === 'object' && !Array.isArray(models) ? models : {}
+  if (from === to || !Object.hasOwn(source, from)) return source
+  const next: Record<string, any> = {}
+  for (const [name, entry] of Object.entries(source)) {
+    // defineProperty: a prototype-polluting rename target must not rewrite the
+    // prototype instead of creating an own key.
+    Object.defineProperty(next, name === from ? to : name, {
+      value: entry, enumerable: true, writable: true, configurable: true,
+    })
+  }
+  return next
+}
+
+/** Host `SAFE_MODEL_RE` (`plugin/config.js`), mirrored for local pre-save hints. */
+const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
+/** Host `HH:MM` window regex (spec §1.1). */
+const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/u
+
+export interface RoutingIssue {
+  /** Logical model the issue belongs to; `''` for a malformed `models` block. */
+  model: string
+  message: string
+}
+
+function isAcceptedTimeZone(value: string): boolean {
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone: value })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function routingRouteLabel(model: string, route: any, index: number): string {
+  const name = typeof route?.name === 'string' ? route.name.trim() : ''
+  return `逻辑模型「${model}」路由 ${index + 1}${name === '' ? '' : `（${name}）`}`
+}
+
+/**
+ * Local pre-save hints for `config.models`, mirroring spec §1.1. The Host
+ * (`normalizePureConfig`) stays the single validation boundary; these messages
+ * only stop a locally broken routing config from being submitted blind.
+ */
+export function validateLogicalModels(models: any): RoutingIssue[] {
+  const issues: RoutingIssue[] = []
+  if (models === undefined || models === null) return issues
+  if (typeof models !== 'object' || Array.isArray(models)) {
+    return [{ model: '', message: 'models 必须是按逻辑模型名分组的对象' }]
+  }
+  for (const [name, entry] of Object.entries(models)) {
+    const push = (message: string) => issues.push({ model: name, message })
+    if (name === 'inherit' || !SAFE_MODEL_RE.test(name)) {
+      push(`逻辑模型名「${name}」不合法：不能为空、不能含空白或控制字符，也不能取 inherit`)
+      continue
+    }
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      push(`逻辑模型「${name}」必须是对象`)
+      continue
+    }
+    if (entry.timeZone !== undefined && entry.timeZone !== '') {
+      if (typeof entry.timeZone !== 'string' || !isAcceptedTimeZone(entry.timeZone)) {
+        push(`逻辑模型「${name}」的 timeZone「${String(entry.timeZone)}」不是合法时区标识`)
+      }
+    }
+    if (!Array.isArray(entry.routes) || entry.routes.length === 0) {
+      push(`逻辑模型「${name}」的 routes 不能为空`)
+      continue
+    }
+    let fallbacks = 0
+    let fallbackIndex = -1
+    entry.routes.forEach((route: any, index: number) => {
+      const label = routingRouteLabel(name, route, index)
+      if (routingRouteIsFallback(route)) {
+        fallbacks += 1
+        fallbackIndex = index
+      }
+      if (!route || typeof route !== 'object' || Array.isArray(route)) {
+        push(`${label}必须是对象`)
+        return
+      }
+      if (route.name !== undefined && (typeof route.name !== 'string' || route.name.trim() === '')) {
+        push(`${label} 的 name 必须是非空字符串（不需要名字请留空）`)
+      }
+      if (route.days !== undefined) {
+        const days = route.days
+        const daysValid = Array.isArray(days) && days.length > 0
+          && days.every((day: any) => Number.isInteger(day) && day >= 1 && day <= 7)
+        if (!daysValid) push(`${label} 的 days 必须是非空的 1..7 整数数组（1 = 周一）`)
+      }
+      if (route.windows !== undefined) {
+        const windows = route.windows
+        const windowsValid = Array.isArray(windows) && windows.length > 0
+          && windows.every((window: any) => (
+            Array.isArray(window) && window.length === 2
+            && typeof window[0] === 'string' && HH_MM_RE.test(window[0])
+            && typeof window[1] === 'string' && HH_MM_RE.test(window[1])
+            && window[0] !== window[1]
+          ))
+        if (!windowsValid) push(`${label} 的时间窗必须是 [HH:MM, HH:MM] 且起止不同`)
+      }
+      const candidates = route.candidates
+      if (!Array.isArray(candidates) || candidates.length === 0) {
+        push(`${label} 的 candidates 不能为空`)
+        return
+      }
+      candidates.forEach((candidate: any, ci: number) => {
+        const clabel = `${label}候选 ${ci + 1}`
+        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+          push(`${clabel}必须是对象`)
+          return
+        }
+        const provider = typeof candidate.provider === 'string' ? candidate.provider : ''
+        const model = typeof candidate.model === 'string' ? candidate.model : ''
+        if (provider === '') push(`${clabel} 的 provider 不能为空`)
+        else if (provider === 'auto' || provider === 'inherit') push(`${clabel} 的 provider 不能为 auto 或 inherit`)
+        if (model === 'inherit') push(`${clabel} 的 model 不能为 inherit`)
+        if (provider === 'agy') {
+          if (model !== '' && !SAFE_MODEL_RE.test(model)) push(`${clabel} 的 model 不能含空白或控制字符`)
+        } else {
+          if (model === '') push(`${clabel} 的 model 不能为空`)
+          else if (!SAFE_MODEL_RE.test(model)) push(`${clabel} 的 model 不能含空白或控制字符`)
+          if (candidate.totalTimeoutSec !== undefined) push(`${clabel} 不是 agy 候选，不能设置 totalTimeoutSec`)
+        }
+        // `reasoningEffort` is optional; when present it follows the same
+        // provider branch the Host validates roles with.
+        if (candidate.reasoningEffort !== undefined) {
+          const effort = String(candidate.reasoningEffort)
+          if (provider === 'agy') {
+            if (effort !== 'inherit') push(`${clabel} 的 provider 为 agy，reasoningEffort 只能留空或 inherit`)
+          } else if (!DSH_EFFORTS.includes(effort)) {
+            push(`${clabel} 的 reasoningEffort 必须是 ${DSH_EFFORTS.join(' / ')} 之一`)
+          }
+        }
+      })
+    })
+    if (fallbacks === 0) push(`逻辑模型「${name}」缺少兜底路由（既无 days 也无 windows 的路由）`)
+    else if (fallbacks > 1) push(`逻辑模型「${name}」的兜底路由必须唯一（当前 ${fallbacks} 条）`)
+    else if (fallbackIndex !== entry.routes.length - 1) push(`逻辑模型「${name}」的兜底路由必须位于 routes 末位`)
+  }
+  return issues
+}
+
+/**
+ * Cross-field hints for `provider: 'auto'` roles: the referenced logical model
+ * must exist in `models`, and the role must not carry an agy-only timeout.
+ */
+export function autoRoleModelErrors(roles: any, models: any): RoutingIssue[] {
+  const issues: RoutingIssue[] = []
+  const known = models && typeof models === 'object' && !Array.isArray(models) ? models : {}
+  const entries = roles && typeof roles === 'object' && !Array.isArray(roles) ? Object.entries(roles) : []
+  for (const [role, raw] of entries) {
+    const rc: any = raw
+    if (rc?.provider !== 'auto') continue
+    const label = `角色「${roleLabel(role)}」（${role}）`
+    const model = typeof rc.model === 'string' ? rc.model : ''
+    if (model === '') {
+      issues.push({ model: '', message: `${label}选择「按模型路由」，但未指定逻辑模型` })
+    } else if (model === 'inherit' || !SAFE_MODEL_RE.test(model)) {
+      issues.push({ model: '', message: `${label}的逻辑模型名「${model}」不合法：不能为 inherit，也不能含空白或控制字符` })
+    } else if (!Object.hasOwn(known, model)) {
+      issues.push({ model, message: `${label}选择「按模型路由」，但逻辑模型「${model}」未在模型路由中定义` })
+    }
+    if (rc.reasoningEffort !== undefined && !DSH_EFFORTS.includes(String(rc.reasoningEffort))) {
+      issues.push({ model, message: `${label}的推理深度必须是 ${DSH_EFFORTS.join(' / ')} 之一` })
+    }
+    if (rc.totalTimeoutSec !== undefined) {
+      issues.push({ model, message: `${label}选择「按模型路由」，不能设置超时（超时由候选自行配置）` })
+    }
+  }
+  return issues
 }

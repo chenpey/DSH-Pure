@@ -10,6 +10,7 @@
  * here and again by `pureConfig` before reaching storage.
  */
 import { createModelCatalog } from './lib/model-catalog.js'
+import { buildRoutingSummary } from './lib/model-router.js'
 import { getService } from './ctx-service.js'
 import { isPlainObject } from './lib/shared.js'
 
@@ -53,7 +54,12 @@ export function createSettingsRpcHandler(service) {
       signal?.throwIfAborted?.()
       let value
       if (method === 'config/get') {
-        value = service.getConfig()
+        const config = service.getConfig()
+        // Read-only routing summary so the settings card can show what is live
+        // right now. `config/save` still rejects unknown top-level keys, so the
+        // client snapshots only `roles`/`workflow`/`models` and never sends
+        // `routing` back.
+        value = { ...config, routing: buildRoutingSummary(config, Date.now()) }
       } else if (method === 'config/save') {
         if (!isPlainObject(payload)) {
           return failure('dsh-pure/invalid-args', 'config/save payload must be an object')

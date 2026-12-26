@@ -40,6 +40,34 @@ dsh plugin --profile desktop exec dsh-pure-uninstall --apply
 - **纯 JS 运行期护栏与内置技能**：`plugin/guard.js` 在 Host 进程内执行启发式防呆/防卡死命令检查、`.env`/凭据路径拦截、写回护栏与基于 `guards/redaction-rules.json` 的不可逆 `[REDACTED:<Rule>]` 脱敏，并内置 `rules/`、`guards/codebase-map.mjs` 与零复制挂载的 `skills/{puredev,easyresearch}`；脱敏仅对 JS/TS 源码位置上「仅 `[A-Za-z_$]`、不含数字、大小写混合」的标识符/成员链/调用留白，其余一律脱敏（边界见 `SpecDesign.md` §4）。
 - **原生配置卡与会话审计**：Plugins 页配置卡（`/dsh-pure` owner-only RPC，热更新生效）按「设计 / 开发 / 独立审查」三场景与辅助角色管理 7 个模型档及工作流参数，模型下拉与官方子智能体授权同源；会话面板提供手动刷新的「上下文审计」（`pure-audit`），汇总 Token 分布、子会话耗时及委派审查状态。
 
+## 模型路由（可选）
+
+`roles.<role>.provider: auto` + `model: <逻辑模型名>` 让角色在**每次委派调用时**解析到真实供应商，`models` 描述「逻辑模型 → 时间段路由 → 有序候选」。省略 `models` 且没有 `provider: auto` 角色时行为与旧版一致。
+
+```yaml
+models:
+  deepseek-v4.1-flash:                 # 逻辑模型名（键）
+    timeZone: Asia/Shanghai            # 可选；省略 = 宿主本地时区
+    routes:                            # 必需、非空、有序
+      - name: weekday-peak             # 可选，仅用于展示/日志
+        days: [1, 2, 3, 4, 5]          # 可选；ISO 周序号 1..7（1=周一）；省略 = 任意天
+        windows:                       # 可选；省略 = 全天；允许跨午夜（如 ["22:00", "02:00"]）
+          - ["09:00", "12:00"]
+        candidates:                    # 必需、非空、有序
+          - { provider: magpie, model: opencode-go/deepseek-v4.1-flash-eco-1214 }
+      - name: off-peak                 # 兜底路由：无 days 且无 windows，必须唯一且位于末位
+        candidates:
+          - { provider: agy, model: gemini-helium-high, totalTimeoutSec: 1200 }
+roles:
+  dev: { provider: auto, model: deepseek-v4.1-flash, reasoningEffort: high }
+```
+
+- **黏性负载均衡**：同一父会话 + 同一角色 + 同一逻辑模型的候选顺序恒定（`sha1("sessionId|role|logicalModel")` 首字节取模作轮转起点），首位即首选；下一次调用仍从首选开始，不固化映射。
+- **本次调用内 failover**：额度/不可用类失败（429、`quota`、rate limit、`insufficient`、`unavailable`、`overloaded`、5xx、网络超时、`MODEL_NOT_AUTHORIZED`、`AGY_START_FAILED`）顺次尝试下一个候选；`INVALID_*` / `STORAGE_ERROR` / `CONCURRENCY_LIMIT_REACHED` 等立即返回。候选耗尽即失败（`ROUTING_ALL_CANDIDATES_FAILED`），不跨 route 落到兜底路由的候选。
+- **`agy` 边界**：只有启动期失败（`AGY_START_FAILED`）可切换；成功封套之后的运行期失败异步结算，不切换。
+- **校验与恢复**：逻辑模型名、`timeZone`（IANA）、`days`、`windows`（`HH:MM` 且起止不同）、候选（禁用 `provider: auto|inherit` 与 `model: inherit`，非 agy 候选的 `model` 需过 `SAFE_MODEL_RE`）以及「兜底路由唯一且末位」都在保存时严格校验；手改坏值的持久化配置在加载期按 `models` → `roles` 两阶段恢复并告警，不阻断插件启动。
+- **查看**：`pure_get_config` 返回 `{ roles, workflow, models, routing }`；`routing` 是每角色只读摘要（`logicalModel` / `activeRoute` / `candidates` / `preferred` / `resolved` / `nextSwitchAt`，直连角色为 `null`），其中 `preferred` 按「角色 + 逻辑模型」计算（非会话级），且只读、不可回灌保存。
+
 ## 本地开发与验证
 
 ```sh

@@ -856,3 +856,206 @@ test('catalog_fallback is a preview: its routes are never authorized and banners
   const banners = readFileSync(join(ROOT, 'client', 'SettingsStatusBanners.tsx'), 'utf8')
   assert.match(banners, /dshAuthorizedSource !== 'catalog_fallback' && dshAuthorizedCount === 0/u, 'the no-allowlist banner must not double up with the catalog_fallback banner')
 })
+
+test('client model routing: auto provider switch, models save payload and routing helpers', async () => {
+  const helpers = await import('../client/dsh-model-helpers.ts')
+
+  // `auto` routes through `config.models`: the role model is a logical model
+  // name, never the DSH `'inherit'` model, and never carries an agy timeout.
+  const fromAgy = { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 900 }
+  const agyToAuto = helpers.normalizeProviderSwitch({ nextProvider: 'auto', roleConfig: fromAgy, agyModels: ['gemini-x-high'] })
+  assert.deepEqual(agyToAuto, { provider: 'auto', model: '', reasoningEffort: 'inherit' })
+  assert.equal(Object.hasOwn(agyToAuto, 'totalTimeoutSec'), false)
+  const fromDsh = { provider: 'openai', model: 'inherit', reasoningEffort: 'high' }
+  assert.deepEqual(
+    helpers.normalizeProviderSwitch({
+      nextProvider: 'auto',
+      roleConfig: fromDsh,
+      dshCatalog: [{ provider: 'openai', model: 'gpt-5' }],
+    }),
+    { provider: 'auto', model: '', reasoningEffort: 'high' },
+  )
+  assert.deepEqual(helpers.normalizeProviderSwitch({ nextProvider: 'auto', roleConfig: fromDsh }).model, '')
+  // Idempotent and non-mutating, like every other provider switch.
+  assert.deepEqual(helpers.normalizeProviderSwitch({ nextProvider: 'auto', roleConfig: agyToAuto }), agyToAuto)
+  assert.deepEqual(fromDsh, { provider: 'openai', model: 'inherit', reasoningEffort: 'high' })
+
+  // `models` joins the dirty/baseline snapshot: a routing edit must mark the
+  // form dirty and must survive the save round-trip.
+  assert.notEqual(
+    helpers.snapshotConfig({ roles: {}, workflow: {}, models: { 'm-a': { routes: [] } } }),
+    helpers.snapshotConfig({ roles: {}, workflow: {}, models: {} }),
+  )
+  assert.equal(
+    helpers.snapshotConfig({ roles: {}, workflow: {}, models: { 'm-a': { routes: [] } } }),
+    helpers.snapshotConfig({ roles: {}, workflow: {}, models: { 'm-a': { routes: [] } } }),
+  )
+  // The read-only Host summary is deliberately outside the snapshot.
+  assert.equal(
+    helpers.snapshotConfig({ roles: {}, workflow: {}, models: {}, routing: { dev: { error: 'x' } } }),
+    helpers.snapshotConfig({ roles: {}, workflow: {}, models: {} }),
+  )
+
+  // Candidate provider/model options come from the live catalogs only.
+  const providerOptions = helpers.buildRoutingProviderOptions(
+    [
+      { provider: 'prov-a', providerName: 'A 云', model: 'm1', modelName: 'Model 1' },
+      { provider: 'prov-a', model: 'm1' },
+      { provider: 'prov-a', model: 'm2' },
+      { provider: '', model: 'skipped' },
+      { provider: 'prov-a', model: '' },
+    ],
+    [{ provider: 'prov-slug', providerName: 'Slug 云', model: 'slug-high', modelName: 'Slug High' }],
+  )
+  assert.deepEqual(providerOptions.map(option => option.provider), ['prov-a', 'prov-slug'])
+  assert.deepEqual(providerOptions[0].models, [
+    { model: 'm1', modelName: 'Model 1' },
+    { model: 'm2', modelName: 'm2' },
+  ])
+  assert.deepEqual(providerOptions[1].models, [{ model: 'slug-high', modelName: 'Slug High' }])
+
+  // 兜底 route = neither days nor windows.
+  assert.equal(helpers.routingRouteIsFallback({ candidates: [] }), true)
+  assert.equal(helpers.routingRouteIsFallback({ days: [], windows: [], candidates: [] }), true)
+  assert.equal(helpers.routingRouteIsFallback({ days: [1], candidates: [] }), false)
+  assert.equal(helpers.routingRouteIsFallback({ windows: [['09:00', '12:00']], candidates: [] }), false)
+
+  // Rename keeps entry order and leaves other models alone.
+  const models = { 'm-a': { routes: [] }, 'm-b': { routes: [] } }
+  assert.deepEqual(Object.keys(helpers.renameLogicalModel(models, 'm-a', 'm-z')), ['m-z', 'm-b'])
+  assert.equal(helpers.renameLogicalModel(models, 'missing', 'm-z'), models)
+  assert.deepEqual(models, { 'm-a': { routes: [] }, 'm-b': { routes: [] } })
+  assert.equal(helpers.routingRouteIsFallback({}), true)
+
+  // Local pre-save hints mirror spec §1.1.
+  const validModels = {
+    'm-a': {
+      timeZone: 'Asia/Shanghai',
+      routes: [
+        { name: 'peak', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00'], ['23:00', '02:00']], candidates: [{ provider: 'prov-a', model: 'm1' }] },
+        { candidates: [{ provider: 'prov-a', model: 'm2', reasoningEffort: 'high' }] },
+      ],
+    },
+  }
+  assert.deepEqual(helpers.validateLogicalModels(validModels), [])
+  assert.deepEqual(helpers.validateLogicalModels(undefined), [])
+  assert.deepEqual(helpers.validateLogicalModels({}), [])
+  const messagesOf = value => helpers.validateLogicalModels(value).map(issue => issue.message)
+
+  assert.match(messagesOf({ inherit: { routes: [{ candidates: [{ provider: 'p', model: 'm' }] }] } }).join(), /逻辑模型名「inherit」不合法/u)
+  assert.match(messagesOf({ 'm-a': { routes: [] } }).join(), /routes 不能为空/u)
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ days: [1], candidates: [{ provider: 'p', model: 'm' }] }] } }).join(),
+    /缺少兜底路由/u,
+  )
+  assert.match(
+    messagesOf({
+      'm-a': {
+        routes: [
+          { candidates: [{ provider: 'p', model: 'm' }] },
+          { candidates: [{ provider: 'p', model: 'm' }] },
+        ],
+      },
+    }).join(),
+    /兜底路由必须唯一（当前 2 条）/u,
+  )
+  assert.match(
+    messagesOf({
+      'm-a': {
+        routes: [
+          { candidates: [{ provider: 'p', model: 'm' }] },
+          { days: [1], candidates: [{ provider: 'p', model: 'm' }] },
+        ],
+      },
+    }).join(),
+    /兜底路由必须位于 routes 末位/u,
+  )
+  assert.match(messagesOf({ 'm-a': { routes: [{ days: [0, 8], candidates: [{ provider: 'p', model: 'm' }] }] } }).join(), /days 必须是非空的 1\.\.7 整数数组/u)
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ windows: [['9:00', '12:00']], candidates: [{ provider: 'p', model: 'm' }] }] } }).join(),
+    /时间窗必须是 \[HH:MM, HH:MM\] 且起止不同/u,
+  )
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ windows: [['09:00', '09:00']], candidates: [{ provider: 'p', model: 'm' }] }] } }).join(),
+    /时间窗必须是 \[HH:MM, HH:MM\] 且起止不同/u,
+  )
+  assert.match(messagesOf({ 'm-a': { timeZone: 'Not/AZone', routes: [{ candidates: [{ provider: 'p', model: 'm' }] }] } }).join(), /不是合法时区标识/u)
+  assert.match(messagesOf({ 'm-a': { routes: [{ candidates: [] }] } }).join(), /candidates 不能为空/u)
+  const candidateMessages = messagesOf({
+    'm-a': { routes: [{ candidates: [{ provider: 'auto', model: 'inherit', totalTimeoutSec: 60 }] }] },
+  }).join()
+  assert.match(candidateMessages, /provider 不能为 auto 或 inherit/u)
+  assert.match(candidateMessages, /model 不能为 inherit/u)
+  assert.match(candidateMessages, /不是 agy 候选，不能设置 totalTimeoutSec/u)
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ days: [1], candidates: [{ provider: 'p', model: 'bad model' }] }] } }).join(),
+    /model 不能含空白或控制字符/u,
+  )
+  // An empty model is only legal on the slug-carrying provider (agy rule).
+  assert.deepEqual(messagesOf({ 'm-a': { routes: [{ candidates: [{ provider: 'agy', model: '' }] }] } }), [])
+  assert.match(messagesOf({ 'm-a': { routes: [{ candidates: [{ provider: 'p', model: '' }] }] } }).join(), /model 不能为空/u)
+  // Optional fields keep the Host's provider branch when present.
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ candidates: [{ provider: 'agy', model: '', reasoningEffort: 'high' }] }] } }).join(),
+    /provider 为 agy，reasoningEffort 只能留空或 inherit/u,
+  )
+  assert.deepEqual(
+    messagesOf({ 'm-a': { routes: [{ candidates: [{ provider: 'agy', model: '', reasoningEffort: 'inherit' }] }] } }),
+    [],
+  )
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ candidates: [{ provider: 'p', model: 'm', reasoningEffort: 'off' }] }] } }).join(),
+    /reasoningEffort 必须是 inherit \/ none \/ minimal \/ low \/ medium \/ high \/ xhigh \/ max 之一/u,
+  )
+  assert.match(
+    messagesOf({ 'm-a': { routes: [{ name: '   ', candidates: [{ provider: 'p', model: 'm' }] }] } }).join(),
+    /name 必须是非空字符串/u,
+  )
+  assert.deepEqual(messagesOf({ 'm-a': { routes: [{ name: 'peak', candidates: [{ provider: 'p', model: 'm' }] }] } }), [])
+
+  // Cross-field: a `provider: 'auto'` role must reference a defined logical model.
+  assert.deepEqual(helpers.autoRoleModelErrors({ dev: { provider: 'auto', model: 'm-a' } }, validModels), [])
+  assert.deepEqual(helpers.autoRoleModelErrors({ dev: { provider: 'inherit', model: 'inherit' } }, {}), [])
+  const missingModel = helpers.autoRoleModelErrors({ dev: { provider: 'auto', model: 'm-b' } }, validModels)
+  assert.equal(missingModel.length, 1)
+  assert.match(missingModel[0].message, /角色「开发」（dev）.*逻辑模型「m-b」未在模型路由中定义/u)
+  assert.match(
+    helpers.autoRoleModelErrors({ dev: { provider: 'auto', model: '' } }, validModels)[0].message,
+    /未指定逻辑模型/u,
+  )
+  assert.match(
+    helpers.autoRoleModelErrors({ dev: { provider: 'auto', model: 'm-a', totalTimeoutSec: 1200 } }, validModels)[0].message,
+    /不能设置超时/u,
+  )
+  assert.match(
+    helpers.autoRoleModelErrors({ dev: { provider: 'auto', model: 'inherit' } }, validModels)[0].message,
+    /逻辑模型名「inherit」不合法/u,
+  )
+  assert.match(
+    helpers.autoRoleModelErrors({ dev: { provider: 'auto', model: 'm-a', reasoningEffort: 'off' } }, validModels)[0].message,
+    /推理深度必须是/u,
+  )
+
+  // Source contracts: the save payload carries `models`, never the read-only
+  // `routing` summary, and the settings page wires the routing panel in.
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  const routingPanel = readFileSync(join(ROOT, 'client', 'ModelRoutingSettings.tsx'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  assert.match(settings, /saveConfig\(\{\s*roles: config\.roles,\s*workflow: config\.workflow,\s*models: config\.models \?\? \{\},?\s*\}\)/u)
+  assert.ok(!/saveConfig\(\{[\s\S]{0,200}routing/u.test(settings), 'config/save must never send the read-only routing summary')
+  assert.match(settings, /saved\.roles && saved\.workflow && saved\.models/u)
+  assert.match(settings, /validateLogicalModels\(config\.models\)/u)
+  assert.match(settings, /autoRoleModelErrors\(config\.roles, config\.models\)/u)
+  assert.match(settings, /<ModelRoutingSettings[\s\S]*?onChange=\{updateModels\}/u)
+  assert.match(settings, /<RoleCard[\s\S]*?logicalModels=\{logicalModels\}/u)
+  assert.match(roleCard, /<option value="auto">按模型路由<\/option>/u)
+  assert.match(roleCard, /providerValue === 'inherit' \|\| providerValue === 'agy' \|\| providerValue === 'auto'/u)
+  // No provider id is hardcoded in the routing panel: options come from the catalogs.
+  assert.ok(!/['"]agy['"]|['"]magpie['"]/u.test(routingPanel), 'the routing panel must not hardcode provider ids')
+  assert.match(routingPanel, /buildRoutingProviderOptions\(dshCatalog, agyCatalog\)/u)
+  assert.match(routingPanel, /兜底路由/u)
+  assert.ok(bundle.includes('按模型路由'), 'the built bundle must carry the auto provider option')
+  assert.ok(bundle.includes('兜底路由'), 'the built bundle must carry the routing panel')
+  assert.ok(bundle.includes('模型路由配置有误'), 'the built bundle must carry the local routing validation hint')
+})

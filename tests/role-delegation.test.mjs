@@ -11,6 +11,7 @@ import {
   ROLE_TOOL_ALLOWLISTS,
 } from '../plugin/role-delegation.js'
 import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
+import { orderCandidates } from '../plugin/lib/model-router.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createPureService } from '../plugin/pure-service.js'
 
@@ -1214,7 +1215,7 @@ test('dsh_subagent activation without result promise marks store record terminal
   assert.equal(subs[0].status, 'failed')
 })
 
-test('pure_get_config tool exposes active sanitized { roles, workflow } config to the main agent', async () => {
+test('pure_get_config tool exposes active sanitized { roles, workflow, models, routing } config to the main agent', async () => {
   const registered = new Map()
   const services = new Map()
   const ctx = {
@@ -1241,15 +1242,22 @@ test('pure_get_config tool exposes active sanitized { roles, workflow } config t
   const tool = registered.get('pure_get_config')
   assert.ok(tool, 'pure_get_config must be registered on ctx.tools')
   const value = await tool.execute({}, {})
-  assert.deepEqual(Object.keys(value).sort(), ['roles', 'workflow'])
+  assert.deepEqual(Object.keys(value).sort(), ['models', 'roles', 'routing', 'workflow'])
+  assert.deepEqual(value.models, {})
+  // Routing is a read-only summary: direct roles report null.
+  assert.equal(value.routing.dev, null)
+  assert.equal(value.routing.review, null)
   assert.equal(value.workflow.defaultDesignRounds, 3)
   assert.equal(value.workflow.defaultReviewRounds, 4)
   assert.equal(value.workflow.maxActiveShards, 8)
   assert.equal(value.roles.dev.provider, 'inherit')
   assert.equal(value.roles.dev.reasoningEffort, 'inherit')
   // Live config updates propagate immediately on the next pure_get_config call.
+  // `routing` is a derived read-only view: it must be stripped before feeding the
+  // payload back into `update()` (config/save rejects unknown top-level keys).
+  const { routing: _routing, ...writable } = value
   await ctx.get('pureConfig').update({
-    ...value,
+    ...writable,
     workflow: { defaultDesignRounds: 2, defaultReviewRounds: 5, maxActiveShards: 4 },
   })
   const updated = await tool.execute({}, {})
@@ -1945,4 +1953,301 @@ test('agy state-store records drop legacy fields, abortStaleAgyRuns isolates per
   assert.equal(await store.getAgyRun('run-done'), undefined)
   assert.equal(await store.getAgyRun('run-s1'), undefined, 'terminal records older than 7d are GCd')
   assert.ok(await store.getAgyRun('run-s2'), 'running agy record is never GCd')
+})
+
+// --- Model routing (`provider: 'auto'` + `models`) ---------------------------
+
+const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
+const shanghaiMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, minute) - SHANGHAI_OFFSET_MS
+
+const ROUTED_CONFIG = (roles, routes) => normalizePureConfig({
+  models: {
+    logical: {
+      timeZone: 'Asia/Shanghai',
+      routes: routes ?? [
+        {
+          name: 'weekday-peak',
+          days: [1, 2, 3, 4, 5],
+          windows: [['09:00', '12:00']],
+          candidates: [{ provider: 'magpie', model: 'peak-model' }],
+        },
+        { name: 'off-peak', candidates: [{ provider: 'deepseek-official', model: 'off-model' }] },
+      ],
+    },
+  },
+  roles: roles ?? { dev: { provider: 'auto', model: 'logical', reasoningEffort: 'high' } },
+})
+
+test('provider auto resolves the logical model on every dispatch (peak vs off-peak)', async () => {
+  const starts = []
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'magpie', model: 'peak-model' },
+      { provider: 'deepseek-official', model: 'off-model' },
+    ],
+    startActivation: async opts => {
+      starts.push(opts)
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  let clock = shanghaiMs(2024, 3, 4, 10) // Monday 10:00 -> weekday-peak
+  const { delegation } = makeHarness({ subagents, now: () => clock, config: ROUTED_CONFIG() })
+  const agent = { id: 'parent-routing-1', session: { id: 'parent-routing-1', header: { cwd: process.cwd() }, events: [] } }
+
+  const peak = await delegation.dispatchRole(agent, 'dev', { prompt: 'route peak' })
+  assert.equal(peak.isError, false, JSON.stringify(peak.error ?? {}))
+  assert.equal(peak.value.model, 'magpie/peak-model')
+  assert.deepEqual(starts[0].agentOptions, { provider: 'magpie', model: 'peak-model', reasoningEffort: 'high' })
+
+  clock = shanghaiMs(2024, 3, 4, 13) // Monday 13:00 -> off-peak fallback route
+  const off = await delegation.dispatchRole(agent, 'dev', { prompt: 'route off' })
+  assert.equal(off.isError, false, JSON.stringify(off.error ?? {}))
+  assert.equal(off.value.model, 'deepseek-official/off-model')
+  assert.deepEqual(starts[1].agentOptions, { provider: 'deepseek-official', model: 'off-model', reasoningEffort: 'high' })
+  // The logical model and `provider: 'auto'` must never reach the provider.
+  assert.ok(starts.every(opts => opts.agentOptions.provider !== 'auto' && opts.agentOptions.model !== 'logical'))
+})
+
+test('a quota-class failure fails over to the next candidate and the next call starts from ordered[0] again', async () => {
+  const attempts = []
+  let failFirst = true
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'magpie', model: 'cand-a' },
+      { provider: 'magpie', model: 'cand-b' },
+    ],
+    startActivation: async opts => {
+      attempts.push(opts.agentOptions.model)
+      if (failFirst) {
+        failFirst = false
+        throw new Error('HTTP 429 Too Many Requests')
+      }
+      // Never settles: both successes stay active so the shard cap is observable.
+      return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
+    },
+  }
+  const { delegation, store } = makeHarness({
+    subagents,
+    maxActiveShards: 2,
+    config: ROUTED_CONFIG(undefined, [{
+      candidates: [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }],
+    }]),
+  })
+  const agent = { id: 'parent-failover', session: { id: 'parent-failover', header: { cwd: process.cwd() }, events: [] } }
+
+  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'first call' })
+  assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+  assert.equal(attempts.length, 2, 'the 429 candidate fails over to the second one')
+  assert.notEqual(attempts[0], attempts[1], 'failover moves to another candidate')
+  assert.equal(first.value.model, `magpie/${attempts[1]}`)
+  // The failed attempt leaves an aborted record; the successful one is active.
+  const records = await store.listSubagentsByParent('parent-failover')
+  assert.deepEqual(records.map(record => record.status).sort(), ['aborted', 'active'])
+
+  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'second call' })
+  assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
+  assert.equal(attempts.length, 3)
+  assert.equal(attempts[2], attempts[0], 'every call re-resolves and starts from ordered[0] again')
+  assert.equal(second.value.model, `magpie/${attempts[0]}`)
+  // Only one pending slot was consumed per attempt and both were released: with
+  // maxActiveShards 2 a leaked pending slot would have blocked this dispatch.
+  const active = await store.listSubagentsByParent('parent-failover')
+  assert.equal(active.filter(record => record.status === 'active').length, 2)
+  // The cap itself still applies: two active shards fill the two slots.
+  const third = await delegation.dispatchRole(agent, 'dev', { prompt: 'over the cap' })
+  assert.equal(third.isError, true)
+  assert.equal(third.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+})
+
+test('routing does not fail over on a non-quota failure and aggregates when every candidate fails', async () => {
+  const attempts = []
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'magpie', model: 'cand-a' },
+      { provider: 'magpie', model: 'cand-b' },
+    ],
+    startActivation: async opts => {
+      attempts.push(opts.agentOptions.model)
+      throw new Error('spawn failed')
+    },
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    config: ROUTED_CONFIG(undefined, [{
+      candidates: [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }],
+    }]),
+  })
+  const agent = { id: 'parent-nofailover', session: { id: 'parent-nofailover', header: { cwd: process.cwd() }, events: [] } }
+
+  const nonQuota = await delegation.dispatchRole(agent, 'dev', { prompt: 'non-quota failure' })
+  assert.equal(nonQuota.isError, true)
+  assert.equal(nonQuota.error.info.code, 'START_FAILED')
+  assert.equal(attempts.length, 1, 'a plain start failure must not try the next candidate')
+
+  // Every candidate failing with a quota-class error is aggregated into one envelope.
+  const quotaAttempts = []
+  const quotaSubagents = {
+    ...subagents,
+    startActivation: async opts => {
+      quotaAttempts.push(opts.agentOptions.model)
+      throw new Error('service unavailable (503)')
+    },
+  }
+  const quotaHarness = makeHarness({
+    subagents: quotaSubagents,
+    config: ROUTED_CONFIG(undefined, [{
+      candidates: [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }],
+    }]),
+  })
+  const quotaAgent = { id: 'parent-allfail', session: { id: 'parent-allfail', header: { cwd: process.cwd() }, events: [] } }
+  const allFailed = await quotaHarness.delegation.dispatchRole(quotaAgent, 'dev', { prompt: 'all fail' })
+  assert.equal(allFailed.isError, true)
+  assert.equal(allFailed.error.info.code, 'ROUTING_ALL_CANDIDATES_FAILED')
+  assert.equal(quotaAttempts.length, 2, 'every candidate is tried')
+  for (const model of quotaAttempts) {
+    assert.ok(allFailed.error.message.includes(`magpie/${model}`), 'the aggregate names every candidate')
+  }
+  assert.match(allFailed.error.message, /503/u)
+})
+
+test('an agy candidate only fails over on AGY_START_FAILED and carries the default totalTimeoutSec', async t => {
+  const candidates = [{ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'magpie', model: 'fallback-model' }]
+  // Pick a session id whose sticky order prefers the agy candidate.
+  let sessionId = null
+  for (let index = 0; index < 100 && sessionId === null; index++) {
+    const key = `parent-agy-route-${index}|dev|logical`
+    if (orderCandidates(candidates, key)[0].provider === 'agy') sessionId = `parent-agy-route-${index}`
+  }
+  assert.ok(sessionId, 'a sticky key preferring the agy candidate must exist')
+
+  const dshStarts = []
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'fallback-model' }],
+    startActivation: async opts => {
+      dshStarts.push(opts.agentOptions.model)
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const { agyClientFactory, clients } = makeAgyClientFactory({ startError: new Error('spawn agy ENOENT') })
+  const { delegation } = makeHarness({
+    subagents,
+    agyClientFactory,
+    now: () => shanghaiMs(2024, 3, 4, 20),
+    config: ROUTED_CONFIG(undefined, [{ candidates }]),
+  })
+  t.after(() => delegation.abortAgyRuns())
+
+  const agent = { id: sessionId, session: { id: sessionId, header: { cwd: process.cwd() }, events: [] } }
+  const res = await delegation.dispatchRole(agent, 'dev', { prompt: 'agy start failure failover' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  assert.equal(clients.length, 1, 'the agy candidate was tried first')
+  assert.equal(clients[0].calls.start, 1)
+  assert.deepEqual(dshStarts, ['fallback-model'], 'AGY_START_FAILED fails over to the next candidate')
+  assert.equal(res.value.model, 'magpie/fallback-model')
+
+  // The default agy timeout from the routing binding is forwarded to the provider.
+  const okAgy = makeAgyClientFactory()
+  const okHarness = makeHarness({
+    subagents,
+    agyClientFactory: okAgy.agyClientFactory,
+    now: () => shanghaiMs(2024, 3, 4, 20),
+    config: ROUTED_CONFIG(undefined, [{ candidates }]),
+  })
+  t.after(() => okHarness.delegation.abortAgyRuns())
+  const okRes = await okHarness.delegation.dispatchRole(agent, 'dev', { prompt: 'agy success' })
+  assert.equal(okRes.isError, false, JSON.stringify(okRes.error ?? {}))
+  assert.equal(okRes.value.provider, 'agy')
+  assert.equal(okRes.value.model, 'gemini-helium-high')
+  assert.equal(okRes.value.timeoutSec, 1200, 'agy candidates default to totalTimeoutSec 1200')
+  assert.deepEqual(okAgy.clients[0].calls.setModel, ['gemini-helium-high'])
+})
+
+test('a routed dispatch keeps the per-session concurrency cap after agy start-failure failover', async () => {
+  const candidates = [{ provider: 'agy', model: 'gemini-helium-high' }, { provider: 'magpie', model: 'fallback-model' }]
+  let sessionId = null
+  for (let index = 0; index < 100 && sessionId === null; index++) {
+    const key = `parent-agy-cap-${index}|dev|logical`
+    if (orderCandidates(candidates, key)[0].provider === 'agy') sessionId = `parent-agy-cap-${index}`
+  }
+  assert.ok(sessionId)
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'fallback-model' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(() => {}),
+      dispose: async () => {},
+    }),
+  }
+  const { delegation, store } = makeHarness({
+    subagents,
+    agyClientFactory: makeAgyClientFactory({ startError: new Error('spawn agy ENOENT') }).agyClientFactory,
+    now: () => shanghaiMs(2024, 3, 4, 20),
+    maxActiveShards: 1,
+    config: ROUTED_CONFIG(undefined, [{ candidates }]),
+  })
+  const agent = { id: sessionId, session: { id: sessionId, header: { cwd: process.cwd() }, events: [] } }
+
+  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'fills the only slot' })
+  assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+  assert.equal(store.activeHandles.size, 1)
+  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'must be refused' })
+  assert.equal(second.isError, true)
+  assert.equal(second.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+})
+
+test('direct provider roles are unaffected by a models table', async () => {
+  const starts = []
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'direct-model' }],
+    startActivation: async opts => {
+      starts.push(opts)
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    now: () => shanghaiMs(2024, 3, 4, 10),
+    config: ROUTED_CONFIG({ dev: { provider: 'magpie', model: 'direct-model', reasoningEffort: 'low' } }),
+  })
+  const agent = { id: 'parent-direct', session: { id: 'parent-direct', header: { cwd: process.cwd() }, events: [] } }
+  const res = await delegation.dispatchRole(agent, 'dev', { prompt: 'direct path' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  assert.equal(res.value.model, 'magpie/direct-model')
+  assert.deepEqual(starts[0].agentOptions, { provider: 'magpie', model: 'direct-model', reasoningEffort: 'low' })
+})
+
+test('handleGetConfig reports a read-only routing summary per role and degrades instead of failing', async () => {
+  const { delegation } = makeHarness({
+    now: () => shanghaiMs(2024, 3, 4, 10), // Monday 10:00 -> weekday-peak
+    config: ROUTED_CONFIG(),
+  })
+  const payload = delegation.handleGetConfig().value
+  assert.deepEqual(Object.keys(payload).sort(), ['models', 'roles', 'routing', 'workflow'])
+  assert.deepEqual(Object.keys(payload.models), ['logical'])
+  assert.equal(payload.roles.dev.provider, 'auto')
+  // Direct roles report null; the routed role reports its current resolution.
+  assert.equal(payload.routing.scout, null)
+  assert.equal(payload.routing.review, null)
+  const summary = payload.routing.dev
+  assert.equal(summary.logicalModel, 'logical')
+  assert.equal(summary.activeRoute, 'weekday-peak')
+  assert.deepEqual(summary.candidates, [{ provider: 'magpie', model: 'peak-model' }])
+  assert.deepEqual(summary.preferred, { provider: 'magpie', model: 'peak-model' })
+  assert.deepEqual({ ...summary.resolved }, { provider: 'magpie', model: 'peak-model', reasoningEffort: 'high' })
+  assert.equal(summary.nextSwitchAt, shanghaiMs(2024, 3, 4, 12))
+
+  // A role whose routing cannot be resolved degrades to { error }; the tool still succeeds.
+  const broken = makeHarness({
+    config: ROUTED_CONFIG(),
+    pureServiceOverrides: {
+      getConfig: () => ({
+        roles: ROUTED_CONFIG().roles,
+        workflow: ROUTED_CONFIG().workflow,
+        models: {},
+      }),
+    },
+  })
+  const degraded = broken.delegation.handleGetConfig()
+  assert.equal(degraded.isError, false)
+  assert.match(degraded.value.routing.dev.error, /未在 models 中定义/u)
 })

@@ -37,11 +37,18 @@ export const DEFAULT_MAX_ACTIVE_SHARDS = 6
 // tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
 const AGY_PROVIDER = 'agy'
 const AGY_DEFAULT_TIMEOUT_SEC = 1200
+// `provider: 'auto'` selects a logical model from `models` instead of a concrete
+// provider; the concrete provider is resolved per delegation call.
+const AUTO_PROVIDER = 'auto'
 const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
 const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
-const TOP_FIELDS = Object.freeze(['roles', 'workflow'])
+const MODEL_FIELDS = Object.freeze(['timeZone', 'routes'])
+const ROUTE_FIELDS = Object.freeze(['name', 'days', 'windows', 'candidates'])
+const CANDIDATE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
+const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
+const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/u
 
 function assertOnlyKeys(obj, allowed, label) {
   for (const key of Object.keys(obj)) {
@@ -78,6 +85,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     defaultDesignRounds: 2,
     maxActiveShards: DEFAULT_MAX_ACTIVE_SHARDS,
   }),
+  // No logical models by default: model routing stays disabled until configured.
+  models: Object.freeze({}),
 })
 
 function validateSafeString(value, label, { allowEmpty = false } = {}) {
@@ -101,6 +110,43 @@ function validateEffort(value, label, allowedEfforts = EFFORTS) {
   return effort
 }
 
+/**
+ * Validate one `provider` + `model`/`reasoningEffort`(+ `totalTimeoutSec`) binding.
+ * Shared verbatim by role configs (`roles.<role>`) and routing candidates
+ * (`models.<name>.routes[].candidates[]`), so both sides agree on the agy vs
+ * DSH provider rules; callers add their own extra constraints on top.
+ */
+function validateProviderBinding(provider, merged, label) {
+  if (provider !== AGY_PROVIDER) {
+    if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
+      throw new TypeError(`dsh-pure config ${label} with provider "${provider}" must not specify totalTimeoutSec`)
+    }
+    const model = validateSafeString(merged.model ?? 'inherit', `${label}.model`)
+    const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `${label}.reasoningEffort`, EFFORTS)
+    return Object.freeze({ provider, model, reasoningEffort })
+  }
+  // provider === 'agy': model slug carries the tier, so effort is pinned to "inherit".
+  const model = validateSafeString(merged.model ?? '', `${label}.model`, { allowEmpty: true })
+  if (model === 'inherit') {
+    throw new TypeError(`dsh-pure config ${label}.model must not be "inherit" when provider is "agy" (use "" for the agy default model)`)
+  }
+  if (model.startsWith('-')) {
+    throw new TypeError(`dsh-pure config ${label}.model must not start with "-"`)
+  }
+  if (model && !SAFE_MODEL_RE.test(model)) {
+    throw new TypeError(`dsh-pure config ${label}.model must not contain whitespace or control characters`)
+  }
+  const rawEffort = merged.reasoningEffort ?? 'inherit'
+  if (rawEffort !== 'inherit') {
+    throw new TypeError(`dsh-pure config ${label}.reasoningEffort must be "inherit" when provider is "agy"`)
+  }
+  const totalTimeoutSec = merged.totalTimeoutSec ?? AGY_DEFAULT_TIMEOUT_SEC
+  if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
+    throw new TypeError(`dsh-pure config ${label}.totalTimeoutSec must be an integer in 30..7200`)
+  }
+  return Object.freeze({ provider, model, reasoningEffort: 'inherit', totalTimeoutSec })
+}
+
 export function validateRoleConfig(role, raw) {
   if (!CONFIG_ROLES.includes(role)) {
     throw new TypeError(`dsh-pure config unknown role: ${String(role)}`)
@@ -114,34 +160,168 @@ export function validateRoleConfig(role, raw) {
   if (!PROVIDER_ID_RE.test(provider)) {
     throw new TypeError(`dsh-pure config roles.${role}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
   }
-  if (provider !== AGY_PROVIDER) {
+  if (provider === AUTO_PROVIDER) {
+    // Syntax-level only: `model` is a logical model name here. The cross-field
+    // rule (it must exist in `models`) lives in `normalizePureConfig` and
+    // `recoverConfigOnLoad`, which see both blocks; this function is called per
+    // role from the loader and `recoverRoleConfigOnLoad` without `models`, so a
+    // check here would silently reset valid routed roles to their defaults.
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
       throw new TypeError(`dsh-pure config roles.${role} with provider "${provider}" must not specify totalTimeoutSec`)
     }
-    const model = validateSafeString(merged.model ?? 'inherit', `roles.${role}.model`)
+    const model = validateSafeString(merged.model ?? '', `roles.${role}.model`)
+    if (model === 'inherit') {
+      throw new TypeError(`dsh-pure config roles.${role}.model must not be "inherit" when provider is "auto"`)
+    }
+    if (!SAFE_MODEL_RE.test(model)) {
+      throw new TypeError(`dsh-pure config roles.${role}.model must not contain whitespace or control characters`)
+    }
     const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `roles.${role}.reasoningEffort`, EFFORTS)
     return Object.freeze({ provider, model, reasoningEffort })
   }
-  // provider === 'agy': model slug carries the tier, so effort is pinned to "inherit".
-  const model = validateSafeString(merged.model ?? '', `roles.${role}.model`, { allowEmpty: true })
-  if (model === 'inherit') {
-    throw new TypeError(`dsh-pure config roles.${role}.model must not be "inherit" when provider is "agy" (use "" for the agy default model)`)
+  return validateProviderBinding(provider, merged, `roles.${role}`)
+}
+
+/** Logical model name (a `models` key): SAFE_MODEL_RE, never `inherit`. */
+function validateModelName(key) {
+  if (key === 'inherit') {
+    throw new TypeError('dsh-pure config models key must not be "inherit"')
   }
-  if (model.startsWith('-')) {
-    throw new TypeError(`dsh-pure config roles.${role}.model must not start with "-"`)
+  if (!SAFE_MODEL_RE.test(key)) {
+    throw new TypeError('dsh-pure config models key must not contain whitespace or control characters')
   }
-  if (model && !SAFE_MODEL_RE.test(model)) {
-    throw new TypeError(`dsh-pure config roles.${role}.model must not contain whitespace or control characters`)
+  return key
+}
+
+function validateTimeZone(value, label) {
+  const timeZone = validateSafeString(value, label)
+  try {
+    new Intl.DateTimeFormat(undefined, { timeZone })
+  } catch {
+    throw new TypeError(`dsh-pure config ${label} is not a valid IANA time zone`)
   }
-  const rawEffort = merged.reasoningEffort ?? 'inherit'
-  if (rawEffort !== 'inherit') {
-    throw new TypeError(`dsh-pure config roles.${role}.reasoningEffort must be "inherit" when provider is "agy"`)
+  return timeZone
+}
+
+function validateDays(days, label) {
+  if (!Array.isArray(days) || days.length === 0) {
+    throw new TypeError(`dsh-pure config ${label} must be a non-empty array of ISO weekdays 1..7`)
   }
-  const totalTimeoutSec = merged.totalTimeoutSec ?? AGY_DEFAULT_TIMEOUT_SEC
-  if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
-    throw new TypeError(`dsh-pure config roles.${role}.totalTimeoutSec must be an integer in 30..7200`)
+  const unique = new Set()
+  for (const day of days) {
+    if (!Number.isInteger(day) || day < 1 || day > 7) {
+      throw new TypeError(`dsh-pure config ${label} must contain integers in 1..7 (1 = Monday)`)
+    }
+    unique.add(day)
   }
-  return Object.freeze({ provider, model, reasoningEffort: 'inherit', totalTimeoutSec })
+  return Object.freeze([...unique])
+}
+
+function validateWindows(windows, label) {
+  if (!Array.isArray(windows) || windows.length === 0) {
+    throw new TypeError(`dsh-pure config ${label} must be a non-empty array of [start, end] pairs`)
+  }
+  const out = []
+  for (const window of windows) {
+    if (!Array.isArray(window) || window.length !== 2 || typeof window[0] !== 'string' || typeof window[1] !== 'string') {
+      throw new TypeError(`dsh-pure config ${label} entries must be [start, end] "HH:MM" string pairs`)
+    }
+    const [start, end] = window
+    if (!HH_MM_RE.test(start) || !HH_MM_RE.test(end)) {
+      throw new TypeError(`dsh-pure config ${label} entries must be "HH:MM" in 00:00..23:59`)
+    }
+    if (start === end) {
+      throw new TypeError(`dsh-pure config ${label} entries must have different start and end (use one span instead of two)`)
+    }
+    // start > end is a cross-midnight window and is allowed.
+    out.push(Object.freeze([start, end]))
+  }
+  return Object.freeze(out)
+}
+
+function validateCandidate(raw, label) {
+  if (!isPlainObject(raw)) {
+    throw new TypeError(`dsh-pure config ${label} must be an object`)
+  }
+  assertOnlyKeys(raw, CANDIDATE_FIELDS, label)
+  const provider = validateSafeString(raw.provider ?? '', `${label}.provider`)
+  if (provider === AUTO_PROVIDER || provider === 'inherit') {
+    throw new TypeError(`dsh-pure config ${label}.provider must be a real provider, not "${provider}"`)
+  }
+  if (!PROVIDER_ID_RE.test(provider)) {
+    throw new TypeError(`dsh-pure config ${label}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
+  }
+  const binding = validateProviderBinding(provider, raw, label)
+  if (binding.model === 'inherit') {
+    throw new TypeError(`dsh-pure config ${label}.model must not be "inherit"`)
+  }
+  if (provider !== AGY_PROVIDER && !SAFE_MODEL_RE.test(binding.model)) {
+    throw new TypeError(`dsh-pure config ${label}.model must not contain whitespace or control characters`)
+  }
+  return binding
+}
+
+function validateRoute(raw, label) {
+  if (!isPlainObject(raw)) {
+    throw new TypeError(`dsh-pure config ${label} must be an object`)
+  }
+  assertOnlyKeys(raw, ROUTE_FIELDS, label)
+  const route = {}
+  if (raw.name !== undefined) route.name = validateSafeString(raw.name, `${label}.name`)
+  if (raw.days !== undefined) route.days = validateDays(raw.days, `${label}.days`)
+  if (raw.windows !== undefined) route.windows = validateWindows(raw.windows, `${label}.windows`)
+  if (!Array.isArray(raw.candidates) || raw.candidates.length === 0) {
+    throw new TypeError(`dsh-pure config ${label}.candidates must be a non-empty array`)
+  }
+  route.candidates = Object.freeze(raw.candidates.map((candidate, index) => validateCandidate(candidate, `${label}.candidates[${index}]`)))
+  return Object.freeze(route)
+}
+
+/** A route with neither `days` nor `windows` matches every moment (the fallback). */
+const isFallbackRoute = route => route.days === undefined && route.windows === undefined
+
+function validateModelEntry(key, raw) {
+  const label = `models.${key}`
+  if (!isPlainObject(raw)) {
+    throw new TypeError(`dsh-pure config ${label} must be an object`)
+  }
+  assertOnlyKeys(raw, MODEL_FIELDS, label)
+  const entry = {}
+  if (raw.timeZone !== undefined) entry.timeZone = validateTimeZone(raw.timeZone, `${label}.timeZone`)
+  if (!Array.isArray(raw.routes) || raw.routes.length === 0) {
+    throw new TypeError(`dsh-pure config ${label}.routes must be a non-empty array`)
+  }
+  entry.routes = Object.freeze(raw.routes.map((route, index) => validateRoute(route, `${label}.routes[${index}]`)))
+  // Exactly one fallback route and it must be last: a fallback in any earlier
+  // position matches every moment and would mask every route behind it.
+  const fallbackIndexes = entry.routes.flatMap((route, index) => (isFallbackRoute(route) ? [index] : []))
+  if (fallbackIndexes.length !== 1) {
+    throw new TypeError(`dsh-pure config ${label}.routes must contain exactly one fallback route (no days and no windows), found ${fallbackIndexes.length}`)
+  }
+  if (fallbackIndexes[0] !== entry.routes.length - 1) {
+    throw new TypeError(`dsh-pure config ${label}.routes fallback route must be the last route`)
+  }
+  return Object.freeze(entry)
+}
+
+function normalizeModels(rawModels) {
+  if (rawModels === undefined) return DEFAULT_CONFIG.models
+  if (!isPlainObject(rawModels)) {
+    throw new TypeError('dsh-pure config models must be an object')
+  }
+  const models = {}
+  for (const [key, raw] of Object.entries(rawModels)) {
+    validateModelName(key)
+    // defineProperty keeps a `__proto__` key an own data property instead of
+    // mutating the prototype.
+    Object.defineProperty(models, key, {
+      value: validateModelEntry(key, raw),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    })
+  }
+  return Object.freeze(models)
 }
 
 export function normalizePureConfig(raw = {}) {
@@ -166,10 +346,16 @@ export function normalizePureConfig(raw = {}) {
     if (!CONFIG_ROLES.includes(key)) throw new TypeError(`dsh-pure config roles has unknown role "${key}"`)
   }
   assertOnlyKeys(workflowInput, WORKFLOW_FIELDS, 'workflow')
+  // `models` first: `provider: 'auto'` roles reference logical models by name.
+  const models = normalizeModels(input.models)
 
   const roles = {}
   for (const role of CONFIG_ROLES) {
-    roles[role] = validateRoleConfig(role, rolesInput[role])
+    const roleCfg = validateRoleConfig(role, rolesInput[role])
+    if (roleCfg.provider === AUTO_PROVIDER && !Object.hasOwn(models, roleCfg.model)) {
+      throw new TypeError(`dsh-pure config roles.${role}.model "${roleCfg.model}" must reference a logical model defined in models`)
+    }
+    roles[role] = roleCfg
   }
 
   const defaultReviewRounds = workflowInput.defaultReviewRounds ?? DEFAULT_CONFIG.workflow.defaultReviewRounds
@@ -188,6 +374,7 @@ export function normalizePureConfig(raw = {}) {
   return Object.freeze({
     roles: Object.freeze(roles),
     workflow: Object.freeze({ defaultReviewRounds, defaultDesignRounds, maxActiveShards }),
+    models,
   })
 }
 
@@ -295,6 +482,122 @@ function recoverRoleConfigOnLoad(role, rawRole, onDropped = null) {
   }
 }
 
+/**
+ * Load-time recovery of one routing candidate: unparsable candidates are dropped
+ * (not rewritten), so a hand-edited candidate list never silently widens a route.
+ */
+function recoverRouteOnLoad(rawRoute, label, onNote) {
+  if (!isPlainObject(rawRoute)) {
+    onNote(`${label} dropped (not an object)`)
+    return null
+  }
+  const route = {}
+  // Each of these narrows or widens the route's match window, so a bad value
+  // invalidates the whole route instead of silently becoming "any day/all day".
+  try {
+    if (rawRoute.name !== undefined) route.name = validateSafeString(rawRoute.name, `${label}.name`)
+    if (rawRoute.days !== undefined) route.days = validateDays(rawRoute.days, `${label}.days`)
+    if (rawRoute.windows !== undefined) route.windows = validateWindows(rawRoute.windows, `${label}.windows`)
+  } catch (error) {
+    onNote(`${label} dropped (${error instanceof Error ? error.message : String(error)})`)
+    return null
+  }
+  if (!Array.isArray(rawRoute.candidates)) {
+    onNote(`${label} dropped (candidates must be an array)`)
+    return null
+  }
+  const candidates = []
+  rawRoute.candidates.forEach((candidate, index) => {
+    try {
+      candidates.push(validateCandidate(candidate, `${label}.candidates[${index}]`))
+    } catch (error) {
+      onNote(`${label}.candidates[${index}] dropped (${error instanceof Error ? error.message : String(error)})`)
+    }
+  })
+  if (candidates.length === 0) {
+    onNote(`${label} dropped (no valid candidates)`)
+    return null
+  }
+  route.candidates = Object.freeze(candidates)
+  return Object.freeze(route)
+}
+
+function recoverModelOnLoad(key, rawEntry, onNote) {
+  const label = `models.${key}`
+  if (!isPlainObject(rawEntry)) {
+    onNote(`${label} dropped (must be an object)`)
+    return null
+  }
+  const entry = {}
+  try {
+    if (rawEntry.timeZone !== undefined) entry.timeZone = validateTimeZone(rawEntry.timeZone, `${label}.timeZone`)
+  } catch (error) {
+    onNote(`${label} dropped (${error instanceof Error ? error.message : String(error)})`)
+    return null
+  }
+  if (!Array.isArray(rawEntry.routes)) {
+    onNote(`${label} dropped (routes must be an array)`)
+    return null
+  }
+  const routes = []
+  rawEntry.routes.forEach((rawRoute, index) => {
+    const route = recoverRouteOnLoad(rawRoute, `${label}.routes[${index}]`, onNote)
+    if (route) routes.push(route)
+  })
+  if (routes.length === 0) {
+    onNote(`${label} dropped (no usable routes)`)
+    return null
+  }
+  const fallbackIndexes = routes.flatMap((route, index) => (isFallbackRoute(route) ? [index] : []))
+  if (fallbackIndexes.length !== 1 || fallbackIndexes[0] !== routes.length - 1) {
+    onNote(`${label} dropped (needs exactly one fallback route, and it must be last)`)
+    return null
+  }
+  entry.routes = Object.freeze(routes)
+  return Object.freeze(entry)
+}
+
+/** Phase 1 of load recovery: recover `models` before any role is resolved. */
+function recoverModelsOnLoad(rawModels, onNote = null) {
+  if (rawModels === undefined || rawModels === null) return Object.freeze({})
+  if (!isPlainObject(rawModels)) {
+    onNote?.('models was not an object; routing disabled')
+    return Object.freeze({})
+  }
+  const models = {}
+  for (const [key, rawEntry] of Object.entries(rawModels)) {
+    try {
+      validateModelName(key)
+    } catch (error) {
+      onNote?.(`models.${key} dropped (${error instanceof Error ? error.message : String(error)})`)
+      continue
+    }
+    const entry = recoverModelOnLoad(key, rawEntry, onNote ?? (() => {}))
+    if (!entry) continue
+    Object.defineProperty(models, key, { value: entry, enumerable: true, writable: true, configurable: true })
+  }
+  return Object.freeze(models)
+}
+
+/**
+ * Phase 2 of load recovery, shared by the loader root transform and
+ * `recoverConfigOnLoad`: an `auto` role whose logical model is absent from the
+ * recovered `models` falls back to its default role as a whole.
+ */
+function recoverAutoRoles(roles, models, onFallback = null) {
+  const recovered = {}
+  for (const role of CONFIG_ROLES) {
+    const roleCfg = roles[role]
+    if (roleCfg?.provider === AUTO_PROVIDER && !Object.hasOwn(models, roleCfg.model)) {
+      onFallback?.(role, roleCfg.model)
+      recovered[role] = DEFAULT_CONFIG.roles[role]
+      continue
+    }
+    recovered[role] = roleCfg
+  }
+  return Object.freeze(recovered)
+}
+
 function recoverWorkflowOnLoad(rawWorkflow) {
   const wf = isPlainObject(rawWorkflow) ? rawWorkflow : {}
   const pickInt = (val, min, max, fallback) => (Number.isInteger(val) && val >= min && val <= max ? val : fallback)
@@ -305,7 +608,7 @@ function recoverWorkflowOnLoad(rawWorkflow) {
   })
 }
 
-function recoverConfigOnLoad(raw, onDropped = null) {
+function recoverConfigOnLoad(raw, onDropped = null, onNote = null) {
   let migrated = raw
   try {
     migrated = migrateLegacyConfig(raw)
@@ -318,14 +621,20 @@ function recoverConfigOnLoad(raw, onDropped = null) {
       return undefined
     }
   }
+  // Phase 1: `models` first, because phase 2 resolves `auto` roles against it.
+  const models = recoverModelsOnLoad(safeGet(migrated, 'models'), onNote)
   const roles = {}
   const rawRolesValue = safeGet(migrated, 'roles')
   const rawRoles = isPlainObject(rawRolesValue) ? rawRolesValue : {}
   for (const role of CONFIG_ROLES) {
     roles[role] = recoverRoleConfigOnLoad(role, safeGet(rawRoles, role), onDropped)
   }
+  // Phase 2: drop the routed roles whose logical model did not survive recovery.
+  const recoveredRoles = recoverAutoRoles(roles, models, (role, logicalModel) => {
+    onNote?.(`roles.${role} fell back to defaults (logical model "${logicalModel}" is not defined in models)`)
+  })
   const workflow = recoverWorkflowOnLoad(safeGet(migrated, 'workflow'))
-  return Object.freeze({ roles: Object.freeze(roles), workflow })
+  return Object.freeze({ roles: recoveredRoles, workflow, models })
 }
 
 const summarizeInvalidFieldValue = value => {
@@ -346,14 +655,18 @@ const defaultLoaderWarn = message => {
  * Build a Cordis/Schemastery provider-validated schema with `.volatile()`
  * so Host config edits update in-place without tearing down tool restrictions.
  *
- * Every `Schema.transform` node resolves its inner schema with `Schema.any()`
- * when available: Schemastery resolves the inner schema *before* calling the
- * transform callback, so an inner `Schema.object` would throw on a legacy or
- * hand-edited non-object value (`roles.dev = "inherit"`, `workflow = "default"`)
- * and block plugin startup before the load-time recovery can run. `preserve: true`
- * keeps the callback single-invocation (Schemastery otherwise calls it twice,
- * once with the resolved value and once with the raw one, duplicating warnings).
- * Write paths (`normalizePureConfig` / `updateWithMeta`) remain strictly validated.
+ * Every field-level `Schema.transform` node resolves its inner schema with
+ * `Schema.any()` when available: Schemastery resolves the inner schema *before*
+ * calling the transform callback, so an inner `Schema.object` would throw on a
+ * legacy or hand-edited non-object value (`roles.dev = "inherit"`,
+ * `workflow = "default"`) and block plugin startup before the load-time recovery
+ * can run. The root transform is wrapped the same way, as a
+ * `Schema.union([object, Schema.any()])` inner, so a non-object root also passes
+ * through while a plain object still resolves every field schema first.
+ * `preserve: true` keeps the callback single-invocation (Schemastery otherwise
+ * calls it twice, once with the resolved value and once with the raw one,
+ * duplicating warnings). Write paths (`normalizePureConfig` / `updateWithMeta`)
+ * remain strictly validated.
  */
 export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {}) {
   if (!Schema || typeof Schema.object !== 'function') return null
@@ -420,7 +733,8 @@ export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {
   // The field-level defaults below only take effect on the degraded path where
   // `Schema.any` / `Schema.transform` are unavailable. With them, the transform inner
   // is `Schema.any()`, so the authoritative defaults live in `validateRoleConfig` /
-  // `recoverWorkflowOnLoad` — keep both in sync when adding a field.
+  // `recoverWorkflowOnLoad` / `recoverModelsOnLoad` — keep both in sync when adding
+  // a field.
   const roleSchema = role => {
     const base = Schema.object({
       provider: def(looseLeaf(Schema.string()), DEFAULT_CONFIG.roles[role].provider),
@@ -446,13 +760,43 @@ export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {
   // validation either: the union lets it through untouched so `apply()` reports and
   // recovers it, while a plain object still resolves every role through its own schema.
   const rolesNode = typeof Schema.any === 'function' ? Schema.union([rolesBase, Schema.any()]) : rolesBase
+  // `models` is an open map (logical model names are config data), so its inner is
+  // a loose leaf and phase-1 recovery does the per-entry dropping.
+  const anyLeaf = () => (typeof Schema.any === 'function' ? Schema.any() : Schema.object({}))
+  const modelsNode = def(
+    hasTransform
+      ? Schema.transform(anyLeaf(), value => recoverModelsOnLoad(value, message => warn(message)), true)
+      : anyLeaf(),
+    DEFAULT_CONFIG.models,
+  )
   // The root object schema stays non-strict: Schemastery keeps unknown top-level
   // keys (`merge(result, data)`), so a legacy persisted `budgets` block reaches
-  // `apply()` and is stripped by `readHostConfig()` migration.
-  return markVolatile(def(Schema.object({
+  // `apply()` and is stripped by `readHostConfig()` migration. The root union keeps
+  // a non-object root (hand-edited config) from blocking startup; the root transform
+  // then applies phase 2 of load recovery, which needs both `roles` and `models` and
+  // therefore cannot live in the per-role transform (it has no access to `models`).
+  const rootBase = Schema.object({
     roles: def(rolesNode, {}),
     workflow: def(workflowNode, { ...DEFAULT_CONFIG.workflow }),
-  }), {}))
+    models: modelsNode,
+  })
+  const rootNode = typeof Schema.any === 'function' && hasTransform
+    ? Schema.union([rootBase, Schema.any()])
+    : rootBase
+  const resolveConfigInLoader = value => {
+    // A non-object root or `roles` container (legacy/hand-edited config) passes
+    // through untouched so `apply()` reports and recovers it.
+    if (!isPlainObject(value) || !isPlainObject(value.roles)) return value
+    const models = isPlainObject(value.models) ? value.models : DEFAULT_CONFIG.models
+    const roles = recoverAutoRoles(value.roles, models, (role, logicalModel) => {
+      warn(`roles.${role} fell back to defaults (logical model "${logicalModel}" is not defined in models)`)
+    })
+    return { ...value, roles }
+  }
+  const rootValidated = hasTransform
+    ? Schema.transform(rootNode, value => resolveConfigInLoader(value), true)
+    : rootNode
+  return markVolatile(def(rootValidated, {}))
 }
 
 /**
@@ -504,10 +848,11 @@ export function apply(ctx, config = {}) {
       return normalizePureConfig(migrateLegacyConfig(raw))
     } catch (error) {
       const dropped = []
+      const notes = []
       const recovered = recoverConfigOnLoad(raw, (role, field, value) => {
         dropped.push(`roles.${role}.${field}=${summarizeInvalidFieldValue(value)}`)
-      })
-      const droppedNote = dropped.length > 0 ? `; dropped invalid field(s): ${dropped.join(', ')}` : ''
+      }, note => notes.push(note))
+      const droppedNote = `${dropped.length > 0 ? `; dropped invalid field(s): ${dropped.join(', ')}` : ''}${notes.length > 0 ? `; ${notes.join('; ')}` : ''}`
       ctx.logger?.warn?.(`dsh-pure config ${label} fell back after validation error: ${error instanceof Error ? error.message : String(error)}${droppedNote}`)
       return recovered
     }

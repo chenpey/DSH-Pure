@@ -148,8 +148,8 @@ export function apply(ctx) {
           if (!isPlainObject(config)) {
             return errorResult('op "save" requires a non-null "config" object')
           }
-          if (!isPlainObject(config.roles) || !isPlainObject(config.workflow)) {
-            return errorResult('op "save" requires a complete config with "roles" and "workflow" objects')
+          if (!isPlainObject(config.roles) || !isPlainObject(config.workflow) || !isPlainObject(config.models)) {
+            return errorResult('op "save" requires a complete config with "roles", "workflow" and "models" objects')
           }
           const saved = await service.saveConfig(config)
           // The config service reports persistence; a service stub that omits it
