@@ -105,16 +105,25 @@ export function normalizeSpecRef(raw) {
 }
 
 /**
- * Brief header carrying the frozen-spec pointer. Without it `specRef` would only
- * flip a boolean in the run record and the reviewer would never learn where the
- * frozen spec lives.
+ * Brief header carrying the frozen-spec pointer (and optional authorized writeSet
+ * for `dev`). Without it `specRef` would only flip a boolean in the run record
+ * and the delegated agent would never learn where the frozen spec lives.
  */
-export function specRefBriefHeader(specRef, mode) {
-  const lines = [`冻结规格（specRef）：${specRef}`]
-  if (mode === 'review') {
-    lines.push('审查以该冻结规格为唯一形态基准：凡该规格或本简报未定义的输入形态，findings[].specScope 标 "out-of-spec"，只记入残余边界或上呈用户决策，不要求扩写实现分支。')
+export function specRefBriefHeader(specRef, mode, writeSet = null) {
+  const lines = []
+  if (specRef) {
+    lines.push(`冻结规格（specRef）：${specRef}`)
+    if (mode === 'review') {
+      lines.push('审查以该冻结规格为唯一形态基准：凡该规格或本简报未定义的输入形态，findings[].specScope 标 "out-of-spec"，只记入残余边界或上呈用户决策，不要求扩写实现分支。')
+    } else if (mode === 'dev') {
+      lines.push('施工硬约束：动手前先用 read 读取该冻结规格顶部《冻结施工规格》（忽略文末已排除备选方案附录）；严格按规格锁定的文件清单、复用符号、接口签名、单一校验边界、非目标与闭合 E2E 测试计划落地，内部信任区禁加重复防御分支与白盒防御单测；凡遇规格未定义输入形态或仓库现状与规格前提冲突，立即停写回报主代理，严禁擅自扩写分支或改契约。')
+    }
   }
-  return `${lines.join('\n')}\n\n`
+  if (mode === 'dev' && Array.isArray(writeSet) && writeSet.length > 0) {
+    lines.push(`授权写集（writeSet）：${writeSet.join(', ')}`)
+    lines.push('写集硬约束：仅允许创建或修改上述 writeSet 内的路径；未列入文件（含前置只读锁定的红测文件与相邻模块）一律只读禁改，确需越界时停写回报主代理。')
+  }
+  return lines.length > 0 ? `${lines.join('\n')}\n\n` : ''
 }
 
 /**

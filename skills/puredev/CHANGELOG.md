@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 2.52.0 更新说明（2026-12-26）
+
+针对“独立设计指导 Flash 级轻量模型落地开发”收紧设计锚点契约、单次边界防错与闭合 E2E 测试矩阵，在 `delegate_dev` 补齐 `specRef` 与 `writeSet` 提示词软约束头注入，并升级审查高信噪快收敛规程。按中版本升级：PureDev 2.51.0→2.52.0、Pureagy 0.13.0-dsh-pure→0.14.0-dsh-pure。
+
+- **Pureagy 0.14.0-dsh-pure**（`pureagy/assets/design.schema.json`、`pureagy/assets/design-prompt.md`、`pureagy/SKILL.md`）：新增必填结构化施工锚点 `non_goals`、`validation_boundary`（Parse, don't validate 单次边界防错）、`change_manifest`（`modify|create|delete|verify_only` 路径与符号签名锚点）与闭合 `test_plan`（`budget` / 真实入口 `e2e_cases` / `do_not_test` 禁测清单）取代开放式 `validation_plan`；清理诱导过度工程与碎片白盒单测的提示词，`risks` 仅保留真实入口可达的 E2E 风险（允许 `[]`）。
+- **PureDev 2.52.0 & Host `delegate_dev` 提示词约束注入**（`puredev/references/{design,pureagy,roles,engineering,full,triage}.md`、`plugin/{role-delegation.js,lib/pureagy-runner.js}`）：`design.md` 落盘分层（顶部《冻结施工规格》+ `open_questions` 开闸清零，`alternatives` 沉底归入施工忽略附录；6 KiB 截断必读 `final_file`）；推广 E2E 红测前置（将红测排除在 `writeSet` 外以提示词声明只读、非沙箱强制，停写由主代理核 `git diff` 兜底）；`roles.md`/`engineering.md` 对齐单次边界校验与表驱动 E2E 反膨胀；`delegate_dev` 支持 `specRef` 与 `writeSet`（Tool Schema 声明 `1..64` 条、`<=256` 字符并校验不越界/不为工作区根）并在子代理 brief 头部注入施工与写集提示词软约束。
+- **审查高信噪快速收敛**（`puredev/references/{review-bar,review,pureagy,full,triage,design,engineering}.md`、`pureagy/assets/{review-bar,review-prompt}.md`）：阻断门槛收紧为仅 `confidence: "high"`（对应 `≥80/100` 闭合铁证），非阻断项（`"medium"`/`"low"` 次要推测与 P3）默认静默丢弃不上报（显式保留 `specScope: "out-of-spec"` 条目以 P3 写入 `findings` 维持 `outOfSpecCount` 机器信号）；新增主代理派修前 30 秒源码反证核查（Falsification Check）剔除上游 `validation_boundary` 已拦伪阳性；将 1–3 条确定性局部 `P2` 统一纳入「条件放行」（原地修验、核 diff 零越界直交，免二轮派审）并对齐非局部 `P2` 残余风险通道；将修复后终审由两次串行运行合并为单次运行兼顾终版审查与旧项核销。
+
 ## 2.51.0 更新说明（2026-12-23）
 
 命令守卫接入最小宿主能力画像，按宿主事实精准跳过已由执行器保证的字面 `</dev/null` 要求；pureagy 无 job 工具的 detached `wait` 轮询窗口收口为单一常量，原生 job 等待预算保持独立口径，并校准 pureagy/puredev 在旧版插件宿主下的协作口径。按中版本升级：PureDev 2.50.0→2.51.0、Pureagy 0.11.0→0.12.0；EasyResearch 未变。

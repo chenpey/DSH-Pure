@@ -7,21 +7,77 @@
     "title",
     "summary",
     "recommendation",
+    "non_goals",
+    "validation_boundary",
+    "change_manifest",
     "design",
+    "test_plan",
     "alternatives",
     "decisions",
     "risks",
     "open_questions",
-    "validation_plan",
     "references"
   ],
   "properties": {
     "title": { "type": "string" },
     "summary": { "type": "string" },
     "recommendation": { "type": "string" },
+    "non_goals": {
+      "type": "array",
+      "description": "Explicit exclusions, out-of-spec input forms NOT to implement, and forbidden scope/abstractions.",
+      "items": { "type": "string" }
+    },
+    "validation_boundary": {
+      "type": "string",
+      "description": "Single external/trust-boundary entrypoint(s) where untrusted inputs are validated once (parse, don't validate), and invariants downstream internal code must trust without redundant checks."
+    },
+    "change_manifest": {
+      "type": "array",
+      "description": "Exhaustive file- and symbol-level implementation anchors.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "action", "symbols", "responsibility"],
+        "properties": {
+          "path": { "type": "string" },
+          "action": {
+            "type": "string",
+            "enum": ["modify", "create", "delete", "verify_only"]
+          },
+          "symbols": { "type": "string" },
+          "responsibility": { "type": "string" }
+        }
+      }
+    },
     "design": {
       "type": "string",
-      "description": "Markdown design body: components, interfaces/contracts, data flow, failure handling, security, rollout and tests."
+      "description": "Concise Markdown contract body: exact interfaces/signatures/error-code literals, data/state invariants, reachable failure recovery, and migration/compatibility when public contracts change. No line-by-line pseudocode or unrequested boilerplate."
+    },
+    "test_plan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["budget", "e2e_cases", "do_not_test"],
+      "properties": {
+        "budget": { "type": "string" },
+        "e2e_cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["entrypoint", "scenario", "expected", "target_test_file"],
+            "properties": {
+              "entrypoint": { "type": "string" },
+              "scenario": { "type": "string" },
+              "expected": { "type": "string" },
+              "target_test_file": { "type": "string" }
+            }
+          }
+        },
+        "do_not_test": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
     },
     "alternatives": {
       "type": "array",
@@ -63,10 +119,6 @@
       }
     },
     "open_questions": {
-      "type": "array",
-      "items": { "type": "string" }
-    },
-    "validation_plan": {
       "type": "array",
       "items": { "type": "string" }
     },

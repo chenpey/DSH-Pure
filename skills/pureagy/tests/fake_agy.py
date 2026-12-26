@@ -158,8 +158,27 @@ def success_structured():
     if IS_DESIGN:
         value = {
             "title": "Fake design title", "summary": "Fake design summary", "recommendation": "Use the fake.",
-            "design": "# Fake\n\nA stub design.", "alternatives": [], "decisions": [], "risks": [],
-            "open_questions": [], "validation_plan": ["Run the fake."], "references": [],
+            "non_goals": ["No extra wrapper."],
+            "validation_boundary": "Validate once at CLI entrypoint; internal helpers trust normalized args.",
+            "change_manifest": [
+                {
+                    "path": "src/fake.py", "action": "modify", "symbols": "run_fake(args)",
+                    "responsibility": "Handle normalized CLI request.",
+                }
+            ],
+            "design": "# Fake\n\nA stub design.",
+            "test_plan": {
+                "budget": "1 E2E case in existing suite",
+                "e2e_cases": [
+                    {
+                        "entrypoint": "cli", "scenario": "Run the fake.", "expected": "Exit 0 with stub output.",
+                        "target_test_file": "tests/test_fake.py",
+                    }
+                ],
+                "do_not_test": ["Internal helpers behind CLI validation."],
+            },
+            "alternatives": [], "decisions": [], "risks": [],
+            "open_questions": [], "references": [],
         }
     else:
         value = {
@@ -302,7 +321,7 @@ if MODE in ("overflow_result", "overflow_usage", "overflow_step", "surrogate_res
         result["response"] = "Done. " + sm
         if CONFIG.get("case") == "bad_enum":
             if IS_DESIGN:
-                result["structured_output"]["validation_plan"] = sm
+                result["structured_output"]["non_goals"] = sm
             else:
                 result["structured_output"]["verdict"] = "approve" + sm
         print(json.dumps({"event": "result", "result": result}, ensure_ascii=True).replace(sm, "\\ud800"), flush=True)

@@ -6,7 +6,7 @@ description: >-
   review. Use when the user asks Gemini, agy, or Antigravity to design
   something or review a design, architecture, code, or diff.
 metadata:
-  version: "0.13.0-dsh-pure"
+  version: "0.14.0-dsh-pure"
 ---
 
 # pureagy（DSH-Pure 收口版）
@@ -33,5 +33,5 @@ metadata:
 - 若 `status == "SUCCESS"` 但 `structured_output_valid == false`，须人工读 `response`，不得当结构化报告展示。
 - 非成功终态（`ERROR`、`TIMED_OUT`、`CANCELED`、`NO_RESULT`、`START_FAILED`、`aborted`）如实报告错误原因并交用户决定下一步；不自动重试或改写代码。
 - 展示字段：
-  - `design`：`title`、`summary`、`recommendation`、`design`、`alternatives`、`decisions`、`risks`、`open_questions`、`validation_plan`、`references`。
+  - `design`：`title`、`summary`、`recommendation`、`non_goals`、`validation_boundary`、`change_manifest`、`design`、`test_plan`（`budget` / `e2e_cases` / `do_not_test`）、`alternatives`、`decisions`、`risks`、`open_questions`、`references`。
   - `review`：`verdict`、`summary`、逐条 `findings`（严重度、类别、标题、证据、影响、建议、置信度；可选 `reachability`、`e2eImpact` 与 `specScope`：`in-spec`/`out-of-spec`，`delegate_review` 传 `specRef` 时 `out-of-spec` 计入 `outOfSpecCount`/`outOfSpecNotice`，仅记残余边界或上呈用户、禁据此扩写实现）、`coverage`、`unknowns`。

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalizePureConfig } from '../plugin/config.js'
@@ -2375,6 +2375,91 @@ test('dsh_subagent review injects normalized specRef header into prompt without 
   })
   assert.equal(resPlain.isError, false)
   assert.equal(capturedPrompts[1], 'Check plain diff')
+})
+
+test('delegate_dev E2E tool execution injects specRef and canonical writeSet headers and rejects escaping writeSet paths', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dev-writeset-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dev-outside-'))
+  try {
+    symlinkSync(outsideDir, join(wsDir, 'escape-link'))
+    const capturedPrompts = []
+    const registered = new Map()
+    const services = new Map()
+    const ctx = {
+      get: key => services.get(key),
+      provide: (key, value) => services.set(key, value),
+      on() {},
+      effect() {},
+      logger: { warn() {} },
+    }
+    services.set('tools', { register: def => { registered.set(def.name, def); return () => {} } })
+    services.set('storage', createMemoryStorage())
+    services.set('subagents', {
+      listAuthorizedModels: async () => [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
+      startActivation: async opts => {
+        capturedPrompts.push(opts.prompt?.[0]?.text ?? '')
+        return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+      },
+    })
+    applyConfig(ctx, {})
+    services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+    services.set('pureService', createPureService(ctx))
+    applyRoleDelegation(ctx)
+
+    const devTool = registered.get('delegate_dev')
+    assert.ok(devTool.parameters.properties.specRef, 'delegate_dev must expose specRef')
+    const writeSetSchema = devTool.parameters.properties.writeSet
+    assert.equal(writeSetSchema?.type, 'array', 'delegate_dev must expose writeSet array')
+    assert.equal(writeSetSchema?.minItems, 1)
+    assert.equal(writeSetSchema?.maxItems, 64)
+    assert.equal(writeSetSchema?.items?.maxLength, 256)
+    const parent = { id: 'parent-dev-e2e', session: { id: 'parent-dev-e2e', header: { cwd: wsDir }, events: [] } }
+
+    // 1. E2E happy path: specRef + deduplicated workspace-relative writeSet (red test excluded)
+    const out = await devTool.execute({
+      prompt: 'Implement cache module to pass pre-locked red tests',
+      specRef: '  .puredev/task-1/\ndesign.md  ',
+      writeSet: ['./src/cache.js', 'src/index.js', 'src/cache.js'],
+    }, { agent: parent, signal: new AbortController().signal })
+    assert.equal(out.role, 'dev')
+    assert.equal(out.nextRequiredStep, 'delegate_review(stage:"dev")')
+    assert.match(capturedPrompts[0], /^冻结规格（specRef）：\.puredev\/task-1\/ design\.md\n施工硬约束：/u)
+    assert.match(capturedPrompts[0], /\n授权写集（writeSet）：src\/cache\.js, src\/index\.js\n写集硬约束：/u)
+    assert.ok(capturedPrompts[0].endsWith('\n\nImplement cache module to pass pre-locked red tests'))
+
+    // 2. writeSet-only mode (e.g. normal flow with pre-locked E2E red test and no separate design.md)
+    await devTool.execute({
+      prompt: 'Fix parser bug',
+      writeSet: ['src/parser.js'],
+    }, { agent: parent, signal: new AbortController().signal })
+    assert.equal(capturedPrompts[1].includes('冻结规格（specRef）'), false)
+    assert.match(capturedPrompts[1], /^授权写集（writeSet）：src\/parser\.js\n写集硬约束：/u)
+
+    // 3. Table-driven boundary failures at the single tool validation boundary
+    await assert.rejects(
+      () => devTool.execute({ prompt: 'Should fail root', writeSet: ['.'] }, { agent: parent, signal: new AbortController().signal }),
+      /\[INVALID_ARGS\].*not workspace root/u,
+    )
+    for (const badWriteSet of [
+      [],
+      [''],
+      ['/etc/passwd'],
+      ['../outside.js'],
+      ['escape-link/passwd'],
+      ['src/bad\nline.js'],
+      ['a'.repeat(257)],
+      Array.from({ length: 65 }, (_, i) => `src/f${i}.js`),
+    ]) {
+      await assert.rejects(
+        () => devTool.execute({ prompt: 'Should fail', writeSet: badWriteSet }, { agent: parent, signal: new AbortController().signal }),
+        /\[INVALID_ARGS\].*writeSet/u,
+      )
+    }
+    assert.equal(capturedPrompts.length, 2, 'rejected writeSet calls must never dispatch a subagent')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
 })
 
 test('pureagy runner bounds oversized model slugs, keeps fallback status non-empty, slices surrogates safely, and never prematurely expires timestamp-less legacy runs', async () => {

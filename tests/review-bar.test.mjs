@@ -68,3 +68,20 @@ test('role-review.md is merged into review-bar.md and no reference is left dangl
   const reviewBar = readFileSync(REVIEW_BAR_SOURCE, 'utf8')
   assert.ok(reviewBar.includes('## 审查角色'), 'anchor #审查角色 must exist')
 })
+
+test('review convergence bar enforces high-confidence (>=80) blocking, silent non-blocking, conditional pass, and single-pass final review', () => {
+  const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
+  const prompt = readFileSync(join(PACKAGE_ROOT, 'skills', 'pureagy', 'assets', 'review-prompt.md'), 'utf8')
+  assert.ok(bar.includes('≥80/100') && bar.includes('默认静默不报') && bar.includes('条件放行') && bar.includes('不受 P3 静默约束'))
+  assert.ok(prompt.includes('>=80/100') && prompt.includes('[条件放行]') && prompt.includes('silently') && prompt.includes('outOfSpecCount'))
+
+  for (const file of readdirSync(REFS).map(name => join(REFS, name))) {
+    assert.doesNotMatch(readFileSync(file, 'utf8'), /#终审两阶段/u, `${file} must not link to retired #终审两阶段 anchor`)
+  }
+  const reviewFlow = readFileSync(join(REFS, 'review.md'), 'utf8')
+  const pureagyFlow = readFileSync(join(REFS, 'pureagy.md'), 'utf8')
+  const fullFlow = readFileSync(join(REFS, 'full.md'), 'utf8')
+  assert.ok(reviewFlow.includes('### 单次合并终审与条件放行'))
+  assert.ok(pureagyFlow.includes('不再拆两次串行进程'))
+  assert.ok(fullFlow.includes('源码反证核查'))
+})

@@ -1,6 +1,6 @@
 # PureDev（DSH-Pure 内置全栈工作流编排）
 
-- **版本**：`2.51.0`（与 [SKILL.md](SKILL.md) 一致）
+- **版本**：`2.52.0`（与 [SKILL.md](SKILL.md) 一致）
 - **许可**：沿用仓库根 [MIT + NO CLAUDE License (MITNC-1.0)](../../LICENSE)
 
 面向跨模块/公共契约变更、高风险边界、独立设计与审查、复杂排障的按需开发编排，通过 `dsh-skill-filesystem` 的 `bundledSkillDir: ./skills` 随 `@local/dsh-pure` 零复制挂载。

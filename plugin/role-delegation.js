@@ -6,7 +6,7 @@
  * its helpers remain re-exported from this module for backwards compatibility.
  */
 import { randomUUID } from 'node:crypto'
-import { resolve } from 'node:path'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS, REVIEW_STAGE_ROLES, ROLES } from './config.js'
 import { getService } from './ctx-service.js'
 import { TERMINAL_PUREAGY_STATUSES } from './state-store.js'
@@ -135,6 +135,59 @@ function resolveWorkspaceCwd(agent, rawCwd) {
   } catch (error) {
     return { ok: false, reason: `Invalid cwd: ${error instanceof Error ? error.message : String(error)}` }
   }
+}
+
+/**
+ * Validate an optional `writeSet` (authorized workspace-relative writable file
+ * paths for `delegate_dev`) once at the tool boundary so prompt headers carry
+ * canonical, single-line workspace-confined paths.
+ */
+const WRITE_SET_MAX_ITEMS = 64
+const WRITE_SET_PATH_MAX_CHARS = 256
+const UNSAFE_PATH_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u
+
+function resolveWriteSet(workspaceCwd, rawWriteSet) {
+  if (rawWriteSet === undefined || rawWriteSet === null) {
+    return { ok: true, paths: null }
+  }
+  if (!Array.isArray(rawWriteSet) || rawWriteSet.length === 0 || rawWriteSet.length > WRITE_SET_MAX_ITEMS) {
+    return { ok: false, reason: `writeSet must be a non-empty array of 1..${WRITE_SET_MAX_ITEMS} workspace-relative file paths` }
+  }
+  let workspaceReal
+  try {
+    workspaceReal = resolveRealWithTail(workspaceCwd)
+  } catch (error) {
+    return { ok: false, reason: `Invalid workspace cwd for writeSet: ${error instanceof Error ? error.message : String(error)}` }
+  }
+  const seen = new Set()
+  const paths = []
+  for (const item of rawWriteSet) {
+    if (typeof item !== 'string' || UNSAFE_PATH_CONTROL_RE.test(item)) {
+      return { ok: false, reason: 'writeSet entries must be single-line strings without control characters' }
+    }
+    const trimmed = item.trim()
+    if (!trimmed || item.length > WRITE_SET_PATH_MAX_CHARS || isAbsolute(trimmed)) {
+      return { ok: false, reason: `writeSet entries must be non-empty workspace-relative paths (<= ${WRITE_SET_PATH_MAX_CHARS} chars)` }
+    }
+    let targetReal
+    try {
+      targetReal = resolveRealWithTail(resolve(workspaceReal, trimmed))
+    } catch (error) {
+      return { ok: false, reason: `Invalid writeSet path: ${error instanceof Error ? error.message : String(error)}` }
+    }
+    if (targetReal === workspaceReal) {
+      return { ok: false, reason: 'writeSet path must point inside active session workspace (not workspace root)' }
+    }
+    if (!isStrictlyInside(workspaceReal, targetReal, { allowSame: false })) {
+      return { ok: false, reason: 'writeSet path escapes active session workspace' }
+    }
+    const rel = relative(workspaceReal, targetReal).split(sep).join('/')
+    if (!seen.has(rel)) {
+      seen.add(rel)
+      paths.push(rel)
+    }
+  }
+  return { ok: true, paths }
 }
 
 /**
@@ -433,15 +486,19 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!rawPromptText.trim()) {
       return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
     }
-    const specRef = REVIEW_ROLES.has(role) ? normalizeSpecRef(args?.specRef) : ''
-    const promptText = specRef === ''
-      ? rawPromptText
-      : `${specRefBriefHeader(specRef, 'review')}${rawPromptText}`
-
     const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
     if (!cwdResolution.ok) {
       return makeToolError(cwdResolution.reason, 'INVALID_CWD')
     }
+    const writeSetResolution = role === 'dev' ? resolveWriteSet(cwdResolution.cwd, args?.writeSet) : { ok: true, paths: null }
+    if (!writeSetResolution.ok) {
+      return makeToolError(writeSetResolution.reason, 'INVALID_ARGS')
+    }
+    const specRef = (REVIEW_ROLES.has(role) || role === 'dev') ? normalizeSpecRef(args?.specRef) : ''
+    const header = REVIEW_ROLES.has(role)
+      ? (specRef === '' ? '' : specRefBriefHeader(specRef, 'review'))
+      : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', writeSetResolution.paths) : '')
+    const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
 
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
     try {
@@ -752,6 +809,19 @@ export function apply(ctx) {
           description: 'Optional workspace-relative subdirectory inside the session workspace.',
         }
       }
+      if (role === 'dev') {
+        properties.specRef = {
+          type: 'string',
+          description: 'Optional frozen-spec path/identifier: prepended as a hard anti-drift implementation header to the dev prompt.',
+        }
+        properties.writeSet = {
+          type: 'array',
+          minItems: 1,
+          maxItems: WRITE_SET_MAX_ITEMS,
+          items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
+          description: 'Optional list of 1..64 authorized workspace-relative writable paths injected into the prompt header as a soft constraint (not enforced by the sandbox; host verifies git diff after completion).',
+        }
+      }
       if (role === 'review') {
         properties.stage = {
           type: 'string',
@@ -767,7 +837,9 @@ export function apply(ctx) {
         name: toolName,
         description: role === 'review'
           ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). stage:"design" for design/architecture review, stage:"dev" for implementation/code review, omit for a standalone review; optional specRef enables out-of-spec counting.`
-          : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
+          : role === 'dev'
+            ? `Delegate a task to the DSH-Pure "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec and soft writable-file scope prompt headers.`
+            : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
         parameters: {
           type: 'object',
           required: ['prompt'],

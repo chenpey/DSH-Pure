@@ -1,6 +1,6 @@
 # PureAgy（DSH-Pure 内置只读执行器）
 
-- **版本**：`0.13.0-dsh-pure`（与 [SKILL.md](SKILL.md) 一致）
+- **版本**：`0.14.0-dsh-pure`（与 [SKILL.md](SKILL.md) 一致）
 - **挂载方式**：随 `@local/dsh-pure` 经 `bundledSkillDir: ./skills` 零复制挂载。
 
 ## 调用方式

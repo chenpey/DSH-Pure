@@ -1863,8 +1863,11 @@ def test_long_fields_are_bounded_in_stdout_and_preserved_on_disk():
     title, model, verdict = "T" * 5000, "m" * 5000, "x" * 5000
     message = "HEAD-" + "x" * 2000 + "-TAIL"
     design_out = {
-        "title": title, "summary": "summary", "recommendation": "recommendation", "design": "design",
-        "alternatives": [], "decisions": [], "risks": [], "open_questions": [], "validation_plan": [], "references": [],
+        "title": title, "summary": "summary", "recommendation": "recommendation",
+        "non_goals": [], "validation_boundary": "boundary", "change_manifest": [],
+        "design": "design",
+        "test_plan": {"budget": "1 E2E case", "e2e_cases": [], "do_not_test": []},
+        "alternatives": [], "decisions": [], "risks": [], "open_questions": [], "references": [],
     }
     with _tempdir_run() as (td, run_dir):
         res = _run(td, run_dir=run_dir, fake_mode="long_progress", brief="Emit long display fields and usage.")
@@ -3523,6 +3526,49 @@ def test_wait_and_cancel_return_exit_usage_on_lock_probe_rundir_error():
                 assert mod._cancel_run_dir(str(run_dir), "1s") == mod.EXIT_USAGE
         finally:
             mod._runner_lock_held = orig
+
+
+def test_design_e2e_enforces_flash_grounding_schema_and_restraint():
+    """E2E design runs require grounded manifest/boundary/test_plan and reject invalid action or legacy shapes."""
+    with _tempdir() as td:
+        ok_dir = td / "run-ok"
+        res = _run(td, mode="design", run_dir=ok_dir, brief="Design a bounded token cache.")
+        _assert_rc(res, 0)
+        final = _load(ok_dir / "final.json")
+        assert final["status"] == "SUCCESS" and final["pureagy"]["structured_output_valid"] is True
+        out = final["structured_output"]
+        assert isinstance(out["non_goals"], list) and isinstance(out["validation_boundary"], str)
+        assert out["change_manifest"][0]["action"] == "modify"
+        assert set(out["test_plan"].keys()) == {"budget", "e2e_cases", "do_not_test"}
+        rendered_prompt = (ok_dir / "prompt.md").read_text(encoding="utf-8")
+        for anchor in ("Parse, don't validate", "change_manifest", "do_not_test", "verify_only"):
+            assert anchor in rendered_prompt, anchor
+
+        base_out = dict(out)
+        bad_cases = (
+            (
+                "bad_manifest_action",
+                dict(base_out, change_manifest=[{
+                    "path": "src/a.py", "action": "refactor", "symbols": "f()", "responsibility": "bad enum",
+                }]),
+                "$.change_manifest[0].action",
+            ),
+            (
+                "missing_do_not_test",
+                dict(base_out, test_plan={"budget": "1 case", "e2e_cases": []}),
+                "missing required property 'do_not_test'",
+            ),
+        )
+        for idx, (label, bad_payload, expected_err) in enumerate(bad_cases):
+            bad_dir = td / ("run-bad-%d-%s" % (idx, label))
+            bad_res = _run(
+                td, mode="design", run_dir=bad_dir, fake={"structured_output": bad_payload},
+                brief="Invalid design schema case %s." % label,
+            )
+            _assert_rc(bad_res, 3, label)
+            bad_final = _load(bad_dir / "final.json")
+            assert bad_final["pureagy"]["structured_output_valid"] is False, label
+            assert expected_err in " ".join(bad_final["pureagy"]["warnings"]), (label, bad_final["pureagy"]["warnings"])
 
 
 def load_tests(loader, standard_tests, pattern):
