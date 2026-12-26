@@ -92,10 +92,26 @@ test('client bundle registers the Plugins settings card and the session audit se
   exports.apply(ctx)
 
   const settingsRegistration = registrations.find(item => item.definition.name === 'plugins.bundle.config')
-  const auditRegistration = registrations.find(item => item.definition.name === 'conversation.session.panel.section')
+  // The session panel slot is registered twice (audit + agy runs), so every
+  // lookup must key on `definition.id` rather than on the slot name.
+  const auditRegistration = registrations.find(
+    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'dsh-pure',
+  )
+  const agyRegistration = registrations.find(
+    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'dsh-pure-agy',
+  )
   assert.equal(settingsRegistration?.definition.key, '@local/dsh-pure')
+  assert.equal(
+    registrations.filter(item => item.definition.name === 'conversation.session.panel.section').length,
+    2,
+    'the session panel registers exactly the audit and agy sections',
+  )
   assert.equal(auditRegistration?.definition.id, 'dsh-pure')
+  assert.equal(auditRegistration?.definition.order, 50)
   assert.equal(auditRegistration?.definition.label(), 'DSH-Pure 审计')
+  assert.equal(agyRegistration?.definition.id, 'dsh-pure-agy')
+  assert.equal(agyRegistration?.definition.order, 55)
+  assert.equal(agyRegistration?.definition.label(), 'Agy 智能体')
 
   // Global settings use the authenticated Host Connection channel, not session commands.
   const hostRpc = exports.createHostRpcClient(ctx)
@@ -108,7 +124,16 @@ test('client bundle registers the Plugins settings card and the session audit se
   assert.deepEqual(models, { channel: '/dsh-pure', endpoint: 'models/list', payload: {} })
   const refreshedModels = await hostRpc.listModels({ refresh: true })
   assert.deepEqual(refreshedModels, { channel: '/dsh-pure', endpoint: 'models/list', payload: { refresh: true } })
-  assert.equal(calls.filter(item => item.kind === 'host').length, 4)
+  // Agy runs stay on the same Host channel (no `/command` envelope).
+  const agyRuns = await hostRpc.listAgyRuns('session-A')
+  assert.deepEqual(agyRuns, { channel: '/dsh-pure', endpoint: 'agy/list', payload: { sessionId: 'session-A' } })
+  const canceled = await hostRpc.cancelAgyRun('session-A', 'run-1')
+  assert.deepEqual(canceled, {
+    channel: '/dsh-pure',
+    endpoint: 'agy/cancel',
+    payload: { sessionId: 'session-A', runId: 'run-1' },
+  })
+  assert.equal(calls.filter(item => item.kind === 'host').length, 6)
   assert.equal(calls.filter(item => item.kind === 'command').length, 0)
 
   const failingHost = {
@@ -386,6 +411,96 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.match(auditPanel, /部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入/u)
   assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
+})
+
+test('agy session panel lists runs with a running-only 4s poll and keeps the run fields reachable', () => {
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
+  const panel = readFileSync(join(ROOT, 'client', 'AgyRunsPanel.tsx'), 'utf8')
+  const types = readFileSync(join(ROOT, 'client', 'types.ts'), 'utf8')
+
+  // The section mounts the panel keyed by session id, so a session switch drops
+  // the previous snapshot, and it reads runs over the Host channel only.
+  assert.match(source, /import \{ AgyRunsPanel \} from '\.\/AgyRunsPanel\.tsx'/u)
+  assert.match(source, /key=\{`agy:\$\{sessionId \?\? 'none'\}`\}/u)
+  assert.match(source, /<AgyRunsPanel key=\{`agy:\$\{sessionId \?\? 'none'\}`\} rpc=\{rpc\} sessionId=\{sessionId\} \/>/u)
+  assert.match(source, /id: 'dsh-pure-agy',\s*\n\s*order: 55,\s*\n\s*label: \(\) => 'Agy 智能体',/u)
+  assert.match(source, /listAgyRuns: \(sessionId: string\) => invoke\('agy\/list', \{ sessionId \}\)/u)
+  assert.match(source, /cancelAgyRun: \(sessionId: string, runId: string\) => invoke\('agy\/cancel', \{ sessionId, runId \}\)/u)
+
+  // Types carry the row contract the Host returns.
+  for (const field of [
+    'listAgyRuns(sessionId: string): Promise<AgyRunsSnapshot>',
+    'cancelAgyRun(sessionId: string, runId: string): Promise<any>',
+    'export interface AgyRunningRow',
+    'export interface AgyHistoryRow',
+    'export interface AgyRunsSnapshot',
+  ]) {
+    assert.ok(types.includes(field), `client/types.ts must declare ${field}`)
+  }
+
+  for (const [name, text] of [['AgyRunsPanel.tsx', panel], ['bundle.js', bundle]]) {
+    // Poll only while something is in flight, every 4 seconds (esbuild may
+    // print the literal as `4e3` in the generated bundle).
+    assert.match(text, /POLL_INTERVAL_MS = (?:4000|4e3)/u)
+    assert.match(text, /setInterval\(\(\) => \{\s*\n?\s*refresh\(true\)/u)
+    assert.match(text, /if \(!hasRunning\) return/u)
+    assert.match(text, /\[hasRunning, refresh\]/u)
+    // Expanded row fields and the states the contract asks for.
+    for (const marker of [
+      'effectModel',
+      'deniedPermissionCount',
+      'errorCode',
+      'outputSummary',
+      'dsh-pure-agy-row',
+      'dsh-pure-agy-summary',
+      'dsh-pure-agy-output',
+      '取消',
+      '暂无 Agy 运行',
+      '摘要已截断',
+      '缺少会话 ID，无法读取 Agy 运行。',
+      'Agy 运行源不可用（预设未加载或正在重载）。',
+      '会话级 · 有在途运行时每 4 秒刷新，全部结束后自动停止',
+    ]) {
+      assert.ok(text.includes(marker), `${name} must carry ${marker}`)
+    }
+  }
+  // Role names come from the shared metadata module, not a local ladder.
+  assert.match(panel, /import \{ roleLabel \} from '\.\/role-meta\.ts'/u)
+  assert.match(panel, /\{roleLabel\(row\.role\)\}/u)
+  // Status dot modifier and Chinese status text.
+  assert.match(panel, /dsh-pure-agy-status dsh-pure-agy-status--\$\{statusKind\(row\.status\)\}/u)
+  assert.match(panel, /running: '运行中'/u)
+  assert.match(panel, /completed: '已完成'/u)
+  assert.match(panel, /failed: '失败'/u)
+  assert.match(panel, /canceled: '已取消'/u)
+  assert.match(panel, /timed_out: '超时'/u)
+  assert.match(panel, /aborted: '已中止'/u)
+  // The cancel button sits inside <summary> and must not fold the row; it also
+  // refreshes once right after the Host accepts the cancel.
+  assert.match(panel, /e\.preventDefault\(\)\s*\n\s*e\.stopPropagation\(\)/u)
+  assert.match(panel, /await rpc\.cancelAgyRun\(sessionId, runId\)/u)
+  assert.match(panel, /disabled=\{cancelingId === row\.runId\}/u)
+  // Errors are announced and keep the last snapshot on screen.
+  assert.match(panel, /role="alert" className="dsh-pure-alert dsh-pure-alert--error"/u)
+  assert.match(panel, /\.toLocaleString\(\)/u)
+})
+
+test('settings page orders workflow budget → model routing → core scenarios → aux roles', () => {
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  // Only the `{config && (...)}` body is ordered; the loading skeleton above it
+  // still owns the first 核心场景 heading.
+  const body = settings.slice(settings.indexOf('{config && ('))
+  const workflowIdx = body.indexOf('className="dsh-pure-workflow"')
+  const routingIdx = body.indexOf('data-scenario="modelRouting"')
+  const coreIdx = body.indexOf('核心场景')
+  const auxIdx = body.indexOf('辅助角色')
+  const footnoteIdx = body.indexOf('className="dsh-pure-footnote"')
+  assert.ok(workflowIdx >= 0 && routingIdx >= 0 && coreIdx >= 0 && auxIdx >= 0 && footnoteIdx >= 0)
+  assert.ok(workflowIdx < routingIdx, 'the workflow budget card must come before model routing')
+  assert.ok(routingIdx < coreIdx, 'model routing must come before the core scenarios')
+  assert.ok(coreIdx < auxIdx, 'core scenarios must come before the aux roles')
+  assert.ok(auxIdx < footnoteIdx, 'the footnote stays last')
 })
 
 test('hidden non-agy timeout drafts no longer lock Save', () => {

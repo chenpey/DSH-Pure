@@ -78,6 +78,8 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     dispatch,
     wait: (agent, args) => agy.handleAgyWait({ parentSessionId: parentSessionIdOf(agent), args }),
     cancel: (agent, args) => agy.handleAgyCancel({ parentSessionId: parentSessionIdOf(agent), args }),
+    listRuns: parentSessionId => agy.listRuns(parentSessionId),
+    cancelRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     countActive: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId).length,
     abortAll: () => agy.abortAll(),
   }

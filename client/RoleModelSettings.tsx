@@ -467,33 +467,6 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
       {config && (
         <>
-          <div className="dsh-pure-section-head">
-            <span className="dsh-pure-section-title">核心场景</span>
-            <span className="dsh-pure-section-hint">设计 → 设计审查 / 开发 → 开发审查 / 独立审查</span>
-          </div>
-          {SCENARIOS.map(scenario => (
-            <section key={scenario.key} className="dsh-pure-scenario" data-scenario={scenario.key}>
-              <div className="dsh-pure-section-head">
-                <span className="dsh-pure-section-title">{scenario.title}</span>
-                <span className="dsh-pure-section-hint">{scenario.hint}</span>
-              </div>
-              <div className="dsh-pure-grid">{scenario.roles.map(renderRoleCard)}</div>
-            </section>
-          ))}
-
-          <section className="dsh-pure-scenario" data-scenario="modelRouting">
-            <ModelRoutingSettings
-              models={configModels}
-              routing={config.routing ?? null}
-              dshCatalog={dshCatalog}
-              agyCatalog={agyCatalog}
-              drafts={routingDrafts}
-              onDraftChange={handleRoutingDraft}
-              onRenameRoute={renameRoute}
-              onChange={updateModels}
-            />
-          </section>
-
           <article className="dsh-pure-workflow">
             <div className="dsh-pure-workflow-copy">
               <div className="dsh-pure-section-title">工作流软预算与并发上限</div>
@@ -538,6 +511,33 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
               </label>
             </div>
           </article>
+
+          <section className="dsh-pure-scenario" data-scenario="modelRouting">
+            <ModelRoutingSettings
+              models={configModels}
+              routing={config.routing ?? null}
+              dshCatalog={dshCatalog}
+              agyCatalog={agyCatalog}
+              drafts={routingDrafts}
+              onDraftChange={handleRoutingDraft}
+              onRenameRoute={renameRoute}
+              onChange={updateModels}
+            />
+          </section>
+
+          <div className="dsh-pure-section-head">
+            <span className="dsh-pure-section-title">核心场景</span>
+            <span className="dsh-pure-section-hint">设计 → 设计审查 / 开发 → 开发审查 / 独立审查</span>
+          </div>
+          {SCENARIOS.map(scenario => (
+            <section key={scenario.key} className="dsh-pure-scenario" data-scenario={scenario.key}>
+              <div className="dsh-pure-section-head">
+                <span className="dsh-pure-section-title">{scenario.title}</span>
+                <span className="dsh-pure-section-hint">{scenario.hint}</span>
+              </div>
+              <div className="dsh-pure-grid">{scenario.roles.map(renderRoleCard)}</div>
+            </section>
+          ))}
 
           <div className="dsh-pure-section-head">
             <span className="dsh-pure-section-title">辅助角色</span>

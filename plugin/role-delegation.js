@@ -13,8 +13,9 @@
  * This module routes a role to its provider by `provider` (or, for
  * `provider: 'auto'`, resolves the route through `plugin/lib/model-router.js`
  * on every call and fails over between the entries available now),
- * enforces the per-parent-session concurrency cap under a dispatch lock, and
- * registers the tools on the Cordis context.
+ * enforces the per-parent-session concurrency cap under a dispatch lock,
+ * registers the tools on the Cordis context, and publishes the preset-realm
+ * agy runs to the root-realm `/dsh-pure` RPC via `plugin/lib/agy-feeds.js`.
  */
 import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS } from './config.js'
 import { getService } from './ctx-service.js'
@@ -27,6 +28,7 @@ import {
   resolveRoleForArgs,
 } from './lib/delegation-boundary.js'
 import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
+import { registerAgyFeed } from './lib/agy-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
 
@@ -283,6 +285,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     handleGetConfig,
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
+    listAgyRuns: parentSessionId => agy.listRuns(parentSessionId),
+    cancelAgyRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     abortAgyRuns: () => agy.abortAll(),
   }
 }
@@ -291,6 +295,12 @@ export function apply(ctx) {
   const delegation = createRoleDelegation(ctx)
   const tools = getService(ctx, 'tools')
   const disposers = []
+  // Preset realm owns the agy runs; the root-realm `/dsh-pure` handler reads
+  // them through the shared `lib/agy-feeds.js` module instance.
+  const disposeAgyFeed = registerAgyFeed({
+    listRuns: sessionId => delegation.listAgyRuns(sessionId),
+    cancelRun: (sessionId, runId) => delegation.cancelAgyRun(sessionId, runId),
+  })
 
   // Reconcile non-terminal agy rows left by a previous Host process (best-effort).
   void Promise.resolve()
@@ -315,6 +325,7 @@ export function apply(ctx) {
 
   ctx.effect?.(() => () => {
     try { delegation.abortAgyRuns() } catch {}
+    try { disposeAgyFeed() } catch {}
     for (const dispose of disposers) {
       try { if (typeof dispose === 'function') dispose() } catch {}
     }

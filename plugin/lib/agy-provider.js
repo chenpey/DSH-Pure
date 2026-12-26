@@ -20,6 +20,10 @@ export const AGY_RUN_DEFAULTS = Object.freeze({
 // shortcut: 32 条/10 分钟上限, 若单会话长时间驻留并频繁调度再调参
 export const SETTLED_RETENTION_MS = 10 * 60_000
 export const SETTLED_MAX_HANDLES = 32
+// shortcut: 最近 20 条, 升级触发为需要分页
+export const AGY_UI_HISTORY_LIMIT = 20
+// 侧边栏卡片只显示纯文本摘要，完整 text 留在 agy_wait 结果里。
+export const AGY_UI_OUTPUT_SUMMARY_CHARS = 400
 
 const FENCE_RE = /```json\s*([\s\S]*?)```/gi
 const DEFAULT_CANCEL_GRACE_MS = 5_000
@@ -565,12 +569,99 @@ export function createAgyProvider(options = {}) {
         role: handle.role,
         parentSessionId: handle.parentSessionId,
         model: handle.model,
+        effectModel: handle.effectModel,
+        effectThoughtLevel: handle.effectThoughtLevel,
         startedAt: handle.startedAt,
         elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
         toolCallCount: handle.client?.state?.toolCallCount ?? 0,
+        lastToolLabel: lastToolLabelOf(handle.client),
+        deniedPermissionCount: handle.client?.state?.deniedPermissionCount ?? 0,
       })
     }
     return out
+  }
+
+  /**
+   * Sidebar snapshot for one parent session: in-flight handles plus terminal
+   * rows. In-memory handles override the store record with the same runId (they
+   * carry effectModel / deniedPermissionCount / outputSummary), and a store row
+   * that still says `running` without a matching handle is dropped instead of
+   * being reported as live. Store read failures propagate to the caller.
+   */
+  const listRuns = async (parentSessionId) => {
+    const store = typeof getStore === 'function' ? getStore() : null
+    const stored = (await store?.listAgyRunsByParent?.(parentSessionId)) ?? []
+    const running = listActiveHandles()
+      .filter(handle => handle.parentSessionId === parentSessionId)
+      .map(({ parentSessionId: _parentSessionId, ...row }) => row)
+    const history = []
+    const seen = new Set()
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId || !isSettled(handle)) continue
+      seen.add(handle.runId)
+      const text = typeof handle.result?.text === 'string' ? handle.result.text : ''
+      history.push({
+        runId: handle.runId,
+        role: handle.role,
+        model: handle.model,
+        status: handle.status,
+        errorCode: handle.failureCode ?? null,
+        effectModel: handle.effectModel ?? null,
+        effectThoughtLevel: handle.effectThoughtLevel ?? null,
+        createdAt: handle.startedAt,
+        endedAt: handle.settledAt ?? null,
+        durationMs: handle.result?.durationMs ?? null,
+        toolCallCount: handle.result?.toolCallCount ?? 0,
+        deniedPermissionCount: handle.result?.deniedPermissionCount ?? 0,
+        outputSummary: text.slice(0, AGY_UI_OUTPUT_SUMMARY_CHARS),
+        ...(text.length > AGY_UI_OUTPUT_SUMMARY_CHARS ? { outputTruncated: true } : {}),
+      })
+    }
+    for (const record of stored) {
+      if (seen.has(record.runId)) continue
+      // shortcut: 没有内存句柄的 store running 记录按陈旧数据剔除（跨进程崩溃由
+      // 装载时的 `abortStaleAgyRuns()` 收敛），这里不猜它的真实状态。
+      if (record.status === 'running') continue
+      const createdAt = Number.isFinite(record.createdAt) ? record.createdAt : null
+      const endedAt = Number.isFinite(record.endedAt) ? record.endedAt : null
+      history.push({
+        runId: record.runId,
+        role: record.role ?? '',
+        model: record.model ?? '',
+        status: record.status,
+        errorCode: record.errorCode ?? null,
+        // store 行只落 status/endedAt/errorCode，效果模型与正文摘要只在内存句柄上。
+        effectModel: null,
+        effectThoughtLevel: null,
+        createdAt,
+        endedAt,
+        durationMs: createdAt !== null && endedAt !== null ? Math.max(0, endedAt - createdAt) : null,
+      })
+    }
+    history.sort((a, b) => (b.endedAt ?? b.createdAt ?? 0) - (a.endedAt ?? a.createdAt ?? 0))
+    running.sort((a, b) => b.startedAt - a.startedAt)
+    const truncated = history.length > AGY_UI_HISTORY_LIMIT
+    return {
+      running,
+      history: truncated ? history.slice(0, AGY_UI_HISTORY_LIMIT) : history,
+      ...(truncated ? { truncated: true } : {}),
+    }
+  }
+
+  /**
+   * Cancel one run by id for a parent session, reusing the `agy_cancel` tool
+   * path. Error codes (`AGY_RUN_NOT_FOUND`, `AGY_OWNERSHIP_DENIED`,
+   * `INVALID_ARGS`) are rethrown as `Error.code` so feeds/RPC can tell them
+   * apart.
+   */
+  const cancelRun = async (parentSessionId, runId) => {
+    const result = await handleAgyCancel({ parentSessionId, args: { runId } })
+    if (result?.isError) {
+      const error = new Error(result.error.message)
+      error.code = result.error.info.code
+      throw error
+    }
+    return result.value
   }
 
   const disposeAll = () => {
@@ -586,5 +677,14 @@ export function createAgyProvider(options = {}) {
     }
   }
 
-  return { dispatchAgy, handleAgyWait, handleAgyCancel, listActiveHandles, disposeAll, abortAll: disposeAll }
+  return {
+    dispatchAgy,
+    handleAgyWait,
+    handleAgyCancel,
+    listActiveHandles,
+    listRuns,
+    cancelRun,
+    disposeAll,
+    abortAll: disposeAll,
+  }
 }

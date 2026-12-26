@@ -6,9 +6,14 @@
  * works without an active Session and does not write `command/run` records
  * into any Session log.
  *
+ * It also serves the session sidebar's agy run card (`agy/list`, `agy/cancel`):
+ * preset-isolated agy runs are read through the shared `lib/agy-feeds.js`
+ * registry instead of a root-realm `pureStateStore` (which never exists here).
+ *
  * Only owner Peers may read or save configuration. All inputs are validated
  * here and again by `pureConfig` before reaching storage.
  */
+import { listAgyFeeds } from './lib/agy-feeds.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 import { buildRoutingSummary } from './lib/model-router.js'
 import { getService } from './ctx-service.js'
@@ -24,9 +29,18 @@ export const SETTINGS_REQUEST_MAX_BYTES = 64 * 1024
 // Settings RPC is out-of-band (never written to session logs / model context);
 // keep a generous ceiling so multi-provider model catalogs never truncate.
 const SETTINGS_RESPONSE_MAX_BYTES = 512 * 1024
+// agy run ids (`sessionId` / `runId`) share one bound on the RPC boundary.
+const AGY_ID_MAX_CHARS = 200
+// Keeps the sidebar's history list at the same size as `AGY_UI_HISTORY_LIMIT`
+// in `agy-provider.js` even when several feeds are merged.
+const AGY_HISTORY_LIMIT = 20
 
 function failure(code, message) {
   return { ok: false, error: { code, message, details: {} } }
+}
+
+function isAgyId(value) {
+  return typeof value === 'string' && value.trim().length > 0 && value.length <= AGY_ID_MAX_CHARS
 }
 
 function byteLength(value) {
@@ -40,7 +54,8 @@ function byteLength(value) {
 
 /**
  * Build the `/dsh-pure` endpoint handler over a PureService-like face.
- * Endpoints: `config/get`, `config/save` `{ config }`, `models/list`.
+ * Endpoints: `config/get`, `config/save` `{ config }`, `models/list`,
+ * `agy/list` `{ sessionId }`, `agy/cancel` `{ sessionId, runId }`.
  */
 export function createSettingsRpcHandler(service) {
   return async (method, payload, signal, peer) => {
@@ -83,6 +98,62 @@ export function createSettingsRpcHandler(service) {
         }
         // `refresh: true` forces a fresh `agy models` probe, bypassing the cache.
         value = await service.listModels({ refresh: payload?.refresh === true })
+      } else if (method === 'agy/list') {
+        if (!isPlainObject(payload) || !isAgyId(payload.sessionId)) {
+          return failure('dsh-pure/invalid-args', 'agy/list requires payload.sessionId to be a non-empty string')
+        }
+        const sessionId = payload.sessionId
+        const feeds = listAgyFeeds()
+        if (feeds.length === 0) {
+          value = { sessionId, available: false, running: [], history: [] }
+        } else {
+          const running = new Map()
+          const history = new Map()
+          let truncated = false
+          for (const feed of feeds) {
+            const snapshot = await feed.listRuns(sessionId)
+            if (snapshot.truncated) truncated = true
+            // Several feeds may hold rows for the same runId; the first
+            // registered feed wins, matching the `agy/cancel` probe order.
+            for (const row of snapshot.running) {
+              if (!running.has(row.runId)) running.set(row.runId, row)
+            }
+            for (const row of snapshot.history) {
+              if (!history.has(row.runId)) history.set(row.runId, row)
+            }
+          }
+          const merged = [...history.values()]
+            .sort((a, b) => (b.endedAt ?? b.createdAt ?? 0) - (a.endedAt ?? a.createdAt ?? 0))
+          if (merged.length > AGY_HISTORY_LIMIT) {
+            merged.length = AGY_HISTORY_LIMIT
+            truncated = true
+          }
+          value = {
+            sessionId,
+            available: true,
+            running: [...running.values()].sort((a, b) => b.startedAt - a.startedAt),
+            history: merged,
+            ...(truncated ? { truncated: true } : {}),
+          }
+        }
+      } else if (method === 'agy/cancel') {
+        if (!isAgyId(payload?.sessionId) || !isAgyId(payload?.runId)) {
+          return failure('dsh-pure/invalid-args', 'agy/cancel requires payload.sessionId and payload.runId to be non-empty strings')
+        }
+        let canceled = null
+        for (const feed of listAgyFeeds()) {
+          try {
+            canceled = await feed.cancelRun(payload.sessionId, payload.runId)
+            break
+          } catch (error) {
+            // `AGY_RUN_NOT_FOUND` means "not this feed's run": try the next one.
+            if (error?.code !== 'AGY_RUN_NOT_FOUND') throw error
+          }
+        }
+        if (canceled === null) {
+          return failure('dsh-pure/not-found', `未找到 agy 运行：${payload.runId}`)
+        }
+        value = canceled
       } else {
         return failure('dsh-pure/unknown-method', `Unknown DSH-Pure settings method: ${String(method)}`)
       }

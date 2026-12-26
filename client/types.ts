@@ -12,6 +12,50 @@ export interface HostSettingsRpcClient {
   getConfig(): Promise<any>
   saveConfig(config: any): Promise<any>
   listModels(options?: { refresh?: boolean }): Promise<any>
+  listAgyRuns(sessionId: string): Promise<AgyRunsSnapshot>
+  cancelAgyRun(sessionId: string, runId: string): Promise<any>
+}
+
+/** One in-flight agy run (`agy/list` → `running[]`). */
+export interface AgyRunningRow {
+  runId: string
+  role: string
+  model: string
+  effectModel: string | null
+  effectThoughtLevel: string | null
+  startedAt: number
+  elapsedSec: number
+  toolCallCount: number
+  lastToolLabel: string | null
+  deniedPermissionCount: number
+}
+
+/** One terminal agy run (`agy/list` → `history[]`). */
+export interface AgyHistoryRow {
+  runId: string
+  role: string
+  model: string
+  /** completed | failed | canceled | timed_out | aborted ... */
+  status: string
+  errorCode: string | null
+  effectModel: string | null
+  effectThoughtLevel?: string | null
+  createdAt: number | null
+  endedAt: number | null
+  durationMs: number | null
+  toolCallCount?: number
+  deniedPermissionCount?: number
+  outputSummary?: string
+  outputTruncated?: boolean
+}
+
+/** `agy/list` value for one session; `available: false` means no feed is registered. */
+export interface AgyRunsSnapshot {
+  sessionId: string
+  available: boolean
+  running: AgyRunningRow[]
+  history: AgyHistoryRow[]
+  truncated?: boolean
 }
 
 /** Session-scoped command RPC face consumed by the Context Audit view. */

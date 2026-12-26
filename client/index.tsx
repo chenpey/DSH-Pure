@@ -3,22 +3,26 @@
  *
  * Entry point of the Web client; `scripts/build-client.mjs` compiles this file
  * with its sibling modules (`RoleModelSettings.tsx`, `ContextAuditPanel.tsx`,
- * `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`, `styles.ts`,
- * `types.ts`) into `client/bundle.js`.
+ * `AgyRunsPanel.tsx`, `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`,
+ * `styles.ts`, `types.ts`) into `client/bundle.js`.
  *
  * Surfaces:
  *  - `plugins.bundle.config` keyed by `@local/dsh-pure`: the global role/model
  *    settings page inside the Plugins bundle detail. It talks to the Host over
  *    the authenticated generic Connection channel `/dsh-pure` (`plugin/settings-rpc.js`),
  *    so it needs no Session and writes no `command/run` log records.
- *  - `conversation.session.panel.section`: the session-scoped Context Audit
- *    view only. Audit data is inherently per-Session and keeps using the
+ *  - `conversation.session.panel.section` `dsh-pure`: the session-scoped Context
+ *    Audit view. Audit data is inherently per-Session and keeps using the
  *    `pure-audit` command envelope (manual refresh, never polled).
+ *  - `conversation.session.panel.section` `dsh-pure-agy`: the session-scoped Agy
+ *    run list, read over the same `/dsh-pure` Host channel (`agy/list`) so it
+ *    stays off the command log and is not blocked by a busy session.
  */
 import React, { useState, useCallback, useMemo, useEffect } from 'react'
 import type { HostSettingsRpcClient, PureRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
+import { AgyRunsPanel } from './AgyRunsPanel.tsx'
 import { PURE_STYLES } from './styles.ts'
 import { getClientService } from './ctx-helper.ts'
 
@@ -65,6 +69,8 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
     getConfig: () => invoke('config/get', {}),
     saveConfig: (config: any) => invoke('config/save', { config }),
     listModels: (options?: { refresh?: boolean }) => invoke('models/list', options?.refresh ? { refresh: true } : {}),
+    listAgyRuns: (sessionId: string) => invoke('agy/list', { sessionId }),
+    cancelAgyRun: (sessionId: string, runId: string) => invoke('agy/cancel', { sessionId, runId }),
   }
 }
 
@@ -182,6 +188,23 @@ function createAuditSection(ctx: any) {
   }
 }
 
+function createAgySection(ctx: any) {
+  return function DshPureAgySection(props: { sessionId?: string }) {
+    const sessionId = props?.sessionId
+    // The Host channel client is session-independent (`sessionId` travels in
+    // each payload), so one memo per ctx suffices; the panel below is remounted
+    // per session by `key`.
+    const rpc = useMemo(() => createHostRpcClient(ctx), [ctx])
+
+    return (
+      <div className="dsh-pure-root dsh-pure-audit">
+        <style>{PURE_STYLES}</style>
+        <AgyRunsPanel key={`agy:${sessionId ?? 'none'}`} rpc={rpc} sessionId={sessionId} />
+      </div>
+    )
+  }
+}
+
 export const name = 'dsh-pure-client'
 export const inject = ['slots', 'connection', 'remote', 'remote.commands']
 
@@ -213,5 +236,14 @@ export function apply(ctx: any) {
       order: 50,
       label: () => 'DSH-Pure 审计',
     }, AuditSection)
+  })
+  const AgySection = createAgySection(ctx)
+  slots.inject('conversation.session.panel.section', () => {
+    return slots.register({
+      name: 'conversation.session.panel.section',
+      id: 'dsh-pure-agy',
+      order: 55,
+      label: () => 'Agy 智能体',
+    }, AgySection)
   })
 }

@@ -7,6 +7,7 @@ import {
   apply as applySettingsRpc,
 } from '../plugin/settings-rpc.js'
 import { normalizePureConfig } from '../plugin/config.js'
+import { listAgyFeeds, registerAgyFeed } from '../plugin/lib/agy-feeds.js'
 
 const ownerPeer = { principal: { kind: 'owner' } }
 const guestPeer = { principal: { kind: 'guest' } }
@@ -209,4 +210,291 @@ test('settings RPC plugin registers the authenticated channel on connection.rpc.
   const got = await registered[0].handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
   assert.equal(got.value.roles.designReview.provider, 'agy')
+})
+
+const agySignal = () => new AbortController().signal
+
+const notFoundError = runId => Object.assign(new Error(`未找到 agy 运行句柄：${runId}`), { code: 'AGY_RUN_NOT_FOUND' })
+
+function agyRow(runId, patch = {}) {
+  return {
+    runId,
+    role: 'dev',
+    model: 'gemini-test-high',
+    effectModel: 'gemini-test-high',
+    effectThoughtLevel: 'high',
+    startedAt: 1_000,
+    elapsedSec: 5,
+    toolCallCount: 2,
+    lastToolLabel: 'Read file',
+    deniedPermissionCount: 0,
+    ...patch,
+  }
+}
+
+function agyHistoryRow(runId, patch = {}) {
+  return {
+    runId,
+    role: 'dev',
+    model: 'gemini-test-high',
+    status: 'completed',
+    errorCode: null,
+    effectModel: 'gemini-test-high',
+    effectThoughtLevel: 'high',
+    createdAt: 1_000,
+    endedAt: 2_000,
+    durationMs: 1_000,
+    toolCallCount: 2,
+    deniedPermissionCount: 1,
+    outputSummary: 'done',
+    ...patch,
+  }
+}
+
+test('agy/list is owner-only and degrades to available:false when no feed is registered', async () => {
+  const touched = []
+  const dispose = registerAgyFeed({
+    async listRuns(sessionId) {
+      touched.push(['listRuns', sessionId])
+      return { running: [], history: [] }
+    },
+    async cancelRun(sessionId, runId) {
+      touched.push(['cancelRun', sessionId, runId])
+      return { runId, status: 'canceled', terminal: true, canceled: true }
+    },
+  })
+  try {
+    const handler = createSettingsRpcHandler(fakeService())
+    for (const method of ['agy/list', 'agy/cancel']) {
+      const payload = method === 'agy/list' ? { sessionId: 'sess-1' } : { sessionId: 'sess-1', runId: 'run-1' }
+      const denied = await handler(method, payload, agySignal(), guestPeer)
+      assert.equal(denied.ok, false)
+      assert.equal(denied.error.code, 'dsh-pure/forbidden')
+    }
+    assert.deepEqual(touched, [], 'non-owner calls must not reach any agy feed')
+  } finally {
+    dispose()
+  }
+
+  // The dispose returned by `registerAgyFeed` is idempotent and leaves no feed behind.
+  dispose()
+  assert.deepEqual(listAgyFeeds(), [])
+
+  const handler = createSettingsRpcHandler(fakeService())
+  const list = await handler('agy/list', { sessionId: 'sess-1' }, agySignal(), ownerPeer)
+  assert.equal(list.ok, true)
+  assert.deepEqual(list.value, { sessionId: 'sess-1', available: false, running: [], history: [] })
+
+  const cancel = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-1' }, agySignal(), ownerPeer)
+  assert.equal(cancel.ok, false)
+  assert.equal(cancel.error.code, 'dsh-pure/not-found')
+})
+
+test('agy/list and agy/cancel validate their ids before touching any feed', async () => {
+  const touched = []
+  const dispose = registerAgyFeed({
+    async listRuns(sessionId) {
+      touched.push(['listRuns', sessionId])
+      return { running: [], history: [] }
+    },
+    async cancelRun(sessionId, runId) {
+      touched.push(['cancelRun', sessionId, runId])
+      return { runId, status: 'canceled', terminal: true, canceled: true }
+    },
+  })
+  try {
+    const handler = createSettingsRpcHandler(fakeService())
+    const badList = [undefined, null, 'sess-1', [], {}, { sessionId: '' }, { sessionId: '   ' }, { sessionId: 7 }, { sessionId: 'x'.repeat(201) }]
+    for (const payload of badList) {
+      const res = await handler('agy/list', payload, agySignal(), ownerPeer)
+      assert.equal(res.ok, false, `agy/list must reject ${JSON.stringify(payload)}`)
+      assert.equal(res.error.code, 'dsh-pure/invalid-args')
+      assert.equal(res.error.message, 'agy/list requires payload.sessionId to be a non-empty string')
+    }
+
+    const badCancel = [
+      undefined,
+      null,
+      'sess-1',
+      {},
+      { sessionId: 'sess-1' },
+      { runId: 'run-1' },
+      { sessionId: '', runId: 'run-1' },
+      { sessionId: 'sess-1', runId: '' },
+      { sessionId: 'sess-1', runId: '   ' },
+      { sessionId: 'x'.repeat(201), runId: 'run-1' },
+      { sessionId: 'sess-1', runId: 'x'.repeat(201) },
+      { sessionId: 'sess-1', runId: 7 },
+    ]
+    for (const payload of badCancel) {
+      const res = await handler('agy/cancel', payload, agySignal(), ownerPeer)
+      assert.equal(res.ok, false, `agy/cancel must reject ${JSON.stringify(payload)}`)
+      assert.equal(res.error.code, 'dsh-pure/invalid-args')
+      assert.equal(res.error.message, 'agy/cancel requires payload.sessionId and payload.runId to be non-empty strings')
+    }
+    assert.deepEqual(touched, [], 'invalid payloads must not reach any agy feed')
+
+    // 200 chars is the accepted upper bound.
+    const atLimit = await handler('agy/list', { sessionId: 'x'.repeat(200) }, agySignal(), ownerPeer)
+    assert.equal(atLimit.ok, true)
+    assert.equal(touched.length, 1)
+  } finally {
+    dispose()
+  }
+})
+
+test('agy/list merges and dedupes rows across feeds, sorts them, and caps history at 20', async () => {
+  const feedA = {
+    async listRuns() {
+      return {
+        running: [
+          { ...agyRow('run-shared', { startedAt: 20, model: 'feed-a-model', effectModel: 'feed-a-model' }) },
+          { ...agyRow('run-a', { startedAt: 10 }) },
+        ],
+        history: [
+          { ...agyHistoryRow('h-1', { endedAt: 100 }) },
+          // Missing `endedAt` falls back to `createdAt` for ordering.
+          { ...agyHistoryRow('h-2', { endedAt: null, createdAt: 50 }) },
+        ],
+      }
+    },
+    async cancelRun() { throw notFoundError('run-1') },
+  }
+  const feedB = {
+    async listRuns() {
+      return {
+        running: [{ ...agyRow('run-shared', { startedAt: 20, model: 'feed-b-model', effectModel: 'feed-b-model' }) }],
+        history: [
+          { ...agyHistoryRow('h-1', { status: 'failed', endedAt: 999 }) },
+          { ...agyHistoryRow('h-3', { endedAt: 300 }) },
+          { ...agyHistoryRow('h-4', { endedAt: 200 }) },
+        ],
+      }
+    },
+    async cancelRun() { throw notFoundError('run-1') },
+  }
+  const disposeA = registerAgyFeed(feedA)
+  const disposeB = registerAgyFeed(feedB)
+  try {
+    const handler = createSettingsRpcHandler(fakeService())
+    const res = await handler('agy/list', { sessionId: 'sess-1' }, agySignal(), ownerPeer)
+    assert.equal(res.ok, true)
+    assert.equal(res.value.sessionId, 'sess-1')
+    assert.equal(res.value.available, true)
+    assert.equal(res.value.truncated, undefined)
+
+    // `run-shared` appears once: the first registered feed wins, and running rows
+    // are ordered by `startedAt` descending.
+    assert.deepEqual(res.value.running.map(row => row.runId), ['run-shared', 'run-a'])
+    assert.equal(res.value.running[0].model, 'feed-a-model')
+    // `h-1` is deduped (feed A wins) and history is ordered by `endedAt ?? createdAt`.
+    assert.deepEqual(res.value.history.map(row => row.runId), ['h-3', 'h-4', 'h-1', 'h-2'])
+    assert.equal(res.value.history.find(row => row.runId === 'h-1').status, 'completed')
+  } finally {
+    disposeA()
+    disposeB()
+  }
+
+  // 25 history rows from one feed: capped at 20 newest, and `truncated` is reported.
+  const disposeCap = registerAgyFeed({
+    async listRuns() {
+      return {
+        running: [],
+        history: Array.from({ length: 25 }, (_unused, index) => agyHistoryRow(`cap-${index}`, { endedAt: index })),
+      }
+    },
+    async cancelRun() { throw notFoundError('run-1') },
+  })
+  try {
+    const handler = createSettingsRpcHandler(fakeService())
+    const res = await handler('agy/list', { sessionId: 'sess-1' }, agySignal(), ownerPeer)
+    assert.equal(res.value.available, true)
+    assert.equal(res.value.history.length, 20)
+    assert.equal(res.value.truncated, true)
+    assert.equal(res.value.history[0].runId, 'cap-24', 'newest history row comes first')
+    assert.equal(res.value.history[19].runId, 'cap-5', 'oldest 5 rows are dropped')
+  } finally {
+    disposeCap()
+  }
+
+  // A feed that already truncated its own snapshot flags the merged response.
+  const disposeSelfTruncated = registerAgyFeed({
+    async listRuns() { return { running: [], history: [agyHistoryRow('h-only')], truncated: true } },
+    async cancelRun() { throw notFoundError('run-1') },
+  })
+  try {
+    const handler = createSettingsRpcHandler(fakeService())
+    const res = await handler('agy/list', { sessionId: 'sess-1' }, agySignal(), ownerPeer)
+    assert.equal(res.value.truncated, true)
+  } finally {
+    disposeSelfTruncated()
+  }
+})
+
+test('agy/cancel probes feeds in order, maps not-found and other failures', async () => {
+  const calls = []
+  const handler = createSettingsRpcHandler(fakeService())
+  const disposeA = registerAgyFeed({
+    async listRuns() { return { running: [], history: [] } },
+    async cancelRun(sessionId, runId) {
+      calls.push(['a', sessionId, runId])
+      throw notFoundError(runId)
+    },
+  })
+  const disposeB = registerAgyFeed({
+    async listRuns() { return { running: [], history: [] } },
+    async cancelRun(sessionId, runId) {
+      calls.push(['b', sessionId, runId])
+      return { runId, status: 'canceled', terminal: true, canceled: true }
+    },
+  })
+  try {
+    const res = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-1' }, agySignal(), ownerPeer)
+    assert.equal(res.ok, true)
+    assert.deepEqual(res.value, { runId: 'run-1', status: 'canceled', terminal: true, canceled: true })
+    assert.deepEqual(calls, [['a', 'sess-1', 'run-1'], ['b', 'sess-1', 'run-1']], 'a not-found feed falls through to the next one')
+  } finally {
+    disposeA()
+    disposeB()
+  }
+
+  // Idempotent cancel payloads from the feed pass through untouched.
+  const disposeIdempotent = registerAgyFeed({
+    async listRuns() { return { running: [], history: [] } },
+    async cancelRun(sessionId, runId) { return { runId, status: 'completed', terminal: true, canceled: false, idempotent: true } },
+  })
+  try {
+    const again = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-done' }, agySignal(), ownerPeer)
+    assert.deepEqual(again.value, { runId: 'run-done', status: 'completed', terminal: true, canceled: false, idempotent: true })
+  } finally {
+    disposeIdempotent()
+  }
+
+  // Every feed answering AGY_RUN_NOT_FOUND collapses into one not-found failure.
+  const disposeMissing = registerAgyFeed({
+    async listRuns() { return { running: [], history: [] } },
+    async cancelRun(sessionId, runId) { throw notFoundError(runId) },
+  })
+  try {
+    const res = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-x' }, agySignal(), ownerPeer)
+    assert.equal(res.ok, false)
+    assert.equal(res.error.code, 'dsh-pure/not-found')
+    assert.match(res.error.message, /run-x/u)
+  } finally {
+    disposeMissing()
+  }
+
+  // Any other feed error is a request failure, not a not-found.
+  const disposeDenied = registerAgyFeed({
+    async listRuns() { return { running: [], history: [] } },
+    async cancelRun() { throw Object.assign(new Error('该 agy 运行不属于当前会话，拒绝取消'), { code: 'AGY_OWNERSHIP_DENIED' }) },
+  })
+  try {
+    const res = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-1' }, agySignal(), ownerPeer)
+    assert.equal(res.ok, false)
+    assert.equal(res.error.code, 'dsh-pure/request-failed')
+    assert.match(res.error.message, /不属于当前会话/u)
+  } finally {
+    disposeDenied()
+  }
 })

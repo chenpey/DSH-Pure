@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import * as providerModule from '../plugin/lib/agy-provider.js'
 import {
   AGY_RUN_DEFAULTS,
+  AGY_UI_HISTORY_LIMIT,
+  AGY_UI_OUTPUT_SUMMARY_CHARS,
   SETTLED_MAX_HANDLES,
   SETTLED_RETENTION_MS,
   createAgyProvider,
@@ -43,6 +45,9 @@ function createFakeStore({ failReserve = false } = {}) {
     },
     async getAgyRun(runId) {
       return records.get(runId)
+    },
+    async listAgyRunsByParent(parentSessionId) {
+      return [...records.values()].filter(rec => rec.parentSessionId === parentSessionId)
     },
   }
 }
@@ -808,4 +813,174 @@ test('P2: a failed/canceled design run does not advertise nextRequiredStep', asy
   const dw = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: devRun.value.runId } })
   assert.equal(dw.value.status, 'failed')
   assert.equal(dw.value.nextRequiredStep, 'delegate_review(stage:"dev")')
+})
+
+test('S4: listActiveHandles carries lastToolLabel, effectModel, effectThoughtLevel and deniedPermissionCount', async t => {
+  const { provider, clients, agent } = setup(t)
+  const res = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { model: 'gemini-test-high' }, args: {}, promptText: 'work',
+  })
+  const [fresh] = provider.listActiveHandles()
+  assert.equal(fresh.runId, res.value.runId)
+  assert.equal(fresh.effectModel, 'gemini-test-high')
+  assert.equal(fresh.effectThoughtLevel, 'high')
+  assert.equal(fresh.lastToolLabel, null, 'no tool call has been reported yet')
+  assert.equal(fresh.deniedPermissionCount, 0)
+  assert.equal(fresh.toolCallCount, 0)
+
+  clients[0].state.toolCallCount = 3
+  clients[0].state.deniedPermissionCount = 2
+  clients[0].state.lastToolLabel = 'Read file'
+  const [live] = provider.listActiveHandles()
+  assert.equal(live.lastToolLabel, 'Read file')
+  assert.equal(live.toolCallCount, 3)
+  assert.equal(live.deniedPermissionCount, 2)
+
+  // Without an explicit label the last recorded tool call wins.
+  clients[0].state.lastToolLabel = undefined
+  clients[0].state.toolCalls = [{ name: 'grep' }, { title: 'Grep: agy/list' }]
+  assert.equal(provider.listActiveHandles()[0].lastToolLabel, 'Grep: agy/list')
+  provider.abortAll()
+})
+
+test('S5: listRuns merges store rows with terminal handles and drops stale store running rows', async t => {
+  const { provider, clients, store, agent } = setup(t)
+
+  // Settled run of this process: the handle carries details the store never persists.
+  const settled = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { model: 'gemini-test-high' }, args: {}, promptText: 'settled',
+  })
+  await nextTick()
+  clients[0].finish('settled output text', { toolCallCount: 4, deniedPermissionCount: 1 })
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: settled.value.runId, timeoutSec: 1 } })
+  assert.equal(waited.value.status, 'completed')
+
+  // Terminal row from a previous Host process: only in the store.
+  store.records.set('agy-store-done', {
+    runId: 'agy-store-done', parentSessionId: 'parent-1', role: 'review', provider: 'agy',
+    model: 'gemini-base', status: 'failed', createdAt: 500, endedAt: 800, errorCode: 'AGY_EMPTY_OUTPUT',
+  })
+  // Stale row: the store still says running, but no handle owns it any more.
+  store.records.set('agy-stale', {
+    runId: 'agy-stale', parentSessionId: 'parent-1', role: 'design', provider: 'agy',
+    model: 'gemini-base', status: 'running', createdAt: 10, endedAt: null,
+  })
+  // Another parent session must never leak into this snapshot.
+  store.records.set('agy-other-session', {
+    runId: 'agy-other-session', parentSessionId: 'parent-2', role: 'design', provider: 'agy',
+    model: 'gemini-base', status: 'completed', createdAt: 20, endedAt: 30,
+  })
+
+  const live = await provider.dispatchAgy({
+    agent, role: 'design', mode: 'design', roleCfg: { model: 'gemini-test-high' }, args: {}, promptText: 'live',
+  })
+
+  const snapshot = await provider.listRuns('parent-1')
+  assert.deepEqual(snapshot.running.map(row => row.runId), [live.value.runId])
+  assert.equal(snapshot.running[0].parentSessionId, undefined, 'running rows are session-scoped by the request')
+  assert.equal(snapshot.running[0].effectModel, 'gemini-test-high')
+  assert.equal(snapshot.truncated, undefined, 'an untruncated snapshot carries no truncated flag')
+
+  assert.deepEqual(snapshot.history.map(row => row.runId), [settled.value.runId, 'agy-store-done'])
+
+  const handleRow = snapshot.history[0]
+  assert.equal(handleRow.status, 'completed')
+  assert.equal(handleRow.errorCode, null)
+  assert.equal(handleRow.effectModel, 'gemini-test-high')
+  assert.equal(handleRow.effectThoughtLevel, 'high')
+  assert.equal(handleRow.outputSummary, 'settled output text')
+  assert.equal(handleRow.outputTruncated, undefined)
+  assert.equal(handleRow.toolCallCount, 4)
+  assert.equal(handleRow.deniedPermissionCount, 1)
+  assert.ok(handleRow.durationMs >= 0)
+  assert.equal(handleRow.createdAt, store.records.get(settled.value.runId).createdAt)
+  assert.equal(Object.hasOwn(handleRow, 'text'), false, 'the full text stays in agy_wait')
+  assert.equal(Object.hasOwn(handleRow, 'structured'), false)
+
+  const storeRow = snapshot.history[1]
+  assert.equal(storeRow.role, 'review')
+  assert.equal(storeRow.model, 'gemini-base')
+  assert.equal(storeRow.status, 'failed')
+  assert.equal(storeRow.errorCode, 'AGY_EMPTY_OUTPUT')
+  assert.equal(storeRow.effectModel, null)
+  assert.equal(storeRow.effectThoughtLevel, null)
+  assert.equal(storeRow.createdAt, 500)
+  assert.equal(storeRow.endedAt, 800)
+  assert.equal(storeRow.durationMs, 300)
+
+  assert.equal(snapshot.history.some(row => row.runId === 'agy-stale'), false, 'stale store running rows are dropped')
+  assert.equal(snapshot.history.some(row => row.runId === 'agy-other-session'), false)
+
+  // Store read failures propagate instead of degrading to an empty list, while a
+  // store without the query method behaves like an empty store.
+  const failing = setup(t, {
+    providerOptions: { getStore: () => ({ listAgyRunsByParent: async () => { throw new Error('disk down') } }) },
+  })
+  await assert.rejects(() => failing.provider.listRuns('parent-1'), /disk down/u)
+
+  const storeless = setup(t, { providerOptions: { getStore: () => ({}) } })
+  assert.deepEqual(await storeless.provider.listRuns('parent-1'), { running: [], history: [] })
+  const noStore = setup(t, { providerOptions: { getStore: null } })
+  assert.deepEqual(await noStore.provider.listRuns('parent-1'), { running: [], history: [] })
+})
+
+test('S6: listRuns caps history at AGY_UI_HISTORY_LIMIT with truncated, and trims long output summaries', async t => {
+  const { provider, clients, store, agent } = setup(t)
+  for (let i = 0; i < 24; i++) {
+    store.records.set(`agy-cap-${i}`, {
+      runId: `agy-cap-${i}`, parentSessionId: 'parent-1', role: 'dev', provider: 'agy', model: 'm',
+      status: 'completed', createdAt: 1_000 + i, endedAt: 2_000 + i,
+    })
+  }
+  const long = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'long' })
+  await nextTick()
+  clients[0].finish('x'.repeat(AGY_UI_OUTPUT_SUMMARY_CHARS + 50))
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: long.value.runId, timeoutSec: 1 } })
+
+  const snapshot = await provider.listRuns('parent-1')
+  assert.equal(snapshot.history.length, AGY_UI_HISTORY_LIMIT)
+  assert.equal(snapshot.truncated, true)
+  const newest = snapshot.history[0]
+  assert.equal(newest.runId, long.value.runId, 'history is ordered by endedAt descending')
+  assert.equal(newest.outputSummary, 'x'.repeat(AGY_UI_OUTPUT_SUMMARY_CHARS))
+  assert.equal(newest.outputSummary.length, AGY_UI_OUTPUT_SUMMARY_CHARS)
+  assert.equal(newest.outputTruncated, true)
+  assert.deepEqual(
+    snapshot.history.slice(1).map(row => row.runId),
+    Array.from({ length: AGY_UI_HISTORY_LIMIT - 1 }, (_unused, index) => `agy-cap-${23 - index}`),
+    'only the newest history rows survive and the oldest are dropped',
+  )
+})
+
+test('S7: cancelRun reuses agy_cancel and rethrows its codes as Error.code', async t => {
+  const { provider, agent } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  const runId = res.value.runId
+
+  const canceled = await provider.cancelRun('parent-1', runId)
+  assert.deepEqual(canceled, { runId, status: 'canceled', terminal: true, canceled: true })
+  assert.equal(provider.listActiveHandles().length, 0)
+
+  const again = await provider.cancelRun('parent-1', runId)
+  assert.deepEqual(again, { runId, status: 'canceled', terminal: true, canceled: false, idempotent: true })
+
+  await assert.rejects(
+    () => provider.cancelRun('parent-1', 'agy-nope'),
+    error => {
+      assert.equal(error.code, 'AGY_RUN_NOT_FOUND')
+      assert.match(error.message, /未找到 agy 运行句柄/u)
+      return true
+    },
+  )
+
+  const owned = await provider.dispatchAgy({ agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'y' })
+  await assert.rejects(
+    () => provider.cancelRun('other-parent', owned.value.runId),
+    error => error.code === 'AGY_OWNERSHIP_DENIED',
+  )
+  await assert.rejects(
+    () => provider.cancelRun('parent-1', ''),
+    error => error.code === 'INVALID_ARGS',
+  )
+  provider.abortAll()
 })

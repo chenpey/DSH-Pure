@@ -1,0 +1,284 @@
+/**
+ * DSH-Pure session-scoped Agy run list (`AgyRunsPanel.tsx`).
+ *
+ * Renders the session's in-flight and terminal agy runs as one expandable row
+ * per run, mirroring the native 子智能体 rows (status dot, role, model, elapsed
+ * and tool-call count; `<details>` exposes the effect model, denied permission
+ * count, error code, run id, timestamps and the output summary).
+ *
+ * Reads the read-only `agy/list` Host RPC and stays off the `/command` channel,
+ * so it is neither logged nor blocked by a busy session. Polling is a light
+ * 4s tick that only runs while at least one run is still in flight, so a fully
+ * settled session stops polling on its own.
+ */
+import React, { useState, useCallback, useEffect, useRef } from 'react'
+import type { AgyHistoryRow, AgyRunningRow, AgyRunsSnapshot, HostSettingsRpcClient } from './types.ts'
+import { roleLabel } from './role-meta.ts'
+
+const POLL_INTERVAL_MS = 4000
+
+const STATUS_TEXT: Record<string, string> = {
+  running: '运行中',
+  completed: '已完成',
+  failed: '失败',
+  canceled: '已取消',
+  timed_out: '超时',
+  aborted: '已中止',
+}
+
+/** Chinese status label; unknown statuses stay as the raw Host string. */
+function statusText(status: string): string {
+  return STATUS_TEXT[status] ?? status
+}
+
+/** Status-dot modifier: unknown terminal states share the neutral `other` dot. */
+function statusKind(status: string): string {
+  return status === 'running' || status === 'completed' || status === 'failed' || status === 'canceled'
+    ? status
+    : 'other'
+}
+
+function elapsedText(seconds: number | null): string {
+  return seconds === null ? '—' : `${seconds}s`
+}
+
+/** Display shape shared by running and terminal rows so one row template covers both. */
+interface AgyRowView {
+  key: string
+  runId: string
+  status: string
+  role: string
+  model: string
+  effectModel: string | null
+  effectThoughtLevel: string | null
+  deniedPermissionCount: number
+  errorCode: string | null
+  toolCallCount: number
+  startedAt: number | null
+  endedAt: number | null
+  elapsedText: string
+  outputSummary: string
+  outputTruncated: boolean
+}
+
+function runningRowView(row: AgyRunningRow): AgyRowView {
+  return {
+    key: `running:${row.runId}`,
+    runId: row.runId,
+    status: 'running',
+    role: row.role,
+    model: row.model,
+    effectModel: row.effectModel,
+    effectThoughtLevel: row.effectThoughtLevel,
+    deniedPermissionCount: row.deniedPermissionCount,
+    errorCode: null,
+    toolCallCount: row.toolCallCount,
+    startedAt: row.startedAt,
+    endedAt: null,
+    elapsedText: elapsedText(row.elapsedSec),
+    outputSummary: '',
+    outputTruncated: false,
+  }
+}
+
+function historyRowView(row: AgyHistoryRow): AgyRowView {
+  return {
+    key: `history:${row.runId}`,
+    runId: row.runId,
+    status: row.status,
+    role: row.role,
+    model: row.model,
+    effectModel: row.effectModel,
+    effectThoughtLevel: row.effectThoughtLevel ?? null,
+    deniedPermissionCount: row.deniedPermissionCount ?? 0,
+    errorCode: row.errorCode,
+    toolCallCount: row.toolCallCount ?? 0,
+    startedAt: row.createdAt,
+    endedAt: row.endedAt,
+    elapsedText: elapsedText(row.durationMs === null ? null : Math.round(row.durationMs / 1000)),
+    outputSummary: row.outputSummary ?? '',
+    outputTruncated: row.outputTruncated === true,
+  }
+}
+
+function effectModelText(row: AgyRowView): string {
+  if (!row.effectModel) return '—'
+  return row.effectThoughtLevel ? `${row.effectModel} · ${row.effectThoughtLevel}` : row.effectModel
+}
+
+function timeText(at: number | null): string {
+  return at === null ? '—' : new Date(at).toLocaleString()
+}
+
+export function AgyRunsPanel({
+  rpc,
+  sessionId,
+}: {
+  rpc: HostSettingsRpcClient
+  sessionId?: string
+}) {
+  const [snapshot, setSnapshot] = useState<AgyRunsSnapshot | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [cancelingId, setCancelingId] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  // `silent` is the background poll: it must not flip the manual refresh button.
+  const refresh = useCallback(async (silent = false) => {
+    if (!sessionId) return
+    if (!silent) setBusy(true)
+    try {
+      const data = await rpc.listAgyRuns(sessionId)
+      if (!mountedRef.current) return
+      setSnapshot(data)
+      setError(null)
+    } catch (err: any) {
+      // Keep the previous snapshot on screen; only the alert changes.
+      if (!mountedRef.current) return
+      setError(err?.message ?? String(err))
+    } finally {
+      if (!silent && mountedRef.current) setBusy(false)
+    }
+  }, [rpc, sessionId])
+
+  useEffect(() => { refresh() }, [refresh])
+
+  const running = Array.isArray(snapshot?.running) ? snapshot.running : []
+  const history = Array.isArray(snapshot?.history) ? snapshot.history : []
+  const hasRunning = running.length > 0
+
+  useEffect(() => {
+    if (!hasRunning) return
+    const timer = setInterval(() => { refresh(true) }, POLL_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [hasRunning, refresh])
+
+  const handleCancel = useCallback(async (runId: string) => {
+    if (!sessionId) return
+    setCancelingId(runId)
+    try {
+      await rpc.cancelAgyRun(sessionId, runId)
+      if (!mountedRef.current) return
+      // The Host flips the row to a terminal state; read it back right away
+      // instead of waiting for the next poll tick (which may have stopped).
+      await refresh(true)
+    } catch (err: any) {
+      if (!mountedRef.current) return
+      setError(err?.message ?? String(err))
+    } finally {
+      if (mountedRef.current) setCancelingId(null)
+    }
+  }, [rpc, sessionId, refresh])
+
+  if (!sessionId) {
+    return (
+      <div className="dsh-pure-audit-empty">缺少会话 ID，无法读取 Agy 运行。</div>
+    )
+  }
+
+  const rows = [...running.map(runningRowView), ...history.map(historyRowView)]
+
+  return (
+    <div className="dsh-pure-agy">
+      <div className="dsh-pure-audit-toolbar">
+        <span className="dsh-pure-section-hint">会话级 · 有在途运行时每 4 秒刷新，全部结束后自动停止</span>
+        <button type="button" className="dsh-pure-btn" disabled={busy} onClick={() => refresh()} aria-busy={busy}>
+          {busy && <span className="dsh-pure-spinner" aria-hidden="true" />}
+          {busy ? '刷新中...' : '刷新'}
+        </button>
+      </div>
+
+      {error && (
+        <div role="alert" className="dsh-pure-alert dsh-pure-alert--error">
+          {error}
+        </div>
+      )}
+
+      {snapshot?.available === false && (
+        <div className="dsh-pure-audit-empty">Agy 运行源不可用（预设未加载或正在重载）。</div>
+      )}
+
+      {snapshot?.available !== false && snapshot !== null && rows.length === 0 && (
+        <div className="dsh-pure-audit-empty">暂无 Agy 运行</div>
+      )}
+
+      {rows.map(row => (
+        <details key={row.key} className="dsh-pure-agy-row">
+          <summary className="dsh-pure-agy-summary">
+            <span
+              className={`dsh-pure-agy-status dsh-pure-agy-status--${statusKind(row.status)}`}
+              role="img"
+              aria-label={statusText(row.status)}
+              title={statusText(row.status)}
+            />
+            <span className="dsh-pure-agy-role">{roleLabel(row.role)}</span>
+            <span className="dsh-pure-agy-model">{row.model || '—'}</span>
+            <span className="dsh-pure-agy-meta">
+              <span className="dsh-pure-agy-elapsed">{row.elapsedText}</span>
+              <span className="dsh-pure-agy-tools">工具 {row.toolCallCount}</span>
+            </span>
+            {row.status === 'running' && (
+              <button
+                type="button"
+                className="dsh-pure-btn"
+                disabled={cancelingId === row.runId}
+                onClick={(e) => {
+                  // The button sits inside <summary>: stop the row from folding.
+                  e.preventDefault()
+                  e.stopPropagation()
+                  handleCancel(row.runId)
+                }}
+              >
+                {cancelingId === row.runId ? '取消中...' : '取消'}
+              </button>
+            )}
+          </summary>
+          <div className="dsh-pure-agy-details">
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">生效模型</span>
+              <span className="dsh-pure-agy-detail-value">{effectModelText(row)}</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">拒绝授权</span>
+              <span className="dsh-pure-agy-detail-value">{row.deniedPermissionCount}</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">错误码</span>
+              <span className="dsh-pure-agy-detail-value">{row.errorCode || '—'}</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">runId</span>
+              <span className="dsh-pure-agy-detail-value">{row.runId}</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">状态</span>
+              <span className="dsh-pure-agy-detail-value">{statusText(row.status)}（{row.status}）</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">开始 / 结束</span>
+              <span className="dsh-pure-agy-detail-value">{timeText(row.startedAt)} → {timeText(row.endedAt)}</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">输出摘要</span>
+              <div className="dsh-pure-agy-detail-value">
+                {row.outputSummary
+                  ? (
+                    <>
+                      <pre className="dsh-pure-agy-output">{row.outputSummary}</pre>
+                      {row.outputTruncated && <span className="dsh-pure-audit-sub">（摘要已截断）</span>}
+                    </>
+                  )
+                  : '—'}
+              </div>
+            </div>
+          </div>
+        </details>
+      ))}
+    </div>
+  )
+}
