@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.20.0 更新说明（2026-12-27）
+
+按中版本升级：`@local/dsh-pure` 0.19.1→0.20.0（含破坏性配置 schema 变更，见下）。模型路由从三层（`models.<逻辑模型>` → `routes[]` → `candidates[]`）扁平化为两层（`models.<路由名>` → 有序 `entries[]`），用户面向术语统一为「路由」。
+
+- **破坏性：配置 schema 变更**：`models.<k>.routes[].candidates[]` → `models.<k>.entries[]`，条目为 `{ provider, model, reasoningEffort?, totalTimeoutSec?, days?, windows? }`（`days`/`windows` 归属条目自身，两者都省略 = 始终可用）；`route.name` 与 `routes`/`candidates` 字段删除，写入端 `normalizePureConfig` 直接报 `unknown field "routes"`，不做新旧字段并存兼容层；`models` / `roles.*.provider` / `roles.*.model` / `workflow` 字段名与语义不变。
+- **读取路径自动迁移**：加载与热重载先经幂等的 `migrateLegacyModelEntry` 把旧 `routes[].candidates[]` 转成 `entries[]`（每个候选继承所属 route 的 `days`/`windows`，丢弃 route `name`），再走既有的逐条/整路由恢复与告警（Cordis `modelsNode` transform 同样先迁移）；旧持久化配置升级后可直接读取，无需手改。
+- **语义变化**：删除会话哈希黏性轮转（`matchRoute` / `pickRoute` / `orderCandidates`），改为「当前可用条目按配置顺序取首条 + 同一次调用内顺次 failover」；校验从「兜底路由唯一且末位」改为「`entries` 非空 + 至少一条始终可用条目 + 始终可用条目必须排在所有带时间条件的条目之后」；旧同 route 多候选由轮转变为固定优先级，旧兜底 route 候选成为始终可用的最低优先级条目（failover 范围扩大）。
+- **可观测变化**：`routing` 每角色摘要收口为 `{ route, candidates, resolved, nextSwitchAt }`（删除 `activeRoute` / `preferred` / `logicalModel`；`candidates` 为当前可用条目，`resolved` 为本次解析结果）；`resolveRouting` 去掉 `sessionId` 参数，只保留 `NO_MODEL` / `INVALID_TIMEZONE` / `NO_ROUTE` 三个 fail-closed 返回码。
+- **设置卡**：每个路由一张卡（路由名 + 时区 + 一个类 Crontab 规则文本框，每行 `<星期> <时间段> <provider>/<模型> [推理深度] [超时秒]`）+ 简化摘要表（角色 / 路由 / 本次解析 / 可用条目 / 下次切换）；规则文本解析失败时逐行提示、不写回配置，并作为未保存草稿参与顶部状态与保存门控。
+- **回滚**：未保存前磁盘仍是旧 schema，回退代码可直接读取；在设置卡保存过一次后磁盘即为新 schema，回退旧版代码需手工把 `entries` 还原为 `routes[].candidates[]`（同一 `days`/`windows` 的连续条目合并为一个 route 的 `candidates`，最后一条始终可用条目作为兜底 route）。
+
 ## 0.18.0 更新说明（2026-12-26）
 
 按中版本升级：`@local/dsh-pure` 0.17.0→0.18.0（含破坏性变更，见下）。
