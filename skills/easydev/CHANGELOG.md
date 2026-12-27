@@ -2,6 +2,13 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.29.1 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.29.0→0.29.1。仅更新插件页说明文案，无代码、配置 schema、工具或 RPC 契约变更。
+
+- **插件说明扩写**（`locale/zh.json`、`locale/en.json`）：`meta.description` 由一句扩为四句简介（五角色隔离协作、DSH/`agy` 分时省钱路由与自动切换、纯 JS 运行期安全护栏、全局规范同步与内置技能），并补上与 README 一致的安装、更新、卸载三条 `dsh plugin` 命令。
+- **版本**：`package.json`（0.29.0→0.29.1）、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.29.0 更新说明（2026-12-27）
 
 按中版本升级：`@local/easydev` 0.28.1→0.29.0。内置技能挂载从 `dsh-skill-filesystem` 的 `bundledSkillDir: ./skills` 改为包内自研提供者 `@local/easydev/bundled-skills`（零复制）；配置 schema、既有工具与 RPC 契约保持兼容，仅新增插件模块与子路径导出。
