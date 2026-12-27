@@ -13,21 +13,19 @@ const SKIP_POSIX_PERMS = process.platform === 'win32' || process.getuid?.() === 
   ? 'POSIX chmod permission checks do not apply on Windows or as root'
   : false
 
-test('easydev-sync takes over legacy symlink, removes managed shadowing skills, backs up, and rolls back cleanly', () => {
+test('easydev-sync updates managed AGENTS.md, removes managed shadowing skills, backs up, and rolls back cleanly', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     const skillsDir = join(fakeHome, '.agents', 'skills')
-    const legacyRulesDir = join(fakeHome, '.config', 'agent-rules')
     mkdirSync(dshDir, { recursive: true })
-    mkdirSync(legacyRulesDir, { recursive: true })
-    writeFileSync(join(legacyRulesDir, 'AGENTS.md'), '# legacy rules\n')
-    symlinkSync(join(legacyRulesDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
+    const prevManaged = '<!-- easydev:managed v1 -->\n# old rules\n'
+    writeFileSync(join(dshDir, 'AGENTS.md'), prevManaged)
 
     // Create managed shadowing skill copy
-    const legacyPuredev = join(skillsDir, 'easydev')
-    mkdirSync(legacyPuredev, { recursive: true })
-    writeFileSync(join(legacyPuredev, 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
+    const shadowedEasydev = join(skillsDir, 'easydev')
+    mkdirSync(shadowedEasydev, { recursive: true })
+    writeFileSync(join(shadowedEasydev, 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
 
     const plan = planSync({ home: fakeHome })
     assert.equal(plan.ok, true)
@@ -39,32 +37,34 @@ test('easydev-sync takes over legacy symlink, removes managed shadowing skills, 
     assert.ok(applied.backupDir && existsSync(applied.backupDir))
     assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isFile(), true)
     assert.ok(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8').includes('easydev:managed'))
-    assert.equal(existsSync(legacyPuredev), false, 'shadowing easydev copy should be removed')
+    assert.equal(existsSync(shadowedEasydev), false, 'shadowing easydev copy should be removed')
 
     // Second check should be in sync
     const planAfter = planSync({ home: fakeHome })
     assert.equal(planAfter.ok, true)
     assert.equal(planAfter.inSync, true)
 
-    // Rollback restores original symlink AND shadowing easydev directory
+    // Rollback restores original AGENTS.md AND shadowing easydev directory
     const rolled = rollbackSync({ home: fakeHome })
     assert.equal(rolled.rolledBack, true)
-    assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isSymbolicLink(), true)
-    assert.equal(readlinkSync(join(dshDir, 'AGENTS.md')), join(legacyRulesDir, 'AGENTS.md'))
-    assert.equal(existsSync(join(legacyPuredev, 'SKILL.md')), true)
+    assert.equal(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8'), prevManaged)
+    assert.equal(existsSync(join(shadowedEasydev, 'SKILL.md')), true)
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
   }
 })
 
-test('easydev-sync blocks on unmanaged user AGENTS.md or unmanaged skill directory', () => {
+test('easydev-sync blocks on unmanaged AGENTS.md (including markerless or symlink) and unmanaged shadowed skill dir', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-conflict-'))
   try {
     mkdirSync(join(fakeHome, '.dsh'), { recursive: true })
-    writeFileSync(join(fakeHome, '.dsh', 'AGENTS.md'), '# My custom personal notes\n')
-    // `pureagy` is intentionally retained in SHADOWED_SKILLS for legacy cleanup only.
+    // Markerless file with the old heading is treated as unmanaged.
+    writeFileSync(join(fakeHome, '.dsh', 'AGENTS.md'), '# 全局工作规则\n最高原则：正确性与安全优于速度\n')
+    mkdirSync(join(fakeHome, '.agents', 'skills', 'easyresearch'), { recursive: true })
+    writeFileSync(join(fakeHome, '.agents', 'skills', 'easyresearch', 'README.md'), 'unmanaged folder')
+    // Unrelated skill names (including retired names) are ignored.
     mkdirSync(join(fakeHome, '.agents', 'skills', 'pureagy'), { recursive: true })
-    writeFileSync(join(fakeHome, '.agents', 'skills', 'pureagy', 'README.md'), 'unmanaged folder')
+    writeFileSync(join(fakeHome, '.agents', 'skills', 'pureagy', 'SKILL.md'), '---\nname: pureagy\n---\n')
 
     const res = applySync({ home: fakeHome })
     assert.equal(res.applied, false)
@@ -102,14 +102,11 @@ test('easydev-sync rollback refuses corrupted or tampered manifests before delet
     try {
       const dshDir = join(fakeHome, '.dsh')
       const skillsDir = join(fakeHome, '.agents', 'skills')
-      const legacyRulesDir = join(fakeHome, '.config', 'agent-rules')
       mkdirSync(dshDir, { recursive: true })
-      mkdirSync(legacyRulesDir, { recursive: true })
-      writeFileSync(join(legacyRulesDir, 'AGENTS.md'), '# legacy rules\n')
-      symlinkSync(join(legacyRulesDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
-      const legacyPuredev = join(skillsDir, 'easydev')
-      mkdirSync(legacyPuredev, { recursive: true })
-      writeFileSync(join(legacyPuredev, 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
+      writeFileSync(join(dshDir, 'AGENTS.md'), '<!-- easydev:managed v1 -->\n# old\n')
+      const shadowedEasydev = join(skillsDir, 'easydev')
+      mkdirSync(shadowedEasydev, { recursive: true })
+      writeFileSync(join(shadowedEasydev, 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
 
       const applied = applySync({ home: fakeHome })
       assert.equal(applied.applied, true)
@@ -121,8 +118,7 @@ test('easydev-sync rollback refuses corrupted or tampered manifests before delet
         if (variant === 'unknown-type') {
           manifest.entries[0].type = 'bogus'
         } else if (variant === 'missing-link-target') {
-          const linkEntry = manifest.entries.find(e => e.type === 'symlink')
-          delete linkEntry.linkTarget
+          manifest.entries[0] = { type: 'symlink', target: join(dshDir, 'AGENTS.md') }
         } else if (variant === 'symlink-backup-path') {
           const dirEntry = manifest.entries.find(e => e.type === 'dir')
           rmSync(dirEntry.backupPath, { recursive: true, force: true })
@@ -172,18 +168,19 @@ test('auto mode only rewrites the marked AGENTS.md and leaves the rest to the ex
       applied: false, blocked: false, inSync: false, skipped: unmanaged.skipped, conflicts: [], actions: [], backupDir: null,
     })
 
-    // Legacy symlink: skipped in auto mode, taken over by the explicit plan.
+    // Symlink at AGENTS.md: skipped in auto mode and flagged as a conflict in explicit mode.
     rmSync(join(dshDir, 'AGENTS.md'))
-    const legacyDir = join(fakeHome, '.config', 'agent-rules')
-    mkdirSync(legacyDir, { recursive: true })
-    writeFileSync(join(legacyDir, 'AGENTS.md'), '# legacy\n')
-    symlinkSync(join(legacyDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
+    const otherDir = join(fakeHome, 'other-rules')
+    mkdirSync(otherDir, { recursive: true })
+    writeFileSync(join(otherDir, 'AGENTS.md'), '# custom\n')
+    symlinkSync(join(otherDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
     const linkedAuto = planSync({ home: fakeHome, auto: true })
     assert.match(linkedAuto.skipped, /symlink/u)
     assert.deepEqual(linkedAuto.actions, [])
     assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isSymbolicLink(), true)
     const explicit = planSync({ home: fakeHome })
-    assert.ok(explicit.actions.some(action => action.type === 'write_agents_md'))
+    assert.equal(explicit.ok, false)
+    assert.ok(explicit.conflicts.some(c => c.target === join(dshDir, 'AGENTS.md')))
     assert.ok(explicit.actions.some(action => action.type === 'remove_shadowed_skill'))
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
@@ -239,14 +236,14 @@ test('rollbackSync accepts the same custom skillsRoot as planSync', () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-skills-'))
   try {
     const skillsRoot = join(fakeHome, 'custom-skills')
-    mkdirSync(join(skillsRoot, 'pureagy'), { recursive: true })
-    writeFileSync(join(skillsRoot, 'pureagy', 'SKILL.md'), '---\nname: pureagy\n---\n# copy\n')
+    mkdirSync(join(skillsRoot, 'easyresearch'), { recursive: true })
+    writeFileSync(join(skillsRoot, 'easyresearch', 'SKILL.md'), '---\nname: easyresearch\n---\n# copy\n')
     const applied = applySync({ home: fakeHome, skillsRoot })
     assert.equal(applied.applied, true)
-    assert.equal(existsSync(join(skillsRoot, 'pureagy')), false)
+    assert.equal(existsSync(join(skillsRoot, 'easyresearch')), false)
     const rolled = rollbackSync({ home: fakeHome, skillsRoot })
     assert.equal(rolled.rolledBack, true)
-    assert.equal(existsSync(join(skillsRoot, 'pureagy', 'SKILL.md')), true)
+    assert.equal(existsSync(join(skillsRoot, 'easyresearch', 'SKILL.md')), true)
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
   }
@@ -396,7 +393,7 @@ test('rollbackSync refuses to delete user-modified AGENTS.md (including tail edi
   }
 })
 
-test('rollbackSync anchors ownership on manifest managedSha256 across versions, restores file backups, and surfaces legacy warnings via CLI', async () => {
+test('rollbackSync anchors ownership on manifest managedSha256 across versions, restores file backups, and refuses missing managedSha256', async () => {
   const { createHash } = await import('node:crypto')
   const sha = text => createHash('sha256').update(text, 'utf8').digest('hex')
   const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-v4-'))
@@ -435,7 +432,7 @@ test('rollbackSync anchors ownership on manifest managedSha256 across versions, 
     assert.equal(tamperedAlready.rolledBack, false)
     assert.match(tamperedAlready.error, /out-of-bounds target/u)
 
-    // Case 2: malformed (present but invalid) managedSha256 fails closed rather than downgrading to marker-only.
+    // Case 2: malformed or missing managedSha256 fails closed.
     rmSync(join(dshDir, '.easydev-backups'), { recursive: true, force: true })
     writeFileSync(agentsPath, prevManaged, 'utf8')
     const appliedBadHash = applySync({ home: fakeHome })
@@ -447,21 +444,23 @@ test('rollbackSync anchors ownership on manifest managedSha256 across versions, 
     assert.equal(badHashRes.rolledBack, false)
     assert.match(badHashRes.error, /invalid managedSha256/u)
 
-    // Case 3: legacy backup without managedSha256 falls back to marker-only check and prints warning on CLI stderr.
     delete manifestBadHash.entries[0].managedSha256
     writeFileSync(manifestBadHashPath, JSON.stringify(manifestBadHash, null, 2))
+    const missingHashRes = rollbackSync({ home: fakeHome })
+    assert.equal(missingHashRes.rolledBack, false)
+    assert.match(missingHashRes.error, /missing or invalid managedSha256/u)
 
+    // Valid CLI --rollback and idempotent second --rollback.
+    rmSync(join(dshDir, '.easydev-backups'), { recursive: true, force: true })
+    writeFileSync(agentsPath, prevManaged, 'utf8')
+    applySync({ home: fakeHome })
     const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
     const cli = spawnSync(process.execPath, [script, '--rollback'], {
       encoding: 'utf8',
       env: { ...process.env, HOME: fakeHome, DSH_HOME: dshDir },
     })
     assert.equal(cli.status, 0, cli.stderr)
-    assert.match(cli.stderr, /easydev-sync warning: legacy backup .* has no managedSha256/u)
-    assert.match(cli.stdout, /with 1 warning\(s\)/u)
     assert.equal(readFileSync(agentsPath, 'utf8'), prevManaged)
-
-    // Second CLI --rollback prints idempotent already-rolled-back message.
     const cliAgain = spawnSync(process.execPath, [script, '--rollback'], {
       encoding: 'utf8',
       env: { ...process.env, HOME: fakeHome, DSH_HOME: dshDir },
@@ -499,10 +498,16 @@ test('rollbackSync returns an error result instead of throwing if restore fails 
 function setupFailingSecondAction(fakeHome) {
   const dshDir = join(fakeHome, '.dsh')
   const skillsDir = join(fakeHome, '.agents', 'skills')
-  mkdirSync(skillsDir, { recursive: true })
-  symlinkSync(join(fakeHome, '.config', 'agent-rules', 'easydev'), join(skillsDir, 'easydev'))
+  const skillCopy = join(skillsDir, 'easydev')
+  mkdirSync(skillCopy, { recursive: true })
+  writeFileSync(join(skillCopy, 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
+  chmodSync(skillCopy, 0o500)
   chmodSync(skillsDir, 0o500)
-  return { dshDir, skillsDir, agentsPath: join(dshDir, 'AGENTS.md') }
+  const restorePerms = () => {
+    chmodSync(skillsDir, 0o700)
+    chmodSync(skillCopy, 0o700)
+  }
+  return { dshDir, skillsDir, restorePerms, agentsPath: join(dshDir, 'AGENTS.md') }
 }
 
 test('applySync undoes earlier actions when a later mutation throws and marks the manifest rolled back', { skip: SKIP_POSIX_PERMS }, () => {
@@ -515,14 +520,14 @@ test('applySync undoes earlier actions when a later mutation throws and marks th
         mkdirSync(join(fakeHome, '.dsh'), { recursive: true })
         writeFileSync(agentsPath, prevManaged, 'utf8')
       }
-      const { dshDir, skillsDir } = setupFailingSecondAction(fakeHome)
+      const { dshDir, restorePerms } = setupFailingSecondAction(fakeHome)
       let thrown = null
       try {
         applySync({ home: fakeHome })
       } catch (error) {
         thrown = error
       } finally {
-        chmodSync(skillsDir, 0o700)
+        restorePerms()
       }
 
       assert.ok(thrown instanceof Error, `${previousKind}: applySync must throw`)
@@ -632,27 +637,27 @@ test('applySync undo never deletes a pristine user file at the target', async ()
   }
 })
 
-test('applySync fails with EACCES before any mutation when legacy dshHome is read-only and keeps AGENTS.md intact', { skip: SKIP_POSIX_PERMS }, () => {
+test('applySync fails with EACCES before any mutation when dshHome is read-only and keeps AGENTS.md intact', { skip: SKIP_POSIX_PERMS }, () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-pristine-perm-'))
   try {
-    const legacyManaged = '# 全局工作规则\n最高原则：正确性与安全优于速度\n'
-    const legacyDsh = join(fakeHome, 'legacy-dsh')
-    mkdirSync(legacyDsh, { recursive: true })
-    const legacyAgents = join(legacyDsh, 'AGENTS.md')
-    writeFileSync(legacyAgents, legacyManaged, 'utf8')
-    chmodSync(legacyDsh, 0o500)
+    const prevManaged = '<!-- easydev:managed v1 -->\n# old rules\n'
+    const roDsh = join(fakeHome, 'ro-dsh')
+    mkdirSync(roDsh, { recursive: true })
+    const roAgents = join(roDsh, 'AGENTS.md')
+    writeFileSync(roAgents, prevManaged, 'utf8')
+    chmodSync(roDsh, 0o500)
     let thrown = null
     try {
-      applySync({ home: fakeHome, dshHome: legacyDsh })
+      applySync({ home: fakeHome, dshHome: roDsh })
     } catch (error) {
       thrown = error
     } finally {
-      chmodSync(legacyDsh, 0o700)
+      chmodSync(roDsh, 0o700)
     }
     assert.ok(thrown instanceof Error, 'applySync must throw on the read-only backup root')
     assert.match(thrown.message, /EACCES|permission denied/u)
     assert.doesNotMatch(thrown.message, /undo of completed actions/u, 'failure happens before any mutation or undo')
-    assert.equal(readFileSync(legacyAgents, 'utf8'), legacyManaged, 'original AGENTS.md is not deleted or clobbered')
+    assert.equal(readFileSync(roAgents, 'utf8'), prevManaged, 'original AGENTS.md is not deleted or clobbered')
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
   }
@@ -661,7 +666,7 @@ test('applySync fails with EACCES before any mutation when legacy dshHome is rea
 test('the sync CLI --apply reports failures to stderr with exit 1 instead of a stack trace', { skip: SKIP_POSIX_PERMS }, () => {
   const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-apply-cli-err-'))
   try {
-    const { dshDir, skillsDir, agentsPath } = setupFailingSecondAction(fakeHome)
+    const { dshDir, restorePerms, agentsPath } = setupFailingSecondAction(fakeHome)
     let cli
     try {
       const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
@@ -671,11 +676,11 @@ test('the sync CLI --apply reports failures to stderr with exit 1 instead of a s
         env: { ...process.env, HOME: fakeHome, DSH_HOME: dshDir },
       })
     } finally {
-      chmodSync(skillsDir, 0o700)
+      restorePerms()
     }
     assert.equal(cli.status, 1, cli.stderr)
     assert.match(cli.stderr, /easydev-sync apply failed: .*undo of completed actions succeeded/u)
-    // The symlink that was never removed is already the pre-apply state, so undo stays quiet.
+    // The shadowed skill dir that was never removed matches the backup, so undo stays quiet.
     assert.doesNotMatch(cli.stderr, /undo warning/u)
     assert.doesNotMatch(cli.stderr, /\n\s+at /u, 'no raw stack trace frames on stderr')
     assert.equal(existsSync(agentsPath), false, 'AGENTS.md created by failed apply was undone')
@@ -690,13 +695,11 @@ test('rollbackSync restores files but reports markerPersisted: false when the ma
     try {
       const dshDir = join(fakeHome, '.dsh')
       const skillsDir = join(fakeHome, '.agents', 'skills')
-      const legacyRulesDir = join(fakeHome, '.config', 'agent-rules')
       mkdirSync(dshDir, { recursive: true })
-      mkdirSync(legacyRulesDir, { recursive: true })
-      writeFileSync(join(legacyRulesDir, 'AGENTS.md'), '# legacy rules\n')
-      symlinkSync(join(legacyRulesDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
+      const prevManaged = '<!-- easydev:managed v1 -->\n# old rules\n'
+      writeFileSync(join(dshDir, 'AGENTS.md'), prevManaged)
       mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
-      writeFileSync(join(skillsDir, 'easydev', 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
+      writeFileSync(join(skillsDir, 'easydev', 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
 
       const applied = applySync({ home: fakeHome })
       assert.equal(applied.applied, true)
@@ -725,7 +728,7 @@ test('rollbackSync restores files but reports markerPersisted: false when the ma
       }
 
       // Files really were restored, but the manifest on disk is unmarked.
-      assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isSymbolicLink(), true)
+      assert.equal(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8'), prevManaged)
       assert.equal(existsSync(join(skillsDir, 'easydev', 'SKILL.md')), true)
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.equal(manifest.rolledBackAt, undefined)

@@ -161,19 +161,28 @@ export function composeAgyFollowUp({ role, round = 2, promptText }) {
 }
 
 /**
- * Single-shot recovery prompt used when a read-only role's first turn ended
- * empty because a shell command hit the strict read-only allowlist.
+ * Recovery prompt used when a read-only role's turn ended empty because a shell
+ * command hit the strict read-only allowlist. On `finalAttempt`, instruct the
+ * model to stop calling shell tools and emit the final answer directly so work
+ * already gathered is never lost.
  */
-export function composeAgyRecoveryPrompt({ role, deniedTarget = null, deniedReason = null }) {
+export function composeAgyRecoveryPrompt({ role, deniedTarget = null, deniedReason = null, finalAttempt = false }) {
   const cmdLine = deniedTarget ? `\`${String(deniedTarget).replace(/`/g, '')}\`` : 'the previous shell command'
   const reasonLine = deniedReason ? ` (${deniedReason})` : ''
   const schemaNote = TEMPLATE_ROLES.has(role)
     ? ' Keep the required JSON output schema and review/design rules from your first message unchanged.'
     : ''
+  if (finalAttempt) {
+    return '## Recovery (final attempt — no shell commands)\n\n'
+      + `Your previous shell command ${cmdLine} was denied by the host read-only allowlist${reasonLine}, which ended the turn before you produced a final answer.\n`
+      + 'Do NOT call any shell command on this final turn and do NOT request sandbox bypass. '
+      + 'Immediately produce your complete final answer based on the evidence you have already gathered (you may still use built-in `read`/`search` only if strictly necessary).'
+      + `${schemaNote}\n`
+  }
   return '## Recovery (permission denied on previous turn)\n\n'
     + `Your previous shell command ${cmdLine} was denied by the host read-only allowlist${reasonLine}, which ended the turn before you produced a final answer.\n`
     + 'Do NOT retry the denied command and do NOT request sandbox bypass. '
-    + 'Continue and complete your original task using built-in `read`/`search` tools or allowed read-only commands (`rg`, `rg --files`, `grep`, `cat`, `ls`, `head`, `tail`, `wc`, `git diff`/`log`/`show`/`status`/`grep`, without `find`, `2>&1`, or arbitrary `>` redirection).'
+    + 'Continue and complete your original task using built-in `read`/`search` tools or allowed read-only commands (`rg`, `rg --files`, `grep`, `cat`, `ls`, `head`, `tail`, `wc`, `git diff`/`log`/`show`/`status`/`grep`/`ls-files`, without `find`, `2>&1`, or arbitrary `>` redirection).'
     + `${schemaNote}\n`
 }
 

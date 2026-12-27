@@ -93,11 +93,21 @@ const FLAG_SPECS = {
   tr: { booleanShort: 'dsc', valueShort: {}, long: [] },
 }
 for (const verb of ['egrep', 'fgrep']) FLAG_SPECS[verb] = FLAG_SPECS.grep
-// git readonly subcommands get their own tiny flag spec (no `-c`/`-C`/`-O`).
+// git readonly subcommands get their own flag spec (no `-c`/`-C`/`-o`/`--output`).
 const GIT_FLAG_SPEC = {
-  booleanShort: 'pnis',
+  booleanShort: 'pnisbwlFEq',
   valueShort: { n: 'digits', U: 'digits', e: 'text' },
-  long: ['--oneline', '--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--no-patch', '--decorate', '--word-diff', '--no-color', '--cached', '--staged', '--line-number', '--unified', '--ignore-case'],
+  long: [
+    '--oneline', '--stat', '--shortstat', '--numstat', '--name-only', '--name-status',
+    '--no-patch', '--decorate', '--word-diff', '--no-color', '--cached', '--staged',
+    '--line-number', '--unified', '--ignore-case', '--others', '--exclude-standard',
+    '--ignored', '--modified', '--deleted', '--short', '--porcelain', '--branch',
+    '--untracked-files', '--show-toplevel', '--abbrev-ref', '--graph', '--all',
+    '--summary', '--check', '--quiet', '--ignore-space-change', '--ignore-all-space',
+    '--files-with-matches', '--count', '--fixed-strings', '--extended-regexp',
+    '--word-regexp', '--format', '--pretty', '--since', '--until', '--no-merges',
+    '--first-parent', '--tags', '--abbrev',
+  ],
 }
 const READONLY_SHELL_VERBS = new Set(Object.keys(FLAG_SPECS))
 const FORBIDDEN_SHELL_TOKENS = new Set([

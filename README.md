@@ -70,7 +70,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 安装、更新或卸载后重启 DSH，在新会话生效。
 
-- **规则安全同步**：每次加载会自动更新带托管标记的 `$DSH_HOME/AGENTS.md`（写前自动备份到 `$DSH_HOME/.easydev-backups`），绝不覆盖你的自定义文件。如需手动同步或清理 `~/.agents/skills/` 中的旧副本，可运行 `dsh plugin --profile desktop exec easydev-sync --apply`（支持 `--check` 预览与 `--rollback` 回滚）。
+- **规则安全同步**：每次加载会自动更新带托管标记的 `$DSH_HOME/AGENTS.md`（写前自动备份到 `$DSH_HOME/.easydev-backups`），绝不覆盖你的自定义文件。如需手动同步或清理 `~/.agents/skills/` 中遮蔽内置技能的同名副本，可运行 `dsh plugin --profile desktop exec easydev-sync --apply`（支持 `--check` 预览与 `--rollback` 回滚）。
 - **干净卸载**：`easydev-uninstall --apply` 会一并清理插件配置、运行状态、模型缓存、备份与托管规则。
 
 ## 模型路由配置示例

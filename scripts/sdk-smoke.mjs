@@ -78,9 +78,7 @@ try {
     '    selectedDefault: easydev',
     // A partial role override (only model, provider omitted) must resolve through
     // the root-volatile role schema to a valid provider config. The second role
-    // selects the agy provider with its pinned effort/timeout shape, and the
-    // config carries a retired top-level `budgets` block that must be dropped
-    // before validation.
+    // selects the agy provider with its pinned effort/timeout shape.
     '- id: easydev-config',
     '  config:',
     '    roles:',
@@ -91,9 +89,6 @@ try {
     '        model: ""',
     '        reasoningEffort: inherit',
     '        totalTimeoutSec: 1200',
-    '    budgets:',
-    '      review:',
-    '        maxModelSteps: 5',
     '- insert:',
     '    - id: easydev-tool-surface-probe',
     `      name: '${probePlugin.replaceAll("'", "''")}'`,
@@ -255,9 +250,9 @@ try {
     throw new Error(`live easydev-config save did not persist through ConfigEditor: ${JSON.stringify(cmdProbe.configSave)}`)
   }
   if (!cmdProbe.configProbe || cmdProbe.configProbe.provider !== 'agy'
-    || cmdProbe.configProbe.reviewEffort !== 'inherit' || cmdProbe.configProbe.reviewHasRunner !== false
-    || cmdProbe.configProbe.reviewTotalTimeoutSec !== 1200 || cmdProbe.configProbe.hasBudgets !== false) {
-    throw new Error(`agy provider role config or retired budgets were not normalized before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
+    || cmdProbe.configProbe.reviewEffort !== 'inherit'
+    || cmdProbe.configProbe.reviewTotalTimeoutSec !== 1200) {
+    throw new Error(`agy provider role config was not validated cleanly: ${JSON.stringify(cmdProbe.configProbe)}`)
   }
   if (cmdProbe.maxDoneBytes > 32768) throw new Error(`command/done result exceeded 32 KiB: ${cmdProbe.maxDoneBytes}`)
   const auditBytes = cmdProbe.commands?.['easydev-audit']?.dataBytes

@@ -59,7 +59,7 @@ export function findBypassRequest(toolCall) {
   return null
 }
 
-export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, commandCheck }) {
+export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, commandCheck, readOnlySandbox = false }) {
   const cwdReal = resolveRealWithTail(cwd)
   const hasWriteSet = Array.isArray(writeSet) && writeSet.length > 0
   const writeSetRel = new Set()
@@ -124,7 +124,7 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
       const cmd = toolCall?.rawInput?.CommandLine ?? toolCall?.args?.CommandLine
       if (typeof cmd !== 'string' || cmd.trim() === '') return deny('execute 缺少 CommandLine，拒绝执行', 'execute_missing_command')
       if (typeof commandCheck !== 'function') return deny('命令审核器不可用，fail-closed 拒绝执行', 'command_guard_unavailable')
-      if (canShell !== true) {
+      if (canShell !== true && readOnlySandbox !== true) {
         if (!isReadOnlyShellCommand(cmd, { cwd })) {
           return deny(
             canShell === false
@@ -137,7 +137,8 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
         return readonlyRejection ? deny(String(readonlyRejection), 'command_guard_rejected') : allow('只读命令放行（通过命令安全检查）')
       }
       const rejection = commandCheck(cmd, { cwd })
-      return rejection ? deny(String(rejection), 'command_guard_rejected') : allow('命令通过安全检查')
+      if (rejection) return deny(String(rejection), 'command_guard_rejected')
+      return allow(readOnlySandbox === true && canShell !== true ? 'OS 只读沙箱生效，命令通过安全检查' : '命令通过安全检查')
     }
 
     if (kind === 'fetch') return deny('禁止 agy 发起网络 fetch 请求', 'fetch_denied')

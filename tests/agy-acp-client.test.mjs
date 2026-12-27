@@ -6,7 +6,10 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   AGY_ACP_PROTOCOL_VERSION,
+  MACOS_SANDBOX_EXEC_BIN,
   buildAgyEnv,
+  buildMacOsReadOnlySeatbeltProfile,
+  canUseMacOsReadOnlySandbox,
   classifyAgyError,
   createAgyAcpClient,
   mapStopReasonToStatus,
@@ -1186,5 +1189,60 @@ test('session/request_permission denial records deniedEvents and emits permissio
     assert.equal(deniedEvent.denial.target, 'find . -name "*.js"')
   } finally {
     client.dispose()
+  }
+})
+
+test('macOS Seatbelt read-only sandbox builds last-match-wins profile, wraps spawn and drops inner --sandbox', async () => {
+  assert.equal(MACOS_SANDBOX_EXEC_BIN, '/usr/bin/sandbox-exec')
+  assert.equal(canUseMacOsReadOnlySandbox({ platform: 'linux', sandboxExecPath: process.execPath }), false)
+  assert.equal(canUseMacOsReadOnlySandbox({ platform: 'darwin', sandboxExecPath: '/nonexistent/sandbox-exec' }), false)
+  assert.equal(canUseMacOsReadOnlySandbox({ platform: 'darwin', sandboxExecPath: process.execPath }), true)
+
+  const profile = buildMacOsReadOnlySeatbeltProfile({
+    cwd: '/Users/test/work"dir',
+    home: '/Users/test',
+    tmpDir: '/var/folders/tmp',
+  })
+  const lines = profile.split('\n')
+  assert.equal(lines[0], '(version 1)')
+  assert.equal(lines[1], '(allow default)')
+  assert.ok(lines.includes('(deny file-write* (subpath "/Users/test"))'))
+  assert.ok(lines.includes('(allow file-write* (subpath "/Users/test/.gemini"))'))
+  assert.ok(lines.includes('(allow file-write* (subpath "/Users/test/Library/Caches"))'))
+  assert.ok(lines.includes('(allow file-write* (subpath "/private/tmp"))'))
+  assert.equal(lines.at(-1), '(deny file-write* (subpath "/Users/test/work\\"dir"))', 'cwd deny rule must be last (last-match-wins)')
+
+  const darwin = createHarness({
+    readOnlySandbox: true,
+    platform: 'darwin',
+    sandboxExecPath: process.execPath,
+    home: '/Users/test',
+    tmpDir: '/tmp',
+  })
+  try {
+    await darwin.client.start({ timeoutMs: 2000 })
+    assert.equal(darwin.client.state.readOnlySandboxActive, true)
+    assert.equal(darwin.spawnCalls.length, 1)
+    assert.equal(darwin.spawnCalls[0].bin, process.execPath)
+    assert.equal(darwin.spawnCalls[0].args[0], '-p')
+    assert.match(darwin.spawnCalls[0].args[1], /\(deny file-write\* \(subpath "\/workspace\/project"\)\)$/u)
+    assert.deepEqual(darwin.spawnCalls[0].args.slice(2), ['agy', 'acp', '--process-per-session'])
+    assert.equal(darwin.spawnCalls[0].args.includes('--sandbox'), false, 'inner --sandbox must be dropped to avoid Seatbelt nesting')
+  } finally {
+    darwin.client.dispose()
+  }
+
+  const linux = createHarness({
+    readOnlySandbox: true,
+    platform: 'linux',
+    sandboxExecPath: process.execPath,
+  })
+  try {
+    await linux.client.start({ timeoutMs: 2000 })
+    assert.equal(linux.client.state.readOnlySandboxActive, false)
+    assert.equal(linux.spawnCalls[0].bin, 'agy')
+    assert.deepEqual(linux.spawnCalls[0].args, ['acp', '--sandbox', '--process-per-session'])
+  } finally {
+    linux.client.dispose()
   }
 })

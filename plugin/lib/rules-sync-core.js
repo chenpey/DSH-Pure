@@ -3,11 +3,10 @@
  *
  * The single implementation behind both `plugin/rules-sync.js` (auto mode on
  * profile load) and the `scripts/easydev-sync.mjs` CLI:
- *  1. Take over `$DSH_HOME/AGENTS.md` (including legacy symlinks pointing to
- *     `~/.config/agent-rules/AGENTS.md` or `easy_ai`), writing the composed
- *     `rules/AGENTS.md` with the ownership marker.
+ *  1. Manage `$DSH_HOME/AGENTS.md`, writing the composed `rules/AGENTS.md`
+ *     with the ownership marker (never touching unmanaged files or symlinks).
  *  2. Safely clean up shadowed skill copies in
- *     `~/.agents/skills/{easydev,pureagy,easyresearch}` so EasyDev's zero-copy
+ *     `~/.agents/skills/{easydev,easyresearch}` so EasyDev's zero-copy
  *     `bundledSkillDir` skills are not shadowed.
  *  3. Enforce strict ownership checks, conflict blocking on unmanaged user edits,
  *     unique timestamped backups with incremental manifests and path-bounded
@@ -35,9 +34,7 @@ import { MANAGED_MARKER, PACKAGE_ROOT, isStrictlyInside, resolveRealWithTail, wr
 
 export { resolveDshHome } from './shared.js'
 
-const SHADOWED_SKILLS = Object.freeze(['easydev', 'puredev', 'pureagy', 'easyresearch'])
-
-const KNOWN_LEGACY_LINK_RE = /(?:^|[\\/])(?:\.config[\\/]agent-rules|easy_ai|DSH-Pure|EasyDev)(?:$|[\\/])/u
+const SHADOWED_SKILLS = Object.freeze(['easydev', 'easyresearch'])
 
 function sha256(content) {
   return createHash('sha256').update(content).digest('hex')
@@ -75,20 +72,11 @@ function isSafeBackupEntryName(name) {
     && name !== '.' && name !== '..'
 }
 
-function isKnownLegacyLinkTarget(linkTarget, linkLocation) {
-  if (typeof linkTarget !== 'string' || linkTarget.trim().length === 0) return false
-  const resolved = resolve(dirname(linkLocation), linkTarget)
-  return KNOWN_LEGACY_LINK_RE.test(linkTarget) || KNOWN_LEGACY_LINK_RE.test(resolved)
-}
-
 function isManagedAgentsContent(content) {
-  if (content.startsWith(MANAGED_MARKER)) return true
-  const lines = content.split(/\r?\n/u).slice(0, 8)
-  const firstNonEmpty = lines.find(l => l.trim().length > 0)?.trim() ?? ''
-  return firstNonEmpty === '# 全局工作规则' && lines.some(l => l.includes('最高原则：正确性与安全优于速度'))
+  return content.startsWith(MANAGED_MARKER)
 }
 
-function isLegacyManagedAgentsTarget(targetPath) {
+function inspectAgentsTarget(targetPath) {
   let lst
   try {
     lst = lstatSync(targetPath)
@@ -97,15 +85,8 @@ function isLegacyManagedAgentsTarget(targetPath) {
     return { exists: true, managed: false, kind: 'other' }
   }
   if (lst.isSymbolicLink()) {
-    let link
-    try {
-      link = readlinkSync(targetPath)
-    } catch {
-      return { exists: true, managed: false, kind: 'unreadable' }
-    }
-    const managed = isKnownLegacyLinkTarget(link, targetPath)
     const kind = existsSync(targetPath) ? 'symlink' : 'dangling-symlink'
-    return { exists: true, managed, kind, linkTarget: link }
+    return { exists: true, managed: false, kind }
   }
   if (!lst.isFile()) {
     return { exists: true, managed: false, kind: 'other' }
@@ -116,10 +97,11 @@ function isLegacyManagedAgentsTarget(targetPath) {
   } catch {
     return { exists: true, managed: false, kind: 'unreadable' }
   }
+  const hasMarker = isManagedAgentsContent(content)
   return {
     exists: true,
-    managed: isManagedAgentsContent(content),
-    hasMarker: content.startsWith(MANAGED_MARKER),
+    managed: hasMarker,
+    hasMarker,
     kind: 'file',
     sha256: sha256(content),
   }
@@ -141,14 +123,7 @@ function inspectShadowedSkillDir(skillDir, skillName) {
     return { exists: true, managed: false, kind: 'other' }
   }
   if (lst.isSymbolicLink()) {
-    let link
-    try {
-      link = readlinkSync(skillDir)
-    } catch {
-      return { exists: true, managed: false, kind: 'unreadable' }
-    }
-    const managed = isKnownLegacyLinkTarget(link, skillDir)
-    return { exists: true, managed, kind: 'symlink', linkTarget: link }
+    return { exists: true, managed: false, kind: 'symlink' }
   }
   if (!lst.isDirectory()) {
     return { exists: true, managed: false, kind: 'other' }
@@ -182,21 +157,18 @@ export function planSync({ home = homedir(), dshHome = join(home, '.dsh'), skill
     profile: readFileSync(join(repoRoot, 'rules', 'profile-fullstack.md'), 'utf8'),
   })
 
-  const agentsInfo = isLegacyManagedAgentsTarget(agentsTarget)
+  const agentsInfo = inspectAgentsTarget(agentsTarget)
   const conflicts = []
   const actions = []
 
   if (auto) {
     // Profile-load / update path: only ever (re)write the marked file itself.
-    // Legacy symlinks, marker-less files and shadowed skill copies stay with the
-    // explicit `easydev-sync --apply` run.
+    // Shadowed skill copies stay with the explicit `easydev-sync --apply` run.
     let skipped
     if (agentsInfo.exists && agentsInfo.kind !== 'file') {
       skipped = agentsInfo.kind === 'unreadable'
         ? `${agentsTarget} could not be read; left untouched`
-        : agentsInfo.managed
-          ? `${agentsTarget} is a ${agentsInfo.kind}; run easydev-sync --apply to take it over`
-          : `${agentsTarget} (${agentsInfo.kind}) is not managed by EasyDev; left untouched`
+        : `${agentsTarget} (${agentsInfo.kind}) is not managed by EasyDev; left untouched`
     } else if (agentsInfo.exists && agentsInfo.hasMarker !== true) {
       skipped = `unmanaged AGENTS.md at ${agentsTarget} (no ownership marker); left untouched`
     } else if (!agentsInfo.exists || agentsInfo.sha256 !== sha256(desiredAgents)) {
@@ -204,7 +176,7 @@ export function planSync({ home = homedir(), dshHome = join(home, '.dsh'), skill
         type: 'write_agents_md',
         target: agentsTarget,
         previousKind: agentsInfo.kind,
-        previousLinkTarget: agentsInfo.linkTarget ?? null,
+        previousLinkTarget: null,
       })
     }
     return {
@@ -401,7 +373,7 @@ export function applySync(options = {}) {
 
 function isOwnedManagedContent(targetPath, managedSha256) {
   if (typeof managedSha256 !== 'string') return false
-  const state = isLegacyManagedAgentsTarget(targetPath)
+  const state = inspectAgentsTarget(targetPath)
   return state.exists && state.kind === 'file' && state.hasMarker === true
     && state.sha256 === managedSha256.toLowerCase()
 }
@@ -471,7 +443,7 @@ export function undoManifestEntries(entries) {
         } else if (!lstatExists(entry.target)) {
           warnings.push(`left ${entry.target} missing: target disappeared before undo could verify it`)
         } else {
-          const current = isLegacyManagedAgentsTarget(entry.target)
+          const current = inspectAgentsTarget(entry.target)
           if (current.kind !== 'file' || readFileSync(entry.target, 'utf8') !== readFileSync(entry.backupPath, 'utf8')) {
             warnings.push(`left ${entry.target} untouched: target is not the managed content written by this sync`)
           }
@@ -632,19 +604,16 @@ export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), s
     // apply time so cross-version upgrades can still roll back cleanly.
     const resolvedTarget = resolve(entry.target)
     if (resolvedTarget === agentsTargetResolved) {
-      const currentState = isLegacyManagedAgentsTarget(entry.target)
+      const currentState = inspectAgentsTarget(entry.target)
       if (currentState.exists) {
-        const hasRecordedHash = Object.hasOwn(entry, 'managedSha256') && entry.managedSha256 !== undefined
-        if (hasRecordedHash && (typeof entry.managedSha256 !== 'string' || !/^[0-9a-f]{64}$/iu.test(entry.managedSha256))) {
+        if (typeof entry.managedSha256 !== 'string' || !/^[0-9a-f]{64}$/iu.test(entry.managedSha256)) {
           return {
             rolledBack: false,
-            error: `Refusing to roll back ${entry.target}: backup manifest has invalid managedSha256`,
+            error: `Refusing to roll back ${entry.target}: backup manifest has missing or invalid managedSha256`,
           }
         }
-        const expectedHash = hasRecordedHash ? entry.managedSha256.toLowerCase() : null
-        const isOwned = expectedHash !== null
-          ? (currentState.kind === 'file' && currentState.hasMarker === true && currentState.sha256 === expectedHash)
-          : (currentState.kind === 'file' && currentState.hasMarker === true)
+        const expectedHash = entry.managedSha256.toLowerCase()
+        const isOwned = currentState.kind === 'file' && currentState.hasMarker === true && currentState.sha256 === expectedHash
         if (!isOwned) {
           // A crash between manifest flush and writeFileAtomic (or our own undo)
           // can leave the target byte-identical to the backup: already restored.
@@ -664,9 +633,6 @@ export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), s
             rolledBack: false,
             error: `Refusing to roll back ${entry.target}: current file was modified outside EasyDev management, or was already restored to its pre-sync content by the automatic undo of a failed apply; restore it manually from the backup if needed`,
           }
-        }
-        if (expectedHash === null) {
-          warnings.push(`legacy backup ${chosen} has no managedSha256; verified marker only`)
         }
       }
     } else {

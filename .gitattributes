@@ -4,6 +4,3 @@ client/bundle.js linguist-generated=true -diff -text
 
 # Generated rules composition output of `npm run compose-rules` (rules/base.md + rules/profile-fullstack.md).
 rules/AGENTS.md linguist-generated=true
-
-# Generated review standard copy of `node scripts/sync-review-bar.mjs` (`skills/easydev/references/review-bar.md`).
-skills/pureagy/assets/review-bar.md linguist-generated=true text eol=lf

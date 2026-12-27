@@ -18,8 +18,7 @@ const AGY_DEFAULT_TIMEOUT_SEC = 1200
 const HH_MM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/u
 /**
  * Routing windows are always evaluated in Beijing time (UTC+8, no DST) and are
- * not configurable: the config schema has no `timeZone` field, and a legacy
- * `timeZone` left on a hand-built `models` object is ignored.
+ * not configurable.
  */
 export const ROUTING_TIME_ZONE = 'Asia/Shanghai'
 // Asia/Shanghai has had no DST since 1991, so its wall clock is `nowMs + 8h`
@@ -168,7 +167,7 @@ export function resolveRouting({ roleConfig, models, nowMs, role }) {
   if (!modelDef) {
     return { ok: false, code: 'NO_MODEL', message: `角色 ${String(role)} 引用的逻辑模型 "${logicalModel}" 未在 models 中定义` }
   }
-  // Always Beijing time: a legacy `timeZone` on the model definition is ignored.
+  // Always Beijing time (UTC+8, no DST).
   const zoned = getZonedParts(nowMs)
   // Resolve every available entry to its final binding first: two entries that
   // would dispatch the exact same target (a duplicated rule line, or one line

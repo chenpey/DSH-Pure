@@ -596,3 +596,65 @@ test('readonly-shell friction reductions: rg --files, git stat/diff flags, exact
     'fetch_denied',
   )
 })
+
+test('expanded readonly git flags and readOnlySandbox OS-sandbox policy mode', (t) => {
+  const { ws } = makeSandbox(t)
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+
+  for (const command of [
+    'git ls-files --others --exclude-standard',
+    'git ls-files --modified --deleted',
+    'git status --porcelain --branch',
+    'git status --short --untracked-files=all',
+    'git rev-parse --show-toplevel',
+    'git rev-parse --abbrev-ref HEAD',
+    'git log --graph --all --no-merges --first-parent -n 5',
+    'git diff --ignore-all-space --check --summary',
+    'git grep --files-with-matches --fixed-strings "a"',
+  ]) {
+    assert.equal(cmd(command), true, `expected allow: ${command}`)
+  }
+
+  for (const command of [
+    'git -c core.pager=sh ls-files --others',
+    'git -C /tmp status --porcelain',
+    'git diff --output=out.patch',
+    'git grep -Osh needle',
+  ]) {
+    assert.equal(cmd(command), false, `expected deny: ${command}`)
+  }
+
+  // When OS-level read-only sandbox is active, non-allowlisted shell commands bypass the
+  // readonly allowlist while commandCheck, BypassSandbox, write/read/fetch guards remain active.
+  let checkedCount = 0
+  const sandboxed = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: false,
+    canShell: false,
+    readOnlySandbox: true,
+    commandCheck: (c) => { checkedCount++; return c.includes('DANGEROUS') ? 'blocked by guard' : undefined },
+  })
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'find . -name "*.js"' } }).action, 'allow')
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'node --version' } }).action, 'allow')
+  assert.equal(checkedCount, 2, 'commandCheck must still run under readOnlySandbox')
+  assert.equal(
+    sandboxed({ kind: 'execute', rawInput: { CommandLine: 'echo DANGEROUS' } }).category,
+    'command_guard_rejected',
+  )
+  assert.equal(
+    sandboxed({ kind: 'execute', rawInput: { CommandLine: 'find .', BypassSandbox: true } }).category,
+    'bypass_sandbox',
+  )
+  assert.equal(
+    sandboxed({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).category,
+    'write_denied',
+  )
+  assert.equal(
+    sandboxed({ kind: 'read', rawInput: { Path: '../outside/secret.txt' } }).category,
+    'path_outside_workspace',
+  )
+  assert.equal(
+    sandboxed({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category,
+    'fetch_denied',
+  )
+})

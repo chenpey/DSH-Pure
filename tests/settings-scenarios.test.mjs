@@ -1,7 +1,7 @@
 /**
  * Regression contract for the three-scenario settings redesign:
  *  - 7 config profiles (adds standaloneReview), no `budgets` anywhere
- *  - pureagy roles are pinned to reasoningEffort "inherit"
+ *  - agy roles are pinned to reasoningEffort "inherit"
  *  - delegate_review routes design/dev/standalone to distinct profiles
  *  - subagent records carry no circuit-breaker fields
  *  - settings UI groups three scenarios and drops the budget section
@@ -15,7 +15,6 @@ import {
   DEFAULT_CONFIG,
   normalizeEasyDevConfig,
   validateRoleConfig,
-  migrateLegacyConfig,
   apply as applyConfig,
 } from '../plugin/config.js'
 import { resolveRoleForArgs } from '../plugin/role-delegation.js'
@@ -70,27 +69,20 @@ test('agy provider rejects non-inherit effort; DSH provider keeps the effort sel
   assert.throws(() => normalizeEasyDevConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/u)
 })
 
-test('legacy config migration strips budgets and normalizes legacy runner to provider agy; writes stay strict', async () => {
-  const onlyBudgets = migrateLegacyConfig({ budgets: { dev: { maxModelSteps: 5 } } })
-  assert.equal(Object.hasOwn(onlyBudgets, 'budgets'), false)
-
-  const legacy = {
+test('invalid config with retired fields falls back to defaults on load; writes stay strict', async () => {
+  const invalid = {
     roles: {
       design: { runner: 'pureagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
     },
     budgets: { design: { maxModelSteps: 9 } },
     workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2 },
   }
-  const migrated = migrateLegacyConfig(legacy)
-  assert.equal(Object.hasOwn(migrated, 'budgets'), false)
-  assert.equal(Object.hasOwn(migrated.roles.design, 'runner'), false)
-  assert.equal(migrated.roles.design.provider, 'agy')
-  assert.equal(migrated.roles.design.reasoningEffort, 'inherit')
-
+  const warnings = []
   const services = new Map()
-  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
-  applyConfig(ctx, legacy)
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn: m => warnings.push(m) } }
+  applyConfig(ctx, invalid)
   const svc = services.get('easydevConfig')
+  assert.equal(warnings.length, 1)
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
   assert.equal(svc.getRole('design').provider, 'agy')
   assert.equal(svc.getRole('design').reasoningEffort, 'inherit')

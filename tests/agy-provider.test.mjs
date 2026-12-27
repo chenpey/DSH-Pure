@@ -1716,9 +1716,18 @@ test('O2: 1-shot controlled auto-recovery rescues readonly_shell_allowlist denia
   assert.equal(provider.listActiveHandles().length, 0)
 })
 
-test('O3: controlled auto-recovery stops after 1 retry and never triggers on non-allowlist denials', async t => {
-  // (a) Second readonly_shell_allowlist denial must settle failed (no retry loop).
-  const retryCap = setup(t)
+test('O3: 2-stage controlled auto-recovery passes finalAttempt on retry 2, stops after 2 retries, and never triggers on non-allowlist denials', async t => {
+  // (a) 2-stage recovery: retry 1 has finalAttempt=false, retry 2 has finalAttempt=true,
+  // and a 3rd readonly_shell_allowlist denial settles failed (no retry loop).
+  const retryPrompts = []
+  const retryCap = setup(t, {
+    providerOptions: {
+      composeRecoveryPrompt: info => {
+        retryPrompts.push(info)
+        return `[recover final=${Boolean(info.finalAttempt)}] ${info.deniedTarget}`
+      },
+    },
+  })
   const r1 = await retryCap.provider.dispatchAgy({
     agent: retryCap.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review',
   })
@@ -1730,18 +1739,61 @@ test('O3: controlled auto-recovery stops after 1 retry and never triggers on non
   for (let i = 0; i < 20 && retryCap.clients.length < 2; i++) await nextTick()
   assert.equal(retryCap.clients.length, 2)
   for (let i = 0; i < 20 && retryCap.clients[1].calls.prompt.length === 0; i++) await nextTick()
+  assert.equal(retryPrompts[0].finalAttempt, false)
+  assert.equal(retryCap.clients[1].calls.prompt[0], '[recover final=false] find .')
+
   retryCap.clients[1].finish('', {
     deniedPermissionCount: 1,
     deniedEvents: [{ kind: 'execute', target: 'awk 1 a.js', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 2 }],
   })
+  for (let i = 0; i < 20 && retryCap.clients.length < 3; i++) await nextTick()
+  assert.equal(retryCap.clients.length, 3, 'second denial triggers final wrap-up recovery')
+  for (let i = 0; i < 20 && retryCap.clients[2].calls.prompt.length === 0; i++) await nextTick()
+  assert.equal(retryPrompts[1].finalAttempt, true)
+  assert.equal(retryCap.clients[2].calls.prompt[0], '[recover final=true] awk 1 a.js')
+
+  retryCap.clients[2].finish('', {
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'sed -n 1p a.js', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 3 }],
+  })
   const w1 = await retryCap.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId, timeoutSec: 2 } })
   assert.equal(w1.value.status, 'failed')
   assert.equal(w1.value.errorCode, 'AGY_TOOL_DENIED')
-  assert.equal(w1.value.deniedPermissionCount, 2)
-  assert.equal(w1.value.lastDenied.target, 'awk 1 a.js')
-  assert.equal(retryCap.clients.length, 2, 'must never attempt a second recovery')
+  assert.equal(w1.value.deniedPermissionCount, 3)
+  assert.equal(w1.value.lastDenied.target, 'sed -n 1p a.js')
+  assert.equal(retryCap.clients.length, 3, 'must never attempt a third recovery')
 
-  // (b) Security / guard / write denials must NEVER trigger auto-recovery.
+  // (b) Stage-2 recovery succeeding rescues the run without losing prior work.
+  const rescued = setup(t)
+  const r2 = await rescued.provider.dispatchAgy({
+    agent: rescued.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  rescued.clients[0].finish('', {
+    toolCallCount: 5,
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'find .', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 1 }],
+  })
+  for (let i = 0; i < 20 && rescued.clients.length < 2; i++) await nextTick()
+  for (let i = 0; i < 20 && rescued.clients[1].calls.prompt.length === 0; i++) await nextTick()
+  rescued.clients[1].finish('', {
+    toolCallCount: 3,
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'awk 1 a.js', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 2 }],
+  })
+  for (let i = 0; i < 20 && rescued.clients.length < 3; i++) await nextTick()
+  for (let i = 0; i < 20 && rescued.clients[2].calls.prompt.length === 0; i++) await nextTick()
+  rescued.clients[2].finish('```json\n{"verdict":"approve","summary":"rescued on stage 2"}\n```', {
+    toolCallCount: 0,
+    deniedPermissionCount: 0,
+  })
+  const w2 = await rescued.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId, timeoutSec: 2 } })
+  assert.equal(w2.value.status, 'completed')
+  assert.equal(w2.value.autoRecovered, true)
+  assert.equal(w2.value.toolCallCount, 8)
+  assert.equal(w2.value.deniedPermissionCount, 2)
+
+  // (c) Security / guard / write denials must NEVER trigger auto-recovery.
   for (const category of ['bypass_sandbox', 'command_guard_rejected', 'write_denied']) {
     const nonRec = setup(t)
     const r = await nonRec.provider.dispatchAgy({

@@ -2,7 +2,7 @@
  * Session classification shared by `policy.js` and `role-delegation.js`.
  *
  * Pure read-only predicates over an Agent/Session handle: nothing here touches
- * storage, tools or the Host, so importing it never pulls in the pureagy runner.
+ * storage, tools or the Host, so importing it never pulls in the agy provider.
  */
 import { readSessionEventsSync } from './shared.js'
 

@@ -182,9 +182,7 @@ export function apply(ctx, config = {}) {
       configProbe = {
         provider: review?.provider ?? null,
         reviewEffort: review?.reasoningEffort ?? null,
-        reviewHasRunner: review ? Object.hasOwn(review, 'runner') : null,
         reviewTotalTimeoutSec: review?.totalTimeoutSec ?? null,
-        hasBudgets: Object.hasOwn(currentConfig, 'budgets'),
       }
       const saveExec = await commands.execute(agent, '/easydev-config ' + JSON.stringify({ schemaVersion: 1, op: 'save', config: currentConfig }), [], new AbortController().signal)
       let parsedSave = null

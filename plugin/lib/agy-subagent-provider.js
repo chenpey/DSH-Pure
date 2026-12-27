@@ -10,6 +10,7 @@
  *  - exposes the same per-parent-session `countActive` query as the DSH provider.
  */
 import { createAgyProvider } from './agy-provider.js'
+import { canUseMacOsReadOnlySandbox } from './agy-acp-client.js'
 import { buildAgyPermissionPolicy } from './agy-permission.js'
 import { checkCommand } from '../guard/command-guard.js'
 import { loadRulePack, redactText } from '../guard/rules.js'
@@ -39,18 +40,30 @@ function sanitizeDeniedText(text) {
 }
 
 export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor }) {
+  const roleCapabilities = role => {
+    const allowlist = ROLE_TOOL_ALLOWLISTS[role]
+    const canWrite = allowlist.includes('write') || allowlist.includes('edit')
+    const canShell = allowlist.includes('bash')
+    const readOnlySandbox = !canWrite && !canShell && canUseMacOsReadOnlySandbox()
+    return { canWrite, canShell, readOnlySandbox }
+  }
   const agy = createAgyProvider({
     getStore,
     now,
     agyBin,
     clientFactory,
-    permissionPolicyFor: ({ role, cwd, writeSet }) => buildAgyPermissionPolicy({
-      cwd,
-      canWrite: ROLE_TOOL_ALLOWLISTS[role].includes('write') || ROLE_TOOL_ALLOWLISTS[role].includes('edit'),
-      canShell: ROLE_TOOL_ALLOWLISTS[role].includes('bash'),
-      writeSet,
-      commandCheck: checkCommand,
-    }),
+    readOnlySandboxFor: ({ role }) => roleCapabilities(role).readOnlySandbox,
+    permissionPolicyFor: ({ role, cwd, writeSet }) => {
+      const { canWrite, canShell, readOnlySandbox } = roleCapabilities(role)
+      return buildAgyPermissionPolicy({
+        cwd,
+        canWrite,
+        canShell,
+        writeSet,
+        commandCheck: checkCommand,
+        readOnlySandbox,
+      })
+    },
     makeToolError,
     makeJsonToolResult,
     resolveWorkspaceCwd,

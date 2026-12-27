@@ -7,9 +7,13 @@
  * and fail closed to deny whenever that policy is absent, throws or misbehaves.
  */
 import { spawn as nodeSpawn } from 'node:child_process'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { resolve as resolvePath } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 
 export const AGY_ACP_PROTOCOL_VERSION = 1
+export const MACOS_SANDBOX_EXEC_BIN = '/usr/bin/sandbox-exec'
 
 const DEFAULT_ARGS = ['acp', '--sandbox', '--process-per-session']
 const MAX_LINE_BYTES = 8 * 1024 * 1024
@@ -142,6 +146,64 @@ function toAgyError(error, fallbackCode) {
   return makeAgyError(classified, { rpcCode: error?.rpcCode, rpcMessage: error?.rpcMessage })
 }
 
+function safeRealpath(targetPath) {
+  if (typeof targetPath !== 'string' || targetPath.trim() === '') return null
+  try {
+    return realpathSync(targetPath)
+  } catch {
+    return resolvePath(targetPath)
+  }
+}
+
+function escapeSbplString(value) {
+  return String(value).replace(/\\/gu, '\\\\').replace(/"/gu, '\\"')
+}
+
+/**
+ * Detect whether macOS Seatbelt (`sandbox-exec`) is available to enforce an
+ * OS-level read-only workspace sandbox for read-only `agy` roles.
+ */
+export function canUseMacOsReadOnlySandbox({ platform = process.platform, sandboxExecPath = MACOS_SANDBOX_EXEC_BIN } = {}) {
+  return platform === 'darwin'
+    && typeof sandboxExecPath === 'string'
+    && sandboxExecPath !== ''
+    && existsSync(sandboxExecPath)
+}
+
+/**
+ * Build a macOS Seatbelt SBPL profile (last-match-wins) that blocks all writes
+ * under `cwd` (and `$HOME` outside agy's own runtime state/cache directories)
+ * while still allowing `agy` to run read-only shell commands and talk to its
+ * backend.
+ */
+export function buildMacOsReadOnlySeatbeltProfile({ cwd, home = homedir(), tmpDir = tmpdir() } = {}) {
+  const lines = [
+    '(version 1)',
+    '(allow default)',
+  ]
+  const homeReal = safeRealpath(home)
+  if (homeReal) {
+    const escHome = escapeSbplString(homeReal)
+    lines.push(`(deny file-write* (subpath "${escHome}"))`)
+    lines.push(`(allow file-write* (subpath "${escHome}/.gemini"))`)
+    lines.push(`(allow file-write* (subpath "${escHome}/Library/Caches"))`)
+    lines.push(`(allow file-write* (subpath "${escHome}/Library/Application Support/antigravity-cli"))`)
+  }
+  const allowedTmp = new Set(['/private/tmp'])
+  const tmpReal = safeRealpath(tmpDir)
+  if (tmpReal) allowedTmp.add(tmpReal)
+  for (const dir of allowedTmp) {
+    lines.push(`(allow file-write* (subpath "${escapeSbplString(dir)}"))`)
+  }
+  const cwdReal = safeRealpath(cwd)
+  if (cwdReal) {
+    // Placed last (last-match-wins) so `cwd` stays strictly read-only even
+    // when it lives inside `$HOME` or `/private/tmp`.
+    lines.push(`(deny file-write* (subpath "${escapeSbplString(cwdReal)}"))`)
+  }
+  return lines.join('\n')
+}
+
 /**
  * Create an ACP v1 client bound to a single `agy acp` child process. With
  * `resumeSessionId`, `start()` rehydrates that existing agy session
@@ -164,12 +226,23 @@ export function createAgyAcpClient(options = {}) {
     // When set, `start()` rehydrates this agy session instead of creating a new
     // one (`session/resume`, or `session/load` when resume is not advertised).
     resumeSessionId = null,
+    readOnlySandbox = false,
+    sandboxExecPath = MACOS_SANDBOX_EXEC_BIN,
+    platform = process.platform,
+    home = homedir(),
+    tmpDir = tmpdir(),
   } = options
 
   const log = { ...DEFAULT_LOGGER, ...(logger ?? {}) }
-  const detached = process.platform !== 'win32'
+  const detached = platform !== 'win32'
   const spawnArgs = Array.isArray(args) ? [...args] : [...DEFAULT_ARGS]
   const spawnEnv = buildAgyEnv(env ?? process.env)
+  const readOnlySandboxActive = Boolean(
+    readOnlySandbox
+    && typeof cwd === 'string'
+    && cwd.trim() !== ''
+    && canUseMacOsReadOnlySandbox({ platform, sandboxExecPath }),
+  )
 
   let child = null
   let childSpawned = false
@@ -564,9 +637,18 @@ export function createAgyAcpClient(options = {}) {
 
   function ensureChild() {
     if (child) return child
+    let command = agyBin
+    let commandArgs = spawnArgs
+    if (readOnlySandboxActive) {
+      const profile = buildMacOsReadOnlySeatbeltProfile({ cwd, home, tmpDir })
+      // macOS Seatbelt does not allow nesting `sandbox-exec`; drop agy's inner `--sandbox`.
+      const innerArgs = spawnArgs.filter(arg => arg !== '--sandbox')
+      command = sandboxExecPath
+      commandArgs = ['-p', profile, agyBin, ...innerArgs]
+    }
     let spawned
     try {
-      spawned = spawn(agyBin, spawnArgs, {
+      spawned = spawn(command, commandArgs, {
         cwd,
         env: spawnEnv,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -826,6 +908,7 @@ export function createAgyAcpClient(options = {}) {
       return {
         sessionId,
         resumedVia,
+        readOnlySandboxActive,
         phase,
         currentModeId,
         text,

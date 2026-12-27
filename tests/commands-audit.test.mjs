@@ -706,7 +706,11 @@ test('easydev-models persists agy models to disk, skips the probe across instanc
     const probed = await first.listModels()
     assert.equal(calls.n, 1)
     assert.deepEqual(probed.agyStatus.models, ['agy-1'])
-    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), { savedAt: clock, models: ['agy-1'] })
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), {
+      savedAt: clock,
+      models: ['agy-1'],
+      entries: [{ model: 'agy-1', label: '' }],
+    })
 
     // A fresh service (new Host process) never spawns agy while the cache exists.
     clock += 31_000
@@ -720,10 +724,18 @@ test('easydev-models persists agy models to disk, skips the probe across instanc
     const refreshed = await second.listModels({ refresh: true })
     assert.equal(calls.n, 2)
     assert.deepEqual(refreshed.agyStatus.models, ['agy-2'])
-    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), { savedAt: clock, models: ['agy-2'] })
+    assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')), {
+      savedAt: clock,
+      models: ['agy-2'],
+      entries: [{ model: 'agy-2', label: '' }],
+    })
 
     // The disk cache has no expiry: an ancient savedAt is still served as-is.
-    writeFileSync(cachePath, JSON.stringify({ savedAt: 1, models: ['agy-ancient'] }), 'utf8')
+    writeFileSync(cachePath, JSON.stringify({
+      savedAt: 1,
+      models: ['agy-ancient'],
+      entries: [{ model: 'agy-ancient', label: '' }],
+    }), 'utf8')
     clock += 365 * 24 * 60 * 60 * 1000
     const third = makeService({ now: () => clock, calls })
     const ancient = await third.listModels()
@@ -739,20 +751,33 @@ test('easydev-models persists agy models to disk, skips the probe across instanc
     assert.deepEqual(recovered.agyStatus.models, ['agy-3'])
 
     // A hand-edited cache is re-validated: non-slug entries are dropped, dupes collapse.
-    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-3', 'bad slug', 42, 'agy-3'] }), 'utf8')
+    writeFileSync(cachePath, JSON.stringify({
+      savedAt: clock,
+      models: ['agy-3', 'bad slug', 42, 'agy-3'],
+      entries: [{ model: 'agy-3', label: 'Agy 3' }],
+    }), 'utf8')
     clock += 1_000
     const fifth = makeService({ now: () => clock, calls })
     const sanitized = await fifth.listModels()
     assert.equal(calls.n, 3, 'a valid cache entry must not re-probe')
     assert.deepEqual(sanitized.agyStatus.models, ['agy-3'], 'cached entries are slug-validated and de-duplicated')
-    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: Array.from({ length: 600 }, (_, i) => `agy-cap-${i}`) }), 'utf8')
+    const cappedModels = Array.from({ length: 600 }, (_, i) => `agy-cap-${i}`)
+    writeFileSync(cachePath, JSON.stringify({
+      savedAt: clock,
+      models: cappedModels,
+      entries: cappedModels.map(model => ({ model, label: '' })),
+    }), 'utf8')
     const capped = await makeService({ now: () => clock, calls }).listModels()
     assert.equal(calls.n, 3)
     assert.equal(capped.agyStatus.models.length, 500, 'cached catalogs are capped on read')
     assert.equal(capped.agyStatus.models[0], 'agy-cap-0')
 
     // A failed probe never overwrites the cached catalog.
-    writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-last-good'] }), 'utf8')
+    writeFileSync(cachePath, JSON.stringify({
+      savedAt: clock,
+      models: ['agy-last-good'],
+      entries: [{ model: 'agy-last-good', label: '' }],
+    }), 'utf8')
     const broken = createEasyDevService(ctxFor(), {
       now: () => clock,
       agyModelsTtlMs: 30_000,
@@ -1371,7 +1396,7 @@ test('commands enforce MAX_INPUT_BYTES UTF-8 byte cap before JSON.parse with str
   assert.match(badRes.error, new RegExp(`exceeded ${MAX_INPUT_BYTES} bytes`))
 })
 
-test('easydev-models keeps agy model labels across a disk-cache round trip and tolerates legacy caches', async () => {
+test('easydev-models keeps agy model labels across a disk-cache round trip and ignores caches without entries', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'easydev-agy-label-'))
   const cachePath = join(dir, 'cache', 'easydev', 'agy-models.json')
   const ctxFor = () => {
@@ -1402,15 +1427,20 @@ test('easydev-models keeps agy model labels across a disk-cache round trip and t
     }).listModels()
     assert.equal(fromDisk.agyCatalog[0].modelName, 'Gemini Neon (High)')
 
-    // A cache written by an older build (models only) still loads, label = slug.
+    // A cache without `entries` is not a valid cache: it is a cache miss and the
+    // catalog is re-probed instead of serving bare slugs from a half-shaped file.
     writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['gemini-4-neon-high'] }))
     clock += 31_000
-    const legacy = await makeService({
+    let reprobes = 0
+    const reProbed = await makeService({
       now: () => clock,
-      listAgyModels: async () => { throw new Error('must not probe while the cache is valid') },
+      listAgyModels: async () => {
+        reprobes += 1
+        return { available: true, models: ['gemini-4-neon-high'], entries, error: null }
+      },
     }).listModels()
-    assert.equal(legacy.agyCatalog[0].model, 'gemini-4-neon-high')
-    assert.equal(legacy.agyCatalog[0].modelName, 'gemini-4-neon-high')
+    assert.equal(reprobes, 1, 'a cache file without entries must be treated as a miss')
+    assert.equal(reProbed.agyCatalog[0].modelName, 'Gemini Neon (High)')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

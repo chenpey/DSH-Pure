@@ -257,17 +257,6 @@ test('resolveRouting fails closed with NO_MODEL / NO_ROUTE and always uses Beiji
   assert.equal(noRoute.ok, false)
   assert.equal(noRoute.code, 'NO_ROUTE')
   assert.equal(noRoute.message, '角色 dev 的路由 "logical" 在当前时段没有可用条目（至少保留一条始终可用的条目）')
-
-  // A legacy `timeZone` left on a hand-built model definition is ignored: the
-  // windows are still read as Beijing time (no invalid-timezone failure path).
-  const legacyZoneModels = { logical: { timeZone: 'Mars/Olympus', entries: entries() } }
-  const legacyZone = resolveRouting({ roleConfig, models: legacyZoneModels, nowMs, role: 'dev' })
-  assert.equal(legacyZone.ok, true)
-  assert.equal(legacyZone.trace.timeZone, 'Asia/Shanghai')
-  assert.deepEqual(legacyZone.trace.ordered.map(binding => binding.model), [
-    'opendesign/deepseek-v4.1-flash-eco-1214',
-    'opencode-go/deepseek-v4.1-flash',
-  ])
 })
 
 test('an entry without reasoningEffort inherits the role effort; an explicit one wins', () => {

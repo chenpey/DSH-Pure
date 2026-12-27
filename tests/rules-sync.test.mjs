@@ -80,23 +80,29 @@ test('syncGlobalRules never overwrites an unmanaged AGENTS.md or a symlink', () 
   }
 })
 
-test('syncGlobalRules leaves shadowed skill copies and legacy symlinks to the explicit sync tool', () => {
+test('syncGlobalRules leaves shadowed skill copies to the explicit sync tool and never takes over symlinks', () => {
   const fixture = makeHome()
   try {
     const shadow = join(fixture.home, '.agents', 'skills', 'easydev')
     mkdirSync(shadow, { recursive: true })
     writeFileSync(join(shadow, 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
-    const legacy = join(fixture.root, '.config', 'agent-rules')
-    mkdirSync(legacy, { recursive: true })
-    writeFileSync(join(legacy, 'AGENTS.md'), '# legacy rules\n')
-    symlinkSync(join(legacy, 'AGENTS.md'), join(fixture.dshHome, 'AGENTS.md'))
+    const external = join(fixture.root, '.config', 'agent-rules')
+    mkdirSync(external, { recursive: true })
+    writeFileSync(join(external, 'AGENTS.md'), '# external rules\n')
+    symlinkSync(join(external, 'AGENTS.md'), join(fixture.dshHome, 'AGENTS.md'))
 
     const auto = syncGlobalRules({ home: fixture.home, dshHome: fixture.dshHome })
     assert.equal(auto.applied, false)
     assert.match(auto.skipped, /symlink/u)
-    assert.equal(lstatSync(join(fixture.dshHome, 'AGENTS.md')).isSymbolicLink(), true, 'the legacy symlink stays for easydev-sync')
+    assert.equal(lstatSync(join(fixture.dshHome, 'AGENTS.md')).isSymbolicLink(), true, 'symlinks are never replaced automatically')
     assert.equal(existsSync(join(shadow, 'SKILL.md')), true, 'the shadowed skill copy stays for easydev-sync')
 
+    const blocked = applySync({ home: fixture.home, dshHome: fixture.dshHome })
+    assert.equal(blocked.applied, false)
+    assert.equal(blocked.blocked, true)
+    assert.equal(lstatSync(join(fixture.dshHome, 'AGENTS.md')).isSymbolicLink(), true, 'explicit sync also refuses to overwrite symlinks')
+
+    rmSync(join(fixture.dshHome, 'AGENTS.md'))
     const explicit = applySync({ home: fixture.home, dshHome: fixture.dshHome })
     assert.equal(explicit.applied, true)
     assert.equal(lstatSync(join(fixture.dshHome, 'AGENTS.md')).isFile(), true)

@@ -63,28 +63,28 @@ function defaultAgyModelsCachePath() {
 }
 
 /**
- * Read the persisted catalog; a missing/corrupt file is just `null`. Entries
- * are re-validated against the parser's slug charset and capped, so a
+ * Read the persisted catalog; a missing or malformed file is just `null`.
+ * The cache format is exactly `{ savedAt, models, entries }`: both arrays are
+ * required and `entries` must cover every model, so a file without display
+ * entries is treated as a cache miss (and re-probed) instead of half-loaded.
+ * Slugs are re-validated against the parser's charset and capped, so a
  * hand-edited cache can never inject arbitrary strings into the RPC response.
  */
 function readAgyModelsCacheFile(path) {
   if (!path) return null
   try {
     const parsed = JSON.parse(readFileSync(path, 'utf8'))
-    const models = Array.isArray(parsed?.models)
-      ? [...new Set(parsed.models.filter(model => typeof model === 'string' && AGY_MODEL_SLUG_RE.test(model)))]
-        .slice(0, MAX_AGY_CACHED_MODELS)
-      : []
+    if (!Array.isArray(parsed?.models) || !Array.isArray(parsed?.entries)) return null
+    const models = [...new Set(parsed.models.filter(model => typeof model === 'string' && AGY_MODEL_SLUG_RE.test(model)))]
+      .slice(0, MAX_AGY_CACHED_MODELS)
     if (models.length === 0) return null
-    // `entries` is optional so a cache file written by an older build (models
-    // only) still loads; display labels then fall back to the bare slug.
     const labels = new Map(
-      (Array.isArray(parsed?.entries) ? parsed.entries : [])
+      parsed.entries
         .filter(entry => entry && typeof entry.model === 'string' && AGY_MODEL_SLUG_RE.test(entry.model))
         .map(entry => [entry.model, typeof entry.label === 'string' ? entry.label.slice(0, MAX_AGY_LABEL_CHARS) : '']),
     )
-    const entries = models.map(model => ({ model, label: labels.get(model) ?? '' }))
-    return { models, entries }
+    if (!models.every(model => labels.has(model))) return null
+    return { models, entries: models.map(model => ({ model, label: labels.get(model) })) }
   } catch {
     return null
   }
@@ -93,11 +93,14 @@ function readAgyModelsCacheFile(path) {
 function writeAgyModelsCacheFile(path, models, savedAt, onError, entries = null) {
   if (!path || !Array.isArray(models) || models.length === 0) return
   try {
+    const labels = new Map(
+      (Array.isArray(entries) ? entries : [])
+        .filter(entry => entry && typeof entry.model === 'string' && AGY_MODEL_SLUG_RE.test(entry.model))
+        .map(entry => [entry.model, typeof entry.label === 'string' ? entry.label.slice(0, MAX_AGY_LABEL_CHARS) : '']),
+    )
+    const cacheEntries = models.map(model => ({ model, label: labels.get(model) ?? '' }))
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
-    const payload = Array.isArray(entries) && entries.length > 0
-      ? { savedAt, models, entries }
-      : { savedAt, models }
-    writeFileAtomic(path, `${JSON.stringify(payload)}\n`, { tempTag: 'easydev-agy-models', mode: 0o600 })
+    writeFileAtomic(path, `${JSON.stringify({ savedAt, models, entries: cacheEntries })}\n`, { tempTag: 'easydev-agy-models', mode: 0o600 })
   } catch (error) {
     // A cache write failure must never break models/list, but it must stay visible.
     // The reporter itself is isolated too: a throwing logger must not reject the

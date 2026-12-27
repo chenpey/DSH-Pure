@@ -1568,7 +1568,14 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   assert.equal(typeof policy, 'function')
   assert.equal(policy({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls' } }).action, 'allow', 'F6: provably read-only shell allowed for agy readonly roles')
-  assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'deny')
+  if (factoryOpts[0].readOnlySandbox) {
+    // Under macOS Seatbelt OS read-only sandbox, non-destructive commands pass policy (kernel blocks cwd writes),
+    // while BypassSandbox and commandCheck-rejected commands remain denied.
+    assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'allow')
+    assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls', BypassSandbox: true } }).action, 'deny')
+  } else {
+    assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'deny')
+  }
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'rm -rf src' } }).action, 'deny')
 
   const rec = await store.getAgyRun(res.value.runId)

@@ -31,6 +31,7 @@ export const AGY_UI_OUTPUT_SUMMARY_CHARS = 400
 
 const FENCE_RE = /```json\s*([\s\S]*?)```/gi
 const DEFAULT_CANCEL_GRACE_MS = 5_000
+const MAX_READONLY_SHELL_RECOVERIES = 2
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'timed_out'])
 // A `completed` run that produced no text at all is never a success: agy ends
 // the turn right after a denied `session/request_permission`, with no chance for
@@ -256,6 +257,7 @@ export function createAgyProvider(options = {}) {
     now = () => Date.now(),
     agyBin = 'agy',
     clientFactory = createAgyAcpClient,
+    readOnlySandboxFor = null,
     permissionPolicyFor,
     makeToolError,
     makeJsonToolResult,
@@ -311,9 +313,14 @@ export function createAgyProvider(options = {}) {
     if (Array.isArray(events) && events.length > 0) return sanitizeDeniedEvent(events[events.length - 1])
     return sanitizeDeniedEvent(handle.lastDeniedEvent ?? null)
   }
-  const defaultRecoveryPrompt = ({ deniedTarget, deniedReason }) => {
+  const defaultRecoveryPrompt = ({ deniedTarget, deniedReason, finalAttempt = false }) => {
     const cmdLine = deniedTarget ? `\`${String(deniedTarget).replace(/`/g, '')}\`` : 'the previous shell command'
     const reasonLine = deniedReason ? ` (${deniedReason})` : ''
+    if (finalAttempt) {
+      return `Your previous shell command ${cmdLine} was denied by the host read-only allowlist${reasonLine}, which ended the turn with no output. `
+        + 'Do NOT call any shell command on this final recovery turn and do NOT request sandbox bypass. '
+        + 'Immediately produce your complete final answer based on the evidence you have already gathered.'
+    }
     return `Your previous shell command ${cmdLine} was denied by the host read-only allowlist${reasonLine}, which ended the turn with no output. `
       + 'Do NOT retry the denied command or request sandbox bypass. Continue and finish the original task using built-in read/search tools or allowed read-only commands.'
   }
@@ -520,6 +527,9 @@ export function createAgyProvider(options = {}) {
       return makeToolError(`预登记 agy 运行记录失败：${error instanceof Error ? error.message : String(error)}`, 'STORAGE_ERROR')
     }
 
+    const readOnlySandbox = typeof readOnlySandboxFor === 'function'
+      ? readOnlySandboxFor({ role, cwd, writeSet }) === true
+      : false
     const permissionPolicy = typeof permissionPolicyFor === 'function'
       ? permissionPolicyFor({ role, cwd, writeSet })
       : undefined
@@ -527,6 +537,7 @@ export function createAgyProvider(options = {}) {
       cwd,
       agyBin,
       permissionPolicy,
+      ...(readOnlySandbox ? { readOnlySandbox: true } : {}),
       ...(continueFrom ? { resumeSessionId: continueFrom.acpSessionId } : {}),
     })
     const timeoutSec = clampTimeoutSec(roleCfg?.totalTimeoutSec)
@@ -553,10 +564,11 @@ export function createAgyProvider(options = {}) {
       round,
       continuedFrom,
       roundText: null,
-      // Aggregation & 1-shot read-only shell allowlist auto-recovery state.
+      // Aggregation & bounded read-only shell allowlist auto-recovery state.
       priorToolCallCount: 0,
       priorDeniedPermissionCount: 0,
       lastDeniedEvent: null,
+      autoRecoveryCount: 0,
       autoRecoveryAttempted: false,
       autoRecovered: false,
       // Non-null only for follow-up rounds: released at settlement (or by the
@@ -655,17 +667,34 @@ export function createAgyProvider(options = {}) {
       return errResult
     }
 
+    const canAttemptReadOnlyShellRecovery = (stopStatus, lastDenied) => stopStatus === 'completed'
+      && !handle.overrideStatus
+      && !handle.cancelRequested
+      && roundTextOf(handle).trim() === ''
+      && deniedPermissionCountOf(handle) > 0
+      && handle.round === 1
+      && handle.autoRecoveryCount < MAX_READONLY_SHELL_RECOVERIES
+      && handle.acpSessionId !== null
+      && (handle.deadlineAt === null || now() < handle.deadlineAt)
+      && lastDenied?.category === 'readonly_shell_allowlist'
+
     const attemptReadOnlyShellRecovery = async (lastDenied) => {
+      handle.autoRecoveryCount += 1
       handle.autoRecoveryAttempted = true
+      const finalAttempt = handle.autoRecoveryCount >= MAX_READONLY_SHELL_RECOVERIES
       handle.priorToolCallCount += handle.client?.state?.toolCallCount ?? 0
       handle.priorDeniedPermissionCount += handle.client?.state?.deniedPermissionCount ?? 0
       handle.lastDeniedEvent = lastDenied
       const deniedLabel = lastDenied?.target || 'command'
-      handle.warnings.push(`首轮因只读 shell 白名单拒绝（${deniedLabel}），正在同一会话发起 1 次纠偏续轮。`)
+      handle.warnings.push(
+        finalAttempt
+          ? `因只读 shell 白名单拒绝（${deniedLabel}），正在同一会话发起最终纠偏收口（禁调 shell，直接输出结论）。`
+          : `首轮因只读 shell 白名单拒绝（${deniedLabel}），正在同一会话发起第 ${handle.autoRecoveryCount} 次纠偏续轮。`,
+      )
       disposeClient(handle.client)
-      // Detach the round-1 client before building the recovery one: this round's
-      // counts are already folded into `prior*`, so leaving it attached would
-      // count them twice whenever `clientFactory` throws before the swap below.
+      // Detach the prior client before building the recovery one: its counts are
+      // already folded into `prior*`, so leaving it attached would double-count
+      // whenever `clientFactory` throws before the swap below.
       handle.client = null
       let recoveryClient = null
       try {
@@ -673,6 +702,7 @@ export function createAgyProvider(options = {}) {
           cwd,
           agyBin,
           permissionPolicy,
+          ...(readOnlySandbox ? { readOnlySandbox: true } : {}),
           resumeSessionId: handle.acpSessionId,
         })
         handle.client = recoveryClient
@@ -704,10 +734,12 @@ export function createAgyProvider(options = {}) {
               role: handle.role,
               deniedTarget: lastDenied?.target ?? null,
               deniedReason: lastDenied?.reason ?? null,
+              finalAttempt,
             })
           : defaultRecoveryPrompt({
               deniedTarget: lastDenied?.target ?? null,
               deniedReason: lastDenied?.reason ?? null,
+              finalAttempt,
             })
         const recResult = await recoveryClient.prompt(recoveryPrompt)
         if (isSettled(handle)) return
@@ -715,6 +747,11 @@ export function createAgyProvider(options = {}) {
         const recStopStatus = mapStopReasonToStatus(recResult?.stopReason)
         if (recStopStatus === 'completed' && roundTextOf(handle).trim() !== '') {
           handle.autoRecovered = true
+        } else {
+          const nextDenied = lastDeniedEventOf(handle)
+          if (canAttemptReadOnlyShellRecovery(recStopStatus, nextDenied)) {
+            return attemptReadOnlyShellRecovery(nextDenied)
+          }
         }
         const recExtra = recStopStatus === 'failed' && recResult?.stopReason !== undefined
           ? `agy 结束原因异常：${String(recResult.stopReason)}`
@@ -744,17 +781,7 @@ export function createAgyProvider(options = {}) {
           handle.roundText = typeof result?.text === 'string' ? result.text : null
           const stopStatus = mapStopReasonToStatus(result?.stopReason)
           const lastDenied = lastDeniedEventOf(handle)
-          const canAutoRecover = stopStatus === 'completed'
-            && !handle.overrideStatus
-            && !handle.cancelRequested
-            && roundTextOf(handle).trim() === ''
-            && deniedPermissionCountOf(handle) > 0
-            && handle.round === 1
-            && !handle.autoRecoveryAttempted
-            && handle.acpSessionId !== null
-            && (handle.deadlineAt === null || now() < handle.deadlineAt)
-            && lastDenied?.category === 'readonly_shell_allowlist'
-          if (canAutoRecover) {
+          if (canAttemptReadOnlyShellRecovery(stopStatus, lastDenied)) {
             return attemptReadOnlyShellRecovery(lastDenied)
           }
           const extra = stopStatus === 'failed' && result?.stopReason !== undefined

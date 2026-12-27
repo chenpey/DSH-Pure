@@ -5,9 +5,16 @@ import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { composeRulesText } from '../plugin/lib/rules-compose.js'
 import { OWNED_ROW_IDS, applyUninstall, planUninstall, rewritePatch } from '../scripts/easydev-uninstall.mjs'
 
 const SCRIPT = fileURLToPath(new URL('../scripts/easydev-uninstall.mjs', import.meta.url))
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url))
+const EXPECTED_AGENTS = composeRulesText({
+  base: readFileSync(join(REPO_ROOT, 'rules', 'base.md'), 'utf8'),
+  profile: readFileSync(join(REPO_ROOT, 'rules', 'profile-fullstack.md'), 'utf8'),
+})
+const AGY_OVERFLOW_DIR = `easydev-agy-overflow${typeof process.getuid === 'function' ? `-${process.getuid()}` : ''}`
 
 const PATCH = [
   '# Your patch layer for this dsh profile, applied after every bundle layer:',
@@ -40,7 +47,7 @@ const PATCH = [
   '',
 ].join('\n')
 
-function makeFixture({ agents = '<!-- easydev:managed source=rules/base.md -->\n# rules\n', dependencyKey = '@local/easydev', installDir = '@local/easydev', bundleEntry = '@local/easydev' } = {}) {
+function makeFixture({ agents = EXPECTED_AGENTS, dependencyKey = '@local/easydev', installDir = '@local/easydev', bundleEntry = '@local/easydev' } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'easydev-uninstall-'))
   const home = join(root, 'home')
   const dshHome = join(home, '.dsh')
@@ -57,17 +64,15 @@ function makeFixture({ agents = '<!-- easydev:managed source=rules/base.md -->\n
   writeFileSync(join(profileDir, 'cordis.patch.yml'), PATCH)
   if (agents !== null) writeFileSync(join(dshHome, 'AGENTS.md'), agents)
   mkdirSync(join(dshHome, 'storages', 'easydev', 'records'), { recursive: true })
-  writeFileSync(join(dshHome, 'storages', 'easydev', 'records', 'pureagy-run-1.json'), '{}')
+  writeFileSync(join(dshHome, 'storages', 'easydev', 'records', 'agy-run-1.json'), '{}')
   mkdirSync(join(dshHome, 'storages', 'workspace'), { recursive: true })
   writeFileSync(join(dshHome, 'storages', 'workspace', 'keep.json'), '{}')
   mkdirSync(join(dshHome, '.easydev-backups', 'stamp'), { recursive: true })
   writeFileSync(join(dshHome, '.easydev-backups', 'stamp', 'manifest.json'), '{}')
   mkdirSync(join(dshHome, 'cache', 'easydev'), { recursive: true })
-  writeFileSync(join(dshHome, 'cache', 'easydev', 'agy-models.json'), '{"savedAt":1,"models":["agy-1"]}\n')
-  // Legacy pureagy temp artifacts (removed in v0.18) must still be cleaned up.
-  mkdirSync(join(tmpDir, 'dsh-pure-pureagy', 'run-1'), { recursive: true })
-  mkdirSync(join(tmpDir, 'pureagy-abcdef12'), { recursive: true })
-  writeFileSync(join(tmpDir, 'pureagy-detached-abc123.log'), 'log')
+  writeFileSync(join(dshHome, 'cache', 'easydev', 'agy-models.json'), '{"savedAt":1,"models":["agy-1"],"entries":[{"model":"agy-1","label":""}]}\n')
+  mkdirSync(join(tmpDir, AGY_OVERFLOW_DIR), { recursive: true })
+  writeFileSync(join(tmpDir, AGY_OVERFLOW_DIR, 'run-1.json'), '{}')
   writeFileSync(join(tmpDir, 'unrelated.txt'), 'keep')
   return {
     root,
@@ -158,8 +163,6 @@ test('planUninstall is read-only and lists every trace an uninstall removes', ()
       'remove_path',
       'remove_path',
       'remove_path',
-      'remove_path',
-      'remove_path',
     ])
     assert.deepEqual(plan.actions[0].keys, ['@local/easydev'])
     assert.deepEqual(plan.actions[1].names, ['@local/easydev'])
@@ -194,9 +197,7 @@ test('applyUninstall removes the package, its profile rows, its state, backups, 
     assert.equal(existsSync(join(fixture.dshHome, '.easydev-backups')), false)
     assert.equal(existsSync(join(fixture.dshHome, 'cache', 'easydev')), false, 'the agy models cache is removed too')
     assert.equal(existsSync(join(fixture.dshHome, 'AGENTS.md')), false)
-    assert.equal(existsSync(join(fixture.tmpDir, 'dsh-pure-pureagy')), false)
-    assert.equal(existsSync(join(fixture.tmpDir, 'pureagy-abcdef12')), false)
-    assert.equal(existsSync(join(fixture.tmpDir, 'pureagy-detached-abc123.log')), false)
+    assert.equal(existsSync(join(fixture.tmpDir, AGY_OVERFLOW_DIR)), false)
     assert.equal(existsSync(join(fixture.tmpDir, 'unrelated.txt')), true)
 
     assert.deepEqual(planUninstall(fixture.options).actions, [], 'a second run has nothing left to do')
@@ -205,7 +206,7 @@ test('applyUninstall removes the package, its profile rows, its state, backups, 
   }
 })
 
-test('applyUninstall keeps an unmanaged AGENTS.md or a symlinked one and reports it', () => {
+test('applyUninstall keeps an unmanaged, user-modified, or symlinked AGENTS.md and reports it', () => {
   const unmanaged = makeFixture({ agents: '# My own rules\n' })
   try {
     const plan = planUninstall(unmanaged.options)
@@ -215,10 +216,19 @@ test('applyUninstall keeps an unmanaged AGENTS.md or a symlinked one and reports
   } finally {
     unmanaged.cleanup()
   }
+  const modified = makeFixture({ agents: `${EXPECTED_AGENTS}\n## User appended custom rules\n` })
+  try {
+    const plan = planUninstall(modified.options)
+    assert.ok(plan.actions.some(action => action.type === 'keep' && action.target.endsWith('AGENTS.md') && /modified/u.test(action.detail)))
+    applyUninstall({ ...modified.options, runPnpm: () => ({ ok: true }) })
+    assert.match(readFileSync(join(modified.dshHome, 'AGENTS.md'), 'utf8'), /User appended custom rules/u)
+  } finally {
+    modified.cleanup()
+  }
   const linked = makeFixture({ agents: null })
   try {
     const target = join(linked.root, 'rules.md')
-    writeFileSync(target, '<!-- easydev:managed -->\n')
+    writeFileSync(target, EXPECTED_AGENTS)
     symlinkSync(target, join(linked.dshHome, 'AGENTS.md'))
     const plan = planUninstall(linked.options)
     assert.ok(plan.actions.some(action => action.type === 'keep' && action.target.endsWith('AGENTS.md')))
@@ -391,16 +401,19 @@ test('a Windows pnpm.cmd launcher is never spawned and falls back to direct remo
   }
 })
 
-test('applyUninstall ignores a directory that merely looks like a detached log', () => {
+test('applyUninstall keeps a symlinked agy overflow directory untouched', () => {
   const fixture = makeFixture()
   try {
-    const decoy = join(fixture.tmpDir, 'pureagy-detached-notalog.log')
-    mkdirSync(decoy, { recursive: true })
-    writeFileSync(join(decoy, 'keep.txt'), 'x')
+    const outside = join(fixture.root, 'outside-overflow')
+    mkdirSync(outside, { recursive: true })
+    writeFileSync(join(outside, 'keep.txt'), 'x')
+    const overflowPath = join(fixture.tmpDir, AGY_OVERFLOW_DIR)
+    rmSync(overflowPath, { recursive: true, force: true })
+    symlinkSync(outside, overflowPath)
     const plan = planUninstall(fixture.options)
-    assert.equal(plan.actions.some(action => action.target === decoy), false)
+    assert.ok(plan.actions.some(action => action.type === 'keep' && action.target === overflowPath))
     applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: true }) })
-    assert.equal(existsSync(join(decoy, 'keep.txt')), true)
+    assert.equal(existsSync(join(outside, 'keep.txt')), true)
   } finally {
     fixture.cleanup()
   }
@@ -563,13 +576,16 @@ test('a symlinked state domain is reported and left alone', () => {
   }
 })
 
-test('defaultRunPnpm drives pnpm through npm_execpath and reports its failure output', () => {
+test('defaultRunPnpm passes --offline --ignore-scripts, handles failure/timeout, and notes stale pnpm-lock.yaml on fallback', () => {
   const fixture = makeFixture()
   const previous = process.env.npm_execpath
+  const argsLog = join(fixture.root, 'pnpm-args.json')
   try {
     const fake = join(fixture.root, 'pnpm.mjs')
     writeFileSync(fake, [
       "import { readFileSync, rmSync, writeFileSync } from 'node:fs'",
+      `writeFileSync(${JSON.stringify(argsLog)}, JSON.stringify(process.argv.slice(2)))`,
+      "if (process.env.FAKE_PNPM_SLEEP === '1') { const end = Date.now() + 2000; while (Date.now() < end) {} process.exit(0) }",
       'const key = process.argv.at(-1)',
       "if (process.env.FAKE_PNPM_FAIL === '1') { process.stderr.write('boom from pnpm'); process.exit(1) }",
       "const manifest = JSON.parse(readFileSync('package.json', 'utf8'))",
@@ -582,19 +598,34 @@ test('defaultRunPnpm drives pnpm through npm_execpath and reports its failure ou
     const ok = applyUninstall(fixture.options)
     assert.equal(ok.applied, true)
     assert.deepEqual(ok.notes, [])
+    assert.deepEqual(JSON.parse(readFileSync(argsLog, 'utf8')), ['remove', '--offline', '--ignore-scripts', '@local/easydev'])
     assert.equal(existsSync(join(fixture.nodeModules, '@local', 'easydev')), false)
 
     const failing = makeFixture()
     try {
+      writeFileSync(join(failing.profileDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
       process.env.FAKE_PNPM_FAIL = '1'
       const outcome = applyUninstall(failing.options)
       assert.match(outcome.notes.join('\n'), /pnpm remove failed: boom from pnpm/u)
+      assert.match(outcome.notes.join('\n'), /pnpm-lock\.yaml was not updated/u)
       assert.equal(existsSync(join(failing.nodeModules, '@local', 'easydev')), false)
       const manifest = JSON.parse(readFileSync(join(failing.profileDir, 'package.json'), 'utf8'))
       assert.deepEqual(Object.keys(manifest.dependencies), ['easydsh'])
     } finally {
       delete process.env.FAKE_PNPM_FAIL
       failing.cleanup()
+    }
+
+    const timedOut = makeFixture()
+    try {
+      process.env.FAKE_PNPM_SLEEP = '1'
+      const outcome = applyUninstall({ ...timedOut.options, pnpmTimeoutMs: 50 })
+      assert.equal(outcome.applied, true)
+      assert.match(outcome.notes.join('\n'), /pnpm remove failed: timed out after/u)
+      assert.equal(existsSync(join(timedOut.nodeModules, '@local', 'easydev')), false)
+    } finally {
+      delete process.env.FAKE_PNPM_SLEEP
+      timedOut.cleanup()
     }
   } finally {
     if (previous === undefined) delete process.env.npm_execpath
@@ -623,13 +654,46 @@ test('a failing pnpm that nevertheless cleaned everything is still reported', ()
   }
 })
 
+test('applyUninstall isolates per-action errors, completes remaining actions, and CLI exits non-zero', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, () => {
+  const fixture = makeFixture()
+  const cacheParent = join(fixture.dshHome, 'cache')
+  const cacheDir = join(cacheParent, 'easydev')
+  try {
+    chmodSync(cacheDir, 0o500)
+    chmodSync(cacheParent, 0o500)
+    const outcome = applyUninstall({ ...fixture.options, runPnpm: () => ({ ok: false, skipped: true }) })
+    assert.equal(outcome.applied, false)
+    assert.equal(outcome.failures.length, 1)
+    assert.equal(outcome.failures[0].action.target, cacheDir)
+    // Other actions still completed despite the cache removal failure.
+    assert.equal(existsSync(join(fixture.dshHome, 'storages', 'easydev')), false)
+    assert.equal(existsSync(join(fixture.dshHome, '.easydev-backups')), false)
+    assert.equal(existsSync(join(fixture.dshHome, 'AGENTS.md')), false)
+    assert.equal(existsSync(join(fixture.tmpDir, AGY_OVERFLOW_DIR)), false)
+
+    // CLI also exits 1 with a failure summary on stderr.
+    const cli = spawnSync(process.execPath, [
+      SCRIPT, '--apply',
+      '--profile-dir', fixture.profileDir,
+      '--dsh-home', fixture.dshHome,
+      '--tmp-dir', fixture.tmpDir,
+    ], { encoding: 'utf8' })
+    assert.equal(cli.status, 1)
+    assert.match(cli.stderr, /1 action\(s\) failed/u)
+  } finally {
+    chmodSync(cacheParent, 0o700)
+    chmodSync(cacheDir, 0o700)
+    fixture.cleanup()
+  }
+})
+
 test('CLI --apply cleans the fixture and a second --check reports nothing to remove', () => {
   const fixture = makeFixture()
   try {
     const args = ['--profile-dir', fixture.profileDir, '--dsh-home', fixture.dshHome, '--tmp-dir', fixture.tmpDir]
     const apply = spawnSync(process.execPath, [SCRIPT, '--apply', ...args], { encoding: 'utf8' })
     assert.equal(apply.status, 0, apply.stderr)
-    assert.match(apply.stdout, /removed 10 item\(s\)\. Restart DSH\./u)
+    assert.match(apply.stdout, /removed 8 item\(s\)\. Restart DSH\./u)
     assert.equal(existsSync(join(fixture.dshHome, 'storages', 'easydev')), false)
     assert.equal(existsSync(join(fixture.dshHome, 'cache', 'easydev')), false)
     const check = spawnSync(process.execPath, [SCRIPT, '--check', ...args], { encoding: 'utf8' })
@@ -809,4 +873,29 @@ test('rewritePatch covers bare package name rows, no-id module rows, and near-pr
   const noId = '- name: "@local/easydev/config"\n  config:\n    a: 1\n'
   assert.deepEqual(rewritePatch(noId), { text: '[]\n', removedIds: ['(no id)'] })
   assert.deepEqual(rewritePatch("- id: 'easydev-config'\n  config:\n    a: 1\n").removedIds, ['easydev-config'])
+})
+
+test('defaultRunPnpm refuses a leading-dash dependency key with an explicit reason instead of blaming the launcher', () => {
+  const fixture = makeFixture({ dependencyKey: '-evil-easydev', installDir: '-evil-easydev', bundleEntry: '-evil-easydev' })
+  const previous = process.env.npm_execpath
+  const probe = join(fixture.root, 'pnpm-dash-probe.txt')
+  try {
+    const fake = join(fixture.root, 'pnpm.mjs')
+    writeFileSync(fake, `import { writeFileSync } from 'node:fs'\nwriteFileSync(${JSON.stringify(probe)}, 'spawned')\n`)
+    process.env.npm_execpath = fake
+
+    const outcome = applyUninstall(fixture.options)
+    assert.equal(outcome.applied, true)
+    assert.equal(existsSync(probe), false, 'pnpm must never be spawned with a leading-dash dependency key')
+    const notes = outcome.notes.join('\n')
+    assert.match(notes, /dependency key is invalid or starts with "-"; refused to pass to pnpm/u)
+    assert.doesNotMatch(notes, /pnpm was not the launcher/u)
+    const manifest = JSON.parse(readFileSync(join(fixture.profileDir, 'package.json'), 'utf8'))
+    assert.deepEqual(Object.keys(manifest.dependencies), ['easydsh'])
+    assert.equal(existsSync(join(fixture.nodeModules, '-evil-easydev')), false)
+  } finally {
+    if (previous === undefined) delete process.env.npm_execpath
+    else process.env.npm_execpath = previous
+    fixture.cleanup()
+  }
 })
