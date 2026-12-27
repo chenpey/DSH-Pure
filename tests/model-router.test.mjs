@@ -18,6 +18,12 @@ import {
   ROUTING_TIME_ZONE,
 } from '../plugin/lib/model-router.js'
 import { normalizeEasyDevConfig } from '../plugin/config.js'
+import {
+  breakerKeyOf,
+  classifyFailoverTier,
+  createRouteBreaker,
+  parseRetryAfterMs,
+} from '../plugin/lib/route-breaker.js'
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 // Asia/Shanghai has no DST, so local wall-clock -> epoch ms is plain arithmetic.
@@ -484,6 +490,7 @@ test('isFailoverError classifies quota/unavailability failures case-insensitivel
     'MISSING_PARENT_SESSION',
     'CHILD_ID_MISMATCH',
     'UNKNOWN_ROLE',
+    'WRITESET_CONFLICT',
   ]) {
     assert.equal(isFailoverError(envelope('failed', code)), false, `${code} must not fail over`)
   }
@@ -496,4 +503,80 @@ test('isFailoverError classifies quota/unavailability failures case-insensitivel
   assert.equal(isFailoverError(null), false)
   assert.equal(isFailoverError(undefined), false)
   assert.equal(isFailoverError(''), false)
+})
+
+test('route-breaker: parseRetryAfterMs parses seconds and clamps to [1s, 300s]', () => {
+  assert.equal(parseRetryAfterMs({ message: 'HTTP 429 Retry-After: 45' }), 45_000)
+  assert.equal(parseRetryAfterMs({ message: 'retry-after: 0.2' }), 1_000)
+  assert.equal(parseRetryAfterMs({ message: 'retry-after: 0' }), null)
+  assert.equal(parseRetryAfterMs({ message: 'retry-after=999' }), 300_000)
+  assert.equal(parseRetryAfterMs({ retryAfterSec: 12 }), 12_000)
+  assert.equal(parseRetryAfterMs({ message: 'HTTP 500 Internal Server Error' }), null)
+})
+
+test('route-breaker: classifyFailoverTier distinguishes auth, rate_limit, and transient', () => {
+  assert.equal(classifyFailoverTier({ code: 'MODEL_NOT_AUTHORIZED' }).kind, 'auth')
+  const rl = classifyFailoverTier({ message: 'HTTP 429 Too Many Requests Retry-After: 25' })
+  assert.equal(rl.kind, 'rate_limit')
+  assert.equal(rl.retryAfterMs, 25_000)
+  assert.equal(classifyFailoverTier({ message: 'HTTP 503 Service Unavailable' }).kind, 'transient')
+  assert.equal(classifyFailoverTier({ code: 'AGY_TIMEOUT' }).kind, 'transient')
+})
+
+test('route-breaker: tiered cooldowns, half-open recovery, fail-open, and canAttempt veto', () => {
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'magpie', model: 'cand-a' }
+  const b = { backend: 'dsh', provider: 'magpie', model: 'cand-b' }
+  const c = { backend: 'agy', provider: 'agy', model: 'cand-c' }
+
+  // Transient requires 2 consecutive failures before opening 30s cooldown.
+  const t1 = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  assert.equal(t1.cooldownMs, 0)
+  assert.equal(breaker.isCoolingDown(a), false)
+  const t2 = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  assert.equal(t2.cooldownMs, 30_000)
+  assert.equal(breaker.isCoolingDown(a), true)
+
+  // Rate limit opens immediately for 60s (or Retry-After).
+  const rl = breaker.recordFailure(b, { message: 'HTTP 429 Too Many Requests Retry-After: 15' })
+  assert.equal(rl.cooldownMs, 15_000)
+  assert.equal(breaker.isCoolingDown(b), true)
+
+  // Auth opens immediately for 30m.
+  const auth = breaker.recordFailure(c, { code: 'MODEL_NOT_AUTHORIZED' })
+  assert.equal(auth.cooldownMs, 30 * 60_000)
+  assert.equal(breaker.isCoolingDown(c), true)
+
+  // All three cooling down -> fail-open returns all veto-surviving candidates.
+  const failOpen = breaker.selectCandidates([a, b, c])
+  assert.equal(failOpen.allCoolingDown, true)
+  assert.equal(failOpen.candidates.length, 3)
+
+  // canAttempt veto excludes cand-c even during fail-open.
+  const vetoed = breaker.selectCandidates([a, b, c], {
+    canAttempt: binding => breakerKeyOf(binding) !== breakerKeyOf(c),
+  })
+  assert.equal(vetoed.allCoolingDown, true)
+  assert.deepEqual(vetoed.candidates.map(x => x.model), ['cand-a', 'cand-b'])
+  assert.equal(vetoed.vetoed.length, 1)
+
+  // Advance 16s -> cand-b exits 15s cooldown (half-open); cand-a still cooling.
+  clock += 16_000
+  const afterB = breaker.selectCandidates([a, b])
+  assert.equal(afterB.allCoolingDown, false)
+  assert.deepEqual(afterB.candidates.map(x => x.model), ['cand-b'])
+  assert.equal(afterB.skippedCoolingDown.length, 1)
+
+  // Single success on cand-b clears its breaker state.
+  breaker.recordSuccess(b)
+  assert.equal(breaker.isCoolingDown(b), false)
+  assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(b)), false)
+
+  // Monotonic cooldown invariant: a subsequent transient failure must never shorten
+  // an existing 30m auth cooldown (e.g. during fail-open retries).
+  const beforeShorten = breaker.snapshot()[breakerKeyOf(c)].cooldownUntil
+  breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' })
+  breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' })
+  assert.equal(breaker.snapshot()[breakerKeyOf(c)].cooldownUntil, beforeShorten)
 })

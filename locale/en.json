@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "EasyDev",
-    "description": "EasyDev is an all-in-one AI engineering suite for DeepSeek Harness. It splits exploration, design, coding, review and research across five permission-isolated roles: small changes stay with the main agent, while cross-module or high-risk work goes through independent design and review. Each role can use its own DSH or Antigravity (agy) model, with time-of-day cost-saving routing and automatic failover when a provider is rate-limited or failing. Built-in pure-JS runtime guardrails block dangerous commands and credential files and redact tool output in real time, while global engineering rules, bundled development and deep-research skills keep every session consistent. Install: dsh plugin --profile desktop add github:chenpey/easydev; update: dsh plugin --profile desktop exec easydev-update; uninstall: dsh plugin --profile desktop exec easydev-uninstall --apply.",
+    "description": "An all-in-one AI engineering suite for DeepSeek Harness — handing exploration, design, coding, review and research to dedicated roles working together, combined with time-of-day multi-model cost-saving routing and end-to-end safety guardrails to make complex development steadier, faster and cheaper.",
     "detail": "DETAIL.md"
   }
 }

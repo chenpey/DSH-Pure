@@ -3,7 +3,7 @@
  *
  * Everything here is pure: role tables, argument validation (workspace `cwd`,
  * `writeSet`, `specRef`), the discriminated role-config → DSH/Host option
- * mapping, tool result envelopes, and the 9 tool definitions. No service
+ * mapping, tool result envelopes, and the 6 tool definitions. No service
  * access, no locks, no handles — so both providers
  * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
@@ -166,6 +166,69 @@ export function resolveWriteSet(workspaceCwd, rawWriteSet) {
 }
 
 /**
+ * Detect path overlaps between an incoming `dev` shard's `writeSet` and
+ * currently active/pending `dev` shards in the same parent session.
+ * Two canonical paths conflict when they are identical or one is strictly
+ * inside the other (directory vs child file).
+ */
+export function findWriteSetConflicts(incomingPaths, incomingCwd, activeEntries) {
+  if (!Array.isArray(incomingPaths) || incomingPaths.length === 0) return []
+  if (!Array.isArray(activeEntries) || activeEntries.length === 0) return []
+  let incomingBase
+  try {
+    incomingBase = resolveRealWithTail(incomingCwd)
+  } catch {
+    return []
+  }
+  const caseFold = process.platform === 'darwin' || process.platform === 'win32'
+  const norm = p => (caseFold ? p.toLowerCase() : p)
+  const incomingCanonical = []
+  for (const raw of incomingPaths) {
+    try {
+      incomingCanonical.push({
+        raw,
+        real: norm(resolveRealWithTail(resolve(incomingBase, raw))),
+      })
+    } catch {
+      // Unresolvable incoming path is rejected by resolveWriteSet; skip defensively here.
+    }
+  }
+  if (incomingCanonical.length === 0) return []
+  const conflicts = []
+  for (const active of activeEntries) {
+    if (!Array.isArray(active?.writeSet) || active.writeSet.length === 0) continue
+    let activeBase
+    try {
+      activeBase = resolveRealWithTail(active.cwd || incomingCwd)
+    } catch {
+      continue
+    }
+    for (const activeRaw of active.writeSet) {
+      let activeReal
+      try {
+        activeReal = norm(resolveRealWithTail(resolve(activeBase, activeRaw)))
+      } catch {
+        continue
+      }
+      for (const inc of incomingCanonical) {
+        if (
+          inc.real === activeReal
+          || isStrictlyInside(inc.real, activeReal, { allowSame: false })
+          || isStrictlyInside(activeReal, inc.real, { allowSame: false })
+        ) {
+          conflicts.push({
+            incoming: inc.raw,
+            existing: activeRaw,
+            ownerId: active.id ?? null,
+          })
+        }
+      }
+    }
+  }
+  return conflicts
+}
+
+/**
  * Shared dispatch-argument boundary: `cwd` → `writeSet` → `specRef`, in that
  * order, so this segment of validation reports the same failure code from either
  * provider. Each caller keeps its own remaining checks (e.g. the empty-prompt
@@ -226,10 +289,11 @@ export function canonicalToolValue(result) {
 }
 
 /**
- * Build the 9 `tools.register()` definitions (5 role tools + easydev_get_config +
- * agy_wait / agy_cancel / agy_continue). Pure envelope construction: every
- * `execute` forwards to the injected delegation router and canonicalizes its
- * envelope.
+ * Build the 6 `tools.register()` definitions (5 role tools + easydev_get_config).
+ * Subagent lifecycle control (`wait_agent` / `send_message` / `interrupt_agent` /
+ * `list_agents`) is unified across DSH and agy via `unified-control.js`.
+ * Pure envelope construction: every `execute` forwards to the injected
+ * delegation router and canonicalizes its envelope.
  */
 export function buildDelegationTools(delegation) {
   const definitions = []
@@ -302,56 +366,6 @@ export function buildDelegationTools(delegation) {
     },
     output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async () => canonicalToolValue(delegation.handleGetConfig()),
-  })
-
-  definitions.push({
-    name: 'agy_wait',
-    description: 'Wait up to timeoutSec (default 120s) for a Host-managed agy ACP run by runId.',
-    parameters: {
-      type: 'object',
-      required: ['runId'],
-      properties: {
-        runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review / delegate_dev.' },
-        timeoutSec: { type: 'integer', description: 'Poll window in seconds (1-300, default 120; clamped).' },
-      },
-    },
-    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
-    execute: async (args, execCtx) => canonicalToolValue(
-      await delegation.handleAgyWait(execCtx?.agent, args),
-    ),
-  })
-
-  definitions.push({
-    name: 'agy_cancel',
-    description: 'Cancel a Host-managed agy ACP run by runId (idempotent).',
-    parameters: {
-      type: 'object',
-      required: ['runId'],
-      properties: {
-        runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review / delegate_dev.' },
-      },
-    },
-    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
-    execute: async (args, execCtx) => canonicalToolValue(
-      await delegation.handleAgyCancel(execCtx?.agent, args),
-    ),
-  })
-
-  definitions.push({
-    name: 'agy_continue',
-    description: 'Send a follow-up round to a settled agy run in the same conversation, keeping role, mode, cwd, and permissions. Returns a new runId for agy_wait; re-dispatch if AGY_RUN_NOT_FOUND or AGY_SESSION_NOT_FOUND.',
-    parameters: {
-      type: 'object',
-      required: ['runId', 'prompt'],
-      properties: {
-        runId: { type: 'string', description: 'Run ID of the settled agy run to continue (the one you collected with agy_wait).' },
-        prompt: { type: 'string', description: 'Follow-up message for the same agy conversation.' },
-      },
-    },
-    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
-    execute: async (args, execCtx) => canonicalToolValue(
-      await delegation.handleAgyContinue(execCtx?.agent, args),
-    ),
   })
 
   return definitions

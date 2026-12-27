@@ -31,6 +31,7 @@
  * This file only wires the five `tools/*` hooks and adapts their envelopes.
  */
 import { basename } from 'node:path'
+import { getService } from './ctx-service.js'
 import { isPlainObject, isRecord } from './lib/shared.js'
 import { loadRulePack, redactText } from './guard/rules.js'
 import { cwdOf, isSensitivePath } from './guard/path-guard.js'
@@ -53,6 +54,10 @@ function normalizeConfig(config = {}) {
   return Object.freeze({ enableChecker })
 }
 
+function sessionIdOf(exec) {
+  return exec?.agent?.session?.id ?? exec?.agent?.id ?? null
+}
+
 function withhold(reason) {
   return {
     kind: 'block',
@@ -70,16 +75,32 @@ function withheldToolResult(reason) {
   }
 }
 
+function safeAuditSummary(raw, pack, fallback) {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return fallback
+  if (!pack?.local) return fallback
+  return redactText(raw, pack.local)
+}
+
 /** `tools/execute` envelope: returns the (possibly rewritten) tool result. */
-function sanitizeToolResult(exec, result, pack, logger) {
+function sanitizeToolResult(exec, result, pack, logger, auditLog = null) {
   const isObject = result !== null && typeof result === 'object'
   const hasValue = isObject && !result.isError && Object.hasOwn(result, 'value')
+  const onWaiver = auditLog?.recordGuard
+    ? ({ ruleId, summary }) => auditLog.recordGuard({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'waive',
+        ruleId,
+        summary,
+      })
+    : null
   const decision = evaluateToolResult({
     exec,
     result,
     mode: 'execute',
     pack,
     logger,
+    onWaiver,
     candidate: {
       hasValue,
       value: hasValue ? result.value : undefined,
@@ -87,7 +108,23 @@ function sanitizeToolResult(exec, result, pack, logger) {
     },
   })
   if (decision.kind === 'unsupported' || decision.kind === 'unchanged') return result
-  if (decision.kind === 'withhold') return withheldToolResult(decision.reason)
+  if (decision.kind === 'withhold') {
+    auditLog?.recordGuard?.({
+      sessionId: sessionIdOf(exec),
+      tool: exec?.name ?? '',
+      action: 'withhold',
+      ruleId: 'result_withhold',
+      summary: 'execute',
+    })
+    return withheldToolResult(decision.reason)
+  }
+  auditLog?.recordGuard?.({
+    sessionId: sessionIdOf(exec),
+    tool: exec?.name ?? '',
+    action: 'redact',
+    ruleId: 'result_redact',
+    summary: 'execute',
+  })
   if (decision.kind === 'value') {
     const { meta: _oldMeta, content: _oldContent, ...rest } = result
     return {
@@ -105,18 +142,28 @@ function sanitizeToolResult(exec, result, pack, logger) {
 }
 
 /** `tools/post-execute` envelope: returns the (possibly rewritten) decision. */
-async function applyResultGuard(exec, result, next, pack, logger) {
+async function applyResultGuard(exec, result, next, pack, logger, auditLog = null) {
   const decision = await next()
   if (decision.kind !== 'accept') return decision
   const decisionHasValue = Object.hasOwn(decision, 'value')
   const resultHasValue = result !== null && typeof result === 'object' && !result.isError && Object.hasOwn(result, 'value')
   const hasValue = decisionHasValue || resultHasValue
+  const onWaiver = auditLog?.recordGuard
+    ? ({ ruleId, summary }) => auditLog.recordGuard({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'waive',
+        ruleId,
+        summary,
+      })
+    : null
   const outcome = evaluateToolResult({
     exec,
     result,
     mode: 'post-execute',
     pack,
     logger,
+    onWaiver,
     candidate: {
       hasValue,
       value: hasValue ? (decisionHasValue ? decision.value : result.value) : undefined,
@@ -124,7 +171,23 @@ async function applyResultGuard(exec, result, next, pack, logger) {
     },
   })
   if (outcome.kind === 'unsupported' || outcome.kind === 'unchanged') return decision
-  if (outcome.kind === 'withhold') return withhold(outcome.reason)
+  if (outcome.kind === 'withhold') {
+    auditLog?.recordGuard?.({
+      sessionId: sessionIdOf(exec),
+      tool: exec?.name ?? '',
+      action: 'withhold',
+      ruleId: 'result_withhold',
+      summary: 'post-execute',
+    })
+    return withhold(outcome.reason)
+  }
+  auditLog?.recordGuard?.({
+    sessionId: sessionIdOf(exec),
+    tool: exec?.name ?? '',
+    action: 'redact',
+    ruleId: 'result_redact',
+    summary: 'post-execute',
+  })
   const contexts = decision.additionalContexts === undefined ? {} : { additionalContexts: decision.additionalContexts }
   if (outcome.kind === 'value') return { kind: 'accept', value: outcome.value, ...contexts }
   return { kind: 'accept', content: outcome.content, ...contexts }
@@ -133,6 +196,7 @@ async function applyResultGuard(exec, result, next, pack, logger) {
 export function apply(ctx, config = {}, internals = {}) {
   const cfg = normalizeConfig(config)
   const logger = ctx.logger
+  const getAuditLog = () => internals.auditLog ?? getService(ctx, 'easydevAuditLog') ?? null
   const loadPack = internals.loadRulePack ?? loadRulePack
   let pack
   try {
@@ -143,16 +207,23 @@ export function apply(ctx, config = {}, internals = {}) {
   }
 
   ctx.on('tools/post-execute', async (exec, result, next) =>
-    applyResultGuard(exec, result, next, pack, logger))
+    applyResultGuard(exec, result, next, pack, logger, getAuditLog()))
   ctx.on('tools/execute', async (exec, next) => {
     const result = await next()
-    return sanitizeToolResult(exec, result, pack, logger)
+    return sanitizeToolResult(exec, result, pack, logger, getAuditLog())
   })
 
   // Sensitive path pre-execute guardrail for file/search tools
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!PATH_TOOLS.has(exec?.name)) return next()
     if (pack === undefined) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'pack_unavailable',
+        summary: 'path-guard fail-closed',
+      })
       return {
         kind: 'deny',
         reason: 'easydev guard: static redaction rules unavailable; path access is fail-closed.',
@@ -166,6 +237,13 @@ export function apply(ctx, config = {}, internals = {}) {
     const cwd = cwdOf(exec)
     const readOnly = exec.name === 'read' || exec.name === 'read_image' || exec.name === 'grep' || exec.name === 'glob'
     if (isSensitivePath(value, cwd, pack, { allowSafeCredentialPaths: readOnly })) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'sensitive_path',
+        summary: safeAuditSummary(basename(value), pack, 'credential path'),
+      })
       return {
         kind: 'deny',
         reason: `自动护栏拒绝访问显式敏感路径（${basename(value) || 'credential path'}）。请让用户手工处理，或改用非敏感路径。`,
@@ -180,10 +258,37 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!WRITE_TOOLS.has(exec?.name)) return next()
     if (pack === undefined) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'pack_unavailable',
+        summary: 'write-guard fail-closed',
+      })
       return { kind: 'deny', reason: 'easydev guard: redaction rules unavailable (fail-closed).' }
     }
-    const denied = checkWritePayload(exec, pack)
-    if (denied) return { kind: 'deny', reason: denied }
+    const audit = getAuditLog()
+    const denied = checkWritePayload(exec, pack, {
+      onWaiver: audit?.recordGuard
+        ? ({ ruleId, summary }) => audit.recordGuard({
+            sessionId: sessionIdOf(exec),
+            tool: exec?.name ?? '',
+            action: 'waive',
+            ruleId,
+            summary,
+          })
+        : null,
+    })
+    if (denied) {
+      audit?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'write_payload',
+        summary: safeAuditSummary(basename(isRecord(exec?.arguments) ? String(exec.arguments.file_path ?? '') : ''), pack, 'write'),
+      })
+      return { kind: 'deny', reason: denied }
+    }
     return next()
   })
 
@@ -193,11 +298,27 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (exec?.name !== 'bash') return next()
     if (pack === undefined) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'pack_unavailable',
+        summary: 'command-guard fail-closed',
+      })
       return { kind: 'deny', reason: 'easydev guard: redaction rules unavailable (fail-closed).' }
     }
     const cmd = isRecord(exec?.arguments) ? exec.arguments.command : ''
     const denied = checkCommand(cmd, { cwd: cwdOf(exec), pack })
-    if (denied) return { kind: 'deny', reason: denied }
+    if (denied) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'command_guard',
+        summary: 'bash command blocked',
+      })
+      return { kind: 'deny', reason: denied }
+    }
     return next()
   })
 }

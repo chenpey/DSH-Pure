@@ -13,6 +13,7 @@ import {
 import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createEasyDevService } from '../plugin/easydev-service.js'
+import { createAuditLog } from '../plugin/lib/audit-log.js'
 
 function createMemoryStorage({ failOnGet = false } = {}) {
   const map = new Map()
@@ -29,7 +30,7 @@ function createMemoryStorage({ failOnGet = false } = {}) {
   }
 }
 
-function makeHarness({ storage = createMemoryStorage(), sessions = null, subagents = null, now = () => 1_000_000, config = DEFAULT_CONFIG, agyClientFactory, agyBin, maxActiveShards, easydevServiceOverrides } = {}) {
+function makeHarness({ storage = createMemoryStorage(), sessions = null, subagents = null, now = () => 1_000_000, config = DEFAULT_CONFIG, agyClientFactory, agyBin, maxActiveShards, maxFailoverAttempts, canAttempt, auditLog, easydevServiceOverrides } = {}) {
   const services = new Map()
   const ctx = {
     get(key) { return services.get(key) },
@@ -44,6 +45,7 @@ function makeHarness({ storage = createMemoryStorage(), sessions = null, subagen
   applyConfig(ctx, config)
   const store = createStateStore(ctx, { now, activeHandles: new Map() })
   services.set('easydevStateStore', store)
+  if (auditLog) services.set('easydevAuditLog', auditLog)
   const svc = createEasyDevService(ctx)
   if (easydevServiceOverrides) Object.assign(svc, easydevServiceOverrides)
   services.set('easydevService', svc)
@@ -53,6 +55,9 @@ function makeHarness({ storage = createMemoryStorage(), sessions = null, subagen
     ...(agyClientFactory ? { agyClientFactory } : {}),
     ...(agyBin ? { agyBin } : {}),
     ...(maxActiveShards !== undefined ? { maxActiveShards } : {}),
+    ...(maxFailoverAttempts !== undefined ? { maxFailoverAttempts } : {}),
+    ...(canAttempt ? { canAttempt } : {}),
+    ...(auditLog ? { auditLog } : {}),
   })
   return { ctx, store, svc, delegation, storage }
 }
@@ -787,9 +792,11 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   services.set('easydevService', createEasyDevService(ctx))
   applyRoleDelegation(ctx)
 
-  assert.equal(registered.size, 9)
+  assert.equal(registered.size, 6)
   assert.ok(registered.has('easydev_get_config'), 'easydev_get_config must be registered alongside delegation tools')
-  assert.ok(registered.has('agy_continue'), 'agy_continue must be registered alongside agy_wait/agy_cancel')
+  for (const removed of ['agy_wait', 'agy_cancel', 'agy_continue']) {
+    assert.equal(registered.has(removed), false, `${removed} must not be registered; unified onto DSH subagent-control`)
+  }
   for (const [name, def] of registered) {
     assert.ok(def.output && typeof def.output.render === 'function', `${name} must declare DSH output render`)
     assert.equal(typeof def.output.schema, 'object', `${name} must declare DSH output schema`)
@@ -1601,8 +1608,9 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   assert.equal(badCwd.error.info.code, 'INVALID_CWD')
 })
 
-test('agy_wait and agy_cancel tools are registered, return canonical values, idempotent cancel, and startup aborts stale agy runs', async () => {
+test('agy_wait/agy_cancel/agy_continue are not registered, unified tools/execute middleware is wired, and startup aborts stale agy runs', async () => {
   const registered = new Map()
+  const hooks = new Map()
   const effects = []
   const storage = createMemoryStorage()
   const services = new Map([
@@ -1613,7 +1621,11 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
   const ctx = {
     get: k => services.get(k),
     provide: (k, v) => services.set(k, v),
-    on() {},
+    on(event, fn) {
+      if (!hooks.has(event)) hooks.set(event, [])
+      hooks.get(event).push(fn)
+      return () => {}
+    },
     effect(fn) { effects.push(fn) },
     logger: { warn() {} },
   }
@@ -1637,41 +1649,14 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
   assert.equal(stale.stopReason, 'host_restart')
   assert.equal((await store.getAgyRun('agy-done-1')).status, 'completed')
 
-  assert.ok(registered.has('agy_wait'), 'agy_wait must be registered')
-  assert.ok(registered.has('agy_cancel'), 'agy_cancel must be registered')
-  assert.equal(registered.has('pureagy_wait'), false)
-  assert.equal(registered.has('pureagy_cancel'), false)
-  assert.ok(!registered.get('agy_wait').description.includes('pureagy'))
-  assert.ok(!registered.get('agy_cancel').description.includes('pureagy'))
-
-  assert.ok(registered.has('agy_continue'), 'agy_continue must be registered')
-  assert.equal(registered.has('pureagy_continue'), false)
-  assert.ok(!registered.get('agy_continue').description.includes('pureagy'))
-  for (const name of ['agy_wait', 'agy_cancel', 'agy_continue']) {
-    assert.equal(registered.get(name).output.schema.type, 'object')
-    assert.equal(typeof registered.get(name).output.render, 'function')
+  for (const name of ['agy_wait', 'agy_cancel', 'agy_continue', 'pureagy_wait', 'pureagy_cancel', 'pureagy_continue']) {
+    assert.equal(registered.has(name), false, `${name} must not be registered as a standalone tool`)
   }
+  assert.equal(hooks.get('tools/execute')?.length, 1, 'unified control-plane middleware must hook tools/execute')
 
   const parent = { id: 'parent-tool-agy', session: { id: 'parent-tool-agy', header: { cwd: process.cwd() }, events: [] } }
-  // Registered tool execute wires { parentSessionId, args } and canonicalToolValue (throws coded Error on error envelope).
-  await assert.rejects(
-    () => registered.get('agy_wait').execute({ runId: 'missing-run' }, { agent: parent }),
-    /\[AGY_RUN_NOT_FOUND\]/u,
-  )
-  await assert.rejects(
-    () => registered.get('agy_cancel').execute({ runId: 'missing-run' }, { agent: parent }),
-    /\[AGY_RUN_NOT_FOUND\]/u,
-  )
-  await assert.rejects(
-    () => registered.get('agy_continue').execute({ runId: 'missing-run', prompt: 'q' }, { agent: parent }),
-    /\[AGY_RUN_NOT_FOUND\]/u,
-  )
-  await assert.rejects(
-    () => registered.get('agy_continue').execute({ runId: 'missing-run' }, { agent: parent }),
-    /\[INVALID_ARGS\]/u,
-  )
 
-  // Exercise the exact handlers invoked by agy_wait / agy_cancel against an injected fake ACP client.
+  // Internal agy handlers remain available for RPC / sidebar and unified-control delegation.
   const clients = []
   const delegation = createRoleDelegation(ctx, {
     activeHandles: store.activeHandles,
@@ -1681,9 +1666,15 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
       return c
     },
   })
-  const started = await delegation.dispatchRole(parent, 'design', { prompt: 'Run design via ACP' })
+  const missingWait = await delegation.handleAgyWait(parent, { runId: 'missing-run' })
+  assert.equal(missingWait.isError, true)
+  assert.equal(missingWait.error.info.code, 'AGY_RUN_NOT_FOUND')
+
+  const started = await delegation.dispatchRole(parent, 'design', { prompt: 'Run design via ACP', name: 'des-1' })
   assert.equal(started.isError, false)
   const runId = started.value.runId
+  assert.equal(started.value.agentId, runId)
+  assert.equal(started.value.name, 'des-1')
   assert.equal(clients.length, 1)
 
   const c1 = await delegation.handleAgyCancel(parent, { runId })
@@ -1700,6 +1691,193 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
     const dispose = fn()
     if (typeof dispose === 'function') dispose()
   }
+})
+
+test('unified control-plane middleware routes wait_agent, send_message, interrupt_agent, and list_agents across DSH and agy', async t => {
+  const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    subagents,
+    agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+      },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const parent = { id: 'sess-unified', session: { id: 'sess-unified', header: { cwd: process.cwd() }, events: [] } }
+
+  // 1. No agy runs yet: wait_agent passes through to DSH next().
+  let nextCalls = 0
+  const dshPass = value => async () => { nextCalls++; return { isError: false, value, content: [{ type: 'text', text: JSON.stringify(value) }] } }
+  const passWait = await middleware({ name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }, dshPass({ timedOut: true }))
+  assert.equal(nextCalls, 1)
+  assert.equal(passWait.value.timedOut, true)
+
+  // R-A / I1: wait_agent enforces DSH native timeout_ms contract [10000, 3600000] integer (null/undefined default to 30000).
+  const nullTimeoutPass = await middleware({ name: 'wait_agent', arguments: { timeout_ms: null }, agent: parent }, dshPass({ timedOut: true }))
+  assert.equal(nextCalls, 2)
+  assert.equal(nullTimeoutPass.value.timedOut, true)
+  let badTimeoutNext = 0
+  for (const badTimeout of [5000, 10_000.5, 3_600_001, '30000']) {
+    const invalid = await middleware(
+      { name: 'wait_agent', arguments: { timeout_ms: badTimeout }, agent: parent },
+      async () => { badTimeoutNext++; return { isError: false, value: {} } },
+    )
+    assert.equal(invalid.isError, true, `expected WAIT_INVALID_TIMEOUT for timeout_ms=${JSON.stringify(badTimeout)}`)
+    assert.equal(invalid.error.info.code, 'WAIT_INVALID_TIMEOUT')
+  }
+  assert.equal(badTimeoutNext, 0)
+
+  // 2. Dispatch an agy run with optional name alias; list_agents merges DSH + agy rows and updates running count.
+  const agyStart = await delegation.dispatchRole(parent, 'design', { prompt: 'Design v1', name: 'des-main' })
+  assert.equal(agyStart.isError, false)
+  const runId1 = agyStart.value.runId
+  assert.equal(agyStart.value.agentId, runId1)
+  assert.equal(agyStart.value.name, 'des-main')
+
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({
+      isError: false,
+      value: { running: 1, limit: 6, agents: [{ name: 'dev-1', status: 'running', description: 'Dev shard' }] },
+      content: [{ type: 'text', text: 'Subagent capacity: running=1/6\ndev-1 [running] — Dev shard' }],
+    }),
+  )
+  assert.equal(listed.isError, false)
+  assert.equal(listed.value.running, 2)
+  assert.equal(listed.value.agents.length, 2)
+  assert.equal(listed.value.agents[1].name, runId1)
+  assert.equal(listed.value.agents[1].status, 'running')
+  assert.match(listed.value.agents[1].description, /alias=des-main/u)
+  assert.match(listed.content[0].text, /Subagent capacity: running=2\/6/u)
+  assert.ok(listed.content[0].text.includes(`${runId1} [running]`), 'list_agents text must include agy runId row')
+  assert.match(listed.content[0].text, /alias=des-main/u)
+
+  // 3. send_message while agy run is still running returns AGY_RUN_NOT_TERMINAL (never falls through to DSH).
+  let unexpectedNext = 0
+  const earlySend = await middleware(
+    { name: 'send_message', arguments: { agent: 'des-main', message: 'follow up' }, agent: parent },
+    async () => { unexpectedNext++; return { isError: false, value: {} } },
+  )
+  assert.equal(unexpectedNext, 0)
+  assert.equal(earlySend.isError, true)
+  assert.equal(earlySend.error.info.code, 'AGY_RUN_NOT_TERMINAL')
+
+  // 4. wait_agent drains already-settled agy run once and marks it collected.
+  clients[0].finish('```json\n{"summary":"s1","recommendation":"r1"}\n```')
+  await new Promise(r => setTimeout(r, 15))
+  const drained = await middleware(
+    { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent },
+    async () => { unexpectedNext++; return { isError: false, value: { timedOut: true } } },
+  )
+  assert.equal(unexpectedNext, 0)
+  assert.equal(drained.isError, false)
+  assert.equal(drained.value.timedOut, false)
+  assert.equal(drained.value.agyResults.length, 1)
+  assert.equal(drained.value.agyResults[0].runId, runId1)
+  assert.equal(drained.value.agyResults[0].status, 'completed')
+  assert.equal(drained.value.agyResults[0].nextRequiredStep, 'delegate_review(stage:"design")')
+
+  // After collection, wait_agent has no uncollected/active agy runs and falls back to DSH next().
+  const afterDrain = await middleware({ name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }, dshPass({ timedOut: true }))
+  assert.equal(nextCalls, 3)
+  assert.equal(afterDrain.value.timedOut, true)
+
+  // 5. send_message on settled agy run (by name alias) starts round 2 and returns messageId + new runId.
+  const sent = await middleware(
+    { name: 'send_message', arguments: { agent: 'des-main', message: 'revise scope' }, agent: parent },
+    async () => { unexpectedNext++; return { isError: false, value: {} } },
+  )
+  assert.equal(unexpectedNext, 0)
+  assert.equal(sent.isError, false, JSON.stringify(sent.error ?? {}))
+  assert.equal(sent.value.round, 2)
+  assert.equal(sent.value.continuedFrom, runId1)
+  assert.equal(sent.value.messageId, sent.value.runId)
+
+  // 6. Mixed wait: active DSH + active agy races both; agy settling first wins.
+  const dshStart = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev shard', name: 'dev-mix' })
+  assert.equal(dshStart.isError, false)
+  assert.equal(dshStart.value.agentId, 'dev-mix')
+  setTimeout(() => clients[1].finish('```json\n{"summary":"s2","recommendation":"r2"}\n```'), 15)
+  const raced = await middleware(
+    { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent },
+    () => new Promise(resolve => setTimeout(() => resolve({ isError: false, value: { timedOut: true } }), 500)),
+  )
+  assert.equal(raced.isError, false)
+  assert.equal(raced.value.timedOut, false)
+  assert.equal(raced.value.agyResults[0].runId, sent.value.runId)
+  assert.equal(raced.value.agyResults[0].round, 2)
+
+  // Settle the DSH shard.
+  resolvers.get(dshStart.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 15))
+
+  // 7. interrupt_agent cancels an active agy run (returning accepted: true) and passes unknown DSH names through.
+  const agyToCancel = await delegation.dispatchRole(parent, 'design', { prompt: 'Cancel me', name: 'des-cancel' })
+  assert.equal(agyToCancel.isError, false)
+  const cancelled = await middleware(
+    { name: 'interrupt_agent', arguments: { agent: 'des-cancel' }, agent: parent },
+    async () => { unexpectedNext++; return { isError: false, value: { accepted: false } } },
+  )
+  assert.equal(unexpectedNext, 0)
+  assert.equal(cancelled.isError, false)
+  assert.equal(cancelled.value.accepted, true)
+  assert.equal(cancelled.value.canceled, true)
+  assert.equal(cancelled.value.status, 'canceled')
+
+  const dshInterrupt = await middleware(
+    { name: 'interrupt_agent', arguments: { agent: 'some-dsh-agent' }, agent: parent },
+    dshPass({ accepted: true }),
+  )
+  assert.equal(nextCalls, 4)
+  assert.equal(dshInterrupt.value.accepted, true)
+
+  // R-B: DSH subagent named "agy-1" is not hijacked; evicted agy-<role>-<uuid> still returns AGY_RUN_NOT_FOUND;
+  // another parent session does not probe this session's runId via resolveAgyTarget.
+  const dshAgyNamed = await middleware(
+    { name: 'send_message', arguments: { agent: 'agy-1', message: 'hi dsh' }, agent: parent },
+    dshPass({ messageId: 'dsh-msg-1' }),
+  )
+  assert.equal(nextCalls, 5)
+  assert.equal(dshAgyNamed.value.messageId, 'dsh-msg-1')
+
+  const dshAgyInterrupt = await middleware(
+    { name: 'interrupt_agent', arguments: { agent: 'agy-1' }, agent: parent },
+    dshPass({ accepted: true }),
+  )
+  assert.equal(nextCalls, 6)
+  assert.equal(dshAgyInterrupt.value.accepted, true)
+
+  const evictedAgy = await middleware(
+    { name: 'send_message', arguments: { agent: 'agy-design-00000000-0000-0000-0000-000000000000', message: 'gone' }, agent: parent },
+    async () => { unexpectedNext++; return { isError: false, value: {} } },
+  )
+  assert.equal(unexpectedNext, 0)
+  assert.equal(evictedAgy.isError, true)
+  assert.equal(evictedAgy.error.info.code, 'AGY_RUN_NOT_FOUND')
+
+  // Cross-session lookup must not match another parent's handle (avoids AGY_OWNERSHIP_DENIED existence leak).
+  const otherSession = { id: 'sess-other-rb', session: { id: 'sess-other-rb', header: { cwd: process.cwd() }, events: [] } }
+  const crossRes = await middleware(
+    { name: 'interrupt_agent', arguments: { agent: runId1 }, agent: otherSession },
+    dshPass({ accepted: false }),
+  )
+  assert.equal(nextCalls, 7)
+  assert.equal(crossRes.isError, false)
+  assert.equal(crossRes.value.accepted, false)
 })
 
 test('6-shard active concurrency cap spans mixed dsh_subagent and agy shards and releases slots immediately on terminal', async t => {
@@ -2038,8 +2216,10 @@ test('a quota-class failure fails over to the next candidate and the next call s
       return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
     },
   }
+  let clock = 1_000_000
   const { delegation, store } = makeHarness({
     subagents,
+    now: () => clock,
     maxActiveShards: 2,
     config: ROUTED_CONFIG(undefined, [{ provider: 'magpie', model: 'cand-a' }, { provider: 'magpie', model: 'cand-b' }]),
   })
@@ -2054,6 +2234,8 @@ test('a quota-class failure fails over to the next candidate and the next call s
   const records = await store.listSubagentsByParent('parent-failover')
   assert.deepEqual(records.map(record => record.status).sort(), ['aborted', 'active'])
 
+  // Advance past the 60s rate_limit cooldown so cand-a enters half-open probe.
+  clock += 61_000
   const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'second call' })
   assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
   assert.equal(attempts.length, 3)
@@ -2698,12 +2880,12 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
     nextChildOverride = 'easydev-dev-reconciled-1'
     const reconciled = await delegation.dispatchRole(parent, 'dev', {
       prompt: 'Reconciled writeSet',
-      writeSet: ['src/allowed.js'],
+      writeSet: ['src/reconciled.js'],
     })
     assert.equal(reconciled.isError, false, JSON.stringify(reconciled.error ?? {}))
     assert.equal(reconciled.value.childId, 'easydev-dev-reconciled-1')
     const reconciledRec = await store.getSubagent('easydev-dev-reconciled-1')
-    assert.deepEqual(reconciledRec.writeSet, ['src/allowed.js'])
+    assert.deepEqual(reconciledRec.writeSet, ['src/reconciled.js'])
     assert.equal(reconciledRec.writeSetCwd, rec.writeSetCwd)
     nextChildOverride = null
 
@@ -2837,5 +3019,233 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
     rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('parallel dev writeSet overlap detection rejects exact match, parent/child containment, Promise.all races, and cross-provider overlaps', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-writeset-conflict-'))
+  try {
+    mkdirSync(join(wsDir, 'src', 'sub'), { recursive: true })
+    const resolvers = new Map()
+    const subagents = {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => {
+        await new Promise(r => setTimeout(r, 10))
+        return {
+          childId: opts.childId,
+          result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const { agyClientFactory, clients } = makeAgyClientFactory()
+    const { delegation } = makeHarness({
+      subagents,
+      agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: {
+          dev: { provider: 'p', model: 'm' },
+        },
+      }),
+    })
+    t.after(() => delegation.abortAgyRuns())
+    const parent = { id: 'parent-ws-conflict', session: { id: 'parent-ws-conflict', header: { cwd: wsDir }, events: [] } }
+
+    // 1. Disjoint parallel dispatches succeed; exact and parent/child overlaps fail closed.
+    const first = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard A', writeSet: ['src/sub'] })
+    assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+
+    const exact = await delegation.dispatchRole(parent, 'dev', { prompt: 'Exact overlap', writeSet: ['src/sub'] })
+    assert.equal(exact.isError, true)
+    assert.equal(exact.error.info.code, 'WRITESET_CONFLICT')
+
+    const childOverlap = await delegation.dispatchRole(parent, 'dev', { prompt: 'Child overlap', writeSet: ['src/sub/file.js'] })
+    assert.equal(childOverlap.isError, true)
+    assert.equal(childOverlap.error.info.code, 'WRITESET_CONFLICT')
+
+    const parentOverlap = await delegation.dispatchRole(parent, 'dev', { prompt: 'Parent overlap', writeSet: ['src'] })
+    assert.equal(parentOverlap.isError, true)
+    assert.equal(parentOverlap.error.info.code, 'WRITESET_CONFLICT')
+
+    // 2. Promise.all race on identical writeSet allows exactly one and rejects the other.
+    const [r1, r2] = await Promise.all([
+      delegation.dispatchRole(parent, 'dev', { prompt: 'Race 1', writeSet: ['src/race.js'] }),
+      delegation.dispatchRole(parent, 'dev', { prompt: 'Race 2', writeSet: ['src/race.js'] }),
+    ])
+    const okRace = [r1, r2].filter(r => !r.isError)
+    const conflictRace = [r1, r2].filter(r => r.isError && r.error.info.code === 'WRITESET_CONFLICT')
+    assert.equal(okRace.length, 1)
+    assert.equal(conflictRace.length, 1)
+
+    // 3. Settling the active shard frees its writeSet immediately.
+    resolvers.get(first.value.childId)({ stopReason: 'completed' })
+    await new Promise(r => setTimeout(r, 20))
+    const reused = await delegation.dispatchRole(parent, 'dev', { prompt: 'Reused', writeSet: ['src/sub/file.js'] })
+    assert.equal(reused.isError, false, JSON.stringify(reused.error ?? {}))
+
+    // 4. Cross-provider overlap (active agy dev shard vs incoming dsh dev shard).
+    const agyHarness = makeHarness({
+      subagents,
+      agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: {
+          dev: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        },
+      }),
+    })
+    t.after(() => agyHarness.delegation.abortAgyRuns())
+    const agyDev = await agyHarness.delegation.dispatchRole(parent, 'dev', { prompt: 'Agy dev', writeSet: ['src/shared.js'] })
+    assert.equal(agyDev.isError, false, JSON.stringify(agyDev.error ?? {}))
+    const agyOverlap = await agyHarness.delegation.dispatchRole(parent, 'dev', { prompt: 'Agy dev 2', writeSet: ['src/shared.js'] })
+    assert.equal(agyOverlap.isError, true)
+    assert.equal(agyOverlap.error.info.code, 'WRITESET_CONFLICT')
+    clients[0].finish('done')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('routing enforces maxFailoverAttempts cap, canAttempt veto, agy async breaker feedback, and JSONL audit log', async t => {
+  const logDir = mkdtempSync(join(tmpdir(), 'easydev-audit-route-'))
+  try {
+    const logPath = join(logDir, 'audit.jsonl')
+    let clock = 1_000_000
+    const auditLog = createAuditLog({ filePath: logPath, now: () => clock })
+
+    // 1. maxFailoverAttempts caps hops even when more candidates exist.
+    const tried = []
+    const subagents = {
+      listAuthorizedModels: async () => [
+        { provider: 'magpie', model: 'm1' },
+        { provider: 'magpie', model: 'm2' },
+        { provider: 'magpie', model: 'm3' },
+        { provider: 'magpie', model: 'm4' },
+      ],
+      startActivation: async opts => {
+        tried.push(opts.agentOptions.model)
+        throw new Error('HTTP 429 Too Many Requests')
+      },
+    }
+    const { delegation } = makeHarness({
+      subagents,
+      now: () => clock,
+      maxFailoverAttempts: 2,
+      auditLog,
+      config: ROUTED_CONFIG(undefined, [
+        { provider: 'magpie', model: 'm1' },
+        { provider: 'magpie', model: 'm2' },
+        { provider: 'magpie', model: 'm3' },
+        { provider: 'magpie', model: 'm4' },
+      ]),
+    })
+    const agent = { id: 'parent-cap', session: { id: 'parent-cap', header: { cwd: process.cwd() }, events: [] } }
+    const capped = await delegation.dispatchRole(agent, 'dev', { prompt: 'cap hops' })
+    assert.equal(capped.isError, true)
+    assert.equal(capped.error.info.code, 'ROUTING_ALL_CANDIDATES_FAILED')
+    assert.equal(tried.length, 2, 'must stop after maxFailoverAttempts=2')
+
+    // 2. canAttempt vetoing all candidates returns ROUTING_ALL_CANDIDATES_VETOED.
+    const vetoedHarness = makeHarness({
+      subagents,
+      now: () => clock,
+      canAttempt: () => false,
+      auditLog,
+      config: ROUTED_CONFIG(undefined, [
+        { provider: 'magpie', model: 'm1' },
+        { provider: 'magpie', model: 'm2' },
+      ]),
+    })
+    const vetoed = await vetoedHarness.delegation.dispatchRole(agent, 'dev', { prompt: 'vetoed' })
+    assert.equal(vetoed.isError, true)
+    assert.equal(vetoed.error.info.code, 'ROUTING_ALL_CANDIDATES_VETOED')
+
+    // 3. agy async settlement failure feeds back into routeBreaker only on structured failover codes (B2).
+    const failAgyFactory = makeAgyClientFactory({
+      promptResult: Promise.reject(Object.assign(new Error('model not authorized'), { code: 'MODEL_NOT_AUTHORIZED' })),
+    })
+    const failAgyHarness = makeHarness({
+      subagents,
+      agyClientFactory: failAgyFactory.agyClientFactory,
+      now: () => clock,
+      auditLog,
+      config: ROUTED_CONFIG(
+        { design: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+        [
+          { provider: 'agy', model: 'gemini-fail', totalTimeoutSec: 300 },
+          { provider: 'agy', model: 'gemini-ok', totalTimeoutSec: 300 },
+        ],
+      ),
+    })
+    t.after(() => failAgyHarness.delegation.abortAgyRuns())
+    const rFail = await failAgyHarness.delegation.dispatchRole(agent, 'design', { prompt: 'async auth fail' })
+    assert.equal(rFail.isError, false)
+    await failAgyHarness.delegation.handleAgyWait(agent, { runId: rFail.value.runId })
+    assert.equal(
+      failAgyHarness.delegation.routeBreaker.isCoolingDown({ backend: 'agy', provider: 'agy', model: 'gemini-fail' }),
+      true,
+      'async agy failover errorCode settlement must open the route breaker',
+    )
+
+    // 4. JSONL audit log recorded routing events without raw prompts.
+    const raw = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(raw.some(ev => ev.kind === 'routing' && ev.status === 'error' && ev.failoverCount >= 1))
+    assert.ok(raw.some(ev => ev.kind === 'routing' && ev.status === 'error' && Array.isArray(ev.attempts) && ev.attempts.some(a => a.outcome === 'vetoed')))
+    assert.equal(raw.some(ev => JSON.stringify(ev).includes('cap hops')), false, 'audit log must never contain raw prompt text')
+  } finally {
+    rmSync(logDir, { recursive: true, force: true })
+  }
+})
+
+test('audit regressions: idempotent interrupt preserves uncollected agy result (A2), agy continue enforces WRITESET_CONFLICT (B3), and agy validates name (B4)', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-audit-reg-'))
+  try {
+    mkdirSync(join(wsDir, 'src'), { recursive: true })
+    const { agyClientFactory, clients } = makeAgyClientFactory()
+    const { delegation } = makeHarness({
+      agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: {
+          design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+          dev: { provider: 'agy', model: 'dev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        },
+      }),
+    })
+    t.after(() => delegation.abortAgyRuns())
+    const parent = { id: 'parent-audit-reg', session: { id: 'parent-audit-reg', header: { cwd: wsDir }, events: [] } }
+
+    // B4: invalid agy names and reserved "lead" are rejected before reserving a run.
+    for (const badName of ['lead', 'BadName', 'a\nlead [running]', '1starts-digit']) {
+      const bad = await delegation.dispatchRole(parent, 'design', { prompt: 'Design', name: badName })
+      assert.equal(bad.isError, true, `expected INVALID_ARGS for name=${JSON.stringify(badName)}`)
+      assert.equal(bad.error.info.code, 'INVALID_ARGS')
+    }
+
+    // A2: interrupt on an already-settled agy run must NOT mark collected=true; wait_agent still drains it.
+    const des = await delegation.dispatchRole(parent, 'design', { prompt: 'Design A2', name: 'des-a2' })
+    assert.equal(des.isError, false, JSON.stringify(des.error ?? {}))
+    clients[0].finish(JSON.stringify({ summary: 'kept-summary', recommendation: 'kept-rec' }))
+    await new Promise(r => setTimeout(r, 10))
+    const cancelRes = await delegation.handleAgyCancel(parent, { runId: des.value.runId })
+    assert.equal(cancelRes.isError, false)
+    assert.equal(cancelRes.value.idempotent, true)
+    assert.equal(delegation.hasAgyPendingOrActive(parent.id), true, 'uncollected terminal run must remain pending')
+    const drained = delegation.collectSettledAgyRuns(parent.id)
+    assert.equal(drained.results.length, 1)
+    assert.equal(drained.results[0].structured.value.summary, 'kept-summary')
+
+    // B3: handleAgyContinue (send_message) checks inherited writeSet against active dev shards.
+    const devA = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev A', writeSet: ['src/x.js'] })
+    assert.equal(devA.isError, false, JSON.stringify(devA.error ?? {}))
+    clients[1].finish('done A')
+    await delegation.handleAgyWait(parent, { runId: devA.value.runId })
+
+    const devB = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev B', writeSet: ['src/x.js'] })
+    assert.equal(devB.isError, false, JSON.stringify(devB.error ?? {}))
+    const contConflict = await delegation.handleAgyContinue(parent, { runId: devA.value.runId, prompt: 'Continue A' })
+    assert.equal(contConflict.isError, true)
+    assert.equal(contConflict.error.info.code, 'WRITESET_CONFLICT')
+    clients[2].finish('done B')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
   }
 })

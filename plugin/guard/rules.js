@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { isPlainObject, isRecord } from '../lib/shared.js'
+import { hasInlineAllowMarker } from './waiver.js'
 
 const PACK_FILE = fileURLToPath(new URL('../../guards/redaction-rules.json', import.meta.url))
 const HASH_FILE = fileURLToPath(new URL('../../guards/redaction-rules.sha256', import.meta.url))
@@ -632,19 +633,24 @@ function redactContextualSecretValues(text, rule) {
   let lineStart = 0
   let lineEnd = -1
   let lineBalanced = false
+  let lineAllowed = false
   return text.replace(scan, (match, quote, key, separator, single, double, bare, offset, fullText) => {
     const value = single ?? double ?? bare
     const quoted = single !== undefined || double !== undefined
+    if (typeof offset === 'number' && typeof fullText === 'string' && offset > lineEnd) {
+      lineStart = Math.max(fullText.lastIndexOf('\n', offset - 1), fullText.lastIndexOf('\r', offset - 1)) + 1
+      const nextNl = fullText.indexOf('\n', offset)
+      const nextCr = fullText.indexOf('\r', offset)
+      lineEnd = nextNl === -1
+        ? (nextCr === -1 ? fullText.length : nextCr)
+        : (nextCr === -1 ? nextNl : Math.min(nextNl, nextCr))
+      const lineText = fullText.slice(lineStart, lineEnd)
+      lineAllowed = hasInlineAllowMarker(lineText)
+      lineBalanced = hasBalancedParens(lineText)
+    }
+    if (lineAllowed) return match
     let codeContext = false
     if (!quoted && quote === '' && typeof value === 'string' && typeof offset === 'number' && typeof fullText === 'string' && isCodeExpressionShape(value)) {
-      if (offset > lineEnd) {
-        lineStart = fullText.lastIndexOf('\n', offset - 1) + 1
-        const nextNl = fullText.indexOf('\n', offset)
-        lineEnd = nextNl === -1 ? fullText.length : nextNl
-        // Paren balance is a per-line property, so compute it once per line (O(line)) and
-        // reuse it for every match on that line.
-        lineBalanced = hasBalancedParens(fullText.slice(lineStart, lineEnd))
-      }
       if (offset - lineStart <= CODE_PREFIX_MAX_SCAN) {
         const kind = codeHeadKind(fullText.slice(lineStart, offset), key, separator)
         if (kind !== null) {

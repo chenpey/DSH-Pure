@@ -1,6 +1,6 @@
 # 子代理角色（EasyDev）
 
-主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具。DSH 子代理路径（配置 `provider` 为 `'inherit'` 或 DSH provider id）立即返回派发回执并由 DSH completion notice 异步投递结果；`agy` 路径（配置 `provider: 'agy'`）立即返回 `{ runId, ... }`，由主代理用 `agy_wait` / `agy_cancel` 收取或取消，已终态后可用 `agy_continue(runId, prompt)` 在同一会话追问下一轮（回执为新的 `runId`）：
+主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具。无论 DSH 子代理路径还是 `agy` 路径均立即返回派发回执（含统一标识 `agentId`），并统一通过 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 控制生命周期；对已终态的 `agy` 运行调 `send_message(agent, message)` 会在同一会话发起下一轮追问（返回新的 `runId` / `messageId`，再用 `wait_agent` 收取）：
 
 | 语义角色 | 委派工具与配置档 | 支持 provider 路径 | 角色规范 |
 | --- | --- | --- | --- |
@@ -10,8 +10,7 @@
 | reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `agy` / DSH 子代理（默认 `agy`） | [review-bar.md](review-bar.md) |
 | researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 DSH；需 `web_search`/`web_fetch` 时用 DSH 路径） | 只读联网调研 |
 
-- DSH 子代理由 `send_message`/`list_agents`/`interrupt_agent`/`wait_agent` 监督，按角色白名单 `tools.restrict` 隔离。
-- `agy` 走 `agy acp` ACP 适配器与 `session/request_permission` 权限策略（只读角色禁写/禁命令，`dev` 限工作区与 `writeSet`/命令审核），由 `agy_wait`/`agy_cancel`/`agy_continue` 管理，禁经 `bash` 直启 `agy` CLI；推理深度固定 `inherit`（模型 slug 后缀即档位）。细则见 [agy.md](agy.md)。
+- DSH 与 `agy` 子代理统一由 `wait_agent`/`send_message`/`interrupt_agent`/`list_agents` 监督：DSH 路径按角色白名单 `tools.restrict` 隔离；`agy` 走 `agy acp` ACP 适配器与 `session/request_permission` 权限策略（只读角色禁写/禁命令，`dev` 限工作区与 `writeSet`/命令审核），禁经 `bash` 直启 `agy` CLI，推理深度固定 `inherit`（模型 slug 后缀即档位）。细则见 [agy.md](agy.md)。
 - 7 个配置档与工作流软预算（默认 `defaultDesignRounds: 2` / `defaultReviewRounds: 2`）在插件页配置卡实时热更新，详见 [environment.md](environment.md#模型与运行配置)。
 
 ## 角色共性约束

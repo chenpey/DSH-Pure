@@ -17,7 +17,9 @@
  *  - Returns ONLY counts, latencies, and token summaries — NEVER prompts,
  *    model outputs, tool outputs, or credentials.
  */
+import { getService } from './ctx-service.js'
 import { createAuditAggregator, AUDIT_TARGET_BYTES } from './lib/audit-aggregator.js'
+import { createAuditLog, defaultAuditLogPath } from './lib/audit-log.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 
 export const name = 'easydev-service'
@@ -39,5 +41,13 @@ export function apply(ctx) {
     ctx.provide('easydevService', service)
   } else {
     ctx.easydevService = service
+  }
+  if (!getService(ctx, 'easydevAuditLog')) {
+    const auditLog = createAuditLog({ filePath: defaultAuditLogPath() })
+    if (typeof ctx.provide === 'function') {
+      ctx.provide('easydevAuditLog', auditLog)
+    } else {
+      ctx.easydevAuditLog = auditLog
+    }
   }
 }

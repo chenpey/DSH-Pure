@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { apply as applyPolicy, normalizeConfig, OWN_TOOLS } from '../plugin/policy.js'
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
 test('policy normalizeConfig forbids generic subagent and run_code', () => {
   assert.throws(
@@ -844,4 +849,15 @@ test('policy warns when the sync budget is exhausted with external tools/change 
     warnings.some(w => /sync budget exhausted/.test(w) && /defer/.test(w)),
     `expected a deferred-sync warning when sync budget is exhausted, got: ${JSON.stringify(warnings)}`,
   )
+})
+
+test('cordis.patch.yml tool-policy allowlist stays aligned with OWN_TOOLS + cua_run_code (R-G)', () => {
+  const yml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  const match = yml.match(/id:\s*tool-policy[\s\S]*?allow:\n((?:\s+-\s+[a-z0-9_]+\n)+)/u)
+  assert.ok(match, 'tool-policy allow block must exist in cordis.patch.yml')
+  const patchAllow = match[1]
+    .trim()
+    .split('\n')
+    .map(line => line.replace(/^\s*-\s+/u, '').trim())
+  assert.deepEqual(patchAllow, [...OWN_TOOLS, 'cua_run_code'])
 })

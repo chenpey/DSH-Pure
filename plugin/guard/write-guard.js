@@ -14,8 +14,9 @@ import { readFileSync, statSync } from 'node:fs'
 import { isRecord } from '../lib/shared.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret } from './rules.js'
 import { cwdOf, normalizePath } from './path-guard.js'
+import { isPathGuardIgnored, stripInlineAllowLines } from './waiver.js'
 
-export function checkWritePayload(exec, pack) {
+export function checkWritePayload(exec, pack, { onWaiver = null } = {}) {
   const args = isRecord(exec?.arguments) ? exec.arguments : {}
   // Skip-only branch: disk stat/read failures or files >2MB never short-circuit the checks below.
   if (exec?.name === 'write'
@@ -75,14 +76,29 @@ export function checkWritePayload(exec, pack) {
       }
     }
   }
+  const pathIgnored = typeof args.file_path === 'string' && isPathGuardIgnored(args.file_path, cwdOf(exec))
+  let waivedByIgnore = false
+  let waivedByInline = false
   for (const text of texts) {
     // Gateway (Magpie) placeholders are reversible only inside the gateway pipeline; a
     // placeholder baked into a file can never be restored, so refuse to write it.
     if (GATEWAY_PLACEHOLDER_RE.test(text)) {
       return '写入内容包含疑似网关脱敏占位符，写入会把不可还原的占位符固化进文件，已阻断。'
     }
-    const hit = findFixedSecret(text, pack)
+    if (pathIgnored) {
+      if (typeof onWaiver === 'function' && !waivedByIgnore && findFixedSecret(text, pack)) {
+        waivedByIgnore = true
+        onWaiver({ ruleId: 'guard_ignore', summary: 'write fixed-secret waived by guard-ignore' })
+      }
+      continue
+    }
+    const stripped = stripInlineAllowLines(text)
+    const hit = findFixedSecret(stripped, pack)
     if (hit) return `写入内容包含疑似敏感凭据（${hit}），已阻断。`
+    if (typeof onWaiver === 'function' && !waivedByInline && stripped !== text && findFixedSecret(text, pack)) {
+      waivedByInline = true
+      onWaiver({ ruleId: 'inline_allow', summary: 'write fixed-secret waived by inline marker' })
+    }
   }
   return undefined
 }

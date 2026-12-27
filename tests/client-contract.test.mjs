@@ -695,7 +695,7 @@ test('persona, base rules and easydev skill require an independent review before
   assert.match(yaml, /design work is reviewed with stage: "design"/u)
   assert.match(yaml, /pasted by the user or an external source are reference only and never replace `delegate_review`/u)
   assert.match(yaml, /`nextRequiredStep`/u)
-  assert.match(yaml, /poll the same `runId` with `agy_wait` until `terminal:true`/u)
+  assert.match(yaml, /collect it with `wait_agent` until `terminal:true`/u)
   // The new bullets must keep the persona `prefix: |-` block indentation intact
   // and must not close the block early (`complete: true` stays after them).
   const lines = yaml.split('\n')

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "EasyDev",
-    "description": "EasyDev 是面向 DeepSeek Harness 的一站式 AI 工程开发套件。它把探索、设计、编码、审查与调研交给 5 个权限隔离的专职角色协作：小改动由主代理直接完成，跨模块或高风险任务自动走独立设计与独立审查。各角色可分别搭配 DSH 或 Antigravity（agy）模型，支持按北京时间分时省钱路由与限流自动切换。内置纯 JS 运行期安全护栏，拦截危险命令与凭据文件访问并实时脱敏工具输出；同时自动同步全局工程规范，内置全栈开发编排与多路并行深度调研技能。安装：dsh plugin --profile desktop add github:chenpey/easydev；更新：dsh plugin --profile desktop exec easydev-update；卸载：dsh plugin --profile desktop exec easydev-uninstall --apply。",
+    "description": "面向 DeepSeek Harness 的一站式 AI 工程开发套件——将探索、设计、编码、审查与调研交给专职角色协作，配合多模型分时省钱路由与全链路安全护栏，让复杂开发更稳、更快、更省。",
     "detail": "DETAIL.md"
   }
 }

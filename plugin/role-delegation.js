@@ -4,7 +4,7 @@
  *
  * Three layers, deliberately separated:
  *  - `plugin/lib/delegation-boundary.js` — stateless boundary: role tables,
- *    argument validation, tool result envelopes and the 9 tool definitions;
+ *    argument validation, tool result envelopes and the 6 tool definitions;
  *  - `plugin/lib/dsh-subagent-provider.js` — DSH native subagent provider
  *    (`agent/created` truth table, `subagents.startActivation` dispatch);
  *  - `plugin/lib/agy-subagent-provider.js` — agy provider facade over the
@@ -23,19 +23,24 @@ import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
   buildDelegationTools,
+  findWriteSetConflicts,
   makeJsonToolResult,
   makeToolError,
+  resolveDelegationScope,
   resolveRoleForArgs,
 } from './lib/delegation-boundary.js'
 import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
+import { createRouteBreaker } from './lib/route-breaker.js'
 import { registerAgyFeed } from './lib/agy-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
+import { createUnifiedControlMiddleware } from './lib/unified-control.js'
 
 export const name = 'easydev-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
 // and resolved through ctx.get() at call time.
 export const inject = ['tools', 'easydevConfig', 'easydevStateStore', 'easydevService']
+export const DEFAULT_MAX_FAILOVER_ATTEMPTS = 4
 export { DEFAULT_MAX_ACTIVE_SHARDS, REVIEW_ROLES, ROLE_TOOL_ALLOWLISTS, resolveRoleForArgs }
 
 export function createRoleDelegation(ctx, internals = {}) {
@@ -47,7 +52,15 @@ export function createRoleDelegation(ctx, internals = {}) {
     && (!Number.isInteger(maxActiveShardsOverride) || maxActiveShardsOverride < 1 || maxActiveShardsOverride > 20)) {
     throw new Error(`easydev role-delegation: maxActiveShards must be an integer in 1..20, got ${String(maxActiveShardsOverride)}`)
   }
+  const maxFailoverAttempts = internals.maxFailoverAttempts ?? DEFAULT_MAX_FAILOVER_ATTEMPTS
+  if (!Number.isInteger(maxFailoverAttempts) || maxFailoverAttempts < 1 || maxFailoverAttempts > 20) {
+    throw new Error(`easydev role-delegation: maxFailoverAttempts must be an integer in 1..20, got ${String(maxFailoverAttempts)}`)
+  }
+  const routeBreaker = internals.routeBreaker ?? createRouteBreaker({ now })
+  const canAttempt = typeof internals.canAttempt === 'function' ? internals.canAttempt : null
+  const getAuditLog = () => internals.auditLog ?? getService(ctx, 'easydevAuditLog') ?? null
   const pendingDispatches = new Map()
+  const pendingWriteSets = new Map()
   const dispatchLocks = new Map()
 
   const withDispatchLock = (sessionId, fn) => {
@@ -117,12 +130,30 @@ export function createRoleDelegation(ctx, internals = {}) {
     return agyBindings.find(binding => binding.model === hint.model) ?? agyBindings[0]
   }
 
+  const onAgySettled = ({ provider, model, status, errorCode }) => {
+    const binding = { provider: provider ?? 'agy', model: model ?? '' }
+    if (status === 'completed') {
+      routeBreaker.recordSuccess(binding)
+      return
+    }
+    // User cancellations and non-routing failures (e.g. tool denials) must never
+    // trip the model circuit breaker; only structured timeout/failover codes count.
+    if (status !== 'timed_out' && status !== 'failed') return
+    const code = errorCode || (status === 'timed_out' ? 'AGY_TIMEOUT' : '')
+    if (!code) return
+    const envelope = { code, message: '' }
+    if (isFailoverError(envelope)) {
+      routeBreaker.recordFailure(binding, envelope, now())
+    }
+  }
+
   const agy = createAgySubagentProvider({
     getStore,
     now,
     agyBin: internals.agyBin,
     clientFactory: internals.agyClientFactory,
     roleConfigFor,
+    onRunSettled: onAgySettled,
   })
 
   const countActiveShards = async parentSessionId => {
@@ -152,12 +183,11 @@ export function createRoleDelegation(ctx, internals = {}) {
 
   /**
    * Reserve one in-flight shard slot for `parentSessionId` under the dispatch
-   * lock. Returns the fail-closed error (if any) plus an idempotent release.
-   * Routing takes one slot per attempt: `agy` registers its handle before
-   * `start()` and deletes it again when start fails, so without a fresh
-   * reservation a failover retry would break the `maxActiveShards` cap.
+   * lock, and (when `incomingWriteSet` is provided) verify that it does not
+   * overlap any currently active or pending `dev` shard's `writeSet`.
+   * Returns the fail-closed error (if any) plus an idempotent release.
    */
-  const reserveShardSlot = async (parentSessionId, maxActiveShards) => {
+  const reserveShardSlot = async (parentSessionId, maxActiveShards, incomingWriteSet = null) => {
     let slotError = null
     let releasePending = null
     await withDispatchLock(parentSessionId, async () => {
@@ -178,7 +208,46 @@ export function createRoleDelegation(ctx, internals = {}) {
         )
         return
       }
+      if (incomingWriteSet && Array.isArray(incomingWriteSet.writeSet) && incomingWriteSet.writeSet.length > 0) {
+        let activeEntries
+        try {
+          const [activeDshWs, activeAgyWs] = await Promise.all([
+            dsh.listActiveWriteSets(parentSessionId),
+            Promise.resolve(agy.listActiveWriteSets(parentSessionId)),
+          ])
+          const pendingWs = [...(pendingWriteSets.get(parentSessionId) ?? [])]
+          activeEntries = [...activeDshWs, ...activeAgyWs, ...pendingWs]
+        } catch (error) {
+          slotError = makeToolError(
+            `Storage unavailable while checking parallel writeSet overlap: ${error instanceof Error ? error.message : String(error)}`,
+            'STORAGE_ERROR',
+          )
+          return
+        }
+        const conflicts = findWriteSetConflicts(incomingWriteSet.writeSet, incomingWriteSet.cwd, activeEntries)
+        if (conflicts.length > 0) {
+          const detail = conflicts
+            .slice(0, 5)
+            .map(c => `${c.incoming} 冲突于在途分片 ${c.ownerId ?? 'pending'} (${c.existing})`)
+            .join('；')
+          slotError = makeToolError(
+            `并行分片 writeSet 重叠，拒绝派发（防止并发覆盖）：${detail}。请等待在途分片完成或拆分为互不相交的写集。`,
+            'WRITESET_CONFLICT',
+          )
+          return
+        }
+      }
       pendingDispatches.set(parentSessionId, (pendingDispatches.get(parentSessionId) ?? 0) + 1)
+      let pendingWsToken = null
+      if (incomingWriteSet && Array.isArray(incomingWriteSet.writeSet) && incomingWriteSet.writeSet.length > 0) {
+        pendingWsToken = { id: 'pending', writeSet: incomingWriteSet.writeSet, cwd: incomingWriteSet.cwd }
+        let set = pendingWriteSets.get(parentSessionId)
+        if (!set) {
+          set = new Set()
+          pendingWriteSets.set(parentSessionId, set)
+        }
+        set.add(pendingWsToken)
+      }
       // Release exactly once, either as soon as the dispatch is registered
       // in handlesMap (so it is not double-counted) or in finally.
       let released = false
@@ -188,6 +257,13 @@ export function createRoleDelegation(ctx, internals = {}) {
         const next = (pendingDispatches.get(parentSessionId) ?? 1) - 1
         if (next <= 0) pendingDispatches.delete(parentSessionId)
         else pendingDispatches.set(parentSessionId, next)
+        if (pendingWsToken !== null) {
+          const set = pendingWriteSets.get(parentSessionId)
+          if (set) {
+            set.delete(pendingWsToken)
+            if (set.size === 0) pendingWriteSets.delete(parentSessionId)
+          }
+        }
       }
     })
     return { slotError, releasePending }
@@ -209,49 +285,167 @@ export function createRoleDelegation(ctx, internals = {}) {
     return String(input)
   }
 
+  const failureCodeOf = input => (
+    input && typeof input === 'object'
+      ? (input.error?.info?.code ?? input.code ?? '')
+      : ''
+  )
+
+  const resolveIncomingWriteSet = (agent, role, args) => {
+    if (role !== 'dev') return null
+    if (args?.writeSet === undefined || args?.writeSet === null) return null
+    if (typeof args?.prompt !== 'string' || args.prompt.trim().length === 0) return null
+    const scope = resolveDelegationScope(agent, role, args)
+    if (!scope.ok || !Array.isArray(scope.writeSet) || scope.writeSet.length === 0) return null
+    return { writeSet: scope.writeSet, cwd: scope.cwd }
+  }
+
   /**
-   * `provider: 'auto'`: resolve the route on this call, then try the entries
-   * available now in configured order (first = preferred, rest = failover).
-   * Each attempt gets its own reservation and a frozen provider-ready binding; a
-   * quota/unavailability failure moves on to the next available entry, anything
-   * else returns immediately. `agy` can only fail over on startup failures
-   * (`AGY_START_FAILED`): once it returns a success envelope the run settles
-   * asynchronously, so later runtime failures are not switchable within this
-   * call. Every call re-resolves, so the next delegation starts from the first
-   * available entry (`ordered[0]`) again.
+   * `provider: 'auto'`: resolve the route on this call, filter out vetoed or
+   * cooling-down bindings (failing open when every candidate is cooling down),
+   * and try up to `maxFailoverAttempts` bindings in configured order.
    */
-  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards) => {
+  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet) => {
+    const startedAt = now()
     const cfg = getConfig()
     const plan = resolveRouting({
       roleConfig: roleCfg,
       models: cfg.get()?.models ?? {},
-      nowMs: now(),
+      nowMs: startedAt,
       role: effectiveRole,
     })
     if (!plan.ok) {
+      getAuditLog()?.recordRouting?.({
+        sessionId: parentSessionId,
+        role: effectiveRole,
+        logicalModel: roleCfg.model ?? '',
+        attempts: [],
+        resolved: null,
+        failoverCount: 0,
+        totalLatencyMs: 0,
+        status: 'error',
+      })
       return makeToolError(plan.message, `ROUTING_${plan.code}`)
     }
+    const selection = routeBreaker.selectCandidates(plan.trace.ordered, { nowMs: startedAt, canAttempt })
+    if (selection.candidates.length === 0) {
+      getAuditLog()?.recordRouting?.({
+        sessionId: parentSessionId,
+        role: effectiveRole,
+        logicalModel: plan.trace.logicalModel,
+        attempts: selection.vetoed.map(b => ({
+          provider: b.provider,
+          model: b.model,
+          outcome: 'vetoed',
+          code: 'ROUTING_CANDIDATE_VETOED',
+        })),
+        resolved: null,
+        failoverCount: 0,
+        totalLatencyMs: Math.max(0, now() - startedAt),
+        status: 'error',
+      })
+      return makeToolError(
+        `模型路由：角色 ${effectiveRole} 的逻辑模型 "${roleCfg.model}" 所有候选均被策略否决`,
+        'ROUTING_ALL_CANDIDATES_VETOED',
+      )
+    }
+    const candidates = selection.candidates.slice(0, maxFailoverAttempts)
     const failures = []
-    for (const binding of plan.trace.ordered) {
-      const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards)
-      if (slotError) return slotError
+    const attempts = []
+    let failoverCount = 0
+    for (const binding of candidates) {
+      const attemptStart = now()
+      const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
+      if (slotError) {
+        getAuditLog()?.recordRouting?.({
+          sessionId: parentSessionId,
+          role: effectiveRole,
+          logicalModel: plan.trace.logicalModel,
+          attempts,
+          resolved: null,
+          failoverCount,
+          totalLatencyMs: Math.max(0, now() - startedAt),
+          status: 'error',
+        })
+        return slotError
+      }
       try {
         const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending)
-        if (!result?.isError) return result
-        if (!isFailoverError(result)) return result
+        const latencyMs = Math.max(0, now() - attemptStart)
+        if (!result?.isError) {
+          // For agy, settlement runs asynchronously and calls recordSuccess on actual
+          // completion (avoids erasing a fast settle failure in a microtask race).
+          if (binding.provider !== 'agy') routeBreaker.recordSuccess(binding)
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'ok', latencyMs })
+          getAuditLog()?.recordRouting?.({
+            sessionId: parentSessionId,
+            role: effectiveRole,
+            logicalModel: plan.trace.logicalModel,
+            attempts,
+            resolved: { provider: binding.provider, model: binding.model },
+            failoverCount,
+            totalLatencyMs: Math.max(0, now() - startedAt),
+            status: 'ok',
+          })
+          return result
+        }
+        const code = failureCodeOf(result)
+        if (!isFailoverError(result)) {
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code, latencyMs })
+          getAuditLog()?.recordRouting?.({
+            sessionId: parentSessionId,
+            role: effectiveRole,
+            logicalModel: plan.trace.logicalModel,
+            attempts,
+            resolved: null,
+            failoverCount,
+            totalLatencyMs: Math.max(0, now() - startedAt),
+            status: 'error',
+          })
+          return result
+        }
+        routeBreaker.recordFailure(binding, result, now())
+        attempts.push({ provider: binding.provider, model: binding.model, outcome: 'failover', code, latencyMs })
+        failoverCount++
         failures.push(`${binding.provider}/${binding.model} → ${describeFailure(result)}`)
       } catch (error) {
+        const latencyMs = Math.max(0, now() - attemptStart)
+        const code = failureCodeOf(error)
         if (!isFailoverError(error)) {
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code, latencyMs })
+          getAuditLog()?.recordRouting?.({
+            sessionId: parentSessionId,
+            role: effectiveRole,
+            logicalModel: plan.trace.logicalModel,
+            attempts,
+            resolved: null,
+            failoverCount,
+            totalLatencyMs: Math.max(0, now() - startedAt),
+            status: 'error',
+          })
           return makeToolError(
             `角色 ${effectiveRole} 的候选 ${binding.provider}/${binding.model} 派发失败：${error instanceof Error ? error.message : String(error)}`,
             'DELEGATION_ERROR',
           )
         }
+        routeBreaker.recordFailure(binding, error, now())
+        attempts.push({ provider: binding.provider, model: binding.model, outcome: 'failover', code, latencyMs })
+        failoverCount++
         failures.push(`${binding.provider}/${binding.model} → ${describeFailure(error)}`)
       } finally {
         releasePending?.()
       }
     }
+    getAuditLog()?.recordRouting?.({
+      sessionId: parentSessionId,
+      role: effectiveRole,
+      logicalModel: plan.trace.logicalModel,
+      attempts,
+      resolved: null,
+      failoverCount,
+      totalLatencyMs: Math.max(0, now() - startedAt),
+      status: 'error',
+    })
     return makeToolError(
       `模型路由：角色 ${effectiveRole} 的逻辑模型 "${roleCfg.model}" 全部候选均失败（${failures.join('；')}）`,
       'ROUTING_ALL_CANDIDATES_FAILED',
@@ -276,11 +470,13 @@ export function createRoleDelegation(ctx, internals = {}) {
       return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')
     }
 
+    const incomingWriteSet = resolveIncomingWriteSet(agent, effectiveRole, args)
+
     if (roleCfg.provider === 'auto') {
-      return dispatchRoutedRole(agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards)
+      return dispatchRoutedRole(agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet)
     }
 
-    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards)
+    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
     if (slotError) return slotError
     try {
       return await dispatchWithBinding(agent, effectiveRole, roleCfg, args, signal, releasePending)
@@ -310,7 +506,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     // empty prompt must report INVALID_ARGS, not CONCURRENCY_LIMIT_REACHED.
     const argsError = agy.validateContinueArgs(args)
     if (argsError !== null) return argsError
-    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards)
+    const incomingWriteSet = agy.getContinueWriteSet?.(parentSessionId, args?.runId) ?? null
+    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
     if (slotError) return slotError
     try {
       return await agy.continue(agent, args, releasePending)
@@ -338,12 +535,20 @@ export function createRoleDelegation(ctx, internals = {}) {
 
   return {
     get activeHandles() { return getHandles() },
+    routeBreaker,
     onAgentCreated: dsh.onAgentCreated,
     dispatchRole,
     handleGetConfig,
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
     handleAgyContinue,
+    resolveAgyTarget: (parentSessionId, agentRef) => agy.resolveTarget(parentSessionId, agentRef),
+    listAgyAgentRows: parentSessionId => agy.listAgentRows(parentSessionId),
+    hasAgyPendingOrActive: parentSessionId => agy.hasPendingOrActive(parentSessionId),
+    activeAgySummaries: parentSessionId => agy.activeSummaries(parentSessionId),
+    collectSettledAgyRuns: (parentSessionId, maxBytes) => agy.collectSettledRuns(parentSessionId, maxBytes),
+    waitAnyAgy: options => agy.waitAny(options),
+    countActiveDsh: parentSessionId => dsh.countActive(parentSessionId),
     listAgyRuns: parentSessionId => agy.listRuns(parentSessionId),
     cancelAgyRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     abortAgyRuns: () => agy.abortAll(),
@@ -369,7 +574,11 @@ export function apply(ctx) {
   // Register `agent/created` listener (serial awaited before step 1)
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
 
-  // Register the 9 tools: 5 role delegation tools + easydev_get_config + agy_wait / agy_cancel / agy_continue
+  // Bridge DSH's 4 native subagent control tools across both DSH and agy runs.
+  const disposeUnifiedControl = ctx.on('tools/execute', createUnifiedControlMiddleware({ delegation }))
+  if (typeof disposeUnifiedControl === 'function') disposers.push(disposeUnifiedControl)
+
+  // Register the 6 tools: 5 role delegation tools + easydev_get_config
   if (tools && typeof tools.register === 'function') {
     for (const definition of buildDelegationTools(delegation)) {
       disposers.push(tools.register(definition))

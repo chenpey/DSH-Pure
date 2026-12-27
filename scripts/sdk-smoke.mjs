@@ -206,11 +206,11 @@ try {
   const tools = new Set(Array.isArray(surface.tools) ? surface.tools : [])
   for (const required of [
     'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-    'easydev_get_config', 'agy_wait', 'agy_cancel',
+    'easydev_get_config', 'wait_agent', 'send_message', 'interrupt_agent', 'list_agents',
   ]) {
     if (!tools.has(required)) throw new Error(`live tool surface missing required tool: ${required}`)
   }
-  for (const forbidden of ['subagent', 'run_code']) {
+  for (const forbidden of ['subagent', 'run_code', 'agy_wait', 'agy_cancel', 'agy_continue']) {
     if (tools.has(forbidden)) throw new Error(`live tool surface exposes forbidden tool: ${forbidden}`)
   }
   if (!surface.orphanProbe || surface.orphanProbe.rejected !== true) {

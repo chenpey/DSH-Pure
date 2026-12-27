@@ -5,6 +5,7 @@
 import { isRecord } from '../lib/shared.js'
 import { sanitizeContent, sanitizeErrorObject, sanitizeJson } from './rules.js'
 import { cwdOf, isSensitivePath } from './path-guard.js'
+import { isPathGuardIgnored } from './waiver.js'
 
 const LOCAL_CONTENT_TOOLS = new Set([
   'read', 'read_image', 'grep', 'glob', 'bash', 'write', 'edit', 'skill', 'cua_run_code',
@@ -50,13 +51,13 @@ function filterSensitivePaths(tool, value, cwd, pack) {
  *  - `{ kind: 'value', value, content?, meta? }`  (`content`/`meta` only in `execute` mode)
  *  - `{ kind: 'content', content?, error? }`      (`error` only in `execute` mode; `content` always set in `post-execute` mode)
  */
-export function evaluateToolResult({ exec, result, candidate, pack, logger, mode }) {
+export function evaluateToolResult({ exec, result, candidate, pack, logger, mode, onWaiver = null }) {
   const tool = exec?.name
   const isLocal = LOCAL_CONTENT_TOOLS.has(tool)
   const isWeb = WEB_CONTENT_TOOLS.has(tool)
   if (!isLocal && !isWeb) return { kind: 'unsupported' }
   if (pack === undefined) return { kind: 'withhold', reason: 'redaction rules are unavailable' }
-  const patterns = isLocal ? pack.local : pack.web
+  let patterns = isLocal ? pack.local : pack.web
   const cwd = cwdOf(exec)
   try {
     const args = isRecord(exec?.arguments) ? exec.arguments : {}
@@ -65,6 +66,12 @@ export function evaluateToolResult({ exec, result, candidate, pack, logger, mode
       const inputPath = typeof value?.path === 'string' ? value.path : args.file_path
       if (typeof inputPath === 'string' && isSensitivePath(inputPath, cwd, pack)) {
         return { kind: 'withhold', reason: 'sensitive path' }
+      }
+      if (tool === 'read' && typeof inputPath === 'string' && isPathGuardIgnored(inputPath, cwd)) {
+        patterns = pack.web
+        if (typeof onWaiver === 'function') {
+          onWaiver({ ruleId: 'guard_ignore', summary: 'read contextual rules waived by guard-ignore' })
+        }
       }
     }
     if (tool === 'grep' || tool === 'glob') {

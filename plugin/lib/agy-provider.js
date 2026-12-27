@@ -26,7 +26,7 @@ export const SETTLED_MAX_HANDLES = 32
 export const AGY_OVERFLOW_RETENTION_MS = 24 * 60 * 60_000
 // shortcut: 最近 20 条, 升级触发为需要分页
 export const AGY_UI_HISTORY_LIMIT = 20
-// 侧边栏卡片只显示纯文本摘要，完整 text 留在 agy_wait 结果里。
+// 侧边栏卡片只显示纯文本摘要，完整 text 留在 wait_agent 结果里。
 export const AGY_UI_OUTPUT_SUMMARY_CHARS = 400
 
 const FENCE_RE = /```json\s*([\s\S]*?)```/gi
@@ -268,6 +268,7 @@ export function createAgyProvider(options = {}) {
     composeFollowUpPrompt = null,
     composeRecoveryPrompt = null,
     sanitizeText = null,
+    onRunSettled = null,
     overflowDir = defaultOverflowDir(),
   } = options
 
@@ -489,14 +490,28 @@ export function createAgyProvider(options = {}) {
       handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
     }
 
+    if (typeof onRunSettled === 'function') {
+      try {
+        onRunSettled({
+          runId: handle.runId,
+          role: handle.role,
+          provider: 'agy',
+          model: handle.model,
+          status: handle.status,
+          errorCode: handle.failureCode ?? null,
+          warnings: handle.result?.warnings ?? [],
+        })
+      } catch { /* best-effort */ }
+    }
+
     handle.resolveSettled(handle.result)
     pruneSettledHandles()
   }
 
   const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null }) => {
-    // A follow-up round (`agy_continue`) resumes the same agy conversation: its
-    // role, mode, cwd, writeSet scope and slug must come from the settled source
-    // handle, never from the caller.
+    // A follow-up round (`send_message` / `handleAgyContinue`) resumes the same
+    // agy conversation: its role, mode, cwd, writeSet scope, name and slug must
+    // come from the settled source handle, never from the caller.
     if (continueFrom) {
       role = continueFrom.role
       mode = continueFrom.mode
@@ -510,6 +525,15 @@ export function createAgyProvider(options = {}) {
     const runMode = mode ?? role
     const slug = roleSlug ?? ROLE_SLUGS[role] ?? role
     const runId = `agy-${slug}-${randomUUID()}`
+    let resolvedName = null
+    if (continueFrom) {
+      resolvedName = continueFrom.name ?? null
+    } else if (args?.name !== undefined && args?.name !== null && args?.name !== '') {
+      if (typeof args.name !== 'string' || !/^[a-z][a-z0-9-]{0,31}$/u.test(args.name) || args.name === 'lead') {
+        return makeToolError('name must match /^[a-z][a-z0-9-]{0,31}$/ and cannot be "lead"', 'INVALID_ARGS')
+      }
+      resolvedName = args.name
+    }
     const parentSessionId = agent?.session?.id ?? agent?.id
     if (!parentSessionId) return makeToolError('缺少父会话 ID，无法派发 agy 运行', 'MISSING_PARENT_SESSION')
 
@@ -550,14 +574,15 @@ export function createAgyProvider(options = {}) {
     startupDeadlinePromise.catch(() => {})
 
     const handle = {
-      runId, role, roleSlug: slug, mode: runMode, model, cwd, parentSessionId,
+      runId, name: resolvedName, role, roleSlug: slug, mode: runMode, model, cwd, parentSessionId,
       status: 'running', client, startedAt, settledAt: null, deadlineAt: null,
       result: null, settled: settledPromise, resolveSettled,
+      collected: false,
       effectModel: null, effectThoughtLevel: null,
       warnings: [], overrideStatus: null, cancelRequested: false, failureCode: null,
       hasSpecRef: effectiveHasSpecRef, deadlineTimer: null, forceKillTimer: null,
       rejectStartupDeadline,
-      // Continuation state: `acpSessionId` is what `agy_continue` resumes, and
+      // Continuation state: `acpSessionId` is what follow-up rounds resume, and
       // `round` / `continuedFrom` record which follow-up round this run is.
       writeSet: writeSet ?? null,
       acpSessionId: null,
@@ -605,11 +630,11 @@ export function createAgyProvider(options = {}) {
       await Promise.race([
         (async () => {
           await client.start()
-          // Capture the ACP session id that a later `agy_continue` will resume.
+          // Capture the ACP session id that a later follow-up round will resume.
           const startedSessionId = client.state?.sessionId
           handle.acpSessionId = typeof startedSessionId === 'string' && startedSessionId !== '' ? startedSessionId : null
           if (handle.acpSessionId === null) {
-            handle.warnings.push('agy 未回报 ACP sessionId，本次运行无法续聊（agy_continue 不可用）')
+            handle.warnings.push('agy 未回报 ACP sessionId，本次运行无法续聊（send_message 续聊不可用）')
           }
           await client.setMode('default')
           const currentModeId = client.state?.currentModeId
@@ -791,6 +816,9 @@ export function createAgyProvider(options = {}) {
         },
         error => {
           if (isSettled(handle)) return
+          if (!handle.cancelRequested && !handle.overrideStatus && typeof error?.code === 'string' && error.code.trim() !== '') {
+            handle.failureCode = error.code.trim()
+          }
           const msg = error instanceof Error ? error.message : String(error)
           settle(handle, handle.overrideStatus ?? (handle.cancelRequested ? 'canceled' : 'failed'), `agy 运行异常结束：${msg}`)
         },
@@ -798,6 +826,8 @@ export function createAgyProvider(options = {}) {
 
     return makeJsonToolResult({
       runId,
+      agentId: runId,
+      ...(handle.name ? { name: handle.name } : {}),
       role,
       mode: runMode,
       provider: 'agy',
@@ -824,7 +854,10 @@ export function createAgyProvider(options = {}) {
       return makeToolError('该 agy 运行不属于当前会话，拒绝访问', 'AGY_OWNERSHIP_DENIED')
     }
 
-    if (isSettled(handle)) return makeJsonToolResult(compactForHandle(handle))
+    if (isSettled(handle)) {
+      handle.collected = true
+      return makeJsonToolResult(compactForHandle(handle))
+    }
 
     const dedupPayload = hint => makeJsonToolResult({
       runId,
@@ -860,6 +893,7 @@ export function createAgyProvider(options = {}) {
     }
     if (isSettled(handle)) {
       waitDedup.delete(runId)
+      handle.collected = true
       return makeJsonToolResult(compactForHandle(handle))
     }
 
@@ -891,6 +925,8 @@ export function createAgyProvider(options = {}) {
       return makeToolError('该 agy 运行不属于当前会话，拒绝取消', 'AGY_OWNERSHIP_DENIED')
     }
     if (isSettled(handle) || TERMINAL_STATUSES.has(handle.status)) {
+      // Do NOT mark `collected = true` here: an idempotent interrupt on an already-settled
+      // run must not discard its uncollected terminal result before `wait_agent` drains it.
       return makeJsonToolResult({ runId, status: handle.status, terminal: true, canceled: false, idempotent: true })
     }
 
@@ -907,6 +943,7 @@ export function createAgyProvider(options = {}) {
       try { handle.client.forceKill() } catch { /* best-effort */ }
       settle(handle, 'canceled')
     }
+    handle.collected = true
     return makeJsonToolResult({ runId, status: 'canceled', terminal: true, canceled: true })
   }
 
@@ -923,6 +960,8 @@ export function createAgyProvider(options = {}) {
         model: handle.model,
         effectModel: handle.effectModel,
         effectThoughtLevel: handle.effectThoughtLevel,
+        cwd: handle.cwd,
+        writeSet: handle.writeSet,
         startedAt: handle.startedAt,
         elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
         ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
@@ -1070,7 +1109,7 @@ export function createAgyProvider(options = {}) {
       return makeToolError('该 agy 运行不属于当前会话，拒绝续聊', 'AGY_OWNERSHIP_DENIED')
     }
     if (!isSettled(prev)) {
-      return makeToolError(`agy 运行仍在途（${sourceRunId}），请先 agy_wait 至终态再续聊`, 'AGY_RUN_NOT_TERMINAL')
+      return makeToolError(`agy 运行仍在途（${sourceRunId}），请先 wait_agent 至终态再续聊`, 'AGY_RUN_NOT_TERMINAL')
     }
     const acpSessionId = typeof prev.acpSessionId === 'string' && prev.acpSessionId !== '' ? prev.acpSessionId : null
     if (acpSessionId === null) {
@@ -1109,7 +1148,7 @@ export function createAgyProvider(options = {}) {
     // the same agy session must fail fast instead of forking a parallel round.
     if (activeSessions.has(acpSessionId)) {
       return makeToolError(
-        `该 agy 会话已有在途追问（${acpSessionId}），请先 agy_wait 至其终态后再续聊`,
+        `该 agy 会话已有在途追问（${acpSessionId}），请先 wait_agent 至其终态后再续聊`,
         'AGY_RUN_NOT_TERMINAL',
       )
     }
@@ -1145,6 +1184,213 @@ export function createAgyProvider(options = {}) {
     }
   }
 
+  /**
+   * Resolve a unified control-plane `agent` reference (`send_message` /
+   * `interrupt_agent`) against agy handles. Matches exact runId, alias `name`
+   * owned by `parentSessionId` (latest round wins), or any `agy-` prefixed id
+   * so evicted/unknown agy ids report AGY_RUN_NOT_FOUND instead of falling
+   * through to DSH.
+   */
+  const AGY_RUN_ID_RE = /^agy-(?:design|dev|review|scout|design-review|standalone-review)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+
+  const resolveTarget = (parentSessionId, agentRef) => {
+    if (typeof agentRef !== 'string') return { matched: false }
+    const ref = agentRef.trim()
+    if (ref.length === 0) return { matched: false }
+    pruneSettledHandles()
+    const direct = handles.get(ref)
+    if (direct) {
+      return direct.parentSessionId === parentSessionId
+        ? { matched: true, runId: ref }
+        : { matched: false }
+    }
+    let bestByName = null
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId) continue
+      if (handle.name !== ref) continue
+      if (
+        bestByName === null
+        || (handle.round ?? 1) > (bestByName.round ?? 1)
+        || ((handle.round ?? 1) === (bestByName.round ?? 1) && handle.startedAt > bestByName.startedAt)
+      ) {
+        bestByName = handle
+      }
+    }
+    if (bestByName !== null) return { matched: true, runId: bestByName.runId }
+    if (AGY_RUN_ID_RE.test(ref)) return { matched: true, runId: ref }
+    return { matched: false }
+  }
+
+  const listAgentRows = (parentSessionId) => {
+    pruneSettledHandles()
+    const bySession = new Map()
+    const standalone = []
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId) continue
+      if (typeof handle.acpSessionId === 'string' && handle.acpSessionId !== '') {
+        const existing = bySession.get(handle.acpSessionId)
+        if (
+          !existing
+          || (handle.round ?? 1) > (existing.round ?? 1)
+          || ((handle.round ?? 1) === (existing.round ?? 1) && handle.startedAt > existing.startedAt)
+        ) {
+          bySession.set(handle.acpSessionId, handle)
+        }
+      } else {
+        standalone.push(handle)
+      }
+    }
+    const latestHandles = [...bySession.values(), ...standalone]
+    latestHandles.sort((a, b) => {
+      const aActive = !isSettled(a) && !TERMINAL_STATUSES.has(a.status)
+      const bActive = !isSettled(b) && !TERMINAL_STATUSES.has(b.status)
+      if (aActive !== bActive) return aActive ? -1 : 1
+      return b.startedAt - a.startedAt
+    })
+    const nowMs = now()
+    return latestHandles.map(handle => {
+      const settled = isSettled(handle)
+      const status = settled ? handle.status : 'running'
+      const safeAlias = handle.name ? String(handle.name).replace(/[\r\n]+/gu, ' ') : null
+      const description = [
+        `agy/${handle.role}`,
+        safeAlias ? `alias=${safeAlias}` : null,
+        handle.effectModel || handle.model || null,
+        handle.round > 1 ? `round=${handle.round}` : null,
+        settled
+          ? (handle.collected ? 'collected' : 'uncollected')
+          : `${Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000))}s`,
+      ].filter(Boolean).join(', ')
+      return {
+        name: handle.runId,
+        status,
+        description,
+        provider: 'agy',
+        runId: handle.runId,
+        role: handle.role,
+        ...(handle.name ? { alias: handle.name } : {}),
+      }
+    })
+  }
+
+  const hasPendingOrActive = (parentSessionId) => {
+    pruneSettledHandles()
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId) continue
+      if (!isSettled(handle) && !TERMINAL_STATUSES.has(handle.status)) return true
+      if (isSettled(handle) && handle.collected !== true) return true
+    }
+    return false
+  }
+
+  const activeSummaries = (parentSessionId) => {
+    const nowMs = now()
+    const out = []
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId) continue
+      if (isSettled(handle) || TERMINAL_STATUSES.has(handle.status)) continue
+      out.push({
+        runId: handle.runId,
+        agentId: handle.runId,
+        ...(handle.name ? { name: handle.name } : {}),
+        role: handle.role,
+        status: 'running',
+        elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
+        toolCallCount: toolCallCountOf(handle),
+        lastToolLabel: lastToolLabelOf(handle.client),
+      })
+    }
+    return out
+  }
+
+  const collectSettledRuns = (parentSessionId, maxBytes = AGY_RUN_DEFAULTS.resultMaxBytes) => {
+    pruneSettledHandles()
+    const uncollected = []
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId) continue
+      if (isSettled(handle) && handle.collected !== true) uncollected.push(handle)
+    }
+    if (uncollected.length === 0) return { results: [], remaining: 0 }
+    uncollected.sort((a, b) => (a.settledAt ?? 0) - (b.settledAt ?? 0))
+    const results = []
+    for (const handle of uncollected) {
+      const compacted = compactForHandle(handle)
+      if (results.length > 0 && byteLength([...results, compacted]) > maxBytes) break
+      results.push(compacted)
+      handle.collected = true
+      waitDedup.delete(handle.runId)
+    }
+    return { results, remaining: uncollected.length - results.length }
+  }
+
+  const getContinueWriteSet = (parentSessionId, runId) => {
+    if (typeof runId !== 'string' || runId.trim().length === 0) return null
+    pruneSettledHandles()
+    const source = handles.get(runId.trim())
+    if (!source || source.parentSessionId !== parentSessionId) return null
+    if (source.role !== 'dev' || !Array.isArray(source.writeSet) || source.writeSet.length === 0) return null
+    return { writeSet: source.writeSet, cwd: source.cwd ?? null }
+  }
+
+  const waitAny = async ({ parentSessionId, timeoutMs = 30_000, signal = null } = {}) => {
+    // Match DSH native wait_agent upper bound (3,600,000 ms) so mixed waits never
+    // time out prematurely on the agy side.
+    const clampedMs = Math.min(
+      3_600_000,
+      Math.max(50, Math.round(typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) ? timeoutMs : 30_000)),
+    )
+    const immediate = collectSettledRuns(parentSessionId)
+    if (immediate.results.length > 0) {
+      return {
+        timedOut: false,
+        results: immediate.results,
+        remaining: immediate.remaining,
+        running: activeSummaries(parentSessionId),
+      }
+    }
+    const active = []
+    for (const handle of handles.values()) {
+      if (handle.parentSessionId !== parentSessionId) continue
+      if (!isSettled(handle) && !TERMINAL_STATUSES.has(handle.status)) active.push(handle)
+    }
+    if (active.length === 0) {
+      return { timedOut: false, results: [], remaining: 0, running: [] }
+    }
+    if (signal?.aborted) {
+      return { aborted: true, timedOut: false, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
+    }
+    const timer = cancellableSleep(clampedMs)
+    let onAbort = null
+    const racers = [Promise.race(active.map(h => h.settled)), timer.promise]
+    if (signal && typeof signal.addEventListener === 'function') {
+      racers.push(new Promise(resolve => {
+        onAbort = () => resolve()
+        signal.addEventListener('abort', onAbort, { once: true })
+      }))
+    }
+    try {
+      await Promise.race(racers)
+    } finally {
+      timer.cancel()
+      if (onAbort && signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort)
+      }
+    }
+    if (signal?.aborted) {
+      return { aborted: true, timedOut: false, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
+    }
+    const after = collectSettledRuns(parentSessionId)
+    if (after.results.length > 0) {
+      return {
+        timedOut: false,
+        results: after.results,
+        remaining: after.remaining,
+        running: activeSummaries(parentSessionId),
+      }
+    }
+    return { timedOut: true, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
+  }
+
   const disposeAll = () => {
     for (const handle of handles.values()) {
       if (isSettled(handle)) {
@@ -1164,6 +1410,13 @@ export function createAgyProvider(options = {}) {
     handleAgyCancel,
     handleAgyContinue,
     validateAgyContinueArgs,
+    getContinueWriteSet,
+    resolveTarget,
+    listAgentRows,
+    hasPendingOrActive,
+    activeSummaries,
+    collectSettledRuns,
+    waitAny,
     listActiveHandles,
     listRuns,
     cancelRun,

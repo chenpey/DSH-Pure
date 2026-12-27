@@ -144,7 +144,7 @@
   },
   "sensitiveDir": {
     "flags": "i",
-    "regex": "(?<![\\w.-])(?:(?:~[^/\\s\\\"']*|\\$\\{?HOME\\}?|/Users/[^/\\s\\\"']+|/home/[^/\\s\\\"']+)/\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))/)"
+    "regex": "(?<![\\w.-])(?:(?:~[^/\\s\\\"']*|\\$\\{?HOME\\}?|/Users/[^/\\s\\\"']+|/home/[^/\\s\\\"']+)/\\.(?:ssh|aws|claude|codex|gemini|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))/)"
   },
   "source": "plugin/guard/rules.js",
   "version": "1"

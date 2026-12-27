@@ -15,6 +15,8 @@ import {
   redactText,
 } from '../plugin/guard.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, sanitizeErrorObject, sanitizeJson } from '../plugin/guard/rules.js'
+import { createAuditLog } from '../plugin/lib/audit-log.js'
+import { isPathGuardIgnored } from '../plugin/guard/waiver.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -2148,4 +2150,233 @@ test('sanitizeJson omits undefined Error fields, handles cross-realm Error, and 
   assert.ok(crossOut.message.includes('[REDACTED:'))
   assert.equal(crossOut.message.includes(token), false)
   assert.equal(sanitizeJson.length, 2)
+})
+
+test('protected path expansion blocks .git/hooks, .git/config, submodule gitdirs, .git writes, gitdir pointers from subdirs, and home-only AI tool credential dirs', () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-git-guard-'))
+  const realGitDir = join(dir, 'real-git-dir')
+  const wtDir = join(dir, 'worktree')
+  const wtSubdir = join(wtDir, 'src', 'nested')
+  const prevHome = process.env.HOME
+  const fakeHome = join(dir, 'fake-home')
+  try {
+    mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+    mkdirSync(join(dir, '.git', 'modules', 'sub', 'hooks'), { recursive: true })
+    mkdirSync(join(realGitDir, 'hooks'), { recursive: true })
+    mkdirSync(wtSubdir, { recursive: true })
+    mkdirSync(fakeHome, { recursive: true })
+    writeFileSync(join(wtDir, '.git'), `gitdir: ${realGitDir}\n`)
+
+    // .git/hooks, .git/config, .git-credentials, and submodule .git/modules/<sub>/config|hooks blocked on read & write
+    assert.equal(isSensitivePath(join(dir, '.git/hooks/pre-commit'), dir, pack), true)
+    assert.equal(isSensitivePath(join(dir, '.git/config'), dir, pack), true)
+    assert.equal(isSensitivePath(join(dir, '.git-credentials'), dir, pack), true)
+    assert.equal(isSensitivePath(join(dir, '.git/modules/sub/config'), dir, pack, { allowSafeCredentialPaths: true }), true)
+    assert.equal(isSensitivePath(join(dir, '.git/modules/sub/hooks/pre-commit'), dir, pack, { allowSafeCredentialPaths: true }), true)
+    // Non-sensitive .git metadata (e.g. HEAD) allowed on read (allowSafeCredentialPaths: true), blocked on write (false)
+    assert.equal(isSensitivePath(join(dir, '.git/HEAD'), dir, pack, { allowSafeCredentialPaths: true }), false)
+    assert.equal(isSensitivePath(join(dir, '.git/HEAD'), dir, pack, { allowSafeCredentialPaths: false }), true)
+    // Worktree gitdir pointer resolves to realGitDir even when cwd is a nested subdir
+    assert.equal(isSensitivePath(join(realGitDir, 'hooks/post-checkout'), wtSubdir, pack, { allowSafeCredentialPaths: true }), true)
+    assert.equal(isSensitivePath(join(realGitDir, 'config'), wtSubdir, pack, { allowSafeCredentialPaths: true }), true)
+    assert.equal(isSensitivePath(join(realGitDir, 'HEAD'), wtSubdir, pack, { allowSafeCredentialPaths: false }), true)
+    // Home-level AI tool credential directories (~/.claude, ~/.codex, ~/.gemini) are blocked
+    process.env.HOME = fakeHome
+    assert.equal(isSensitivePath(join(fakeHome, '.claude/credentials.json'), dir, pack), true)
+    assert.equal(isSensitivePath(join(fakeHome, '.codex/auth.json'), dir, pack), true)
+    assert.equal(isSensitivePath(join(fakeHome, '.gemini/oauth_creds.json'), dir, pack), true)
+    // Project-level <repo>/.claude, <repo>/.codex, <repo>/.gemini are allowed
+    assert.equal(isSensitivePath(join(dir, '.claude/settings.json'), dir, pack), false)
+    assert.equal(isSensitivePath(join(dir, '.codex/config.toml'), dir, pack), false)
+    assert.equal(isSensitivePath(join(dir, '.gemini/settings.json'), dir, pack), false)
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('false-positive waiver uses user-owned $DSH_HOME/easydev-guard-ignore, handles bare CR, logs waivers, and never waives hard invariants', async () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-waiver-'))
+  const ignoreFile = join(dir, 'user-dsh-home', 'easydev-guard-ignore')
+  const prevIgnoreEnv = process.env.EASYDEV_GUARD_IGNORE_PATH
+  try {
+    mkdirSync(dirname(ignoreFile), { recursive: true })
+    process.env.EASYDEV_GUARD_IGNORE_PATH = ignoreFile
+    const agent = { session: { header: { cwd: dir } } }
+    const fakeGhToken = 'ghp_' + 'a'.repeat(36)
+    const contextualVal = 'AbCdEf1234567890XyZwVu'
+    const placeholder = ph('SECRET', 'abcdefgh')
+
+    // 1. Inline easydev-guard:allow waives single-line fixed-secret on write and contextual-secret on read
+    assert.equal(
+      checkWritePayload({ name: 'write', agent, arguments: { file_path: 'src/fixture.js', content: `const t = "${fakeGhToken}" // easydev-guard:allow\n` } }, pack),
+      undefined,
+    )
+    // Adjacent line without marker is still blocked (both \n and bare \r separators)
+    assert.ok(
+      checkWritePayload({ name: 'write', agent, arguments: { file_path: 'src/fixture.js', content: `const t = "${fakeGhToken}" // easydev-guard:allow\nconst t2 = "${fakeGhToken}"\n` } }, pack),
+    )
+    assert.ok(
+      checkWritePayload({ name: 'write', agent, arguments: { file_path: 'src/fixture.js', content: `const t = "${fakeGhToken}" // easydev-guard:allow\rconst t2 = "${fakeGhToken}"` } }, pack),
+    )
+    // Contextual redaction skips only the marked line (including bare \r)
+    const ctxText = `api_key=${contextualVal} // easydev-guard:allow\rapi_key=${contextualVal}`
+    assert.equal(
+      redactText(ctxText, pack.local),
+      `api_key=${contextualVal} // easydev-guard:allow\rapi_key=[REDACTED:contextual-secret]`,
+    )
+
+    // 2. Repo-local .easydev-guard-ignore is ignored (untrusted repo cannot self-waive)
+    writeFileSync(join(dir, '.easydev-guard-ignore'), '**\n')
+    assert.equal(isPathGuardIgnored(join(dir, 'fixtures/sample.js'), dir), false)
+
+    // 3. User-owned $DSH_HOME/easydev-guard-ignore (via EASYDEV_GUARD_IGNORE_PATH) waives matching paths
+    //    and is itself protected against agent writes.
+    writeFileSync(ignoreFile, '# test fixtures\nfixtures/**\n')
+    assert.equal(isSensitivePath(ignoreFile, dir, pack, { allowSafeCredentialPaths: false }), true)
+    assert.equal(isPathGuardIgnored(join(dir, 'fixtures/sample.js'), dir), true)
+    assert.equal(isPathGuardIgnored(join(dir, 'src/app.js'), dir), false)
+    const waivers = []
+    assert.equal(
+      checkWritePayload(
+        { name: 'write', agent, arguments: { file_path: 'fixtures/sample.js', content: `const t = "${fakeGhToken}"\n` } },
+        pack,
+        { onWaiver: ev => waivers.push(ev) },
+      ),
+      undefined,
+    )
+    assert.equal(waivers.length, 1)
+    assert.equal(waivers[0].ruleId, 'guard_ignore')
+
+    // 4. Hard invariants are NEVER waived (even with inline marker AND user guard-ignore)
+    assert.ok(
+      checkWritePayload({ name: 'write', agent, arguments: { file_path: 'fixtures/sample.js', content: `${placeholder} // easydev-guard:allow\n` } }, pack),
+      'gateway placeholder must never be waived',
+    )
+    const existing = join(dir, 'fixtures', 'existing.md')
+    mkdirSync(join(dir, 'fixtures'), { recursive: true })
+    writeFileSync(existing, 'clean\n')
+    assert.match(
+      checkWritePayload({ name: 'write', agent, arguments: { file_path: 'fixtures/existing.md', content: '[REDACTED:GitHub Token] // easydev-guard:allow\n' } }, pack) ?? '',
+      /脱敏标记计数增加/u,
+      '[REDACTED:...] write-back must never be waived',
+    )
+    // Fixed-prefix redaction on reads is never waived by inline marker
+    assert.equal(
+      redactText(`token=${fakeGhToken} // easydev-guard:allow`, pack.local),
+      'token=[REDACTED:GitHub Token] // easydev-guard:allow',
+    )
+  } finally {
+    if (prevIgnoreEnv === undefined) delete process.env.EASYDEV_GUARD_IGNORE_PATH
+    else process.env.EASYDEV_GUARD_IGNORE_PATH = prevIgnoreEnv
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('guard records deny, redact, and waive decisions into JSONL audit log without leaking raw secrets or secret-shaped filenames', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-guard-audit-'))
+  try {
+    const logPath = join(dir, 'audit.jsonl')
+    const auditLog = createAuditLog({ filePath: logPath })
+    const preHooks = []
+    const postHooks = []
+    const services = new Map([['easydevAuditLog', auditLog]])
+    const ctx = {
+      get: key => services.get(key),
+      on(event, fn) {
+        if (event === 'tools/pre-execute') preHooks.push(fn)
+        if (event === 'tools/post-execute') postHooks.push(fn)
+      },
+      logger: { warn() {} },
+    }
+    applyGuard(ctx, { enableChecker: true })
+    const runPre = async exec => {
+      const dispatch = i => (i < preHooks.length ? preHooks[i](exec, () => dispatch(i + 1)) : Promise.resolve({ kind: 'allow' }))
+      return dispatch(0)
+    }
+    const runPost = async (exec, result) => {
+      const dispatch = i => (i < postHooks.length
+        ? postHooks[i](exec, result, () => dispatch(i + 1))
+        : Promise.resolve({ kind: 'accept', content: result.content }))
+      return dispatch(0)
+    }
+
+    const secret = 'ghp_' + 'z'.repeat(36)
+    const agent = { session: { header: { cwd: dir } } }
+    // Secret-shaped filename on a denied sensitive path must be redacted in audit summary
+    const deniedPath = await runPre({ name: 'write', agent, arguments: { file_path: `.env.${secret}`, content: 'x' } })
+    assert.equal(deniedPath.kind, 'deny')
+
+    const denied = await runPre({ name: 'write', agent, arguments: { file_path: 'a.txt', content: secret } })
+    assert.equal(denied.kind, 'deny')
+
+    // Inline waiver emits an audit waive event
+    const waived = await runPre({ name: 'write', agent, arguments: { file_path: 'a.txt', content: `const k = "${secret}" // easydev-guard:allow\n` } })
+    assert.equal(waived.kind, 'allow')
+
+    const redacted = await runPost(
+      { name: 'read', agent, arguments: { file_path: 'a.txt' } },
+      { content: [{ type: 'text', text: `token=${secret}` }], isError: false },
+    )
+    assert.equal(redacted.kind, 'accept')
+    assert.ok(redacted.content[0].text.includes('[REDACTED:GitHub Token]'))
+
+    const raw = readFileSync(logPath, 'utf8')
+    assert.equal(raw.includes(secret), false, 'audit log must never contain raw secret values or secret-shaped filenames')
+    const events = raw.trim().split('\n').map(l => JSON.parse(l))
+    assert.ok(events.some(e => e.kind === 'guard' && e.action === 'deny' && e.tool === 'write'))
+    assert.ok(events.some(e => e.kind === 'guard' && e.action === 'waive' && e.ruleId === 'inline_allow'))
+    assert.ok(events.some(e => e.kind === 'guard' && e.action === 'redact' && e.tool === 'read'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('command-guard aligns with home-only AI tool credential dirs (R-E)', () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-cmd-aidir-'))
+  try {
+    const opts = { cwd: dir, pack }
+    // Project-local .claude/.codex/.gemini paths are allowed in bash commands.
+    assert.equal(checkCommand('node .claude/hooks/check.js', opts), undefined)
+    assert.equal(checkCommand('cat .codex/config.toml', opts), undefined)
+    assert.equal(checkCommand('cat .gemini/settings.json', opts), undefined)
+    // Home-level ~/.claude, ~/.codex, ~/.gemini credential dirs remain blocked.
+    assert.ok(checkCommand('node ~/.claude/credentials.json', opts))
+    assert.ok(checkCommand('node /Users/alice/.gemini/oauth_creds.json', opts))
+    assert.ok(checkCommand('cat $HOME/.codex/auth.json', opts))
+    assert.ok(checkCommand('cat ~/.gemini/oauth_creds.json', opts))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('createAuditLog rotates multiple backup generations, recovers from deleted directory ENOENT, and enforces ringCapacity (R-F)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-audit-rot-'))
+  try {
+    const logDir = join(dir, 'nested')
+    const logPath = join(logDir, 'audit.jsonl')
+    const log = createAuditLog({ filePath: logPath, maxBytes: 120, maxBackups: 2, ringCapacity: 3 })
+
+    for (let i = 0; i < 8; i++) {
+      log.record({ kind: 'guard', action: 'deny', tool: 'write', ruleId: `rule_${i}`, summary: 'x'.repeat(40) })
+    }
+    assert.equal(log.recent(10).length, 3, 'ringCapacity must cap in-memory recent buffer')
+    assert.equal(log.recent(10)[2].ruleId, 'rule_7')
+    assert.ok(readFileSync(logPath, 'utf8').length > 0)
+    assert.ok(readFileSync(`${logPath}.1`, 'utf8').length > 0, 'first rotation generation .1 must exist')
+    assert.ok(readFileSync(`${logPath}.2`, 'utf8').length > 0, 'second rotation generation .2 must exist')
+    assert.throws(() => readFileSync(`${logPath}.3`, 'utf8'), { code: 'ENOENT' })
+
+    // Removing the directory after initialization must recover cleanly on the next record().
+    rmSync(logDir, { recursive: true, force: true })
+    log.record({ kind: 'guard', action: 'redact', tool: 'read', ruleId: 'after_unlink', summary: 'ok' })
+    const recovered = readFileSync(logPath, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    assert.equal(recovered.at(-1).ruleId, 'after_unlink')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

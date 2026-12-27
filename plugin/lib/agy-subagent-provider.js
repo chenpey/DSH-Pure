@@ -39,7 +39,7 @@ function sanitizeDeniedText(text) {
   return redactText(text, cachedRedactionPack.local)
 }
 
-export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor }) {
+export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor, onRunSettled = null }) {
   const roleCapabilities = role => {
     const allowlist = ROLE_TOOL_ALLOWLISTS[role]
     const canWrite = allowlist.includes('write') || allowlist.includes('edit')
@@ -74,6 +74,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     composeFollowUpPrompt: composeAgyFollowUp,
     composeRecoveryPrompt: composeAgyRecoveryPrompt,
     sanitizeText: sanitizeDeniedText,
+    onRunSettled,
   })
 
   const parentSessionIdOf = agent => agent?.session?.id ?? agent?.id
@@ -110,9 +111,19 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     cancel: (agent, args) => agy.handleAgyCancel({ parentSessionId: parentSessionIdOf(agent), args }),
     continue: (agent, args, onHandleRegistered = null) => agy.handleAgyContinue({ agent, args, roleConfigFor, onHandleRegistered }),
     validateContinueArgs: args => agy.validateAgyContinueArgs(args),
+    getContinueWriteSet: (parentSessionId, runId) => agy.getContinueWriteSet(parentSessionId, runId),
+    resolveTarget: (parentSessionId, agentRef) => agy.resolveTarget(parentSessionId, agentRef),
+    listAgentRows: parentSessionId => agy.listAgentRows(parentSessionId),
+    hasPendingOrActive: parentSessionId => agy.hasPendingOrActive(parentSessionId),
+    activeSummaries: parentSessionId => agy.activeSummaries(parentSessionId),
+    collectSettledRuns: (parentSessionId, maxBytes) => agy.collectSettledRuns(parentSessionId, maxBytes),
+    waitAny: options => agy.waitAny(options),
     listRuns: parentSessionId => agy.listRuns(parentSessionId),
     cancelRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     countActive: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId).length,
+    listActiveWriteSets: parentSessionId => agy.listActiveHandles()
+      .filter(h => h.parentSessionId === parentSessionId && h.role === 'dev' && Array.isArray(h.writeSet) && h.writeSet.length > 0)
+      .map(h => ({ id: h.runId, writeSet: h.writeSet, cwd: h.cwd ?? null })),
     abortAll: () => agy.abortAll(),
   }
 }

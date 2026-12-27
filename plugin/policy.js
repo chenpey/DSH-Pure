@@ -16,7 +16,7 @@ export const inject = ['tools', 'agentPresets']
 export const OWN_TOOLS = Object.freeze([
   'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill',
   'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-  'easydev_get_config', 'agy_wait', 'agy_cancel', 'agy_continue',
+  'easydev_get_config',
   'send_message', 'list_agents', 'interrupt_agent', 'wait_agent',
 ])
 
