@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.28.1 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.28.0→0.28.1。仅补许可合规声明与归属措辞，无行为、配置、工具或 RPC 契约变更。
+
+- **Apache-2.0 §4(b) 变更声明**（`skills/easyresearch/SKILL.md`）：frontmatter 内新增一行 YAML 注释，声明该文件改写自 `google-gemini/demolab` 的 `skills/deep-research/SKILL.md`（Apache-2.0，Copyright Google LLC）、改写者 `chenpey`，并指向同目录 `README.md` 与 `LICENSE`；YAML 注释不进入技能目录与模型上下文，正文零增量。
+- **归属措辞细化**（`skills/easyresearch/README.md`）：上游许可一条明确为 `Copyright Google LLC`，并补「变更声明（Apache-2.0 §4(b)）」条目说明声明位置与归属全文出处。
+- **版本**：`package.json`（0.28.0→0.28.1）、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步，技能 README 仍只写指针不写字面量。
+
 ## 0.28.0 更新说明（2026-12-27）
 
 按中版本升级：`@local/easydev` 0.27.1→0.28.0。本次只收敛 `skills/easydev` 技能指令的上下文注入开销（三项纯 Markdown 文案规程变更）并统一版本号口径，无运行时代码、提示词模板、JSON Schema、配置、工具或 RPC 契约改动。**版本号单源**：`package.json` 为唯一真源，`SpecDesign.md` 与根 `README.md` 的「当前版本」为镜像；技能不再单独维护版本号——`skills/easydev/SKILL.md`（原独立 `2.x` 串）与 `skills/easyresearch/SKILL.md`（原 `1.6.0-easydev`）均移除 `metadata.version`，`skills/easydev/README.md` 改为指向包版本。**来源信息出 Skill、入 README**：`skills/easyresearch/SKILL.md` 同时移除 `metadata.author` 与 `metadata.origin`，上游链接、上游 Apache-2.0 许可与本地改写说明统一由 `skills/easyresearch/README.md` 承载；旧 `2.x` 条目仅作历史保留。

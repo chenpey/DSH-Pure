@@ -14,6 +14,7 @@
 ## 来源与开源协议
 
 - **上游来源**：Google Gemini demolab 的 `skills/deep-research/SKILL.md` — <https://github.com/google-gemini/demolab/blob/main/skills/deep-research/SKILL.md>
-- **上游许可**：Apache License 2.0，版权归原作者（许可证全文见 [LICENSE](LICENSE)）。
+- **上游许可**：Apache License 2.0，Copyright Google LLC（许可证全文见 [LICENSE](LICENSE)）。
+- **变更声明（Apache-2.0 §4(b)）**：被修改文件本身已在 [SKILL.md](SKILL.md) 的 frontmatter 内以 YAML 注释标注「改写自上游、改写者与查看位置」（YAML 注释不进技能目录与模型上下文）；本页与 [LICENSE](LICENSE) 提供完整归属与许可全文。
 - **本地改写**：EasyDev 角色委派版（作者 `chenpey`），改写为通过只读联网角色 `delegate_research` 并发调研；本仓库分发版本沿用根目录 [MIT + No Capture License (MITNC-1.1)](../../LICENSE)。
 - **版本**：技能不单独维护版本号，随 `@local/easydev` 包发布（见仓库根 [README](../../README.md) 的「当前版本」与 `package.json`）。
