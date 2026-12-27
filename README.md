@@ -85,6 +85,7 @@ roles:
   | 供应商 | 低谷时段（北京） |
   | --- | --- |
   | DeepSeek 官方 API | 工作日 09:00-12:00、14:00-18:00 高峰之外 + 周末全天（5 折） |
+  | OpenCode（仅 DeepSeek 系） | 同 DeepSeek 口径（以 OpenCode 控制台当期计费为准） |
   | 阶跃 StepFun | 同 DeepSeek 口径 |
   | 腾讯云 TokenHub（DeepSeek 系） | 同 DeepSeek 口径 |
   | 智谱 GLM Coding Plan | 工作日 14:00-18:00 之外 + 周末全天（50% 积分） |
@@ -95,7 +96,7 @@ roles:
   | 讯飞星辰 | 工作日 22:00-08:00 + 周末全天 |
   | Ollama Cloud | 工作日 UTC 12:00-18:00（北京 20:00-次日 02:00）之外 + 周末全天 |
 
-  另显式收录 **无分时优惠**（生成 `* *` 始终可用条目）的 OpenDesign、OpenCode、Ollama 本地（含 `ollama-local`）、OpenRouter。命中是**白名单精确匹配**：先比对 provider id，再比对模型名首段（`opendesign/deepseek-...` → `opendesign`），都不在名单里就返回「未收录」并按 `* *` 添加——不做子串/前缀猜测，所以第三方网关下的裸模型名（`magpie/deepseek-chat`、`magpie/glm-4.5`）与国际站（`siliconflow-intl`）不会误套别家时段。
+  另显式收录 **无分时优惠**（生成 `* *` 始终可用条目）的 OpenDesign、OpenCode（非 DeepSeek 模型）、Ollama 本地（含 `ollama-local`）、OpenRouter。命中是**白名单精确匹配**：先比对 provider id，再比对模型名首段（`opendesign/deepseek-...` → `opendesign`），部分供应商还按模型尾段细分（如 `opencode-go/deepseek-*`），都不在名单里就返回「未收录」并按 `* *` 添加——不做子串/前缀猜测，所以第三方网关下的裸模型名（`magpie/deepseek-chat`、`magpie/glm-4.5`）与国际站（`siliconflow-intl`）不会误套别家时段。
 - **查看**：`pure_get_config` 返回 `{ roles, workflow, models, routing }`；`routing` 是每角色只读摘要（`route` / `candidates` / `resolved` / `nextSwitchAt`，直连角色为 `null`，解析失败降级 `{ error }`；`candidates` 为当前时段可用条目，`resolved` 为本次解析结果），只读、不可回灌保存。`nextSwitchAt` 是**首选解析结果**下一次变化的整分钟（按北京时间；同一模型拆成多段互补时段时，跨午夜交接不算切换），设置卡按北京时间显示。
 
 ## 本地开发与验证

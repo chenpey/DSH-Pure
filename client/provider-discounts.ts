@@ -9,10 +9,12 @@
  * 优惠：生成的是一条始终可用条目（`* *`）。
  *
  * 命中是**白名单精确匹配**，不做子串/前缀猜测：先看 provider id，再看模型名
- * 首段（`opendesign/deepseek-...` → `opendesign`），都不在名单里就返回 `null`
- * （按始终可用处理）。这样第三方网关下的裸模型名（如 `magpie/deepseek-chat`、
- * `magpie/glm-4.5`）不会被误套官方限时优惠，国际站 `siliconflow-intl` 也不会误用
- * 国内站窗口。新增供应商时把它的 provider id / 模型首段显式加进名单即可。
+ * 首段（`opendesign/deepseek-...` → `opendesign`），`modelPattern` 再按模型尾段
+ * （`/` 之后的部分，裸名即整串）细分同供应商内只有部分模型有峰谷价的情况，都不在
+ * 名单里就返回 `null`（按始终可用处理）。这样第三方网关下的裸模型名（如
+ * `magpie/deepseek-chat`、`magpie/glm-4.5`）不会被误套官方限时优惠，国际站
+ * `siliconflow-intl` 也不会误用国内站窗口。新增供应商时把它的 provider id /
+ * 模型首段显式加进名单，需要按模型细分的再加一条带 `modelPattern` 的预置项即可。
  *
  * 时段来源为各供应商公开定价页（2026-01 复核），多为限时活动，以官方当期
  * 说明为准；`detail` 里逐条写明了口径与例外。
@@ -31,13 +33,14 @@ export interface ProviderDiscountPreset {
   id: string
   /** 展示名（写进 UI 提示）。 */
   label: string
-  /**
-   * 精确命中的 provider id（小写）与模型名首段（小写，`opendesign/x` → `opendesign`）；
+  /** 精确命中的 provider id（小写）与模型名首段（小写，`opendesign/x` → `opendesign`）；
    * 均不含子串猜测。每个 provider id 同时也当作模型首段可命中（网关把某个供应商
    * 暴露成 `deepseek-account/x` 这类前置段时不会漏），无需两处重复写。
    */
   providers: string[]
   prefixes: string[]
+  /** 可选的模型尾段匹配（仅作用于已命中 `providers`/`prefixes` 的供应商，用于区分同供应商内仅部分模型有峰谷价的情况）。 */
+  modelPattern?: RegExp
   /** 优惠时段；空数组 = 无分时优惠（生成始终可用条目）。 */
   spans: DiscountSpan[]
   /** 给用户看的说明：优惠口径、时效与例外。 */
@@ -60,12 +63,21 @@ export const DISCOUNT_PRESETS: readonly ProviderDiscountPreset[] = [
     detail: '全天统一费率，不区分高峰与闲时（限时谷价属活动折算），按始终可用处理。',
   },
   {
+    id: 'opencode-deepseek',
+    label: 'OpenCode（DeepSeek 系）',
+    providers: ['opencode', 'opencode-go'],
+    prefixes: ['opencode', 'opencode-go'],
+    modelPattern: /^deepseek(?:-|$)/u,
+    spans: WEEKDAY_PEAK_COMPLEMENT,
+    detail: '仅 DeepSeek 系沿用官方峰谷 2 倍价：高峰 = 工作日 09:00-12:00、14:00-18:00（UTC 01:00-04:00、06:00-10:00），其余含周末全天为低谷；以 OpenCode 控制台当期计费为准。',
+  },
+  {
     id: 'opencode',
     label: 'OpenCode',
     providers: ['opencode', 'opencode-go'],
     prefixes: ['opencode', 'opencode-go'],
     spans: [],
-    detail: '按量 credits 或订阅额度（Go）计费，无分时优惠；限时促销价按官方公告。',
+    detail: '多数模型按量 credits 或订阅额度（Go）固定单价计费，无分时优惠（DeepSeek 系另有峰谷时段）；限时促销价按官方公告。',
   },
   {
     id: 'ollama-cloud',
@@ -184,17 +196,36 @@ function modelPrefix(model: string): string {
   return name.slice(0, slash).trim()
 }
 
+/** 网关式 `vendor/model` 剥离首段后的模型名尾段；不带 `/` 时返回小写模型名本身。 */
+function modelTail(model: string): string {
+  const name = String(model ?? '').trim().toLowerCase()
+  const slash = name.indexOf('/')
+  if (slash <= 0) return name
+  return name.slice(slash + 1).trim()
+}
+
+function matchesModelPattern(preset: ProviderDiscountPreset, modelSlug: string): boolean {
+  return preset.modelPattern === undefined || preset.modelPattern.test(modelSlug)
+}
+
 /** 选中 `provider/model` 后命中的预置项；未收录的供应商返回 `null`。 */
 export function discountPresetFor(provider: string, model: string): ProviderDiscountPreset | null {
   const providerKey = String(provider ?? '').trim().toLowerCase()
+  // 两遍都用模型尾段判定 `modelPattern`：直连 provider 下同样可能出现
+  // `deepseek/deepseek-v4` 这类带供应商前缀的模型名，否则会漏给后一条兜底项。
+  const tail = modelTail(model)
   if (providerKey !== '') {
-    const byProvider = DISCOUNT_PRESETS.find(preset => preset.providers.includes(providerKey))
+    const byProvider = DISCOUNT_PRESETS.find(
+      preset => preset.providers.includes(providerKey) && matchesModelPattern(preset, tail),
+    )
     if (byProvider) return byProvider
   }
   const prefix = modelPrefix(model)
   if (prefix === '') return null
   // provider id 同时可作为模型首段命中，两个名单因此天然对称。
-  return DISCOUNT_PRESETS.find(preset => preset.prefixes.includes(prefix) || preset.providers.includes(prefix)) ?? null
+  return DISCOUNT_PRESETS.find(
+    preset => (preset.prefixes.includes(prefix) || preset.providers.includes(prefix)) && matchesModelPattern(preset, tail),
+  ) ?? null
 }
 
 /**

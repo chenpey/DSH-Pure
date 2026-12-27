@@ -1500,10 +1500,21 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
     .filter(entry => matchEntry(entry, getZonedParts(at))).length
 
   // Two passes, both exact whitelists: provider id first, then the model's
-  // leading path segment (`opendesign/deepseek-...` -> `opendesign`).
+  // leading path segment (`opendesign/deepseek-...` -> `opendesign`), plus
+  // optional model-tail matching when only specific models carry peak pricing.
   assert.equal(discountPresetFor('deepseek-account', 'deepseek-flash')?.id, 'deepseek-official')
   assert.equal(discountPresetFor('magpie', 'opendesign/deepseek-v4.1-flash-1214')?.id, 'opendesign')
-  assert.equal(discountPresetFor('magpie', 'opencode-go/deepseek-v4.1-flash')?.id, 'opencode')
+  assert.equal(discountPresetFor('magpie', 'opencode-go/deepseek-v4.1-flash')?.id, 'opencode-deepseek')
+  assert.equal(discountPresetFor('opencode-go', 'deepseek-v4-pro')?.id, 'opencode-deepseek')
+  assert.equal(discountPresetFor('opencode', 'deepseek-v4.1-flash-1214')?.id, 'opencode-deepseek')
+  assert.equal(discountPresetFor('magpie', 'opencode-go/kimi-k3.2-flash')?.id, 'opencode')
+  assert.equal(discountPresetFor('opencode-go', 'glm-5.3')?.id, 'opencode')
+  assert.equal(discountPresetFor('magpie', 'opencode-go/deepseekish-1')?.id, 'opencode', 'modelPattern requires exact deepseek token')
+  // A direct `opencode`/`opencode-go` entry whose model name still carries a
+  // vendor segment resolves through the same model tail as the gateway form.
+  assert.equal(discountPresetFor('opencode', 'deepseek/deepseek-v4.1-flash')?.id, 'opencode-deepseek')
+  assert.equal(discountPresetFor('opencode-go', 'opencode/deepseek-v4-pro')?.id, 'opencode-deepseek')
+  assert.equal(discountPresetFor('opencode', 'opencode-go/kimi-k3.2-flash')?.id, 'opencode')
   assert.equal(discountPresetFor('ollama-cloud', 'deepseek-v4-pro')?.id, 'ollama-cloud')
   assert.equal(discountPresetFor('ollama-local', 'llama3')?.id, 'ollama')
   assert.equal(discountPresetFor('z-ai', 'glm-4.5')?.id, 'zhipu-coding-plan')
@@ -1537,12 +1548,14 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
 
   // Every declared name must still resolve to its own preset: a later rule can
   // never hijack an earlier vendor's provider id or prefix.
+  const sampleModelFor = preset => (preset.id === 'opencode-deepseek' ? 'deepseek-v4.1-flash' : 'any-model')
   for (const preset of DISCOUNT_PRESETS) {
+    const sampleModel = sampleModelFor(preset)
     for (const provider of preset.providers) {
-      assert.equal(discountPresetFor(provider, 'any-model')?.id, preset.id, `provider ${provider} -> ${preset.id}`)
+      assert.equal(discountPresetFor(provider, sampleModel)?.id, preset.id, `provider ${provider} -> ${preset.id}`)
     }
     for (const prefix of preset.prefixes) {
-      assert.equal(discountPresetFor('gateway-x', `${prefix}/any-model`)?.id, preset.id, `prefix ${prefix}/ -> ${preset.id}`)
+      assert.equal(discountPresetFor('gateway-x', `${prefix}/${sampleModel}`)?.id, preset.id, `prefix ${prefix}/ -> ${preset.id}`)
     }
   }
 
@@ -1551,6 +1564,17 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
   assert.deepEqual(routingEntriesForModel('deepseek-account', 'deepseek-flash'), [
     { provider: 'deepseek-account', model: 'deepseek-flash', days: [1, 2, 3, 4, 5], windows: [['12:00', '14:00'], ['18:00', '09:00']] },
     { provider: 'deepseek-account', model: 'deepseek-flash', days: [6, 7] },
+  ])
+  assert.deepEqual(routingEntriesForModel('magpie', 'opencode-go/deepseek-v4.1-flash'), [
+    { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash', days: [1, 2, 3, 4, 5], windows: [['12:00', '14:00'], ['18:00', '09:00']] },
+    { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash', days: [6, 7] },
+  ])
+  assert.deepEqual(routingEntriesForModel('magpie', 'opencode-go/kimi-k3.2-flash'), [
+    { provider: 'magpie', model: 'opencode-go/kimi-k3.2-flash' },
+  ])
+  assert.deepEqual(routingEntriesForModel('opencode', 'deepseek/deepseek-v4.1-flash'), [
+    { provider: 'opencode', model: 'deepseek/deepseek-v4.1-flash', days: [1, 2, 3, 4, 5], windows: [['12:00', '14:00'], ['18:00', '09:00']] },
+    { provider: 'opencode', model: 'deepseek/deepseek-v4.1-flash', days: [6, 7] },
   ])
   assert.deepEqual(routingEntriesForModel('magpie', 'opendesign/deepseek-v4.1-flash-1214'), [
     { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214' },
@@ -1570,6 +1594,11 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
     ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 18, 0], 1],
     ['deepseek-account', 'deepseek-flash', [2024, 3, 5, 1, 0], 1],
     ['deepseek-account', 'deepseek-flash', [2024, 3, 9, 10, 0], 1],
+    ['magpie', 'opencode-go/deepseek-v4.1-flash', [2024, 3, 4, 9, 0], 0],
+    ['magpie', 'opencode-go/deepseek-v4.1-flash', [2024, 3, 4, 12, 0], 1],
+    ['magpie', 'opencode-go/deepseek-v4.1-flash', [2024, 3, 4, 14, 0], 0],
+    ['magpie', 'opencode-go/deepseek-v4.1-flash', [2024, 3, 4, 18, 0], 1],
+    ['magpie', 'opencode-go/deepseek-v4.1-flash', [2024, 3, 9, 10, 0], 1],
     ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 4, 19, 59], 1],
     ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 4, 20, 0], 0],
     ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 5, 1, 59], 0],
@@ -1622,7 +1651,7 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
   // Save would reject.
   for (const preset of DISCOUNT_PRESETS) {
     const provider = preset.providers[0]
-    const lines = formatRoutingEntries(routingEntriesForModel(provider, 'm1')).split('\n')
+    const lines = formatRoutingEntries(routingEntriesForModel(provider, sampleModelFor(preset))).split('\n')
     assert.ok(lines.length >= 1, `${preset.id} generates at least one line`)
     const text = insertRoutingLines('* * fallback/always', lines)
     assert.deepEqual(parseRoutingText(text).errors, [], `${preset.id} lines parse`)

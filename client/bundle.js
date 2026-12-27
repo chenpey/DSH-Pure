@@ -791,12 +791,21 @@ window.__ModuleLoader__.load({
         detail: "全天统一费率，不区分高峰与闲时（限时谷价属活动折算），按始终可用处理。"
       },
       {
+        id: "opencode-deepseek",
+        label: "OpenCode（DeepSeek 系）",
+        providers: ["opencode", "opencode-go"],
+        prefixes: ["opencode", "opencode-go"],
+        modelPattern: /^deepseek(?:-|$)/u,
+        spans: WEEKDAY_PEAK_COMPLEMENT,
+        detail: "仅 DeepSeek 系沿用官方峰谷 2 倍价：高峰 = 工作日 09:00-12:00、14:00-18:00（UTC 01:00-04:00、06:00-10:00），其余含周末全天为低谷；以 OpenCode 控制台当期计费为准。"
+      },
+      {
         id: "opencode",
         label: "OpenCode",
         providers: ["opencode", "opencode-go"],
         prefixes: ["opencode", "opencode-go"],
         spans: [],
-        detail: "按量 credits 或订阅额度（Go）计费，无分时优惠；限时促销价按官方公告。"
+        detail: "多数模型按量 credits 或订阅额度（Go）固定单价计费，无分时优惠（DeepSeek 系另有峰谷时段）；限时促销价按官方公告。"
       },
       {
         id: "ollama-cloud",
@@ -909,15 +918,29 @@ window.__ModuleLoader__.load({
       if (slash <= 0) return "";
       return name2.slice(0, slash).trim();
     }
+    function modelTail(model) {
+      const name2 = String(model ?? "").trim().toLowerCase();
+      const slash = name2.indexOf("/");
+      if (slash <= 0) return name2;
+      return name2.slice(slash + 1).trim();
+    }
+    function matchesModelPattern(preset, modelSlug) {
+      return preset.modelPattern === void 0 || preset.modelPattern.test(modelSlug);
+    }
     function discountPresetFor(provider, model) {
       const providerKey = String(provider ?? "").trim().toLowerCase();
+      const tail = modelTail(model);
       if (providerKey !== "") {
-        const byProvider = DISCOUNT_PRESETS.find((preset) => preset.providers.includes(providerKey));
+        const byProvider = DISCOUNT_PRESETS.find(
+          (preset) => preset.providers.includes(providerKey) && matchesModelPattern(preset, tail)
+        );
         if (byProvider) return byProvider;
       }
       const prefix = modelPrefix(model);
       if (prefix === "") return null;
-      return DISCOUNT_PRESETS.find((preset) => preset.prefixes.includes(prefix) || preset.providers.includes(prefix)) ?? null;
+      return DISCOUNT_PRESETS.find(
+        (preset) => (preset.prefixes.includes(prefix) || preset.providers.includes(prefix)) && matchesModelPattern(preset, tail)
+      ) ?? null;
     }
     function routingEntriesForModel(provider, model) {
       const providerId = String(provider ?? "").trim();
