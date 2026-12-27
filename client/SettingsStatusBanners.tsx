@@ -2,10 +2,12 @@
  * Status and warning alert banners for `RoleModelSettings.tsx`.
  */
 import React from 'react'
+import type { Notice } from './notice-timing.ts'
 
 export interface SettingsStatusBannersProps {
   error: string | null
-  notice: { kind: 'success' | 'warn'; text: string } | null
+  notice: Notice | null
+  noticeFading: boolean
   invalidNumericKeys: string[]
   modelsError: string | null
   agyStatus: { available: boolean; models?: string[]; error?: string | null } | null
@@ -21,6 +23,7 @@ export interface SettingsStatusBannersProps {
 export function SettingsStatusBanners({
   error,
   notice,
+  noticeFading,
   invalidNumericKeys,
   modelsError,
   agyStatus,
@@ -43,7 +46,12 @@ export function SettingsStatusBanners({
         </div>
       )}
       {notice && (
-        <div className={`dsh-pure-alert dsh-pure-alert--${notice.kind}`} role="status">{notice.text}</div>
+        <div
+          className={`dsh-pure-alert dsh-pure-alert--${notice.kind} dsh-pure-alert--notice${noticeFading ? ' is-fading' : ''}`}
+          role="status"
+        >
+          {notice.text}
+        </div>
       )}
       {invalidNumericKeys.length > 0 && (
         <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">

@@ -47,6 +47,7 @@ import { parseRoutingText } from './routing-text.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
+import { NOTICE_FADE_MS, noticeTtlMs, type Notice } from './notice-timing.ts'
 
 const EMPTY_LIST: any[] = []
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
@@ -76,7 +77,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const [modelsError, setModelsError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [notice, setNotice] = useState<{ kind: 'success' | 'warn'; text: string } | null>(null)
+  const [notice, setNotice] = useState<Notice | null>(null)
+  // The notice object whose fade-out has started; compare by identity so a
+  // freshly raised notice is never rendered already fading.
+  const [fadingNotice, setFadingNotice] = useState<Notice | null>(null)
   const [baseline, setBaseline] = useState<string>('')
   // Keep raw numeric text while editing so clearing a field never writes 0/NaN;
   // validity gates Save instead.
@@ -148,6 +152,20 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     void loadConfig()
     void loadModels()
   }, [loadConfig, loadModels])
+
+  // Save notices are transient: they fade out over the last NOTICE_FADE_MS of
+  // their TTL and are unmounted at the end, so a stale save result never
+  // lingers over later edits (an edit or reload already clears it early).
+  useEffect(() => {
+    if (!notice) return
+    const ttl = noticeTtlMs(notice.kind)
+    const fadeTimer = setTimeout(() => setFadingNotice(notice), Math.max(0, ttl - NOTICE_FADE_MS))
+    const hideTimer = setTimeout(() => setNotice(null), ttl)
+    return () => {
+      clearTimeout(fadeTimer)
+      clearTimeout(hideTimer)
+    }
+  }, [notice])
 
   const updateRoleField = (role: string, patch: Record<string, unknown>) => {
     if (patch.provider !== undefined && patch.provider !== 'agy') {
@@ -434,6 +452,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       <SettingsStatusBanners
         error={error}
         notice={notice}
+        noticeFading={notice !== null && fadingNotice === notice}
         invalidNumericKeys={invalidNumericKeys}
         modelsError={modelsError}
         agyStatus={agyStatus}

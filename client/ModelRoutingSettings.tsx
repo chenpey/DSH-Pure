@@ -129,7 +129,6 @@ function RoutingSummary({ routing }: { routing: Record<string, any> }) {
 }
 
 interface RouteCardProps {
-  index: number
   name: string
   entry: any
   issues: RoutingIssue[]
@@ -141,7 +140,6 @@ interface RouteCardProps {
 }
 
 function RouteCard({
-  index,
   name,
   entry,
   issues,
@@ -205,25 +203,24 @@ function RouteCard({
 
   return (
     <div className="dsh-pure-card" data-route={name}>
-      <header className="dsh-pure-card-head">
-        <span className="dsh-pure-role-name">路由 {index + 1}</span>
-        <code className="dsh-pure-role-key">{name}</code>
-        <button type="button" className="dsh-pure-btn" onClick={onDelete}>删除路由</button>
-      </header>
-
-      <div className="dsh-pure-workflow-fields">
-        <label className="dsh-pure-field">
+      {/* The route name is the card title: naming comes first, so there is no
+          「路由 1 / 路由 2」 numbering to keep in sync with the real key. */}
+      <header className="dsh-pure-card-head dsh-pure-route-head">
+        <label className="dsh-pure-route-name">
           <span className="dsh-pure-label">路由名</span>
           <input
             className="dsh-pure-input"
             type="text"
             value={nameDraft}
+            placeholder="例如 deepseek-v4.1-flash"
+            spellCheck={false}
             onChange={e => setNameDraft(e.target.value)}
             onBlur={commitName}
             onKeyDown={e => { if (e.key === 'Enter') commitName() }}
           />
         </label>
-      </div>
+        <button type="button" className="dsh-pure-btn" onClick={onDelete}>删除路由</button>
+      </header>
       {nameHint && <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">{nameHint}</span>}
 
       <label className="dsh-pure-field">
@@ -349,10 +346,9 @@ export function ModelRoutingSettings({
           当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。
         </p>
       ) : (
-        entries.map(([name, entry], index) => (
+        entries.map(([name, entry]) => (
           <RouteCard
             key={name}
-            index={index}
             name={name}
             entry={entry}
             issues={issues.filter(issue => issue.model === name)}

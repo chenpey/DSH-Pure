@@ -913,7 +913,6 @@ window.__ModuleLoader__.load({
       return /* @__PURE__ */ import_react2.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-section-title" }, "当前生效摘要（只读）"), /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-section-hint" }, "由 Host 在 config/get 中按当前时间计算；仅供查看，不会随保存回传给 config/save。「本次解析」为当前可用条目中的第一条，「可用条目」为当前时段可用的条目数。")), rows.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-inline-note" }, "当前没有角色使用「按模型路由」。") : /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react2.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react2.default.createElement("thead", null, /* @__PURE__ */ import_react2.default.createElement("tr", null, /* @__PURE__ */ import_react2.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react2.default.createElement("th", null, "路由"), /* @__PURE__ */ import_react2.default.createElement("th", null, "本次解析"), /* @__PURE__ */ import_react2.default.createElement("th", null, "可用条目"), /* @__PURE__ */ import_react2.default.createElement("th", null, "下次切换（北京）"))), /* @__PURE__ */ import_react2.default.createElement("tbody", null, rows.map(([role, summary]) => /* @__PURE__ */ import_react2.default.createElement("tr", { key: role }, /* @__PURE__ */ import_react2.default.createElement("td", null, roleLabel(role)), summary.error ? /* @__PURE__ */ import_react2.default.createElement("td", { colSpan: 4 }, String(summary.error)) : /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("td", null, summary.route ? String(summary.route) : "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, bindingText(summary.resolved)), /* @__PURE__ */ import_react2.default.createElement("td", null, Array.isArray(summary.candidates) ? String(summary.candidates.length) : "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, nextSwitchText(summary.nextSwitchAt)))))))));
     }
     function RouteCard({
-      index,
       name: name2,
       entry,
       issues,
@@ -962,19 +961,21 @@ window.__ModuleLoader__.load({
         onDraftChange(name2, insertRoutingLines(ruleText, generated.split("\n")));
       };
       const presetHint = !pickedProvider ? "未读取到模型目录：请手动在规则文本里填写 provider/model。" : pickedPreset ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? "（已按此预填，可在规则文本里改）" : ""}` : "未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。";
-      return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-card", "data-route": name2 }, /* @__PURE__ */ import_react2.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-role-name" }, "路由 ", index + 1), /* @__PURE__ */ import_react2.default.createElement("code", { className: "dsh-pure-role-key" }, name2), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: onDelete }, "删除路由")), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-workflow-fields" }, /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "路由名"), /* @__PURE__ */ import_react2.default.createElement(
+      return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-card", "data-route": name2 }, /* @__PURE__ */ import_react2.default.createElement("header", { className: "dsh-pure-card-head dsh-pure-route-head" }, /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-route-name" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "路由名"), /* @__PURE__ */ import_react2.default.createElement(
         "input",
         {
           className: "dsh-pure-input",
           type: "text",
           value: nameDraft,
+          placeholder: "例如 deepseek-v4.1-flash",
+          spellCheck: false,
           onChange: (e) => setNameDraft(e.target.value),
           onBlur: commitName,
           onKeyDown: (e) => {
             if (e.key === "Enter") commitName();
           }
         }
-      ))), nameHint && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, nameHint), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）"), /* @__PURE__ */ import_react2.default.createElement(
+      )), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: onDelete }, "删除路由")), nameHint && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, nameHint), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）"), /* @__PURE__ */ import_react2.default.createElement(
         "textarea",
         {
           className: "dsh-pure-input",
@@ -1031,11 +1032,10 @@ window.__ModuleLoader__.load({
         }
         onChange({ ...safeModels, [name2]: { entries: defaultEntry(providerOptions) } });
       };
-      return /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-title" }, "模型路由（路由 → 模型 + 可用时间）"), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-hint" }, "角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，失败顺次尝试后续可用条目；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。")), routing && typeof routing === "object" && /* @__PURE__ */ import_react2.default.createElement(RoutingSummary, { routing }), blockIssues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, blockIssues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: addRoute }, "+ 添加路由")), entries.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-inline-note" }, "当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。") : entries.map(([name2, entry], index) => /* @__PURE__ */ import_react2.default.createElement(
+      return /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-title" }, "模型路由（路由 → 模型 + 可用时间）"), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-hint" }, "角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，失败顺次尝试后续可用条目；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。")), routing && typeof routing === "object" && /* @__PURE__ */ import_react2.default.createElement(RoutingSummary, { routing }), blockIssues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, blockIssues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: addRoute }, "+ 添加路由")), entries.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-inline-note" }, "当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。") : entries.map(([name2, entry]) => /* @__PURE__ */ import_react2.default.createElement(
         RouteCard,
         {
           key: name2,
-          index,
           name: name2,
           entry,
           issues: issues.filter((issue) => issue.model === name2),
@@ -1057,6 +1057,7 @@ window.__ModuleLoader__.load({
     function SettingsStatusBanners({
       error,
       notice,
+      noticeFading,
       invalidNumericKeys,
       modelsError,
       agyStatus,
@@ -1068,8 +1069,21 @@ window.__ModuleLoader__.load({
       dshAuthorizedSource,
       onRetry
     }) {
-      return /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, error && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, /* @__PURE__ */ import_react3.default.createElement("span", null, error), !hasConfig && /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--link", onClick: onRetry, disabled: loading }, "重试")), notice && /* @__PURE__ */ import_react3.default.createElement("div", { className: `dsh-pure-alert dsh-pure-alert--${notice.kind}`, role: "status" }, notice.text), invalidNumericKeys.length > 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, "存在未完成或非法的数字输入（", invalidNumericKeys.join("、"), "），请修正后再保存。"), modelsError && (hasConfig || !error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "模型目录加载失败：", modelsError, "。Antigravity (agy) 模型名仍可在卡片中手动填写。"), agyStatus && (agyStatus.available === false || agyStatus.error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "Antigravity（", /* @__PURE__ */ import_react3.default.createElement("code", null, "agy models"), "）不可用：", agyStatus.error ?? "未安装或未登录", "。Antigravity (agy) 角色的模型名可手动填写。"), hasModels && dshSelectionEnabled === false && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。"), hasModels && dshSelectionEnabled !== false && dshAuthorizedSource !== "catalog_fallback" && dshAuthorizedCount === 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。"), dshAuthorizedSource === "catalog_fallback" && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。"));
+      return /* @__PURE__ */ import_react3.default.createElement(import_react3.default.Fragment, null, error && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, /* @__PURE__ */ import_react3.default.createElement("span", null, error), !hasConfig && /* @__PURE__ */ import_react3.default.createElement("button", { type: "button", className: "dsh-pure-btn dsh-pure-btn--link", onClick: onRetry, disabled: loading }, "重试")), notice && /* @__PURE__ */ import_react3.default.createElement(
+        "div",
+        {
+          className: `dsh-pure-alert dsh-pure-alert--${notice.kind} dsh-pure-alert--notice${noticeFading ? " is-fading" : ""}`,
+          role: "status"
+        },
+        notice.text
+      ), invalidNumericKeys.length > 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, "存在未完成或非法的数字输入（", invalidNumericKeys.join("、"), "），请修正后再保存。"), modelsError && (hasConfig || !error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "模型目录加载失败：", modelsError, "。Antigravity (agy) 模型名仍可在卡片中手动填写。"), agyStatus && (agyStatus.available === false || agyStatus.error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "Antigravity（", /* @__PURE__ */ import_react3.default.createElement("code", null, "agy models"), "）不可用：", agyStatus.error ?? "未安装或未登录", "。Antigravity (agy) 角色的模型名可手动填写。"), hasModels && dshSelectionEnabled === false && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。"), hasModels && dshSelectionEnabled !== false && dshAuthorizedSource !== "catalog_fallback" && dshAuthorizedCount === 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。"), dshAuthorizedSource === "catalog_fallback" && /* @__PURE__ */ import_react3.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, "DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。"));
     }
+
+    // client/notice-timing.ts
+    function noticeTtlMs(kind) {
+      return kind === "warn" ? 1e4 : 5e3;
+    }
+    var NOTICE_FADE_MS = 320;
 
     // client/RoleModelSettings.tsx
     var EMPTY_LIST = [];
@@ -1091,6 +1105,7 @@ window.__ModuleLoader__.load({
       const [saving, setSaving] = (0, import_react4.useState)(false);
       const [error, setError] = (0, import_react4.useState)(null);
       const [notice, setNotice] = (0, import_react4.useState)(null);
+      const [fadingNotice, setFadingNotice] = (0, import_react4.useState)(null);
       const [baseline, setBaseline] = (0, import_react4.useState)("");
       const [numericDrafts, setNumericDrafts] = (0, import_react4.useState)({});
       const [routingDrafts, setRoutingDrafts] = (0, import_react4.useState)({});
@@ -1141,6 +1156,16 @@ window.__ModuleLoader__.load({
         void loadConfig();
         void loadModels();
       }, [loadConfig, loadModels]);
+      (0, import_react4.useEffect)(() => {
+        if (!notice) return;
+        const ttl = noticeTtlMs(notice.kind);
+        const fadeTimer = setTimeout(() => setFadingNotice(notice), Math.max(0, ttl - NOTICE_FADE_MS));
+        const hideTimer = setTimeout(() => setNotice(null), ttl);
+        return () => {
+          clearTimeout(fadeTimer);
+          clearTimeout(hideTimer);
+        };
+      }, [notice]);
       const updateRoleField = (role, patch) => {
         if (patch.provider !== void 0 && patch.provider !== "agy") {
           setNumericDrafts((prev) => {
@@ -1357,6 +1382,7 @@ window.__ModuleLoader__.load({
         {
           error,
           notice,
+          noticeFading: notice !== null && fadingNotice === notice,
           invalidNumericKeys,
           modelsError,
           agyStatus,
@@ -1786,6 +1812,14 @@ window.__ModuleLoader__.load({
       background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 10%, transparent);
       color: var(--dsw-alias-state-warn-label, #92400e);
     }
+    /* Transient save notice: the settings page flips is-fading NOTICE_FADE_MS
+       before unmounting the banner at noticeTtlMs(kind). */
+    .dsh-pure-alert--notice {
+      transition: opacity 320ms ease-in;
+    }
+    .dsh-pure-alert--notice.is-fading {
+      opacity: 0;
+    }
 
     /* Sections */
     .dsh-pure-section-head {
@@ -1956,6 +1990,11 @@ window.__ModuleLoader__.load({
     .dsh-pure-card[data-role] .dsh-pure-field > .dsh-pure-label { margin-bottom: 0; }
     .dsh-pure-card[data-role] .dsh-pure-field > :not(.dsh-pure-label) { grid-column: 2; min-width: 0; }
     /* 「添加条目」row of a route card. */
+    /* Route card header: 「路由名 [input] … 删除路由」 on one row, no 路由 N title. */
+    .dsh-pure-route-head { flex-wrap: wrap; }
+    .dsh-pure-route-name { display: flex; align-items: center; gap: 6px; flex: 1 1 240px; min-width: 0; }
+    .dsh-pure-route-name > .dsh-pure-label { margin-bottom: 0; white-space: nowrap; }
+    .dsh-pure-route-name > .dsh-pure-input { flex: 0 1 260px; width: auto; min-width: 120px; }
     .dsh-pure-route-add { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
     .dsh-pure-route-add .dsh-pure-label { margin-bottom: 0; }
     .dsh-pure-route-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -2176,7 +2215,9 @@ window.__ModuleLoader__.load({
     @keyframes dsh-pure-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) {
       .dsh-pure-spinner, .dsh-pure-skeleton { animation: none; }
-      .dsh-pure-card, .dsh-pure-btn, .dsh-pure-input, .dsh-pure-seg { transition: none; }
+      .dsh-pure-card, .dsh-pure-btn, .dsh-pure-input, .dsh-pure-seg, .dsh-pure-alert--notice { transition: none; }
+      /* No fade without motion: keep the notice readable until it unmounts. */
+      .dsh-pure-alert--notice.is-fading { opacity: 1; }
     }
     @media (max-width: 520px) {
       .dsh-pure-hero { padding: 12px; }

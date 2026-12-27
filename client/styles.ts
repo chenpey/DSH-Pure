@@ -173,6 +173,14 @@ export const PURE_STYLES = `
   background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 10%, transparent);
   color: var(--dsw-alias-state-warn-label, #92400e);
 }
+/* Transient save notice: the settings page flips is-fading NOTICE_FADE_MS
+   before unmounting the banner at noticeTtlMs(kind). */
+.dsh-pure-alert--notice {
+  transition: opacity 320ms ease-in;
+}
+.dsh-pure-alert--notice.is-fading {
+  opacity: 0;
+}
 
 /* Sections */
 .dsh-pure-section-head {
@@ -343,6 +351,11 @@ select.dsh-pure-input { appearance: auto; cursor: pointer; }
 .dsh-pure-card[data-role] .dsh-pure-field > .dsh-pure-label { margin-bottom: 0; }
 .dsh-pure-card[data-role] .dsh-pure-field > :not(.dsh-pure-label) { grid-column: 2; min-width: 0; }
 /* 「添加条目」row of a route card. */
+/* Route card header: 「路由名 [input] … 删除路由」 on one row, no 路由 N title. */
+.dsh-pure-route-head { flex-wrap: wrap; }
+.dsh-pure-route-name { display: flex; align-items: center; gap: 6px; flex: 1 1 240px; min-width: 0; }
+.dsh-pure-route-name > .dsh-pure-label { margin-bottom: 0; white-space: nowrap; }
+.dsh-pure-route-name > .dsh-pure-input { flex: 0 1 260px; width: auto; min-width: 120px; }
 .dsh-pure-route-add { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dsh-pure-route-add .dsh-pure-label { margin-bottom: 0; }
 .dsh-pure-route-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -563,7 +576,9 @@ select.dsh-pure-input { appearance: auto; cursor: pointer; }
 @keyframes dsh-pure-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .dsh-pure-spinner, .dsh-pure-skeleton { animation: none; }
-  .dsh-pure-card, .dsh-pure-btn, .dsh-pure-input, .dsh-pure-seg { transition: none; }
+  .dsh-pure-card, .dsh-pure-btn, .dsh-pure-input, .dsh-pure-seg, .dsh-pure-alert--notice { transition: none; }
+  /* No fade without motion: keep the notice readable until it unmounts. */
+  .dsh-pure-alert--notice.is-fading { opacity: 1; }
 }
 @media (max-width: 520px) {
   .dsh-pure-hero { padding: 12px; }
