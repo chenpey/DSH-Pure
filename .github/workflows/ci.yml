@@ -13,8 +13,23 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      # This repository uses the SHA-256 object format
+      # (`extensions.objectformat=sha256`), while `actions/checkout` runs a
+      # SHA-1 `git init` and then fetches the triggering commit by id — the
+      # fetch fails ("mismatched algorithms" / "couldn't find remote ref") on a
+      # SHA-256 remote. Initialize with `--object-format=sha256` and fetch the
+      # triggering ref by name instead of by commit id.
+      - name: Checkout (SHA-256 object format)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q --object-format=sha256 .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)" \
+            fetch --depth=1 origin "+${GITHUB_REF}:refs/remotes/origin/ci"
+          git checkout -q --detach refs/remotes/origin/ci
+          git log -1 --format='%H %s'
 
       - name: Setup Node.js 22
         uses: actions/setup-node@v4
