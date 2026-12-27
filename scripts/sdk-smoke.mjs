@@ -259,8 +259,25 @@ try {
   if (typeof auditBytes !== 'number' || auditBytes > 4096) {
     throw new Error(`easydev-audit data exceeded 4 KiB target: ${auditBytes}`)
   }
+  const skillProbe = surface.skillProbe
+  if (!skillProbe || skillProbe.ok !== true) {
+    throw new Error(`live skills probe failed: ${JSON.stringify(skillProbe)}`)
+  }
+  for (const requiredSkill of ['easydev', 'easyresearch']) {
+    if (!skillProbe.names?.includes(requiredSkill)) {
+      throw new Error(`live skill catalog missing bundled skill ${requiredSkill}: ${JSON.stringify(skillProbe.names)}`)
+    }
+    const loaded = skillProbe.loaded?.[requiredSkill]
+    if (!loaded || loaded.found !== true || loaded.provider !== 'easydev-bundled' || loaded.source !== 'bundled' || !(loaded.contentLength > 0)) {
+      throw new Error(`live bundled skill ${requiredSkill} failed to load: ${JSON.stringify(loaded)}`)
+    }
+    if (typeof loaded.resourceBasePath !== 'string' || !loaded.resourceBasePath.endsWith(`/skills/${requiredSkill}`)) {
+      throw new Error(`live bundled skill ${requiredSkill} has unexpected resourceBasePath: ${JSON.stringify(loaded)}`)
+    }
+  }
   console.log(`EasyDev smoke live tool surface ok (${tools.size} tools, no generic subagent; descriptor orphan fail-closed; seeded fork boundary ok)`)
   console.log(`EasyDev smoke live commands ok (recordInput:false, done.text bounded ${cmdProbe.maxDoneBytes}B, audit data ${auditBytes}B, config persisted)`)
+  console.log(`EasyDev smoke live bundled skills ok (${skillProbe.names.join(', ')})`)
 
   if (process.env.DSH_SMOKE_REPORT) {
     writeFileSync(process.env.DSH_SMOKE_REPORT, JSON.stringify({
@@ -272,6 +289,7 @@ try {
       orphanProbe: surface.orphanProbe,
       forkProbe: surface.forkProbe,
       commandProbe: surface.commandProbe,
+      skillProbe: surface.skillProbe,
     }, null, 2))
   }
 

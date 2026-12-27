@@ -7,7 +7,7 @@
  *     with the ownership marker (never touching unmanaged files or symlinks).
  *  2. Safely clean up shadowed skill copies in
  *     `~/.agents/skills/{easydev,easyresearch}` so EasyDev's zero-copy
- *     `bundledSkillDir` skills are not shadowed.
+ *     `@local/easydev/bundled-skills` entries are not shadowed.
  *  3. Enforce strict ownership checks, conflict blocking on unmanaged user edits,
  *     unique timestamped backups with incremental manifests and path-bounded
  *     rollback.

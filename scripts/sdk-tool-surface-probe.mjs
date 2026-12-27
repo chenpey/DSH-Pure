@@ -205,6 +205,45 @@ export function apply(ctx, config = {}) {
     }
   }
 
+  const runSkillProbe = async agent => {
+    const skills = ctx.get('skills')
+    if (!skills || typeof skills.list !== 'function' || typeof skills.get !== 'function') {
+      return { ok: false, error: 'skills service unavailable' }
+    }
+    const lookupOptions = {
+      scope: agent,
+      ...(agent.session?.header?.cwd ? { cwd: agent.session.header.cwd } : {}),
+    }
+    const snapshot = typeof skills.snapshot === 'function'
+      ? await skills.snapshot(lookupOptions)
+      : { skills: await skills.list(lookupOptions), complete: true }
+    const entries = Array.isArray(snapshot?.skills) ? snapshot.skills : []
+    const names = entries.map(item => item.name).sort()
+    const loaded = {}
+    for (const skillName of ['easydev', 'easyresearch']) {
+      try {
+        const def = await skills.get(skillName, lookupOptions)
+        loaded[skillName] = def
+          ? {
+              found: true,
+              provider: def.provider ?? null,
+              source: def.source ?? null,
+              resourceBasePath: def.resourceBase?.path ?? null,
+              contentLength: typeof def.content === 'string' ? def.content.length : 0,
+            }
+          : { found: false }
+      } catch (error) {
+        loaded[skillName] = { found: false, error: error instanceof Error ? error.message : String(error) }
+      }
+    }
+    return {
+      ok: true,
+      complete: snapshot?.complete ?? null,
+      names,
+      loaded,
+    }
+  }
+
   ctx.on('agent/created', ({ agent }) => {
     if (started || !agent || typeof agent !== 'object') return
     started = true
@@ -220,6 +259,7 @@ export function apply(ctx, config = {}) {
         const orphanProbe = await runOrphanChildProbe(agent)
         const forkProbe = await runForkBoundaryProbe(agent)
         const commandProbe = await runCommandProbe(agent)
+        const skillProbe = await runSkillProbe(agent)
         writeReport({
           ok: true,
           presetId,
@@ -230,6 +270,7 @@ export function apply(ctx, config = {}) {
           orphanProbe,
           forkProbe,
           commandProbe,
+          skillProbe,
         })
       } catch (error) {
         writeReport({ ok: false, error: error instanceof Error ? error.message : String(error) })

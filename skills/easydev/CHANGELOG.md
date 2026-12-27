@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.29.0 更新说明（2026-12-27）
+
+按中版本升级：`@local/easydev` 0.28.1→0.29.0。内置技能挂载从 `dsh-skill-filesystem` 的 `bundledSkillDir: ./skills` 改为包内自研提供者 `@local/easydev/bundled-skills`（零复制）；配置 schema、既有工具与 RPC 契约保持兼容，仅新增插件模块与子路径导出。
+
+- **新增 `@local/easydev/bundled-skills` 提供者**（`plugin/bundled-skills.js`、`package.json` 的 `./bundled-skills` 导出）：以 `PACKAGE_ROOT` 绝对路径注册 `easydev` / `easyresearch` 两个内置技能（`provider: "easydev-bundled"`、`source: "bundled"`、`rank: 600`），`list`/`get` 直接读取 `skills/<name>/SKILL.md`，零复制且不依赖进程 cwd；frontmatter 解析支持折叠/字面/引号/纯量 description，ENOENT/ENOTDIR 与解析失败按持久失败处理（`complete: true`、`get` 返回 `undefined` 并触发 `invalidate`），其余读错误使 `complete: false` 并由 `get` 重抛，warn 按技能名去重；`ctx.effect` 负责注销 provider。
+- **修复技能挂载随 cwd 漂移并遮蔽 DSH 内置技能**（`cordis.patch.yml`）：移除 `dsh-skill-filesystem` 的 `bundledSkillDir: ./skills`（该路径按 `process.cwd()` 解析，且会覆盖 `DSH_BUNDLED_SKILL_DIR`），改为挂载 `easydev-bundled-skills`，使 EasyDev 内置技能与 DSH 自带技能同时可见。
+- **探针与测试**（`scripts/sdk-tool-surface-probe.mjs`、`scripts/sdk-smoke.mjs`、`tests/bundled-skills.test.mjs`、`tests/presets-config.test.mjs`）：live 冒烟新增 `skillProbe`，断言技能目录含 `easydev` / `easyresearch`、加载结果 `provider` / `source` / `contentLength` 与 `resourceBasePath` 以 `/skills/<name>` 结尾；新增 provider 单测（真实双技能加载、frontmatter 变体、相对 `skillsRoot` 拒绝、缺失/损坏技能的持久失败语义与 warn 去重），并更新装配断言（导出、挂载项、禁止 `bundledSkillDir`、inject 数组）。
+- **文档校准**：`SpecDesign.md`、`skills/easydev/README.md`、`skills/easyresearch/README.md`、`plugin/lib/rules-sync-core.js` 注释与 `cordis.patch.yml` 头部注释改为 `@local/easydev/bundled-skills` 口径。
+- **版本**：`package.json`（0.28.1→0.29.0）、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`node --test tests/*.test.mjs` 478 项全部通过；`node scripts/build-client.mjs --check` 通过；live `scripts/sdk-smoke.mjs` 需在 DSH 运行环境执行。
+
 ## 0.28.1 更新说明（2026-12-27）
 
 按小版本（修订）升级：`@local/easydev` 0.28.0→0.28.1。仅补许可合规声明与归属措辞，无行为、配置、工具或 RPC 契约变更。

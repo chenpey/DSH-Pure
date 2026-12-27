@@ -3,7 +3,7 @@
 - **版本**：随 `@local/easydev` 包发布，不单独维护版本号（见仓库根 [README](../../README.md) 的「当前版本」与 `package.json`）
 - **许可**：沿用仓库根 [MIT + No Capture License (MITNC-1.1)](../../LICENSE)
 
-面向跨模块/公共契约变更、高风险边界、独立设计与审查、复杂排障的按需开发编排，通过 `dsh-skill-filesystem` 的 `bundledSkillDir: ./skills` 随 `@local/easydev` 零复制挂载。
+面向跨模块/公共契约变更、高风险边界、独立设计与审查、复杂排障的按需开发编排，通过 `@local/easydev/bundled-skills` 提供者随 `@local/easydev` 零复制注册。
 
 ## 分流路径
 

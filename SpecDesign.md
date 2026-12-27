@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.28.1`
+- **版本**：`v0.29.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
@@ -42,7 +42,7 @@ flowchart LR
 
     Root --> M6["护栏、规则与技能"]
     M6 --> M6a["纯 JS 启发式防呆/防卡死护栏 + 写回护栏 + redaction-rules.json"]
-    M6 --> M6b["bundledSkillDir 零复制挂载 Skills + rules-sync 自动同步 AGENTS.md"]
+    M6 --> M6b["bundled-skills 零复制注册 Skills + rules-sync 自动同步 AGENTS.md"]
 ```
 
 ### 端到端控制流
@@ -79,7 +79,7 @@ flowchart LR
 
 ```text
 EasyDev/
-├── cordis.patch.yml                # 声明唯一可见预设 easydev、tool-policy 白名单与 bundledSkillDir
+├── cordis.patch.yml                # 声明唯一可见预设 easydev、tool-policy 白名单与 easydev-bundled-skills
 ├── package.json                    # @local/easydev，engines.dsh: ">=0.3.0-rc.5"
 ├── index.js / icon.svg / locale/   # 包入口、图标与中英文文案
 ├── README.md / DETAIL.md           # 使用说明与 DSH 插件详情页简介
@@ -87,6 +87,7 @@ EasyDev/
 ├── plugin/                         # DSH Host Cordis 插件层
 │   ├── preset.js                   # easydev 预设注册入口
 │   ├── config.js                   # provider 配置校验 Schema (.volatile()) + configEditor 持久化
+│   ├── bundled-skills.js           # 零复制注册内置技能 easydev / easyresearch（锚定 PACKAGE_ROOT）
 │   ├── rules-sync.js               # profile 加载时自动同步托管 $DSH_HOME/AGENTS.md
 │   ├── easydev-service.js             # Host 共享服务（组合 model-catalog + audit-aggregator）
 │   ├── commands.js                 # 注册 easydev-config / easydev-models / easydev-audit（JSON 信封）

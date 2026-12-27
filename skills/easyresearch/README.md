@@ -1,6 +1,6 @@
 # EasyResearch（EasyDev 内置深度调研技能）
 
-面向复杂主题的多代理并行深度调研技能，适用于宽泛综述、多角度调查与横向对比，随 `@local/easydev` 经 `bundledSkillDir: ./skills` 零复制挂载。
+面向复杂主题的多代理并行深度调研技能，适用于宽泛综述、多角度调查与横向对比，随 `@local/easydev` 经 `@local/easydev/bundled-skills` 零复制注册。
 
 ## 使用与流程
 

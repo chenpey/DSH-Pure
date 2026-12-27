@@ -2,7 +2,8 @@
 # Exposes ONLY ONE visible preset (`easydev`).
 # Generic `@deepseek-ai/dsh-tool-subagent` is deliberately NOT mounted to prevent
 # role-bypass. Five role-delegation tools + subagent-control + agy_wait/cancel
-# are mounted instead, with bundled skills mounted zero-copy via `bundledSkillDir`.
+# are mounted instead, with bundled skills registered zero-copy via
+# `@local/easydev/bundled-skills` (leaving DSH's own `DSH_BUNDLED_SKILL_DIR` intact).
 - insert:
     - id: preset-easydev
       name: '@local/easydev/presets/easydev'
@@ -74,8 +75,8 @@
               searchTimeoutMs: 60000
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
-            config:
-              bundledSkillDir: ./skills
+          - id: easydev-bundled-skills
+            name: '@local/easydev/bundled-skills'
           - id: tool-skill
             name: '@deepseek-ai/dsh-tool-skill'
           - id: tool-subagent-control

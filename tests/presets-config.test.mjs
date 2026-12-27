@@ -24,11 +24,12 @@ test('package.json pins engines.dsh to a >=0.3.0-rc.5 lower bound and names @loc
   assert.equal(pkg.engines.node, '>=22.19.0')
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(pkg.exports['./settings-rpc'], './plugin/settings-rpc.js')
+  assert.equal(pkg.exports['./bundled-skills'], './plugin/bundled-skills.js')
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-ui-plugin-manager'))
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-connection'))
 })
 
-test('cordis.patch.yml exposes only 1 visible preset easydev, mounts bundledSkillDir, and omits generic subagent', () => {
+test('cordis.patch.yml exposes only 1 visible preset easydev, mounts easydev-bundled-skills, and omits generic subagent', () => {
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   const presetMatches = yaml.match(/name:\s*['"]@local\/easydev\/presets\/[^'"]+['"]/gu) ?? []
   assert.equal(presetMatches.length, 1, 'must expose exactly one visible preset')
@@ -36,7 +37,8 @@ test('cordis.patch.yml exposes only 1 visible preset easydev, mounts bundledSkil
   assert.ok(!yaml.includes('@deepseek-ai/dsh-tool-subagent\n'), 'must not mount generic dsh-tool-subagent')
   assert.ok(!yaml.includes("'@deepseek-ai/dsh-tool-subagent'"), 'must not mount generic dsh-tool-subagent')
   assert.ok(yaml.includes('@deepseek-ai/dsh-tool-subagent-control'), 'must mount dsh-tool-subagent-control')
-  assert.ok(yaml.includes('bundledSkillDir: ./skills'), 'must mount bundled skills zero-copy')
+  assert.match(yaml, /- id: easydev-bundled-skills\n\s+name: '@local\/easydev\/bundled-skills'/u, 'must mount bundled skills via dedicated package-anchored provider')
+  assert.ok(!yaml.includes('bundledSkillDir:'), 'must not override dsh-skill-filesystem bundledSkillDir with a cwd-relative path')
   assert.match(yaml, /- id: easydev-settings-rpc\n\s+name: '@local\/easydev\/settings-rpc'/u, 'must mount the Plugins-page settings Host RPC')
   assert.ok(!/^\s*-\s+subagent\s*$/mu.test(yaml), 'policy allowlist must not include generic subagent')
 })
@@ -402,6 +404,7 @@ test('preset pure services are isolated from the root realm and plugin inject de
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-session-panel'))
   const modules = [
     '../plugin/config.js',
+    '../plugin/bundled-skills.js',
     '../plugin/state-store.js',
     '../plugin/easydev-service.js',
     '../plugin/commands.js',
