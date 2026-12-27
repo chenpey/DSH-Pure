@@ -1054,7 +1054,6 @@ test('client model routing: auto provider switch, models save payload and routin
   // Local pre-save hints mirror the Host `models.<route>.entries[]` rules.
   const validModels = {
     'm-a': {
-      timeZone: 'Asia/Shanghai',
       entries: [
         { provider: 'prov-a', model: 'm1', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00'], ['23:00', '02:00']] },
         { provider: 'prov-a', model: 'm2', reasoningEffort: 'high' },
@@ -1090,16 +1089,23 @@ test('client model routing: auto provider switch, models save payload and routin
     messagesOf({ 'm-a': { entries: [{ provider: 'p', model: 'm', windows: [['09:00', '09:00']] }, alwaysAvailable] } }).join(),
     /条目 1 的时间窗必须是 \[HH:MM, HH:MM\] 且起止不同/u,
   )
-  assert.match(
-    messagesOf({ 'm-a': { timeZone: 'Not/AZone', entries: [alwaysAvailable] } }).join(),
-    /路由「m-a」的 timeZone「Not\/AZone」不是合法时区标识/u,
-  )
   assert.match(messagesOf({ 'm-a': { entries: ['nope'] } }).join(), /条目 1必须是对象/u)
   const entryMessages = messagesOf({
     'm-a': { entries: [{ provider: 'auto', model: 'inherit', totalTimeoutSec: 60 }, alwaysAvailable] },
   }).join()
   assert.match(entryMessages, /条目 1 的 provider 不能为 auto 或 inherit/u)
   assert.match(entryMessages, /条目 1 的 model 不能为 inherit/u)
+  // The client mirror also checks the provider id shape and unknown route keys
+  // (Host `PROVIDER_ID_RE` / `assertOnlyKeys(raw, ['entries'])`).
+  assert.match(
+    messagesOf({ 'm-a': { entries: [{ provider: '9bad', model: 'm' }, alwaysAvailable] } }).join(),
+    /条目 1 的 provider「9bad」不是合法 provider id/u,
+  )
+  assert.match(
+    messagesOf({ 'm-a': { timeZone: 'Asia/Shanghai', entries: [alwaysAvailable] } }).join(),
+    /路由「m-a」含未知字段「timeZone」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）/u,
+  )
+  assert.deepEqual(messagesOf({ 'm-a': { entries: [alwaysAvailable] } }), [], 'a valid route carries only entries')
   assert.match(entryMessages, /条目 1 不是 agy 条目，不能设置 totalTimeoutSec/u)
   assert.match(
     messagesOf({ 'm-a': { entries: [{ provider: 'p', model: 'bad model' }, alwaysAvailable] } }).join(),
@@ -1188,6 +1194,14 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.match(routingPanel, /formatRoutingEntries/u)
   assert.match(routingPanel, /路由名/u)
   assert.ok(!/routes|兜底路由/u.test(routingPanel), 'the routing panel must not keep the removed routes/兜底 wording')
+  // Routing windows are always Beijing time: no time-zone input survives, and
+  // the 「添加条目」row prefills the matched provider's off-peak window.
+  assert.ok(!routingPanel.includes('时区'), 'the routing panel must not offer a time-zone input')
+  assert.match(routingPanel, /北京时间 UTC\+8/u, 'the routing panel must state the fixed Beijing time')
+  assert.match(routingPanel, /添加条目/u)
+  assert.match(routingPanel, /discountPresetFor/u)
+  assert.match(routingPanel, /routingEntriesForModel/u)
+  assert.match(routingPanel, /insertRoutingLines/u)
   assert.ok(bundle.includes('按模型路由'), 'the built bundle must carry the auto provider option')
   assert.ok(bundle.includes('模型路由配置有误'), 'the built bundle must carry the local routing validation hint')
   assert.ok(bundle.includes('路由名'), 'the built bundle must carry the routing panel')
@@ -1292,4 +1306,203 @@ test('client routing-text: rule parsing, formatting round-trip and per-line erro
     entries: [],
     errors: ['第 2 行：模型不能为空（agy 可留空写作 agy/）'],
   })
+})
+
+test('client provider-discounts: exact provider/prefix matching, boundary truth table and legal rule lines', async () => {
+  const { DISCOUNT_PRESETS, discountPresetFor, routingEntriesForModel } = await import('../client/provider-discounts.ts')
+  const { formatRoutingEntries, parseRoutingText, insertRoutingLines } = await import('../client/routing-text.ts')
+  const { normalizePureConfig } = await import('../plugin/config.js')
+  const { matchEntry, getZonedParts } = await import('../plugin/lib/model-router.js')
+
+  // Beijing wall clock -> epoch ms (Asia/Shanghai has no DST).
+  const bjMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, minute) - 8 * 3_600_000
+  const timedEntriesOf = (provider, model) => parseRoutingText(
+    formatRoutingEntries(routingEntriesForModel(provider, model)),
+  ).entries.filter(entry => entry.days !== undefined || entry.windows !== undefined)
+  const activeAt = (provider, model, at) => timedEntriesOf(provider, model)
+    .filter(entry => matchEntry(entry, getZonedParts(at))).length
+
+  // Two passes, both exact whitelists: provider id first, then the model's
+  // leading path segment (`opendesign/deepseek-...` -> `opendesign`).
+  assert.equal(discountPresetFor('deepseek-account', 'deepseek-flash')?.id, 'deepseek-official')
+  assert.equal(discountPresetFor('magpie', 'opendesign/deepseek-v4.1-flash-1214')?.id, 'opendesign')
+  assert.equal(discountPresetFor('magpie', 'opencode-go/deepseek-v4.1-flash')?.id, 'opencode')
+  assert.equal(discountPresetFor('ollama-cloud', 'deepseek-v4-pro')?.id, 'ollama-cloud')
+  assert.equal(discountPresetFor('ollama-local', 'llama3')?.id, 'ollama')
+  assert.equal(discountPresetFor('z-ai', 'glm-4.5')?.id, 'zhipu-coding-plan')
+  assert.equal(discountPresetFor('qianfan', 'glm-5.3')?.id, 'qianfan', 'the provider id wins over a model prefix')
+
+  // No guessing: bare model names on third-party gateways, international sites
+  // and look-alike provider ids must not inherit another vendor's window.
+  for (const [provider, model] of [
+    ['magpie', 'deepseek-chat'],
+    ['magpie', 'glm-4.5'],
+    ['magpie', 'glmm-model'],
+    ['magpie', 'astronomy-7b'],
+    ['magpie', 'minimaximal-1'],
+    ['siliconflow-intl', 'deepseek-ai/DeepSeek-V4.1-Flash'],
+    ['zhipu-api-payg', 'glm-5.3'],
+    ['deepseek-azure', 'deepseek-v4'],
+  ]) {
+    assert.equal(discountPresetFor(provider, model), null, `${provider}/${model} must not be guessed`)
+  }
+  assert.equal(discountPresetFor('agy', 'gemini-helium-high'), null, 'unknown vendors fall back to always-available')
+  assert.equal(discountPresetFor('', ''), null)
+  assert.equal(discountPresetFor('magpie', 42), null)
+  // A bare model name (no `vendor/` segment) is never matched by the prefix pass.
+  assert.equal(discountPresetFor('magpie', 'deepseek'), null, 'a bare deepseek model name is not the official API')
+  assert.equal(discountPresetFor('magpie', 'glm'), null, 'a bare glm model name is not the Zhipu plan')
+  // A provider id doubles as a model prefix, so a gateway exposing
+  // `deepseek-account/x` or `zhipu-ai/x` still hits.
+  assert.equal(discountPresetFor('gateway-x', 'deepseek-account/x')?.id, 'deepseek-official')
+  assert.equal(discountPresetFor('gateway-x', 'zhipu-ai/x')?.id, 'zhipu-coding-plan')
+  assert.equal(discountPresetFor('gateway-x', 'ollama_cloud/x')?.id, 'ollama-cloud')
+
+  // Every declared name must still resolve to its own preset: a later rule can
+  // never hijack an earlier vendor's provider id or prefix.
+  for (const preset of DISCOUNT_PRESETS) {
+    for (const provider of preset.providers) {
+      assert.equal(discountPresetFor(provider, 'any-model')?.id, preset.id, `provider ${provider} -> ${preset.id}`)
+    }
+    for (const prefix of preset.prefixes) {
+      assert.equal(discountPresetFor('gateway-x', `${prefix}/any-model`)?.id, preset.id, `prefix ${prefix}/ -> ${preset.id}`)
+    }
+  }
+
+  // Generated entry shapes: a vendor without time-of-day discounts yields one
+  // always-available entry, a windowed vendor yields one entry per span.
+  assert.deepEqual(routingEntriesForModel('deepseek-account', 'deepseek-flash'), [
+    { provider: 'deepseek-account', model: 'deepseek-flash', days: [1, 2, 3, 4, 5], windows: [['12:00', '14:00'], ['18:00', '09:00']] },
+    { provider: 'deepseek-account', model: 'deepseek-flash', days: [6, 7] },
+  ])
+  assert.deepEqual(routingEntriesForModel('magpie', 'opendesign/deepseek-v4.1-flash-1214'), [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214' },
+  ])
+  assert.deepEqual(routingEntriesForModel('', 'm1'), [], 'a provider is required')
+  assert.deepEqual(routingEntriesForModel('prov-a', ''), [], 'a model is required')
+
+  // Boundary truth table in Beijing time (2024-03-04 is Monday, 03-09 Saturday,
+  // 03-10 Sunday): 1 = inside the off-peak window, 0 = peak / outside.
+  const table = [
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 8, 59], 1],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 9, 0], 0],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 12, 0], 1],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 13, 59], 1],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 14, 0], 0],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 17, 59], 0],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 4, 18, 0], 1],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 5, 1, 0], 1],
+    ['deepseek-account', 'deepseek-flash', [2024, 3, 9, 10, 0], 1],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 4, 19, 59], 1],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 4, 20, 0], 0],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 5, 1, 59], 0],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 5, 2, 0], 1],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 9, 0, 30], 0],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 9, 2, 0], 1],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 9, 23, 59], 1],
+    ['ollama-cloud', 'deepseek-v4-pro', [2024, 3, 10, 23, 59], 1],
+    ['zhipu', 'glm-5.3', [2024, 3, 4, 13, 59], 1],
+    ['zhipu', 'glm-5.3', [2024, 3, 4, 14, 0], 0],
+    ['zhipu', 'glm-5.3', [2024, 3, 4, 17, 59], 0],
+    ['zhipu', 'glm-5.3', [2024, 3, 4, 18, 0], 1],
+    ['zhipu', 'glm-5.3', [2024, 3, 9, 15, 0], 1],
+    ['xfyun', 'spark-x', [2024, 3, 4, 21, 59], 0],
+    ['xfyun', 'spark-x', [2024, 3, 4, 22, 0], 1],
+    ['xfyun', 'spark-x', [2024, 3, 9, 3, 0], 1],
+    ['xfyun', 'spark-x', [2024, 3, 9, 23, 0], 1],
+    ['siliconflow', 'deepseek-ai/DeepSeek-V4.1-Flash', [2024, 3, 4, 1, 59], 0],
+    ['siliconflow', 'deepseek-ai/DeepSeek-V4.1-Flash', [2024, 3, 4, 2, 0], 1],
+    ['siliconflow', 'deepseek-ai/DeepSeek-V4.1-Flash', [2024, 3, 4, 7, 59], 1],
+    ['siliconflow', 'deepseek-ai/DeepSeek-V4.1-Flash', [2024, 3, 4, 8, 0], 0],
+    ['minimax', 'M4', [2024, 3, 4, 22, 59], 0],
+    ['minimax', 'M4', [2024, 3, 4, 23, 0], 1],
+    ['minimax', 'M4', [2024, 3, 4, 8, 59], 1],
+    ['minimax', 'M4', [2024, 3, 4, 9, 0], 0],
+    ['qianfan', 'glm-5.3', [2024, 3, 4, 21, 59], 0],
+    ['qianfan', 'glm-5.3', [2024, 3, 4, 22, 0], 1],
+    ['qianfan', 'glm-5.3', [2024, 3, 4, 7, 59], 1],
+    ['qianfan', 'glm-5.3', [2024, 3, 4, 8, 0], 0],
+    ['stepfun', 'step-5-preview', [2024, 3, 4, 12, 0], 1],
+    ['stepfun', 'step-5-preview', [2024, 3, 4, 14, 0], 0],
+    ['tencent-tokenhub', 'deepseek-x', [2024, 3, 4, 9, 0], 0],
+    ['tencent-tokenhub', 'deepseek-x', [2024, 3, 9, 9, 0], 1],
+  ]
+  for (const [provider, model, [y, m, d, h, mi], expected] of table) {
+    const at = `${y}-${m}-${d} ${h}:${String(mi).padStart(2, '0')} 北京时间`
+    assert.equal(activeAt(provider, model, bjMs(y, m, d, h, mi)), expected, `${provider}/${model} @ ${at}`)
+  }
+
+  // One full Beijing week at minute resolution: every preset must leave each
+  // minute covered by at most one of its timed entries, otherwise the same
+  // provider/model would land in the candidate list (and the failover chain)
+  // twice at that minute.
+  const week = []
+  for (let minute = 0; minute < 7 * 24 * 60; minute += 1) {
+    week.push(getZonedParts(Date.UTC(2024, 2, 4, 0, 0) + minute * 60_000))
+  }
+  // Every preset must also generate rule text the Host accepts once a trailing
+  // always-available entry is present — the prefill can never produce text that
+  // Save would reject.
+  for (const preset of DISCOUNT_PRESETS) {
+    const provider = preset.providers[0]
+    const lines = formatRoutingEntries(routingEntriesForModel(provider, 'm1')).split('\n')
+    assert.ok(lines.length >= 1, `${preset.id} generates at least one line`)
+    const text = insertRoutingLines('* * fallback/always', lines)
+    assert.deepEqual(parseRoutingText(text).errors, [], `${preset.id} lines parse`)
+    const entries = parseRoutingText(text).entries
+    assert.doesNotThrow(
+      () => normalizePureConfig({ models: { r: { entries } } }),
+      `${preset.id} lines are accepted by the Host schema`,
+    )
+    // Order invariant: the always-available entries form the tail, so no
+    // time-windowed line can be shadowed by one placed before it.
+    const alwaysIndexes = entries
+      .map((entry, index) => (entry.days === undefined && entry.windows === undefined ? index : -1))
+      .filter(index => index >= 0)
+    assert.ok(alwaysIndexes.length >= 1, `${preset.id} keeps an always-available line`)
+    assert.equal(alwaysIndexes[0], entries.length - alwaysIndexes.length, `${preset.id} keeps the always-available lines last`)
+    const timed = entries.filter(entry => entry.days !== undefined || entry.windows !== undefined)
+    const overlapped = week.filter(zoned => timed.filter(entry => matchEntry(entry, zoned)).length > 1)
+    assert.equal(overlapped.length, 0, `${preset.id} timed entries never overlap within a Beijing week`)
+  }
+
+  // insertRoutingLines keeps timed lines before always-available ones, appends
+  // always-available lines last, is idempotent, keeps comments/blank lines and
+  // returns the text untouched when there is nothing new.
+  assert.equal(
+    insertRoutingLines('* * fallback/always', ['1-5 09:00-12:00 prov-a/m1']),
+    ['1-5 09:00-12:00 prov-a/m1', '* * fallback/always'].join('\n'),
+  )
+  assert.equal(
+    insertRoutingLines('1-5 09:00-12:00 prov-a/m1\n* * fallback/always', ['* * prov-a/m2']),
+    ['1-5 09:00-12:00 prov-a/m1', '* * fallback/always', '* * prov-a/m2'].join('\n'),
+  )
+  // Pressing the button twice must not duplicate the line, even when the
+  // hand-written line carries extra spaces or tabs (the text is left as-is).
+  const once = insertRoutingLines('* * fallback/always', ['1-5 09:00-12:00 prov-a/m1'])
+  assert.equal(insertRoutingLines(once, ['1-5 09:00-12:00 prov-a/m1']), once, 'duplicate insert is a no-op')
+  const spaced = ['1-5  09:00-12:00\tprov-a/m1', '* * fallback/always'].join('\n')
+  assert.equal(insertRoutingLines(spaced, ['1-5 09:00-12:00 prov-a/m1']), spaced, 'whitespace-only differences still dedupe')
+  assert.equal(insertRoutingLines(once, ['  ', '']), once, 'blank input leaves the text untouched')
+  // Comments and the user's blank separator lines survive; a timed line lands
+  // before the first always-available line, after the existing timed ones.
+  assert.equal(
+    insertRoutingLines('# 分组注释\n1-5 09:00-12:00 prov-a/m1\n\n* * fb/x', ['6-7 * prov-a/m2']),
+    '# 分组注释\n1-5 09:00-12:00 prov-a/m1\n\n6-7 * prov-a/m2\n* * fb/x',
+  )
+  // No always-available anchor yet: the line is appended at the end.
+  assert.equal(insertRoutingLines('1-5 09:00-12:00 prov-a/m1', ['6-7 * prov-a/m2']), '1-5 09:00-12:00 prov-a/m1\n6-7 * prov-a/m2')
+  assert.equal(insertRoutingLines('', ['* * prov-a/m1']), '* * prov-a/m1')
+  assert.equal(insertRoutingLines('\n\n', ['* * prov-a/m1']), '* * prov-a/m1')
+  // Trailing blank lines are noise once the text is rewritten.
+  assert.equal(insertRoutingLines('1-5 09:00-12:00 prov-a/m1\n\n', ['6-7 * prov-a/m2']), '1-5 09:00-12:00 prov-a/m1\n6-7 * prov-a/m2')
+  // The prefilled DeepSeek off-peak lines land ahead of an existing fallback.
+  assert.equal(
+    insertRoutingLines('* * magpie/fallback', formatRoutingEntries(routingEntriesForModel('deepseek-account', 'deepseek-flash')).split('\n')),
+    [
+      '1-5 12:00-14:00,18:00-09:00 deepseek-account/deepseek-flash',
+      '6-7 * deepseek-account/deepseek-flash',
+      '* * magpie/fallback',
+    ].join('\n'),
+  )
 })

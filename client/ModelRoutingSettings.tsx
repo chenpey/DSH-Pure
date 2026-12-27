@@ -1,13 +1,19 @@
 /**
  * Route editor (`ModelRoutingSettings.tsx`).
  *
- * Edits `config.models`: one card per route (`models.<route>` = optional
- * `timeZone` + ordered `entries[]`). Each entry is one line of rule text —
+ * Edits `config.models`: one card per route (`models.<route>` = ordered
+ * `entries[]`). Each entry is one line of rule text —
  * `<星期> <时间段> <provider>/<模型> [推理深度] [超时秒]` — parsed by
  * `client/routing-text.ts`; the order of the lines is the priority and the
  * failover chain, and at least one always-available (`* *`) entry must come
- * last. `provider/model` choices come from the live `models/list` catalogs
- * (`dshCatalog` + `agyCatalog`) — no provider id is hardcoded here.
+ * last. Rule times are always Beijing time (UTC+8): the config has no
+ * `timeZone` field, so there is no time-zone input.
+ *
+ * `provider/model` choices come from the live `models/list` catalogs
+ * (`dshCatalog` + `agyCatalog`) — no provider id is hardcoded here. The
+ * 「添加条目」row picks one of those `provider/model` pairs and pre-fills the
+ * provider's off-peak window from `client/provider-discounts.ts`, then writes
+ * the generated line(s) into the rule text (still freely editable there).
  *
  * The rule textarea text is owned by `RoleModelSettings` (`drafts`), so a
  * half-typed line still counts as an unsaved change and gates Save.
@@ -22,7 +28,8 @@ import {
   type RoutingIssue,
   type RoutingProviderOption,
 } from './dsh-model-helpers.ts'
-import { formatRoutingEntries, parseRoutingText } from './routing-text.ts'
+import { formatRoutingEntries, insertRoutingLines, parseRoutingText } from './routing-text.ts'
+import { discountPresetFor, routingEntriesForModel } from './provider-discounts.ts'
 import { roleLabel } from './role-meta.ts'
 import type { LogicalModelsConfig, RouteEntryConfig, RoleRoutingSummary } from './types.ts'
 
@@ -58,8 +65,20 @@ function bindingText(value: any): string {
   return '—'
 }
 
+/** `nextSwitchAt` is an epoch ms; always render it in Beijing time like the rules. */
 function nextSwitchText(value: any): string {
-  return typeof value === 'number' && Number.isFinite(value) ? new Date(value).toLocaleString() : '—'
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '—'
+  // `hourCycle: 'h23'` (not `hour12: false`) pins midnight to 00:00 on every ICU build.
+  const text = new Date(value).toLocaleString('zh-CN', {
+    timeZone: 'Asia/Shanghai',
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  return text
 }
 
 /** Read-only per-role routing summary as reported by the Host (`config.routing`). */
@@ -82,7 +101,7 @@ function RoutingSummary({ routing }: { routing: Record<string, any> }) {
                 <th>路由</th>
                 <th>本次解析</th>
                 <th>可用条目</th>
-                <th>下次切换</th>
+                <th>下次切换（北京）</th>
               </tr>
             </thead>
             <tbody>
@@ -119,7 +138,6 @@ interface RouteCardProps {
   onDraftChange: (name: string, text: string) => void
   onRename: (nextName: string) => boolean
   onDelete: () => void
-  onChangeEntry: (nextEntry: any) => void
 }
 
 function RouteCard({
@@ -132,15 +150,23 @@ function RouteCard({
   onDraftChange,
   onRename,
   onDelete,
-  onChangeEntry,
 }: RouteCardProps) {
   const [nameDraft, setNameDraft] = useState(name)
   const [nameHint, setNameHint] = useState<string | null>(null)
+  // 「添加条目」的选择：空串 = 还没手动选过，回退到当前目录的第一项。
+  const [pickProvider, setPickProvider] = useState('')
+  const [pickModel, setPickModel] = useState('')
   const current = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}
   const entries: RouteEntryConfig[] = Array.isArray(current.entries) ? current.entries : []
   const ruleText = drafts[name] ?? formatRoutingEntries(entries)
   const ruleErrors = parseRoutingText(ruleText).errors
   const writable = providerOptions.flatMap(option => option.models.map(item => `${option.provider}/${item.model}`))
+  const pickedProvider = providerOptions.find(option => option.provider === pickProvider) ?? providerOptions[0]
+  const pickedModels = pickedProvider?.models ?? []
+  const pickedModel = pickedModels.some(item => item.model === pickModel) ? pickModel : (pickedModels[0]?.model ?? '')
+  const pickedPreset = pickedProvider && pickedModel !== ''
+    ? discountPresetFor(pickedProvider.provider, pickedModel)
+    : null
 
   const commitName = () => {
     const next = nameDraft.trim()
@@ -162,12 +188,20 @@ function RouteCard({
     setNameHint(null)
   }
 
-  const setTimeZone = (value: string) => {
-    const next: Record<string, any> = { ...current }
-    if (value === '') delete next.timeZone
-    else next.timeZone = value
-    onChangeEntry(next)
+  const addEntry = () => {
+    if (!pickedProvider || pickedModel === '') return
+    const generated = formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel))
+    if (generated === '') return
+    // Written through the rule draft, so the new lines are visible, editable,
+    // and gated by the same parse/Save rules as hand-typed ones.
+    onDraftChange(name, insertRoutingLines(ruleText, generated.split('\n')))
   }
+
+  const presetHint = !pickedProvider
+    ? '未读取到模型目录：请手动在规则文本里填写 provider/model。'
+    : pickedPreset
+      ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? '（已按此预填，可在规则文本里改）' : ''}`
+      : '未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。'
 
   return (
     <div className="dsh-pure-card" data-route={name}>
@@ -189,24 +223,14 @@ function RouteCard({
             onKeyDown={e => { if (e.key === 'Enter') commitName() }}
           />
         </label>
-        <label className="dsh-pure-field">
-          <span className="dsh-pure-label">时区（可选，留空 = Host 本地时区）</span>
-          <input
-            className="dsh-pure-input"
-            type="text"
-            placeholder="Asia/Shanghai"
-            value={typeof current.timeZone === 'string' ? current.timeZone : ''}
-            onChange={e => setTimeZone(e.target.value)}
-          />
-        </label>
       </div>
       {nameHint && <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">{nameHint}</span>}
 
       <label className="dsh-pure-field">
-        <span className="dsh-pure-label">规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]）</span>
+        <span className="dsh-pure-label">规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）</span>
         <textarea
           className="dsh-pure-input"
-          rows={Math.max(3, entries.length)}
+          rows={Math.max(3, ruleText.split(/\r?\n/u).length, entries.length)}
           spellCheck={false}
           placeholder={'1-5 09:00-12:00 prov-a/model-b high\n* * prov-a/model-a'}
           value={ruleText}
@@ -218,6 +242,42 @@ function RouteCard({
           {ruleErrors.map(line => <span key={line}>{line}</span>)}
         </div>
       )}
+
+      <div className="dsh-pure-route-add">
+        <span className="dsh-pure-label">添加条目（选中供应商与模型，自动带入其优惠时段）</span>
+        {providerOptions.length === 0 ? (
+          <span className="dsh-pure-inline-note">{presetHint}</span>
+        ) : (
+          <>
+            <div className="dsh-pure-route-add-row">
+              <select
+                className="dsh-pure-input"
+                aria-label="供应商"
+                value={pickedProvider?.provider ?? ''}
+                onChange={e => { setPickProvider(e.target.value); setPickModel('') }}
+              >
+                {providerOptions.map(option => (
+                  <option key={option.provider} value={option.provider}>{option.providerName}</option>
+                ))}
+              </select>
+              <select
+                className="dsh-pure-input"
+                aria-label="模型"
+                value={pickedModel}
+                onChange={e => setPickModel(e.target.value)}
+              >
+                {pickedModels.map(item => (
+                  <option key={item.model} value={item.model}>{item.modelName}</option>
+                ))}
+              </select>
+              <button type="button" className="dsh-pure-btn" onClick={addEntry} disabled={pickedModel === ''}>
+                + 添加条目
+              </button>
+            </div>
+            <span className="dsh-pure-inline-note">{presetHint}</span>
+          </>
+        )}
+      </div>
 
       <details className="dsh-pure-field">
         <summary className="dsh-pure-label">{`可写 provider/model（${writable.length} 个，来自当前模型目录）`}</summary>
@@ -305,7 +365,6 @@ export function ModelRoutingSettings({
               delete next[name]
               onChange(next)
             }}
-            onChangeEntry={nextEntry => onChange({ ...safeModels, [name]: nextEntry })}
           />
         ))
       )}

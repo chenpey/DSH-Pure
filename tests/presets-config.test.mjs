@@ -960,7 +960,6 @@ test('applyConfig load recovery summarizes dropped invalid fields in one warning
 
 const ROUTED_MODELS = () => ({
   'deepseek-v4.1-flash': {
-    timeZone: 'Asia/Shanghai',
     entries: [
       {
         provider: 'magpie',
@@ -976,10 +975,12 @@ const ROUTED_MODELS = () => ({
 test('models routing table enforces the frozen schema rules on write', () => {
   const models = normalizePureConfig({ models: ROUTED_MODELS() }).models
   const model = models['deepseek-v4.1-flash']
-  assert.equal(model.timeZone, 'Asia/Shanghai')
   assert.deepEqual([...model.entries[0].days], [1, 2, 3, 4, 5])
   assert.deepEqual(model.entries[0].windows.map(window => [...window]), [['09:00', '12:00'], ['22:00', '02:00']])
-  assert.equal(model.entries[0].reasoningEffort, DEFAULT_ROLE_EFFORT)
+  // A non-agy entry may omit `reasoningEffort`: it then inherits the role's
+  // effort at dispatch time (`bindingOf`), so no default is written back.
+  assert.equal(Object.hasOwn(model.entries[0], 'reasoningEffort'), false)
+  assert.deepEqual(Object.keys(model.entries[0]), ['provider', 'model', 'days', 'windows'], 'omitted effort is not materialized')
   assert.deepEqual({ ...model.entries[1] }, {
     provider: 'agy',
     model: 'gemini-helium-high',
@@ -987,16 +988,26 @@ test('models routing table enforces the frozen schema rules on write', () => {
     totalTimeoutSec: 900,
   })
   assert.deepEqual(Object.keys(model.entries[1]), ['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'], 'entry key order is frozen')
-  assert.deepEqual(Object.keys(model), ['timeZone', 'entries'])
+  assert.deepEqual(Object.keys(model), ['entries'], 'a route carries only entries: windows are always Beijing time')
 
   const accept = mutate => {
     const next = ROUTED_MODELS()
     mutate(next['deepseek-v4.1-flash'])
     return normalizePureConfig({ models: next })
   }
-  // timeZone is optional (omitted = host local), days are deduped, and a
-  // cross-midnight window (start > end) is legal.
-  assert.equal(Object.hasOwn(accept(m => { delete m.timeZone }).models['deepseek-v4.1-flash'], 'timeZone'), false)
+  const acceptEffort = effort => normalizePureConfig({
+    models: {
+      r: {
+        entries: [
+          { provider: 'magpie', model: 'm1', reasoningEffort: effort },
+          { provider: 'magpie', model: 'fallback' },
+        ],
+      },
+    },
+  }).models.r
+  assert.equal(acceptEffort('high').entries[0].reasoningEffort, 'high', 'an explicit entry effort is kept as written')
+  assert.equal(Object.hasOwn(acceptEffort('high').entries[1], 'reasoningEffort'), false, 'the sibling entry still inherits')
+  // days are deduped and a cross-midnight window (start > end) is legal.
   assert.deepEqual([...accept(m => { m.entries[0].days = [1, 1, 3] }).models['deepseek-v4.1-flash'].entries[0].days], [1, 3])
   assert.deepEqual(
     accept(m => { m.entries[0].windows = [['22:00', '02:00']] }).models['deepseek-v4.1-flash'].entries[0].windows.map(w => [...w]),
@@ -1029,8 +1040,12 @@ test('models routing table enforces the frozen schema rules on write', () => {
   reject(m => { m.entries[0].totalTimeoutSec = 600 }, /must not specify totalTimeoutSec/u, 'non-agy entry timeout')
   reject(m => { m.entries[0].extra = 1 }, /has unknown field "extra"/u, 'unknown entry field')
   reject(m => { m.extra = 1 }, /models\.deepseek-v4\.1-flash has unknown field "extra"/u, 'unknown model field')
-  reject(m => { m.timeZone = 'Mars/Olympus' }, /timeZone is not a valid IANA time zone/u, 'invalid timeZone')
-  reject(m => { m.timeZone = 8 }, /timeZone must be a string/u, 'non-string timeZone')
+  reject(m => { m.entries[0].reasoningEffort = 'turbo' }, /reasoningEffort must be one of/u, 'invalid entry effort')
+  reject(m => { m.entries[0].reasoningEffort = null }, /reasoningEffort must be one of/u, 'null entry effort is rejected too')
+  // `timeZone` is retired: routing windows are always Beijing time, so a config
+  // that still carries the field is rejected on write (load migration strips it).
+  reject(m => { m.timeZone = 'Asia/Shanghai' }, /models\.deepseek-v4\.1-flash has unknown field "timeZone"/u, 'retired timeZone field')
+  reject(m => { m.timeZone = 8 }, /models\.deepseek-v4\.1-flash has unknown field "timeZone"/u, 'retired non-string timeZone field')
   assert.throws(
     () => normalizePureConfig({ models: { m: { entries: [{ provider: 'agy', model: 'g', totalTimeoutSec: 10 }, { provider: 'magpie', model: 'x' }] } } }),
     /entries\[0\]\.totalTimeoutSec must be an integer in 30\.\.7200/u,
@@ -1122,9 +1137,11 @@ test('apply() recovers models and auto roles in two phases and warns once withou
           { provider: 'magpie', model: 'kept' },
         ],
       },
-      // Route-level drops: no always-available entry / invalid timeZone / always-available first.
+      // Route-level drops: no always-available entry / always-available first.
       noAlwaysAvailable: { entries: [{ provider: 'magpie', model: 'm1', days: [1] }] },
-      badZone: { timeZone: 'Mars/Olympus', entries: [{ provider: 'magpie', model: 'm1' }] },
+      // A retired `timeZone` is stripped on load and never drops the route: the
+      // windows are evaluated in Beijing time regardless.
+      retiredZone: { timeZone: 'Mars/Olympus', entries: [{ provider: 'magpie', model: 'm1' }] },
       outOfOrder: {
         entries: [
           { provider: 'magpie', model: 'always' },
@@ -1139,7 +1156,9 @@ test('apply() recovers models and auto roles in two phases and warns once withou
     },
   })
   const config = services.get('pureConfig').get()
-  assert.deepEqual(Object.keys(config.models).sort(), ['entryDropped', 'good', 'partial'])
+  assert.deepEqual(Object.keys(config.models).sort(), ['entryDropped', 'good', 'partial', 'retiredZone'])
+  assert.equal(Object.hasOwn(config.models.retiredZone, 'timeZone'), false, 'the retired timeZone field is stripped on load')
+  assert.deepEqual(config.models.retiredZone.entries.map(entry => entry.model), ['m1'])
   assert.deepEqual(config.models.good.entries.map(entry => entry.model), ['m1', 'fallback'])
   assert.deepEqual(config.models.partial.entries.map(entry => entry.model), ['night', 'partial-fallback'])
   assert.deepEqual(config.models.entryDropped.entries.map(entry => entry.model), ['kept'])
@@ -1152,7 +1171,6 @@ test('apply() recovers models and auto roles in two phases and warns once withou
   assert.equal(config.roles.scout.provider, 'inherit')
   assert.equal(warnings.length, 1, 'recovery notes are aggregated into one warning')
   assert.match(warnings[0], /models\.noAlwaysAvailable dropped \(needs at least one always-available entry \(no days and no windows\)\)/u)
-  assert.match(warnings[0], /models\.badZone dropped/u)
   assert.match(warnings[0], /models\.outOfOrder dropped \(always-available entries must come after every time-windowed entry\)/u)
   assert.match(warnings[0], /models\.partial\.entries\[1\] dropped/u)
   assert.match(warnings[0], /models\.entryDropped\.entries\[0\] dropped/u)
@@ -1184,7 +1202,6 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
   // route name is dropped; the always-available candidate lands last, so order stays legal.
   const migratedEntry = migrateLegacyModelEntry(legacyModels()['deepseek-v4.1-flash'])
   assert.deepEqual(migratedEntry, {
-    timeZone: 'Asia/Shanghai',
     entries: [
       {
         provider: 'magpie',
@@ -1207,7 +1224,22 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
   assert.deepEqual(migrateLegacyModelEntry({ entries: [{ provider: 'magpie', model: 'kept' }], routes: [{ candidates: [{ provider: 'magpie', model: 'ignored' }] }] }), {
     entries: [{ provider: 'magpie', model: 'kept' }],
   }, 'entries wins, the legacy routes key is only dropped')
-  assert.deepEqual(migrateLegacyModelEntry({ timeZone: 'Asia/Shanghai' }), { timeZone: 'Asia/Shanghai' }, 'neither entries nor routes is left to validation')
+  assert.deepEqual(
+    migrateLegacyModelEntry({ routes: [{ candidates: ['nope', { provider: 'magpie', model: 'kept' }] }] }),
+    { entries: ['nope', { provider: 'magpie', model: 'kept' }] },
+    'a non-object legacy candidate is passed through untouched (no spread into 0,1,2… keys)',
+  )
+  assert.throws(
+    () => normalizePureConfig({ models: { r: migrateLegacyModelEntry({ routes: [{ candidates: ['nope'] }] }) } }),
+    /models\.r\.entries\[0\] must be an object/u,
+    'the downstream validation reports the bad candidate as a non-object',
+  )
+  assert.deepEqual(migrateLegacyModelEntry({ timeZone: 'Asia/Shanghai' }), {}, 'the retired timeZone is dropped and the missing entries is left to validation')
+  assert.deepEqual(
+    migrateLegacyModelEntry({ timeZone: 'Asia/Shanghai', entries: [{ provider: 'magpie', model: 'kept' }] }),
+    { entries: [{ provider: 'magpie', model: 'kept' }] },
+    'a retired timeZone is dropped from an otherwise valid route too',
+  )
   assert.equal(migrateLegacyModelEntry('nope'), 'nope', 'a non-object value is returned untouched')
 
   // 2) migrateLegacyConfig migrates the models block and the write path rejects legacy routes.
@@ -1221,8 +1253,13 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
   )
   assert.throws(
     () => normalizePureConfig({ models: legacyModels() }),
-    /models\.deepseek-v4\.1-flash has unknown field "routes"/u,
-    'the write path never accepts or migrates routes',
+    /models\.deepseek-v4\.1-flash has unknown field/u,
+    'the write path never accepts or migrates legacy route fields',
+  )
+  assert.throws(
+    () => normalizePureConfig({ models: { r: { routes: legacyModels()['deepseek-v4.1-flash'].routes } } }),
+    /models\.r has unknown field "routes"/u,
+    'the write path rejects the legacy routes key on its own',
   )
 
   // 3) apply() reads a legacy config: migration runs before normalization, so a fully

@@ -90,7 +90,6 @@ export interface RouteEntryConfig {
 
 /** One route (`models.<name>`): ordered entries = priority + failover chain. */
 export interface RouteConfig {
-  timeZone?: string
   entries: RouteEntryConfig[]
 }
 

@@ -15,6 +15,7 @@ import {
   nextSwitchAt,
   parseHhMm,
   resolveRouting,
+  ROUTING_TIME_ZONE,
 } from '../plugin/lib/model-router.js'
 import { normalizePureConfig } from '../plugin/config.js'
 
@@ -116,6 +117,9 @@ test('availableEntries lists every entry available now in configured order', () 
 test('getZonedParts returns ISO weekdays and minutes independent of the host locale and time zone', () => {
   // 2024-03-04T02:30Z is Monday 10:30 in Shanghai and Sunday 21:30 in New York.
   const instant = Date.UTC(2024, 2, 4, 2, 30)
+  assert.equal(ROUTING_TIME_ZONE, 'Asia/Shanghai')
+  assert.deepEqual(getZonedParts(instant), { isoWeekday: 1, minutes: 630 }, 'the default zone is Beijing time')
+  assert.deepEqual(getZonedParts(instant), getZonedParts(instant, 'Asia/Shanghai'))
   assert.deepEqual(getZonedParts(instant, 'Asia/Shanghai'), { isoWeekday: 1, minutes: 630 })
   assert.deepEqual(getZonedParts(instant, 'America/New_York'), { isoWeekday: 7, minutes: 1290 })
 
@@ -127,6 +131,37 @@ test('getZonedParts returns ISO weekdays and minutes independent of the host loc
   assert.equal(getZonedParts(Date.UTC(2024, 2, 10, 4, 0), 'UTC').isoWeekday, 7)
   assert.equal(getZonedParts(Date.UTC(2024, 2, 9, 4, 0), 'UTC').isoWeekday, 6)
   assert.equal(getZonedParts(Date.UTC(2024, 2, 4, 4, 0), 'UTC').isoWeekday, 1)
+})
+
+test('getZonedParts rejects a non-finite / non-number instant on every path', () => {
+  for (const bad of [NaN, Infinity, -Infinity, '2024-03-04', null, undefined, {}]) {
+    assert.throws(() => getZonedParts(bad), RangeError, `getZonedParts(${String(bad)}) must throw a RangeError`)
+    assert.throws(() => getZonedParts(bad, 'UTC'), RangeError, `getZonedParts(${String(bad)}, 'UTC') must throw a RangeError`)
+  }
+})
+
+test('the Beijing fast path agrees with Intl across a full week', () => {
+  // Asia/Shanghai has no DST, so `getZonedParts` short-circuits to fixed +8h
+  // arithmetic; cross-check it against an independent Intl formatter.
+  const reference = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Shanghai',
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+  for (let minute = 0; minute < 7 * 24 * 60; minute += 17) {
+    const ms = Date.UTC(2024, 2, 4, 0, 0) + minute * 60_000
+    const parts = {}
+    for (const part of reference.formatToParts(new Date(ms))) parts[part.type] = part.value
+    const weekday = new Date(Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day))).getUTCDay()
+    assert.deepEqual(getZonedParts(ms, 'Asia/Shanghai'), {
+      isoWeekday: ((weekday + 6) % 7) + 1,
+      minutes: Number(parts.hour) * 60 + Number(parts.minute),
+    }, `fast path @ ${new Date(ms).toISOString()}`)
+  }
 })
 
 test('getZonedParts stays correct across DST transitions', () => {
@@ -141,7 +176,7 @@ test('getZonedParts stays correct across DST transitions', () => {
 })
 
 test('resolveRouting binds the first available entry and keeps config order for failover', () => {
-  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } } }).models
+  const models = normalizePureConfig({ models: { logical: { entries: entries() } } }).models
   const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
   const nowMs = shanghaiMs(2024, 3, 4, 10) // Monday morning -> peak entry + the always-available one
 
@@ -186,7 +221,6 @@ test('resolveRouting binds the first available entry and keeps config order for 
   const mixed = normalizePureConfig({
     models: {
       logical: {
-        timeZone: 'Asia/Shanghai',
         entries: [
           { provider: 'magpie', model: 'weekend', days: [6, 7] },
           { provider: 'magpie', model: 'evening', windows: [['20:00', '23:00']] },
@@ -204,8 +238,8 @@ test('resolveRouting binds the first available entry and keeps config order for 
   assert.deepEqual(orderedAt(shanghaiMs(2024, 3, 8, 9)), ['always'], 'Friday 09:00')
 })
 
-test('resolveRouting fails closed with NO_MODEL / NO_ROUTE / INVALID_TIMEZONE', () => {
-  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } } }).models
+test('resolveRouting fails closed with NO_MODEL / NO_ROUTE and always uses Beijing time', () => {
+  const models = normalizePureConfig({ models: { logical: { entries: entries() } } }).models
   const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
   const nowMs = shanghaiMs(2024, 3, 4, 10)
 
@@ -217,22 +251,107 @@ test('resolveRouting fails closed with NO_MODEL / NO_ROUTE / INVALID_TIMEZONE', 
   // NO_ROUTE is only reachable from a hand-built/stale `models` object (never via
   // `normalizePureConfig`): a validated route always has an always-available entry.
   const noRouteModels = {
-    logical: { timeZone: 'Asia/Shanghai', entries: [{ provider: 'magpie', model: 'peak', days: [1], windows: [['09:00', '12:00']] }] },
+    logical: { entries: [{ provider: 'magpie', model: 'peak', days: [1], windows: [['09:00', '12:00']] }] },
   }
   const noRoute = resolveRouting({ roleConfig, models: noRouteModels, nowMs: shanghaiMs(2024, 3, 9, 15), role: 'dev' })
   assert.equal(noRoute.ok, false)
   assert.equal(noRoute.code, 'NO_ROUTE')
   assert.equal(noRoute.message, '角色 dev 的路由 "logical" 在当前时段没有可用条目（至少保留一条始终可用的条目）')
 
-  const badZoneModels = { logical: { timeZone: 'Mars/Olympus', entries: entries() } }
-  const badZone = resolveRouting({ roleConfig, models: badZoneModels, nowMs, role: 'dev' })
-  assert.equal(badZone.ok, false)
-  assert.equal(badZone.code, 'INVALID_TIMEZONE')
-  assert.match(badZone.message, /逻辑模型 "logical" 的 timeZone "Mars\/Olympus" 无效/u)
+  // A legacy `timeZone` left on a hand-built model definition is ignored: the
+  // windows are still read as Beijing time (no invalid-timezone failure path).
+  const legacyZoneModels = { logical: { timeZone: 'Mars/Olympus', entries: entries() } }
+  const legacyZone = resolveRouting({ roleConfig, models: legacyZoneModels, nowMs, role: 'dev' })
+  assert.equal(legacyZone.ok, true)
+  assert.equal(legacyZone.trace.timeZone, 'Asia/Shanghai')
+  assert.deepEqual(legacyZone.trace.ordered.map(binding => binding.model), [
+    'opendesign/deepseek-v4.1-flash-eco-1214',
+    'opencode-go/deepseek-v4.1-flash',
+  ])
 })
 
-test('nextSwitchAt reports the next whole-minute available-set change and rounds sub-minute clocks up', () => {
-  const models = normalizePureConfig({ models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } } }).models
+test('an entry without reasoningEffort inherits the role effort; an explicit one wins', () => {
+  const models = {
+    logical: {
+      entries: [
+        { provider: 'magpie', model: 'inherits' },
+        { provider: 'magpie', model: 'pinned', reasoningEffort: 'high' },
+      ],
+    },
+  }
+  const low = resolveRouting({
+    roleConfig: { provider: 'auto', model: 'logical', reasoningEffort: 'low' },
+    models,
+    nowMs: shanghaiMs(2024, 3, 4, 10),
+    role: 'dev',
+  })
+  assert.equal(low.ok, true)
+  assert.deepEqual(low.trace.ordered.map(binding => `${binding.model}:${binding.reasoningEffort}`), [
+    'inherits:low',
+    'pinned:high',
+  ])
+  // A role that never set an effort is normalized to `high` by the config
+  // schema, and the entry inherits exactly that.
+  const config = normalizePureConfig({
+    models: { logical: { entries: [{ provider: 'magpie', model: 'inherits' }] } },
+    roles: { dev: { provider: 'auto', model: 'logical' } },
+  })
+  assert.equal(config.roles.dev.reasoningEffort, 'high')
+  const defaulted = resolveRouting({
+    roleConfig: config.roles.dev,
+    models: config.models,
+    nowMs: shanghaiMs(2024, 3, 4, 10),
+    role: 'dev',
+  })
+  assert.equal(defaulted.trace.ordered[0].reasoningEffort, 'high')
+})
+
+test('resolveRouting collapses entries that resolve to the same binding into one candidate', () => {
+  // The same provider/model listed twice (a duplicated rule line, or two spans
+  // that both match) must not be retried twice inside one failover chain.
+  const models = {
+    logical: {
+      entries: [
+        { provider: 'magpie', model: 'dup', reasoningEffort: 'high' },
+        { provider: 'magpie', model: 'dup', reasoningEffort: 'high' },
+        { provider: 'magpie', model: 'dup', reasoningEffort: 'low' },
+        { provider: 'magpie', model: 'fallback' },
+      ],
+    },
+  }
+  const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
+  const plan = resolveRouting({ roleConfig, models, nowMs: shanghaiMs(2024, 3, 4, 10), role: 'dev' })
+  assert.equal(plan.ok, true)
+  assert.deepEqual(plan.trace.ordered.map(binding => `${binding.model}:${binding.reasoningEffort}`), [
+    'dup:high',
+    'dup:low',
+    'fallback:high',
+  ])
+  assert.equal(plan.trace.candidates.length, 3, 'candidates mirror the deduped chain')
+
+  // Dedupe happens on the *resolved* binding, so an entry that spells out the
+  // role's effort and one that omits it (inheriting the same effort) collapse.
+  const mixedModels = {
+    logical: {
+      entries: [
+        { provider: 'magpie', model: 'same', reasoningEffort: 'high' },
+        { provider: 'magpie', model: 'same' },
+        { provider: 'magpie', model: 'fallback' },
+      ],
+    },
+  }
+  const mixed = resolveRouting({ roleConfig, models: mixedModels, nowMs: shanghaiMs(2024, 3, 4, 10), role: 'dev' })
+  assert.equal(mixed.ok, true)
+  assert.deepEqual(mixed.trace.ordered.map(binding => `${binding.model}:${binding.reasoningEffort}`), [
+    'same:high',
+    'fallback:high',
+  ])
+  assert.equal(mixed.trace.candidates.length, 2, 'explicit-default and inherited-default efforts are one candidate')
+  assert.deepEqual(mixed.trace.ordered.map(binding => binding.reasoningEffort), ['high', 'high'], 'every binding carries a concrete effort')
+})
+
+test('nextSwitchAt reports the next whole-minute preferred-binding change and rounds sub-minute clocks up', () => {
+  const models = normalizePureConfig({ models: { logical: { entries: entries() } } }).models
 
   // Monday 08:30:37 -> the next change is Monday 09:00 local (the peak entry becomes available).
   const beforePeak = shanghaiMs(2024, 3, 4, 8, 30) + 37_000
@@ -252,7 +371,6 @@ test('nextSwitchAt reports the next whole-minute available-set change and rounds
   const shortPeak = normalizePureConfig({
     models: {
       logical: {
-        timeZone: 'Asia/Shanghai',
         entries: [
           { provider: 'magpie', model: 'a', windows: [['09:00', '12:00']] },
           { provider: 'magpie', model: 'b' },
@@ -269,11 +387,36 @@ test('nextSwitchAt reports the next whole-minute available-set change and rounds
   const flat = normalizePureConfig({ models: { logical: { entries: [{ provider: 'magpie', model: 'a' }] } } }).models
   assert.equal(nextSwitchAt({ models: flat, logicalModel: 'logical', nowMs: beforePeak }), null)
   assert.equal(nextSwitchAt({ models, logicalModel: 'missing', nowMs: beforePeak }), null)
+
+  // A route that spells ONE model as complementary spans (weekday off-peak +
+  // weekend all day, as the discount presets do) resolves to the same binding
+  // across the midnight boundary: no fake switch is reported there.
+  const complement = {
+    logical: {
+      entries: [
+        { provider: 'deepseek-account', model: 'deepseek-flash', days: [1, 2, 3, 4, 5], windows: [['12:00', '14:00'], ['18:00', '09:00']] },
+        { provider: 'deepseek-account', model: 'deepseek-flash', days: [6, 7] },
+        { provider: 'magpie', model: 'fallback' },
+      ],
+    },
+  }
+  // Friday 23:00 -> Saturday 00:00 hands over from the weekday span to the
+  // weekend span, yet the resolved binding stays deepseek-account, so the next
+  // reported change is Monday 09:00 (weekday peak -> fallback), never midnight.
+  const fridayNight = nextSwitchAt({ models: complement, logicalModel: 'logical', nowMs: shanghaiMs(2024, 3, 8, 23) })
+  assert.equal(fridayNight, shanghaiMs(2024, 3, 11, 9))
+  assert.notEqual(fridayNight, shanghaiMs(2024, 3, 9, 0), 'the weekend hand-over at midnight is not a switch')
+  // Saturday 10:00 is on the same booking (weekend span), so the next change is
+  // still Monday 09:00.
+  assert.equal(
+    nextSwitchAt({ models: complement, logicalModel: 'logical', nowMs: shanghaiMs(2024, 3, 9, 10) }),
+    shanghaiMs(2024, 3, 11, 9),
+  )
 })
 
 test('buildRoutingSummary reports route/candidates/resolved/nextSwitchAt per role and null for direct roles', () => {
   const config = normalizePureConfig({
-    models: { logical: { timeZone: 'Asia/Shanghai', entries: entries() } },
+    models: { logical: { entries: entries() } },
     roles: {
       dev: { provider: 'auto', model: 'logical', reasoningEffort: 'high' },
       scout: { provider: 'magpie', model: 'direct-model', reasoningEffort: 'low' },

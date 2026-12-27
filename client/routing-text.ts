@@ -13,10 +13,7 @@
  * the test suite loads this module directly.
  */
 import type { RouteEntryConfig } from './types.ts'
-import { DSH_EFFORTS, SAFE_MODEL_RE } from './dsh-model-helpers.ts'
-
-/** Host `PROVIDER_ID_RE` (`plugin/config.js`), mirrored for the `<provider>` token. */
-export const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
+import { DSH_EFFORTS, PROVIDER_ID_RE, SAFE_MODEL_RE } from './dsh-model-helpers.ts'
 
 const HH_MM = '([01]\\d|2[0-3]):[0-5]\\d'
 const WINDOW_RE = new RegExp(`^(${HH_MM})-(${HH_MM})$`, 'u')
@@ -189,4 +186,48 @@ export function formatRoutingEntries(entries: RouteEntryConfig[]): string {
     }
     return parts.join(' ')
   }).join('\n')
+}
+
+/** `* *` in the first two tokens = no `days` and no `windows` (always available). */
+function isAlwaysAvailableLine(line: string): boolean {
+  const lineTokens = line.trim().split(/\s+/u)
+  return lineTokens.length >= 2 && lineTokens[0] === '*' && lineTokens[1] === '*'
+}
+
+/**
+ * Insert generated rule lines into the rule text while keeping the config
+ * order valid: time-windowed lines go right before the first always-available
+ * line, always-available lines go last (a timed line listed after an
+ * always-available one could never win). A line whose trimmed text is already
+ * present is skipped, so pressing「+ 添加条目」twice is idempotent; blank lines
+ * the user typed are preserved, and when nothing new is added the text is
+ * returned unchanged.
+ */
+export function insertRoutingLines(text: string, added: string[]): string {
+  const source = String(text ?? '')
+  const lines = source === '' ? [] : source.split(/\r?\n/u)
+  // Trailing blank lines are invisible noise once we rewrite the text.
+  while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
+  // Dedupe on a whitespace-normalized key so a hand-written line with extra
+  // spaces/tabs is recognised as the same rule; the text itself is untouched.
+  const keyOf = line => line.trim().replace(/\s+/gu, ' ')
+  const present = new Set(lines.map(keyOf).filter(line => line !== ''))
+  const fresh: string[] = []
+  for (const raw of added) {
+    const line = String(raw ?? '').trim()
+    if (line === '' || present.has(keyOf(line))) continue
+    present.add(keyOf(line))
+    fresh.push(line)
+  }
+  if (fresh.length === 0) return source
+  for (const line of fresh) {
+    if (isAlwaysAvailableLine(line)) {
+      lines.push(line)
+      continue
+    }
+    const firstAlways = lines.findIndex(existing => isAlwaysAvailableLine(existing))
+    if (firstAlways === -1) lines.push(line)
+    else lines.splice(firstAlways, 0, line)
+  }
+  return lines.join('\n')
 }

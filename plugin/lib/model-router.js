@@ -16,6 +16,16 @@ const MINUTES_PER_DAY = 1440
 // validated with this default, so this only covers hand-built routers inputs.
 const AGY_DEFAULT_TIMEOUT_SEC = 1200
 const HH_MM_RE = /^([01]\d|2[0-3]):([0-5]\d)$/u
+/**
+ * Routing windows are always evaluated in Beijing time (UTC+8, no DST) and are
+ * not configurable: the config schema has no `timeZone` field, and a legacy
+ * `timeZone` left on a hand-built `models` object is ignored.
+ */
+export const ROUTING_TIME_ZONE = 'Asia/Shanghai'
+// Asia/Shanghai has had no DST since 1991, so its wall clock is `nowMs + 8h`
+// read as UTC. Routing scans `nextSwitchAt` minute by minute, and this plain
+// arithmetic is two orders of magnitude cheaper than `Intl.DateTimeFormat`.
+const SHANGHAI_OFFSET_MS = 8 * 60 * MINUTE_MS
 
 // `shortcut: 8 天扫描窗口、分钟粒度` — enough to cross any DST/day-of-week
 // boundary; upgrade to an analytic route-boundary solve if configs ever need
@@ -75,12 +85,24 @@ function formatterFor(timeZone) {
 }
 
 /**
- * Zoned wall-clock parts for `nowMs` in `timeZone` (omitted = host time zone).
+ * Zoned wall-clock parts for `nowMs` in `timeZone` (omitted = `ROUTING_TIME_ZONE`).
  * The ISO weekday is derived from `Date.UTC(y, m-1, d)` rather than a locale
- * `weekday` name, so it cannot drift with the host locale. Throws when
- * `timeZone` is not a valid IANA zone (callers report `INVALID_TIMEZONE`).
+ * `weekday` name, so it cannot drift with the host locale. Throws a RangeError
+ * for a non-finite / non-number `nowMs` (both paths agree) and when an
+ * explicitly passed `timeZone` is not a valid IANA zone. `ROUTING_TIME_ZONE`
+ * takes the fixed-offset fast path; any other zone goes through `Intl`.
  */
-export function getZonedParts(nowMs, timeZone) {
+export function getZonedParts(nowMs, timeZone = ROUTING_TIME_ZONE) {
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    throw new RangeError('Invalid time value')
+  }
+  if (timeZone === ROUTING_TIME_ZONE) {
+    const zoned = new Date(nowMs + SHANGHAI_OFFSET_MS)
+    return {
+      isoWeekday: ((zoned.getUTCDay() + 6) % 7) + 1,
+      minutes: zoned.getUTCHours() * 60 + zoned.getUTCMinutes(),
+    }
+  }
   const parts = {}
   for (const part of formatterFor(timeZone).formatToParts(new Date(nowMs))) {
     parts[part.type] = part.value
@@ -111,6 +133,11 @@ export function availableEntries(entries, zoned) {
   return Array.isArray(entries) ? entries.filter(entry => matchEntry(entry, zoned)) : []
 }
 
+/** Identity of one entry's resolved target: same key = same dispatch attempt. */
+function bindingKeyOf(entry) {
+  return [entry.provider, entry.model ?? '', entry.reasoningEffort ?? '', entry.totalTimeoutSec ?? ''].join('\u0000')
+}
+
 /** Provider-ready binding for one entry: never `'auto'`, effort falls back to the role's. */
 function bindingOf(entry, roleConfig) {
   const binding = {
@@ -127,8 +154,8 @@ function bindingOf(entry, roleConfig) {
 /**
  * Resolve one delegation call: route name -> available entries in configured
  * order -> binding list. Returns `{ ok: true, binding, trace }` or
- * `{ ok: false, code, message }` with `code` in NO_MODEL / NO_ROUTE /
- * INVALID_TIMEZONE. `trace.candidates` keeps the configured order of the
+ * `{ ok: false, code, message }` with `code` in NO_MODEL / NO_ROUTE.
+ * `trace.candidates` keeps the configured order of the
  * entries available now, and `trace.ordered` holds the same entries as
  * ready-to-use frozen bindings; `trace.ordered[0]` is the preferred attempt and
  * the rest is the failover order of this call.
@@ -141,40 +168,47 @@ export function resolveRouting({ roleConfig, models, nowMs, role }) {
   if (!modelDef) {
     return { ok: false, code: 'NO_MODEL', message: `角色 ${String(role)} 引用的逻辑模型 "${logicalModel}" 未在 models 中定义` }
   }
-  const timeZone = modelDef.timeZone
-  let zoned
-  try {
-    zoned = getZonedParts(nowMs, timeZone)
-  } catch (error) {
-    return {
-      ok: false,
-      code: 'INVALID_TIMEZONE',
-      message: `逻辑模型 "${logicalModel}" 的 timeZone "${String(timeZone)}" 无效：${error instanceof Error ? error.message : String(error)}`,
-    }
+  // Always Beijing time: a legacy `timeZone` on the model definition is ignored.
+  const zoned = getZonedParts(nowMs)
+  // Resolve every available entry to its final binding first: two entries that
+  // would dispatch the exact same target (a duplicated rule line, or one line
+  // spelling out the role's effort and one omitting it) are one candidate —
+  // retrying the same target inside one failover chain only burns attempts.
+  const seenBindings = new Set()
+  const candidates = []
+  const ordered = []
+  for (const entry of availableEntries(modelDef.entries, zoned)) {
+    const binding = bindingOf(entry, roleConfig)
+    const key = bindingKeyOf(binding)
+    if (seenBindings.has(key)) continue
+    seenBindings.add(key)
+    candidates.push(entry)
+    ordered.push(binding)
   }
-  const eligible = availableEntries(modelDef.entries, zoned)
   // Only reachable from a hand-built/stale `models` object: a validated config
   // always carries an always-available entry, so this set is never empty.
-  if (eligible.length === 0) {
+  if (ordered.length === 0) {
     return { ok: false, code: 'NO_ROUTE', message: `角色 ${String(role)} 的路由 "${logicalModel}" 在当前时段没有可用条目（至少保留一条始终可用的条目）` }
   }
-  const ordered = eligible.map(entry => bindingOf(entry, roleConfig))
   return {
     ok: true,
     binding: ordered[0],
     trace: {
       logicalModel,
-      candidates: [...eligible],
+      candidates,
       ordered,
-      timeZone: timeZone ?? null,
+      timeZone: ROUTING_TIME_ZONE,
     },
   }
 }
 
 /**
- * First minute boundary (at or after `nowMs`) whose available entry set differs
- * from the set available now; `null` when no change occurs inside the scan
- * window.
+ * First minute boundary (at or after `nowMs`) whose *preferred binding* differs
+ * from the one resolved now; `null` when no change occurs inside the scan
+ * window. Comparing the resolved target (not the raw available index set) keeps
+ * a route that spells one model as several complementary spans (e.g. weekday
+ * off-peak `1-5 12:00-14:00,18:00-09:00` + `6-7 *`) from reporting a fake switch
+ * at midnight when the same provider/model simply continues.
  */
 export function nextSwitchAt({ models, logicalModel, nowMs }) {
   const modelDef = models && typeof models === 'object' && Object.hasOwn(models, logicalModel)
@@ -183,11 +217,13 @@ export function nextSwitchAt({ models, logicalModel, nowMs }) {
   if (!modelDef || !Number.isFinite(nowMs)) return null
   const entries = Array.isArray(modelDef.entries) ? modelDef.entries : []
   if (entries.length === 0) return null
-  const timeZone = modelDef.timeZone
-  // The available set is signed by the ordered indexes of the matching entries.
-  const signatureAt = ms => entries
-    .flatMap((entry, index) => (matchEntry(entry, getZonedParts(ms, timeZone)) ? [index] : []))
-    .join(',')
+  // The resolved target is signed by the first available entry's binding.
+  // The Beijing wall clock is computed once per minute, not once per entry.
+  const signatureAt = ms => {
+    const zoned = getZonedParts(ms)
+    const first = entries.find(entry => matchEntry(entry, zoned))
+    return first ? bindingKeyOf(first) : ''
+  }
   const start = Math.ceil(nowMs / MINUTE_MS) * MINUTE_MS
   // Baseline is the set available *now*: with the rounded-up minute as the
   // baseline, a switch within the last 59 seconds (08:59:37 -> 09:00) would be

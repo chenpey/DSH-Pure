@@ -43,7 +43,10 @@ const AUTO_PROVIDER = 'auto'
 const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
 const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
-const MODEL_FIELDS = Object.freeze(['timeZone', 'entries'])
+// Routing windows are always evaluated in Beijing time (`ROUTING_TIME_ZONE` in
+// `lib/model-router.js`); the retired per-route `timeZone` field is dropped by
+// migration and rejected on write.
+const MODEL_FIELDS = Object.freeze(['entries'])
 const ENTRY_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'days', 'windows'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
@@ -114,13 +117,26 @@ function validateEffort(value, label, allowedEfforts = EFFORTS) {
  * Shared verbatim by role configs (`roles.<role>`) and routing entries
  * (`models.<name>.entries[]`), so both sides agree on the agy vs
  * DSH provider rules; callers add their own extra constraints on top.
+ *
+ * `allowOmittedEffort` is the routing-entry contract: a role always carries a
+ * concrete effort (omitted -> `DEFAULT_ROLE_EFFORT`), while an entry may omit
+ * it to inherit the role's effort at dispatch time (see `bindingOf` in
+ * `lib/model-router.js`). `agy` entries stay pinned to `inherit` either way.
  */
-function validateProviderBinding(provider, merged, label) {
+function validateProviderBinding(provider, merged, label, { allowOmittedEffort = false } = {}) {
   if (provider !== AGY_PROVIDER) {
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
       throw new TypeError(`dsh-pure config ${label} with provider "${provider}" must not specify totalTimeoutSec`)
     }
     const model = validateSafeString(merged.model ?? 'inherit', `${label}.model`)
+    if (allowOmittedEffort) {
+      // Only an absent field means "inherit the role's effort"; an explicit
+      // `null` is a bad value, never a silent fallback to the default.
+      if (merged.reasoningEffort === undefined) return Object.freeze({ provider, model })
+      if (merged.reasoningEffort === null) {
+        throw new TypeError(`dsh-pure config ${label}.reasoningEffort must be one of: ${EFFORTS.join(', ')}`)
+      }
+    }
     const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `${label}.reasoningEffort`, EFFORTS)
     return Object.freeze({ provider, model, reasoningEffort })
   }
@@ -192,16 +208,6 @@ function validateModelName(key) {
   return key
 }
 
-function validateTimeZone(value, label) {
-  const timeZone = validateSafeString(value, label)
-  try {
-    new Intl.DateTimeFormat(undefined, { timeZone })
-  } catch {
-    throw new TypeError(`dsh-pure config ${label} is not a valid IANA time zone`)
-  }
-  return timeZone
-}
-
 function validateDays(days, label) {
   if (!Array.isArray(days) || days.length === 0) {
     throw new TypeError(`dsh-pure config ${label} must be a non-empty array of ISO weekdays 1..7`)
@@ -250,14 +256,14 @@ function validateEntry(raw, label) {
   if (!PROVIDER_ID_RE.test(provider)) {
     throw new TypeError(`dsh-pure config ${label}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
   }
-  const binding = validateProviderBinding(provider, raw, label)
+  const binding = validateProviderBinding(provider, raw, label, { allowOmittedEffort: true })
   if (binding.model === 'inherit') {
     throw new TypeError(`dsh-pure config ${label}.model must not be "inherit"`)
   }
   if (provider !== AGY_PROVIDER && !SAFE_MODEL_RE.test(binding.model)) {
     throw new TypeError(`dsh-pure config ${label}.model must not contain whitespace or control characters`)
   }
-  // Key order is frozen: provider, model, reasoningEffort, [totalTimeoutSec], [days], [windows].
+  // Key order is frozen: provider, model, [reasoningEffort], [totalTimeoutSec], [days], [windows].
   const entry = { ...binding }
   if (raw.days !== undefined) entry.days = validateDays(raw.days, `${label}.days`)
   if (raw.windows !== undefined) entry.windows = validateWindows(raw.windows, `${label}.windows`)
@@ -274,7 +280,6 @@ function validateModelEntry(key, raw) {
   }
   assertOnlyKeys(raw, MODEL_FIELDS, label)
   const model = {}
-  if (raw.timeZone !== undefined) model.timeZone = validateTimeZone(raw.timeZone, `${label}.timeZone`)
   if (!Array.isArray(raw.entries) || raw.entries.length === 0) {
     throw new TypeError(`dsh-pure config ${label}.entries must be a non-empty array`)
   }
@@ -395,39 +400,49 @@ export function migrateLegacyRoleConfig(role, raw) {
 
 /**
  * Migrate one legacy persisted routing table (`models.<route>.routes[].candidates[]`)
- * to the flat `models.<route>.entries[]` schema. Idempotent:
+ * to the flat `models.<route>.entries[]` schema, and drop the retired per-route
+ * `timeZone` (routing windows are always Beijing time). Idempotent:
  *  - non-plain-object -> returned untouched;
- *  - `entries` already present -> returned untouched (a leftover `routes` key is
- *    only dropped, `entries` wins);
+ *  - `entries` already present -> a leftover `routes`/`timeZone` key is only dropped
+ *    (`entries` wins), otherwise returned untouched;
  *  - otherwise `routes[].candidates[]` -> entries, each candidate inheriting its
  *    route's `days`/`windows`; the route `name` and any other route field are
  *    dropped;
- *  - neither `entries` nor `routes` -> returned untouched (validation reports it).
+ *  - neither `entries` nor `routes` -> returned untouched apart from the retired
+ *    `timeZone` (validation then reports the missing `entries`).
  * Shared by `migrateLegacyConfig()` and `recoverModelsOnLoad()`, because the
  * Cordis `modelsNode` transform never goes through `migrateLegacyConfig()`.
  */
 export function migrateLegacyModelEntry(rawEntry) {
   if (!isPlainObject(rawEntry)) return rawEntry
+  const legacyKeys = ['routes', 'timeZone'].filter(key => Object.hasOwn(rawEntry, key))
   if (Object.hasOwn(rawEntry, 'entries')) {
-    if (!Object.hasOwn(rawEntry, 'routes')) return rawEntry
+    if (legacyKeys.length === 0) return rawEntry
     const next = { ...rawEntry }
-    delete next.routes
+    for (const key of legacyKeys) delete next[key]
     return next
   }
-  if (!Array.isArray(rawEntry.routes)) return rawEntry
+  if (!Array.isArray(rawEntry.routes)) {
+    if (legacyKeys.length === 0) return rawEntry
+    const next = { ...rawEntry }
+    delete next.timeZone
+    return next
+  }
   const entries = rawEntry.routes.flatMap(route => (
     isPlainObject(route) && Array.isArray(route.candidates)
-      ? route.candidates.map(candidate => ({
-        ...candidate,
-        ...(route.days !== undefined ? { days: route.days } : {}),
-        ...(route.windows !== undefined ? { windows: route.windows } : {}),
-      }))
+      // A non-object candidate is passed through untouched so `validateEntry`
+      // reports "must be an object" instead of a spread over a string/array
+      // producing `0`,`1`,… keys.
+      ? route.candidates.map(candidate => (isPlainObject(candidate)
+        ? {
+          ...candidate,
+          ...(route.days !== undefined ? { days: route.days } : {}),
+          ...(route.windows !== undefined ? { windows: route.windows } : {}),
+        }
+        : candidate))
       : []
   ))
-  return {
-    ...(rawEntry.timeZone !== undefined ? { timeZone: rawEntry.timeZone } : {}),
-    entries,
-  }
+  return { entries }
 }
 
 /**
@@ -539,14 +554,6 @@ function recoverModelOnLoad(key, rawEntry, onNote) {
     return null
   }
   const model = {}
-  // `timeZone` shifts every entry's match window, so a bad value invalidates the
-  // whole route instead of silently becoming the host time zone.
-  try {
-    if (rawEntry.timeZone !== undefined) model.timeZone = validateTimeZone(rawEntry.timeZone, `${label}.timeZone`)
-  } catch (error) {
-    onNote(`${label} dropped (${error instanceof Error ? error.message : String(error)})`)
-    return null
-  }
   if (!Array.isArray(rawEntry.entries)) {
     onNote(`${label} dropped (entries must be an array)`)
     return null

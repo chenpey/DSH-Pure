@@ -291,6 +291,8 @@ export function renameRoutingDraft(drafts: Record<string, string>, from: string,
   return next
 }
 
+/** Host `PROVIDER_ID_RE` (`plugin/config.js`), mirrored for local pre-save hints. */
+export const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
 /** Host `SAFE_MODEL_RE` (`plugin/config.js`), mirrored for local pre-save hints. */
 export const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
 /** Host `HH:MM` window regex (spec §1.1). */
@@ -300,15 +302,6 @@ export interface RoutingIssue {
   /** Route (`models` key) the issue belongs to; `''` for a malformed `models` block. */
   model: string
   message: string
-}
-
-function isAcceptedTimeZone(value: string): boolean {
-  try {
-    new Intl.DateTimeFormat(undefined, { timeZone: value })
-    return true
-  } catch {
-    return false
-  }
 }
 
 /**
@@ -332,10 +325,11 @@ export function validateLogicalModels(models: any): RoutingIssue[] {
       push(`路由「${name}」必须是对象`)
       continue
     }
-    if (entry.timeZone !== undefined && entry.timeZone !== '') {
-      if (typeof entry.timeZone !== 'string' || !isAcceptedTimeZone(entry.timeZone)) {
-        push(`路由「${name}」的 timeZone「${String(entry.timeZone)}」不是合法时区标识`)
-      }
+    // Mirrors the Host `assertOnlyKeys(raw, ['entries'])`: `timeZone` retired
+    // (windows are always Beijing time) and no other route-level field exists.
+    const unknownKeys = Object.keys(entry).filter(key => key !== 'entries')
+    if (unknownKeys.length > 0) {
+      push(`路由「${name}」含未知字段「${unknownKeys.join('、')}」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）`)
     }
     if (!Array.isArray(entry.entries) || entry.entries.length === 0) {
       push(`路由「${name}」的 entries 不能为空`)
@@ -351,6 +345,7 @@ export function validateLogicalModels(models: any): RoutingIssue[] {
       const model = typeof item.model === 'string' ? item.model : ''
       if (provider === '') push(`${label} 的 provider 不能为空`)
       else if (provider === 'auto' || provider === 'inherit') push(`${label} 的 provider 不能为 auto 或 inherit`)
+      else if (!PROVIDER_ID_RE.test(provider)) push(`${label} 的 provider「${provider}」不是合法 provider id（需字母开头，只含字母、数字、. _ -）`)
       if (model === 'inherit') push(`${label} 的 model 不能为 inherit`)
       if (provider === 'agy') {
         if (model.startsWith('-')) push(`${label} 的 model 不能以 - 开头`)

@@ -1974,7 +1974,6 @@ const shanghaiMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, mi
 const ROUTED_CONFIG = (roles, entries) => normalizePureConfig({
   models: {
     logical: {
-      timeZone: 'Asia/Shanghai',
       entries: entries ?? [
         { provider: 'magpie', model: 'peak-model', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00']] },
         { provider: 'deepseek-official', model: 'off-model' },

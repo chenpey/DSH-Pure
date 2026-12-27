@@ -283,16 +283,9 @@ window.__ModuleLoader__.load({
       }
       return next;
     }
+    var PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu;
     var SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u;
     var HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/u;
-    function isAcceptedTimeZone(value) {
-      try {
-        new Intl.DateTimeFormat(void 0, { timeZone: value });
-        return true;
-      } catch {
-        return false;
-      }
-    }
     function validateLogicalModels(models) {
       const issues = [];
       if (models === void 0 || models === null) return issues;
@@ -309,10 +302,9 @@ window.__ModuleLoader__.load({
           push(`路由「${name2}」必须是对象`);
           continue;
         }
-        if (entry.timeZone !== void 0 && entry.timeZone !== "") {
-          if (typeof entry.timeZone !== "string" || !isAcceptedTimeZone(entry.timeZone)) {
-            push(`路由「${name2}」的 timeZone「${String(entry.timeZone)}」不是合法时区标识`);
-          }
+        const unknownKeys = Object.keys(entry).filter((key) => key !== "entries");
+        if (unknownKeys.length > 0) {
+          push(`路由「${name2}」含未知字段「${unknownKeys.join("、")}」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）`);
         }
         if (!Array.isArray(entry.entries) || entry.entries.length === 0) {
           push(`路由「${name2}」的 entries 不能为空`);
@@ -328,6 +320,7 @@ window.__ModuleLoader__.load({
           const model = typeof item.model === "string" ? item.model : "";
           if (provider === "") push(`${label} 的 provider 不能为空`);
           else if (provider === "auto" || provider === "inherit") push(`${label} 的 provider 不能为 auto 或 inherit`);
+          else if (!PROVIDER_ID_RE.test(provider)) push(`${label} 的 provider「${provider}」不是合法 provider id（需字母开头，只含字母、数字、. _ -）`);
           if (model === "inherit") push(`${label} 的 model 不能为 inherit`);
           if (provider === "agy") {
             if (model.startsWith("-")) push(`${label} 的 model 不能以 - 开头`);
@@ -398,7 +391,6 @@ window.__ModuleLoader__.load({
     }
 
     // client/routing-text.ts
-    var PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu;
     var HH_MM = "([01]\\d|2[0-3]):[0-5]\\d";
     var WINDOW_RE = new RegExp(`^(${HH_MM})-(${HH_MM})$`, "u");
     var DAY_RANGE_RE = /^([1-7])-([1-7])$/u;
@@ -546,6 +538,35 @@ window.__ModuleLoader__.load({
         }
         return parts.join(" ");
       }).join("\n");
+    }
+    function isAlwaysAvailableLine(line) {
+      const lineTokens = line.trim().split(/\s+/u);
+      return lineTokens.length >= 2 && lineTokens[0] === "*" && lineTokens[1] === "*";
+    }
+    function insertRoutingLines(text, added) {
+      const source = String(text ?? "");
+      const lines = source === "" ? [] : source.split(/\r?\n/u);
+      while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+      const keyOf = (line) => line.trim().replace(/\s+/gu, " ");
+      const present = new Set(lines.map(keyOf).filter((line) => line !== ""));
+      const fresh = [];
+      for (const raw of added) {
+        const line = String(raw ?? "").trim();
+        if (line === "" || present.has(keyOf(line))) continue;
+        present.add(keyOf(line));
+        fresh.push(line);
+      }
+      if (fresh.length === 0) return source;
+      for (const line of fresh) {
+        if (isAlwaysAvailableLine(line)) {
+          lines.push(line);
+          continue;
+        }
+        const firstAlways = lines.findIndex((existing) => isAlwaysAvailableLine(existing));
+        if (firstAlways === -1) lines.push(line);
+        else lines.splice(firstAlways, 0, line);
+      }
+      return lines.join("\n");
     }
 
     // client/RoleCard.tsx
@@ -698,6 +719,167 @@ window.__ModuleLoader__.load({
 
     // client/ModelRoutingSettings.tsx
     var import_react2 = __toESM(require("react"), 1);
+
+    // client/provider-discounts.ts
+    var WEEKDAY_PEAK_COMPLEMENT = [
+      { days: [1, 2, 3, 4, 5], windows: [["12:00", "14:00"], ["18:00", "09:00"]] },
+      { days: [6, 7] }
+    ];
+    var DISCOUNT_PRESETS = [
+      {
+        id: "opendesign",
+        label: "OpenDesign",
+        providers: ["opendesign"],
+        prefixes: ["opendesign"],
+        spans: [],
+        detail: "全天统一费率，不区分高峰与闲时（限时谷价属活动折算），按始终可用处理。"
+      },
+      {
+        id: "opencode",
+        label: "OpenCode",
+        providers: ["opencode", "opencode-go"],
+        prefixes: ["opencode", "opencode-go"],
+        spans: [],
+        detail: "按量 credits 或订阅额度（Go）计费，无分时优惠；限时促销价按官方公告。"
+      },
+      {
+        id: "ollama-cloud",
+        label: "Ollama Cloud",
+        providers: ["ollama-cloud", "ollama_cloud"],
+        prefixes: ["ollama-cloud"],
+        spans: [
+          { days: [1], windows: [["00:00", "20:00"]] },
+          { days: [2, 3, 4, 5], windows: [["02:00", "20:00"]] },
+          { days: [6], windows: [["02:00", "00:00"]] },
+          { days: [7] }
+        ],
+        detail: "低谷 = 工作日 UTC 12:00-18:00（北京 20:00-次日 02:00）之外 + 周末全天；仅部分模型有 Off-Peak 价。"
+      },
+      {
+        id: "ollama",
+        label: "Ollama（本地）",
+        providers: ["ollama", "ollama-local"],
+        prefixes: ["ollama"],
+        spans: [],
+        detail: "本地运行自有硬件，全天免费，无时段限制（始终可用）。"
+      },
+      {
+        id: "openrouter",
+        label: "OpenRouter",
+        providers: ["openrouter"],
+        prefixes: ["openrouter"],
+        spans: [],
+        detail: "无分时折扣；`:free` 模型只限流（日额度按 UTC 午夜 = 北京 08:00 重置），按始终可用处理。"
+      },
+      {
+        id: "siliconflow",
+        label: "硅基流动 SiliconFlow（国内站）",
+        providers: ["siliconflow"],
+        prefixes: ["siliconflow"],
+        spans: [{ windows: [["02:00", "08:00"]] }],
+        detail: "国内站每日 02:00-08:00 夜间 5 折；国际站（siliconflow-intl / .com）窗口不同，未收录，请按模型页标注手写。"
+      },
+      {
+        id: "zhipu-coding-plan",
+        label: "智谱 GLM Coding Plan",
+        providers: ["zhipu", "bigmodel", "zai", "z-ai", "zhipu-ai", "glm"],
+        prefixes: ["zhipu", "bigmodel", "glm", "z-ai", "zai"],
+        spans: [{ days: [1, 2, 3, 4, 5], windows: [["18:00", "14:00"]] }, { days: [6, 7] }],
+        detail: "非高峰按 50% 积分抵扣：高峰 = 工作日 14:00-18:00，其余与周末全天为非高峰（仅 Coding Plan 额度）。"
+      },
+      {
+        id: "minimax-code",
+        label: "MiniMax（M / Token Plan）",
+        providers: ["minimax", "minimax-code"],
+        prefixes: ["minimax"],
+        spans: [{ windows: [["23:00", "09:00"]] }],
+        detail: "闲时每日 23:00-次日 09:00 按 0.5 倍扣除额度（限时活动）。"
+      },
+      {
+        id: "stepfun",
+        label: "阶跃 StepFun",
+        providers: ["stepfun"],
+        prefixes: ["stepfun"],
+        spans: WEEKDAY_PEAK_COMPLEMENT,
+        detail: "低谷约为高峰 5 折：高峰 = 工作日（不含法定节假日）09:00-12:00、14:00-18:00，其余与周末为低谷（节假日未单列）。"
+      },
+      {
+        id: "qianfan",
+        label: "百度千帆 Token Plan",
+        providers: ["qianfan"],
+        prefixes: ["qianfan"],
+        spans: [{ windows: [["22:00", "08:00"]] }],
+        detail: "闲时每日 22:00-次日 08:00 低至 2 折（限时活动，按套餐积分）。"
+      },
+      {
+        id: "bailian",
+        label: "阿里云百炼",
+        providers: ["bailian", "dashscope"],
+        prefixes: ["bailian", "dashscope"],
+        spans: [{ windows: [["22:00", "08:00"]] }],
+        detail: "错峰时段每日 22:00-次日 08:00 限时折扣（仅部分模型，国内站以账单页说明为准）。"
+      },
+      {
+        id: "tencent-tokenhub",
+        label: "腾讯云 TokenHub（DeepSeek 系）",
+        providers: ["tokenhub", "tencent-tokenhub"],
+        prefixes: ["tokenhub"],
+        spans: WEEKDAY_PEAK_COMPLEMENT,
+        detail: "工作日 09:00-12:00、14:00-18:00 为高峰，其余与周末全天为空闲时段（口径未提法定节假日）。"
+      },
+      {
+        id: "xfyun-astron",
+        label: "讯飞星辰（MaaS）",
+        providers: ["xfyun", "astron", "xfyun-astron"],
+        prefixes: ["xfyun", "astron"],
+        // Weekday nights only in the first span: a daily `22:00-08:00` would overlap
+        // the weekend span on Saturday/Sunday nights, putting the same model into the
+        // candidate list twice.
+        spans: [{ days: [1, 2, 3, 4, 5], windows: [["22:00", "08:00"]] }, { days: [6, 7] }],
+        detail: "波谷 = 夜间 22:00-次日 08:00 + 周末与节假日全天，计费系数 0.8（工作日 08:00-22:00 为高峰）。"
+      },
+      {
+        id: "deepseek-official",
+        label: "DeepSeek 官方 API",
+        providers: ["deepseek", "deepseek-account", "deepseek-official"],
+        prefixes: ["deepseek"],
+        spans: WEEKDAY_PEAK_COMPLEMENT,
+        detail: "空闲时段单价为高峰的 5 折：高峰 = 工作日（不含中国法定节假日）09:00-12:00、14:00-18:00，其余含周末全天为低谷（节假日未单列）。"
+      }
+    ];
+    function modelPrefix(model) {
+      const name2 = String(model ?? "").trim().toLowerCase();
+      const slash = name2.indexOf("/");
+      if (slash <= 0) return "";
+      return name2.slice(0, slash).trim();
+    }
+    function discountPresetFor(provider, model) {
+      const providerKey = String(provider ?? "").trim().toLowerCase();
+      if (providerKey !== "") {
+        const byProvider = DISCOUNT_PRESETS.find((preset) => preset.providers.includes(providerKey));
+        if (byProvider) return byProvider;
+      }
+      const prefix = modelPrefix(model);
+      if (prefix === "") return null;
+      return DISCOUNT_PRESETS.find((preset) => preset.prefixes.includes(prefix) || preset.providers.includes(prefix)) ?? null;
+    }
+    function routingEntriesForModel(provider, model) {
+      const providerId = String(provider ?? "").trim();
+      const modelId = String(model ?? "").trim();
+      if (providerId === "" || modelId === "") return [];
+      const spans = discountPresetFor(providerId, modelId)?.spans ?? [];
+      if (spans.length === 0) return [{ provider: providerId, model: modelId }];
+      return spans.map((span) => {
+        const entry = { provider: providerId, model: modelId };
+        if (Array.isArray(span.days) && span.days.length > 0) entry.days = [...span.days];
+        if (Array.isArray(span.windows) && span.windows.length > 0) {
+          entry.windows = span.windows.map(([start, end]) => [start, end]);
+        }
+        return entry;
+      });
+    }
+
+    // client/ModelRoutingSettings.tsx
     function defaultEntry(providerOptions) {
       const option = providerOptions.find((item) => item.models.length > 0);
       const model = option?.models[0]?.model;
@@ -714,11 +896,21 @@ window.__ModuleLoader__.load({
       return "—";
     }
     function nextSwitchText(value) {
-      return typeof value === "number" && Number.isFinite(value) ? new Date(value).toLocaleString() : "—";
+      if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+      const text = new Date(value).toLocaleString("zh-CN", {
+        timeZone: "Asia/Shanghai",
+        hourCycle: "h23",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit"
+      });
+      return text;
     }
     function RoutingSummary({ routing }) {
       const rows = Object.entries(routing).filter(([, summary]) => Boolean(summary) && typeof summary === "object");
-      return /* @__PURE__ */ import_react2.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-section-title" }, "当前生效摘要（只读）"), /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-section-hint" }, "由 Host 在 config/get 中按当前时间计算；仅供查看，不会随保存回传给 config/save。「本次解析」为当前可用条目中的第一条，「可用条目」为当前时段可用的条目数。")), rows.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-inline-note" }, "当前没有角色使用「按模型路由」。") : /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react2.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react2.default.createElement("thead", null, /* @__PURE__ */ import_react2.default.createElement("tr", null, /* @__PURE__ */ import_react2.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react2.default.createElement("th", null, "路由"), /* @__PURE__ */ import_react2.default.createElement("th", null, "本次解析"), /* @__PURE__ */ import_react2.default.createElement("th", null, "可用条目"), /* @__PURE__ */ import_react2.default.createElement("th", null, "下次切换"))), /* @__PURE__ */ import_react2.default.createElement("tbody", null, rows.map(([role, summary]) => /* @__PURE__ */ import_react2.default.createElement("tr", { key: role }, /* @__PURE__ */ import_react2.default.createElement("td", null, roleLabel(role)), summary.error ? /* @__PURE__ */ import_react2.default.createElement("td", { colSpan: 4 }, String(summary.error)) : /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("td", null, summary.route ? String(summary.route) : "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, bindingText(summary.resolved)), /* @__PURE__ */ import_react2.default.createElement("td", null, Array.isArray(summary.candidates) ? String(summary.candidates.length) : "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, nextSwitchText(summary.nextSwitchAt)))))))));
+      return /* @__PURE__ */ import_react2.default.createElement("article", { className: "dsh-pure-workflow" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-workflow-copy" }, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-section-title" }, "当前生效摘要（只读）"), /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-section-hint" }, "由 Host 在 config/get 中按当前时间计算；仅供查看，不会随保存回传给 config/save。「本次解析」为当前可用条目中的第一条，「可用条目」为当前时段可用的条目数。")), rows.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-inline-note" }, "当前没有角色使用「按模型路由」。") : /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-table-wrap" }, /* @__PURE__ */ import_react2.default.createElement("table", { className: "dsh-pure-table" }, /* @__PURE__ */ import_react2.default.createElement("thead", null, /* @__PURE__ */ import_react2.default.createElement("tr", null, /* @__PURE__ */ import_react2.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react2.default.createElement("th", null, "路由"), /* @__PURE__ */ import_react2.default.createElement("th", null, "本次解析"), /* @__PURE__ */ import_react2.default.createElement("th", null, "可用条目"), /* @__PURE__ */ import_react2.default.createElement("th", null, "下次切换（北京）"))), /* @__PURE__ */ import_react2.default.createElement("tbody", null, rows.map(([role, summary]) => /* @__PURE__ */ import_react2.default.createElement("tr", { key: role }, /* @__PURE__ */ import_react2.default.createElement("td", null, roleLabel(role)), summary.error ? /* @__PURE__ */ import_react2.default.createElement("td", { colSpan: 4 }, String(summary.error)) : /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("td", null, summary.route ? String(summary.route) : "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, bindingText(summary.resolved)), /* @__PURE__ */ import_react2.default.createElement("td", null, Array.isArray(summary.candidates) ? String(summary.candidates.length) : "—"), /* @__PURE__ */ import_react2.default.createElement("td", null, nextSwitchText(summary.nextSwitchAt)))))))));
     }
     function RouteCard({
       index,
@@ -729,16 +921,21 @@ window.__ModuleLoader__.load({
       drafts,
       onDraftChange,
       onRename,
-      onDelete,
-      onChangeEntry
+      onDelete
     }) {
       const [nameDraft, setNameDraft] = (0, import_react2.useState)(name2);
       const [nameHint, setNameHint] = (0, import_react2.useState)(null);
+      const [pickProvider, setPickProvider] = (0, import_react2.useState)("");
+      const [pickModel, setPickModel] = (0, import_react2.useState)("");
       const current = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
       const entries = Array.isArray(current.entries) ? current.entries : [];
       const ruleText = drafts[name2] ?? formatRoutingEntries(entries);
       const ruleErrors = parseRoutingText(ruleText).errors;
       const writable = providerOptions.flatMap((option) => option.models.map((item) => `${option.provider}/${item.model}`));
+      const pickedProvider = providerOptions.find((option) => option.provider === pickProvider) ?? providerOptions[0];
+      const pickedModels = pickedProvider?.models ?? [];
+      const pickedModel = pickedModels.some((item) => item.model === pickModel) ? pickModel : pickedModels[0]?.model ?? "";
+      const pickedPreset = pickedProvider && pickedModel !== "" ? discountPresetFor(pickedProvider.provider, pickedModel) : null;
       const commitName = () => {
         const next = nameDraft.trim();
         if (next === name2) {
@@ -758,12 +955,13 @@ window.__ModuleLoader__.load({
         }
         setNameHint(null);
       };
-      const setTimeZone = (value) => {
-        const next = { ...current };
-        if (value === "") delete next.timeZone;
-        else next.timeZone = value;
-        onChangeEntry(next);
+      const addEntry = () => {
+        if (!pickedProvider || pickedModel === "") return;
+        const generated = formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel));
+        if (generated === "") return;
+        onDraftChange(name2, insertRoutingLines(ruleText, generated.split("\n")));
       };
+      const presetHint = !pickedProvider ? "未读取到模型目录：请手动在规则文本里填写 provider/model。" : pickedPreset ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? "（已按此预填，可在规则文本里改）" : ""}` : "未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。";
       return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-card", "data-route": name2 }, /* @__PURE__ */ import_react2.default.createElement("header", { className: "dsh-pure-card-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-role-name" }, "路由 ", index + 1), /* @__PURE__ */ import_react2.default.createElement("code", { className: "dsh-pure-role-key" }, name2), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: onDelete }, "删除路由")), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-workflow-fields" }, /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "路由名"), /* @__PURE__ */ import_react2.default.createElement(
         "input",
         {
@@ -776,26 +974,38 @@ window.__ModuleLoader__.load({
             if (e.key === "Enter") commitName();
           }
         }
-      )), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "时区（可选，留空 = Host 本地时区）"), /* @__PURE__ */ import_react2.default.createElement(
-        "input",
-        {
-          className: "dsh-pure-input",
-          type: "text",
-          placeholder: "Asia/Shanghai",
-          value: typeof current.timeZone === "string" ? current.timeZone : "",
-          onChange: (e) => setTimeZone(e.target.value)
-        }
-      ))), nameHint && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, nameHint), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]）"), /* @__PURE__ */ import_react2.default.createElement(
+      ))), nameHint && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, nameHint), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）"), /* @__PURE__ */ import_react2.default.createElement(
         "textarea",
         {
           className: "dsh-pure-input",
-          rows: Math.max(3, entries.length),
+          rows: Math.max(3, ruleText.split(/\r?\n/u).length, entries.length),
           spellCheck: false,
           placeholder: "1-5 09:00-12:00 prov-a/model-b high\n* * prov-a/model-a",
           value: ruleText,
           onChange: (e) => onDraftChange(name2, e.target.value)
         }
-      )), ruleErrors.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "alert" }, ruleErrors.map((line) => /* @__PURE__ */ import_react2.default.createElement("span", { key: line }, line))), /* @__PURE__ */ import_react2.default.createElement("details", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "dsh-pure-label" }, `可写 provider/model（${writable.length} 个，来自当前模型目录）`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, writable.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, "未读取到模型目录，可手动填写 provider/model。") : writable.map((item) => /* @__PURE__ */ import_react2.default.createElement("code", { key: item, className: "dsh-pure-static-tag" }, item)))), issues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, issues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))));
+      )), ruleErrors.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "alert" }, ruleErrors.map((line) => /* @__PURE__ */ import_react2.default.createElement("span", { key: line }, line))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-route-add" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "添加条目（选中供应商与模型，自动带入其优惠时段）"), providerOptions.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, presetHint) : /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-route-add-row" }, /* @__PURE__ */ import_react2.default.createElement(
+        "select",
+        {
+          className: "dsh-pure-input",
+          "aria-label": "供应商",
+          value: pickedProvider?.provider ?? "",
+          onChange: (e) => {
+            setPickProvider(e.target.value);
+            setPickModel("");
+          }
+        },
+        providerOptions.map((option) => /* @__PURE__ */ import_react2.default.createElement("option", { key: option.provider, value: option.provider }, option.providerName))
+      ), /* @__PURE__ */ import_react2.default.createElement(
+        "select",
+        {
+          className: "dsh-pure-input",
+          "aria-label": "模型",
+          value: pickedModel,
+          onChange: (e) => setPickModel(e.target.value)
+        },
+        pickedModels.map((item) => /* @__PURE__ */ import_react2.default.createElement("option", { key: item.model, value: item.model }, item.modelName))
+      ), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: addEntry, disabled: pickedModel === "" }, "+ 添加条目")), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, presetHint))), /* @__PURE__ */ import_react2.default.createElement("details", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "dsh-pure-label" }, `可写 provider/model（${writable.length} 个，来自当前模型目录）`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, writable.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, "未读取到模型目录，可手动填写 provider/model。") : writable.map((item) => /* @__PURE__ */ import_react2.default.createElement("code", { key: item, className: "dsh-pure-static-tag" }, item)))), issues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, issues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))));
     }
     function ModelRoutingSettings({
       models,
@@ -837,8 +1047,7 @@ window.__ModuleLoader__.load({
             const next = { ...safeModels };
             delete next[name2];
             onChange(next);
-          },
-          onChangeEntry: (nextEntry) => onChange({ ...safeModels, [name2]: nextEntry })
+          }
         }
       )));
     }
@@ -1426,7 +1635,7 @@ window.__ModuleLoader__.load({
     .dsh-pure-page {
       display: flex;
       flex-direction: column;
-      gap: 14px;
+      gap: 10px;
       padding-bottom: 4px;
     }
 
@@ -1438,8 +1647,8 @@ window.__ModuleLoader__.load({
       flex-wrap: wrap;
       align-items: flex-start;
       justify-content: space-between;
-      gap: 14px 20px;
-      padding: 18px 20px;
+      gap: 10px 16px;
+      padding: 12px 16px;
       border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
       border-radius: var(--dsw-radius-lg, 16px);
       background: linear-gradient(135deg, var(--dsw-alias-settings-card-fill, var(--dsw-alias-card-fill, #fafafa)), var(--dsw-alias-bg-module-platform, #f5f6f7));
@@ -1453,12 +1662,12 @@ window.__ModuleLoader__.load({
     }
     .dsh-pure-hero > * { position: relative; z-index: 1; }
     .dsh-pure-hero-main { min-width: 220px; flex: 1 1 320px; }
-    .dsh-pure-title { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: 0.01em; }
+    .dsh-pure-title { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: 0.01em; }
     .dsh-pure-subtitle {
-      margin: 5px 0 0;
+      margin: 3px 0 0;
       max-width: 580px;
       font-size: 12px;
-      line-height: 1.6;
+      line-height: 1.5;
       color: var(--dsw-alias-label-secondary, #4b5563);
     }
     .dsh-pure-actions {
@@ -1584,15 +1793,15 @@ window.__ModuleLoader__.load({
       flex-wrap: wrap;
       align-items: baseline;
       justify-content: space-between;
-      gap: 4px 12px;
-      padding: 2px 2px 0;
+      gap: 2px 12px;
+      padding: 1px 2px 0;
     }
     .dsh-pure-section-title { font-size: 13px; font-weight: 600; }
     .dsh-pure-section-hint { font-size: 12px; color: var(--dsw-alias-label-tertiary, #6b7280); }
     .dsh-pure-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(258px, 1fr));
-      gap: 12px;
+      gap: 10px;
       align-items: start;
     }
 
@@ -1600,9 +1809,9 @@ window.__ModuleLoader__.load({
     .dsh-pure-card {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 6px;
       min-width: 0;
-      padding: 14px 14px 12px;
+      padding: 10px 12px;
       border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
       border-radius: var(--dsw-radius-md, 12px);
       background: var(--dsw-alias-card-fill, #fafafa);
@@ -1629,7 +1838,7 @@ window.__ModuleLoader__.load({
       background: var(--dsh-pure-accent, var(--dsw-alias-label-tertiary, #6b7280));
       box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsh-pure-accent, #6b7280) 18%, transparent);
     }
-    .dsh-pure-role-name { font-size: 14px; font-weight: 600; }
+    .dsh-pure-role-name { font-size: 13px; font-weight: 600; }
     .dsh-pure-role-key {
       margin-left: auto;
       padding: 1px 7px;
@@ -1642,8 +1851,8 @@ window.__ModuleLoader__.load({
       white-space: nowrap;
     }
     .dsh-pure-role-desc {
-      margin: -6px 0 0;
-      font-size: 12px;
+      margin: -2px 0 0;
+      font-size: 11px;
       color: var(--dsw-alias-label-tertiary, #6b7280);
     }
 
@@ -1699,7 +1908,7 @@ window.__ModuleLoader__.load({
     .dsh-pure-field { display: flex; flex-direction: column; min-width: 0; }
     .dsh-pure-label {
       display: block;
-      margin-bottom: 4px;
+      margin-bottom: 3px;
       color: var(--dsw-alias-label-secondary, #4b5563);
       font-size: 11px;
       font-weight: 500;
@@ -1707,7 +1916,7 @@ window.__ModuleLoader__.load({
     }
     .dsh-pure-input {
       width: 100%;
-      height: 32px;
+      height: 30px;
       padding: 0 10px;
       border: 1px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.14));
       border-radius: var(--dsw-radius-sm, 8px);
@@ -1729,8 +1938,31 @@ window.__ModuleLoader__.load({
       box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 16%, transparent);
     }
     select.dsh-pure-input { appearance: auto; cursor: pointer; }
+    .dsh-pure-page textarea.dsh-pure-input {
+      height: auto;
+      min-height: 64px;
+      padding: 6px 10px;
+      line-height: 1.5;
+      resize: vertical;
+    }
+    /* Role cards put the label beside its control so the 2-4 fields of a role fit
+       on one or two rows instead of stacking one tall block per field. */
+    .dsh-pure-card[data-role] .dsh-pure-field {
+      display: grid;
+      grid-template-columns: 58px minmax(0, 1fr);
+      align-items: center;
+      gap: 3px 8px;
+    }
+    .dsh-pure-card[data-role] .dsh-pure-field > .dsh-pure-label { margin-bottom: 0; }
+    .dsh-pure-card[data-role] .dsh-pure-field > :not(.dsh-pure-label) { grid-column: 2; min-width: 0; }
+    /* 「添加条目」row of a route card. */
+    .dsh-pure-route-add { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+    .dsh-pure-route-add .dsh-pure-label { margin-bottom: 0; }
+    .dsh-pure-route-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .dsh-pure-route-add-row .dsh-pure-input { flex: 1 1 160px; width: auto; min-width: 0; }
+    .dsh-pure-route-add-row .dsh-pure-btn { height: 30px; }
     .dsh-pure-inline-note {
-      margin: 5px 0 0;
+      margin: 4px 0 0;
       font-size: 11px;
       line-height: 1.45;
       color: var(--dsw-alias-label-tertiary, #6b7280);
@@ -1741,7 +1973,7 @@ window.__ModuleLoader__.load({
     .dsh-pure-scenario {
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 8px;
       min-width: 0;
     }
 
@@ -1751,14 +1983,14 @@ window.__ModuleLoader__.load({
       flex-wrap: wrap;
       align-items: flex-end;
       justify-content: space-between;
-      gap: 12px 20px;
-      padding: 14px 16px;
+      gap: 8px 16px;
+      padding: 10px 12px;
       border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
       border-radius: var(--dsw-radius-md, 12px);
       background: var(--dsw-alias-card-fill, #fafafa);
     }
     .dsh-pure-workflow-copy { flex: 1 1 240px; min-width: 0; }
-    .dsh-pure-workflow-copy p { margin: 3px 0 0; }
+    .dsh-pure-workflow-copy p { margin: 2px 0 0; }
     .dsh-pure-workflow-fields { display: flex; flex-wrap: wrap; gap: 10px; }
     .dsh-pure-workflow-fields .dsh-pure-field { width: 142px; }
     .dsh-pure-footnote {
@@ -1947,7 +2179,7 @@ window.__ModuleLoader__.load({
       .dsh-pure-card, .dsh-pure-btn, .dsh-pure-input, .dsh-pure-seg { transition: none; }
     }
     @media (max-width: 520px) {
-      .dsh-pure-hero { padding: 14px; }
+      .dsh-pure-hero { padding: 12px; }
       .dsh-pure-actions { justify-content: flex-start; }
     }
     `;
