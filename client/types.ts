@@ -31,6 +31,9 @@ export interface AgyRunningRow {
   toolCallCount: number
   lastToolLabel: string | null
   deniedPermissionCount: number
+  lastDeniedTarget?: string | null
+  lastDeniedReason?: string | null
+  autoRecovering?: boolean
 }
 
 /** One terminal agy run (`agy/list` → `history[]`). */
@@ -51,6 +54,9 @@ export interface AgyHistoryRow {
   durationMs: number | null
   toolCallCount?: number
   deniedPermissionCount?: number
+  lastDeniedTarget?: string | null
+  lastDeniedReason?: string | null
+  autoRecovered?: boolean
   outputSummary?: string
   outputTruncated?: boolean
 }

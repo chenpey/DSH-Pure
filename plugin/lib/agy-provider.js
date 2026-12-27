@@ -264,6 +264,8 @@ export function createAgyProvider(options = {}) {
     reviewRoles = new Set(),
     validateAgyStructuredShape = null,
     composeFollowUpPrompt = null,
+    composeRecoveryPrompt = null,
+    sanitizeText = null,
     overflowDir = defaultOverflowDir(),
   } = options
 
@@ -283,6 +285,38 @@ export function createAgyProvider(options = {}) {
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
   const isSettled = handle => handle.result !== null
+
+  const safeText = value => {
+    if (typeof value !== 'string' || value === '') return value
+    if (typeof sanitizeText !== 'function') return value
+    try {
+      const redacted = sanitizeText(value)
+      return typeof redacted === 'string' ? redacted : '[REDACTED]'
+    } catch {
+      return '[REDACTED]'
+    }
+  }
+  const sanitizeDeniedEvent = ev => {
+    if (!ev || typeof ev !== 'object') return null
+    return {
+      ...ev,
+      target: typeof ev.target === 'string' ? safeText(ev.target) : ev.target,
+      reason: typeof ev.reason === 'string' ? safeText(ev.reason) : ev.reason,
+    }
+  }
+  const toolCallCountOf = handle => (handle.priorToolCallCount ?? 0) + (handle.client?.state?.toolCallCount ?? 0)
+  const deniedPermissionCountOf = handle => (handle.priorDeniedPermissionCount ?? 0) + (handle.client?.state?.deniedPermissionCount ?? 0)
+  const lastDeniedEventOf = handle => {
+    const events = handle.client?.state?.deniedEvents
+    if (Array.isArray(events) && events.length > 0) return sanitizeDeniedEvent(events[events.length - 1])
+    return sanitizeDeniedEvent(handle.lastDeniedEvent ?? null)
+  }
+  const defaultRecoveryPrompt = ({ deniedTarget, deniedReason }) => {
+    const cmdLine = deniedTarget ? `\`${String(deniedTarget).replace(/`/g, '')}\`` : 'the previous shell command'
+    const reasonLine = deniedReason ? ` (${deniedReason})` : ''
+    return `Your previous shell command ${cmdLine} was denied by the host read-only allowlist${reasonLine}, which ended the turn with no output. `
+      + 'Do NOT retry the denied command or request sandbox bypass. Continue and finish the original task using built-in read/search tools or allowed read-only commands.'
+  }
 
   const compactForHandle = (handle) => compactTerminalForWait(
     handle.result,
@@ -343,8 +377,22 @@ export function createAgyProvider(options = {}) {
     if (structured.shape && structured.shape.ok === false && !handle.failureCode) {
       warnings.push(`结构化输出字段缺失或形状不符（missing: ${(structured.shape.missing ?? []).join(', ') || 'unknown'}），原始结果已保留`)
     }
-    const emptyWarning = handle.failureCode ? EMPTY_OUTPUT_WARNINGS[handle.failureCode] : null
-    if (emptyWarning) warnings.push(emptyWarning)
+    const toolCallCount = toolCallCountOf(handle)
+    const deniedPermissionCount = deniedPermissionCountOf(handle)
+    const lastDenied = lastDeniedEventOf(handle)
+    if (handle.failureCode === 'AGY_TOOL_DENIED') {
+      if (lastDenied && (lastDenied.target || lastDenied.reason)) {
+        const prefix = lastDenied.kind ? `[${lastDenied.kind}] ` : ''
+        const detail = [lastDenied.target ? `${prefix}${lastDenied.target}` : prefix.trim(), lastDenied.reason]
+          .filter(Boolean)
+          .join(' — ')
+        warnings.push(`agy 权限请求被拒后直接结束了本轮，未产出任何文本（模型无法重试）：${detail}；请改用白名单内的只读命令或内置读/搜工具后重跑。`)
+      } else {
+        warnings.push(EMPTY_OUTPUT_WARNINGS.AGY_TOOL_DENIED)
+      }
+    } else if (handle.failureCode && EMPTY_OUTPUT_WARNINGS[handle.failureCode]) {
+      warnings.push(EMPTY_OUTPUT_WARNINGS[handle.failureCode])
+    }
     return {
       runId: handle.runId,
       status: handle.status,
@@ -355,10 +403,14 @@ export function createAgyProvider(options = {}) {
       effectThoughtLevel: handle.effectThoughtLevel,
       ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
       ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
+      ...(handle.autoRecovered ? { autoRecovered: true } : {}),
       text,
       durationMs: Math.max(0, (handle.settledAt ?? now()) - handle.startedAt),
-      toolCallCount: handle.client?.state?.toolCallCount ?? 0,
-      deniedPermissionCount: handle.client?.state?.deniedPermissionCount ?? 0,
+      toolCallCount,
+      deniedPermissionCount,
+      ...(deniedPermissionCount > 0 && lastDenied
+        ? { lastDenied: { kind: lastDenied.kind ?? null, target: lastDenied.target ?? null, reason: lastDenied.reason ?? null } }
+        : {}),
       structured,
       warnings: [...new Set(warnings)],
     }
@@ -374,11 +426,13 @@ export function createAgyProvider(options = {}) {
     handle.deadlineTimer = null
     handle.status = forcedStatus ?? handle.overrideStatus ?? 'completed'
     handle.settledAt = now()
+    const lastDenied = lastDeniedEventOf(handle)
+    if (lastDenied) handle.lastDeniedEvent = lastDenied
     // agy 在 session/request_permission 被拒后直接结束本轮（end_turn、无任何
     // agent_message_chunk），模型没有重试机会；空文本无论原因都不是成功结果。
     if (handle.status === 'completed' && roundTextOf(handle).trim() === '') {
       handle.status = 'failed'
-      handle.failureCode = (handle.client?.state?.deniedPermissionCount ?? 0) > 0 ? 'AGY_TOOL_DENIED' : 'AGY_EMPTY_OUTPUT'
+      handle.failureCode = deniedPermissionCountOf(handle) > 0 ? 'AGY_TOOL_DENIED' : 'AGY_EMPTY_OUTPUT'
     }
     handle.result = buildPayload(handle)
     if (extraWarning && !handle.result.warnings.includes(extraWarning)) handle.result.warnings.push(extraWarning)
@@ -412,7 +466,14 @@ export function createAgyProvider(options = {}) {
       Promise.resolve(store?.updateAgyRun?.(handle.runId, {
         status: handle.status,
         endedAt: handle.settledAt,
+        effectModel: handle.effectModel ?? null,
+        effectThoughtLevel: handle.effectThoughtLevel ?? null,
+        toolCallCount: handle.result.toolCallCount,
+        deniedPermissionCount: handle.result.deniedPermissionCount,
         ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
+        ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
+        ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
+        ...(handle.autoRecovered ? { autoRecovered: true } : {}),
       }))
         .catch(error => {
           handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
@@ -492,6 +553,12 @@ export function createAgyProvider(options = {}) {
       round,
       continuedFrom,
       roundText: null,
+      // Aggregation & 1-shot read-only shell allowlist auto-recovery state.
+      priorToolCallCount: 0,
+      priorDeniedPermissionCount: 0,
+      lastDeniedEvent: null,
+      autoRecoveryAttempted: false,
+      autoRecovered: false,
       // Non-null only for follow-up rounds: released at settlement (or by the
       // caller when the dispatch itself fails).
       sessionKey,
@@ -509,12 +576,12 @@ export function createAgyProvider(options = {}) {
     handle.deadlineTimer = unrefTimer(setTimeout(() => {
       if (isSettled(handle)) return
       handle.overrideStatus = 'timed_out'
-      try { client.cancel() } catch { /* best-effort */ }
+      try { handle.client.cancel() } catch { /* best-effort */ }
       // Let the client's own cancelGraceMs escalation run; only forceKill if the
       // child still has not exited after 2x cancelGraceMs.
       handle.forceKillTimer = unrefTimer(setTimeout(() => {
         handle.forceKillTimer = null
-        try { client.forceKill() } catch { /* best-effort */ }
+        try { handle.client.forceKill() } catch { /* best-effort */ }
       }, cancelGraceMs * 2))
       settle(handle, 'timed_out')
       const timeoutError = new Error(`agy 启动/运行超过 deadline（${timeoutSec}s）`)
@@ -588,6 +655,85 @@ export function createAgyProvider(options = {}) {
       return errResult
     }
 
+    const attemptReadOnlyShellRecovery = async (lastDenied) => {
+      handle.autoRecoveryAttempted = true
+      handle.priorToolCallCount += handle.client?.state?.toolCallCount ?? 0
+      handle.priorDeniedPermissionCount += handle.client?.state?.deniedPermissionCount ?? 0
+      handle.lastDeniedEvent = lastDenied
+      const deniedLabel = lastDenied?.target || 'command'
+      handle.warnings.push(`首轮因只读 shell 白名单拒绝（${deniedLabel}），正在同一会话发起 1 次纠偏续轮。`)
+      disposeClient(handle.client)
+      // Detach the round-1 client before building the recovery one: this round's
+      // counts are already folded into `prior*`, so leaving it attached would
+      // count them twice whenever `clientFactory` throws before the swap below.
+      handle.client = null
+      let recoveryClient = null
+      try {
+        recoveryClient = clientFactory({
+          cwd,
+          agyBin,
+          permissionPolicy,
+          resumeSessionId: handle.acpSessionId,
+        })
+        handle.client = recoveryClient
+        await recoveryClient.start()
+        if (isSettled(handle) || handle.cancelRequested) {
+          disposeClient(recoveryClient)
+          return
+        }
+        await recoveryClient.setMode('default')
+        if (isSettled(handle) || handle.cancelRequested) {
+          disposeClient(recoveryClient)
+          return
+        }
+        const currentModeId = recoveryClient.state?.currentModeId
+        if (currentModeId !== null && currentModeId !== undefined && currentModeId !== 'default') {
+          throw new Error(`agy 自动纠偏续轮未接受 default 权限模式（当前 mode=${String(currentModeId)}）`)
+        }
+        if (typeof roleCfg?.model === 'string' && roleCfg.model.trim() !== '') {
+          const setModelResult = await recoveryClient.setModel(roleCfg.model)
+          if (setModelResult?.model !== undefined) handle.effectModel = setModelResult.model
+          if (setModelResult?.thoughtLevel !== undefined) handle.effectThoughtLevel = setModelResult.thoughtLevel
+        }
+        if (isSettled(handle) || handle.cancelRequested) {
+          disposeClient(recoveryClient)
+          return
+        }
+        const recoveryPrompt = typeof composeRecoveryPrompt === 'function'
+          ? composeRecoveryPrompt({
+              role: handle.role,
+              deniedTarget: lastDenied?.target ?? null,
+              deniedReason: lastDenied?.reason ?? null,
+            })
+          : defaultRecoveryPrompt({
+              deniedTarget: lastDenied?.target ?? null,
+              deniedReason: lastDenied?.reason ?? null,
+            })
+        const recResult = await recoveryClient.prompt(recoveryPrompt)
+        if (isSettled(handle)) return
+        handle.roundText = typeof recResult?.text === 'string' ? recResult.text : null
+        const recStopStatus = mapStopReasonToStatus(recResult?.stopReason)
+        if (recStopStatus === 'completed' && roundTextOf(handle).trim() !== '') {
+          handle.autoRecovered = true
+        }
+        const recExtra = recStopStatus === 'failed' && recResult?.stopReason !== undefined
+          ? `agy 结束原因异常：${String(recResult.stopReason)}`
+          : null
+        settle(handle, handle.overrideStatus ?? recStopStatus, recExtra)
+      } catch (error) {
+        if (isSettled(handle)) return
+        if (recoveryClient) disposeClient(recoveryClient)
+        handle.roundText = ''
+        if (!handle.cancelRequested && !handle.overrideStatus) handle.failureCode = 'AGY_TOOL_DENIED'
+        const msg = error instanceof Error ? error.message : String(error)
+        settle(
+          handle,
+          handle.overrideStatus ?? (handle.cancelRequested ? 'canceled' : 'failed'),
+          `agy 自动纠偏续轮失败：${msg}`,
+        )
+      }
+    }
+
     Promise.resolve()
       .then(() => client.prompt(promptText))
       .then(
@@ -597,6 +743,20 @@ export function createAgyProvider(options = {}) {
           // client accumulator, never in this delta).
           handle.roundText = typeof result?.text === 'string' ? result.text : null
           const stopStatus = mapStopReasonToStatus(result?.stopReason)
+          const lastDenied = lastDeniedEventOf(handle)
+          const canAutoRecover = stopStatus === 'completed'
+            && !handle.overrideStatus
+            && !handle.cancelRequested
+            && roundTextOf(handle).trim() === ''
+            && deniedPermissionCountOf(handle) > 0
+            && handle.round === 1
+            && !handle.autoRecoveryAttempted
+            && handle.acpSessionId !== null
+            && (handle.deadlineAt === null || now() < handle.deadlineAt)
+            && lastDenied?.category === 'readonly_shell_allowlist'
+          if (canAutoRecover) {
+            return attemptReadOnlyShellRecovery(lastDenied)
+          }
           const extra = stopStatus === 'failed' && result?.stopReason !== undefined
             ? `agy 结束原因异常：${String(result.stopReason)}`
             : null
@@ -728,6 +888,7 @@ export function createAgyProvider(options = {}) {
     const nowMs = now()
     for (const handle of handles.values()) {
       if (isSettled(handle) || TERMINAL_STATUSES.has(handle.status)) continue
+      const lastDenied = lastDeniedEventOf(handle)
       out.push({
         runId: handle.runId,
         role: handle.role,
@@ -738,9 +899,12 @@ export function createAgyProvider(options = {}) {
         startedAt: handle.startedAt,
         elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
         ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
-        toolCallCount: handle.client?.state?.toolCallCount ?? 0,
+        toolCallCount: toolCallCountOf(handle),
         lastToolLabel: lastToolLabelOf(handle.client),
-        deniedPermissionCount: handle.client?.state?.deniedPermissionCount ?? 0,
+        deniedPermissionCount: deniedPermissionCountOf(handle),
+        ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
+        ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
+        ...(handle.autoRecoveryAttempted ? { autoRecovering: true } : {}),
       })
     }
     return out
@@ -749,9 +913,11 @@ export function createAgyProvider(options = {}) {
   /**
    * Sidebar snapshot for one parent session: in-flight handles plus terminal
    * rows. In-memory handles override the store record with the same runId (they
-   * carry effectModel / deniedPermissionCount / outputSummary), and a store row
-   * that still says `running` without a matching handle is dropped instead of
-   * being reported as live. Store read failures propagate to the caller.
+   * carry outputSummary), and persisted store rows also preserve effectModel /
+   * toolCallCount / deniedPermissionCount / lastDenied* across handle eviction
+   * or Host restart. A store row that still says `running` without a matching
+   * handle is dropped instead of being reported as live. Store read failures
+   * propagate to the caller.
    */
   const listRuns = async (parentSessionId) => {
     const store = typeof getStore === 'function' ? getStore() : null
@@ -765,6 +931,7 @@ export function createAgyProvider(options = {}) {
       if (handle.parentSessionId !== parentSessionId || !isSettled(handle)) continue
       seen.add(handle.runId)
       const text = typeof handle.result?.text === 'string' ? handle.result.text : ''
+      const lastDenied = handle.lastDeniedEvent ?? null
       history.push({
         runId: handle.runId,
         role: handle.role,
@@ -779,6 +946,9 @@ export function createAgyProvider(options = {}) {
         ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
         toolCallCount: handle.result?.toolCallCount ?? 0,
         deniedPermissionCount: handle.result?.deniedPermissionCount ?? 0,
+        ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
+        ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
+        ...(handle.autoRecovered ? { autoRecovered: true } : {}),
         outputSummary: text.slice(0, AGY_UI_OUTPUT_SUMMARY_CHARS),
         ...(text.length > AGY_UI_OUTPUT_SUMMARY_CHARS ? { outputTruncated: true } : {}),
       })
@@ -796,16 +966,19 @@ export function createAgyProvider(options = {}) {
         model: record.model ?? '',
         status: record.status,
         errorCode: record.errorCode ?? null,
-        // store 行只落 status/endedAt/errorCode（+ 追问轮次的 round/continuedFrom），
-        // 效果模型与正文摘要只在内存句柄上。
-        effectModel: null,
-        effectThoughtLevel: null,
+        effectModel: typeof record.effectModel === 'string' && record.effectModel !== '' ? record.effectModel : null,
+        effectThoughtLevel: typeof record.effectThoughtLevel === 'string' && record.effectThoughtLevel !== '' ? record.effectThoughtLevel : null,
         createdAt,
         endedAt,
         durationMs: createdAt !== null && endedAt !== null ? Math.max(0, endedAt - createdAt) : null,
         ...(Number.isInteger(record.round) && record.round > 1
           ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
           : {}),
+        ...(Number.isFinite(record.toolCallCount) ? { toolCallCount: record.toolCallCount } : {}),
+        ...(Number.isFinite(record.deniedPermissionCount) ? { deniedPermissionCount: record.deniedPermissionCount } : {}),
+        ...(typeof record.lastDeniedTarget === 'string' && record.lastDeniedTarget !== '' ? { lastDeniedTarget: record.lastDeniedTarget } : {}),
+        ...(typeof record.lastDeniedReason === 'string' && record.lastDeniedReason !== '' ? { lastDeniedReason: record.lastDeniedReason } : {}),
+        ...(record.autoRecovered === true ? { autoRecovered: true } : {}),
       })
     }
     history.sort((a, b) => (b.endedAt ?? b.createdAt ?? 0) - (a.endedAt ?? a.createdAt ?? 0))

@@ -507,3 +507,92 @@ test('audit hardening: numeric symlink escape, recursive symlink flags, flag val
   assert.equal(cmd('git status -s'), true)
   assert.equal(cmd('git grep -e "foo"'), true)
 })
+
+test('readonly-shell friction reductions: rg --files, git stat/diff flags, exact 2>/dev/null and denial categories', (t) => {
+  const { ws } = makeSandbox(t)
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+
+  // rg --files lists files under cwd; its first positional is a path (never a pattern).
+  for (const command of [
+    'rg --files',
+    'rg --files src',
+    'rg --files -g "*.js" src',
+    // A pattern-supplying flag after the positional keeps that positional a path
+    // (checked inside cwd), it does not turn it into a search pattern.
+    'rg src -e "foo"',
+    'grep src -e "foo"',
+    'git diff --name-status',
+    'git diff --numstat',
+    'git diff --shortstat',
+    'git show --no-patch HEAD',
+    'git log --oneline --decorate=short -n 5',
+    'git diff --word-diff=plain src/a.js',
+    'git diff --word-diff src/a.js',
+    'rg -n "foo" src 2>/dev/null',
+    'git diff --stat 2>/dev/null',
+    'rg --files src 2>/dev/null | head -n 5',
+    'ls src 2>/dev/null && pwd',
+  ]) {
+    assert.equal(cmd(command), true, `expected allow: ${command}`)
+  }
+
+  for (const command of [
+    'rg --files "/etc/passwd"',
+    'rg --files escape-link',
+    // P1: a pattern-supplying flag AFTER a positional must still make that
+    // positional a PATH (ripgrep/clap accept options after positionals), so
+    // `rg "<dir>" --files` and `grep "<file>" -e x` cannot reach outside cwd.
+    'rg "/etc" --files',
+    'rg "../outside" --files',
+    'rg "escape-link" --files',
+    'rg "/etc/passwd" -e foo',
+    'grep "/etc/passwd" -e x',
+    'rg "/etc" -e foo src',
+    'rg --files=1',
+    'git diff --word-diff=evil',
+    'git log --decorate=/etc/passwd',
+    'git diff --shortstat=1',
+    'git diff --name-status=foo',
+    'rg -n "foo" src 2>&1',
+    'rg -n "foo" src > /dev/null',
+    'rg -n "foo" src 2>/dev/null/evil',
+    'rg -n "foo" src 2>/dev/null > out.txt',
+    'rg -n "foo" src 12>/dev/null',
+    '2>/dev/null',
+    'ls 2>/dev/nullfoo',
+  ]) {
+    assert.equal(cmd(command), false, `expected deny: ${command}`)
+  }
+
+  // Structured denial categories distinguish allowlist misses from security/guard denials.
+  const readonly = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: false,
+    canShell: false,
+    commandCheck: (c) => (c.includes('FORBID') ? 'blocked by guard' : undefined),
+  })
+  assert.equal(
+    readonly({ kind: 'execute', rawInput: { CommandLine: 'find . -name "*.js"' } }).category,
+    'readonly_shell_allowlist',
+  )
+  assert.equal(
+    readonly({ kind: 'execute', rawInput: { CommandLine: 'rg -n "a" src', BypassSandbox: true } }).category,
+    'bypass_sandbox',
+  )
+  assert.equal(
+    readonly({ kind: 'execute', rawInput: { CommandLine: 'rg -n "FORBID" src' } }).category,
+    'command_guard_rejected',
+  )
+  assert.equal(
+    readonly({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).category,
+    'write_denied',
+  )
+  assert.equal(
+    readonly({ kind: 'read', rawInput: { Path: '../outside/secret.txt' } }).category,
+    'path_outside_workspace',
+  )
+  assert.equal(
+    readonly({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category,
+    'fetch_denied',
+  )
+})

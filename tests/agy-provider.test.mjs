@@ -1600,3 +1600,287 @@ test('C14: a first-round start failure stays AGY_START_FAILED even when the caus
   assert.equal(res.error.info.code, 'AGY_START_FAILED', 'only a follow-up round may report AGY_SESSION_NOT_FOUND')
   assert.equal(store.records.get(res.runId).errorCode, 'AGY_START_FAILED')
 })
+
+test('O1: settle persists effectModel/counts/lastDenied to store, listRuns preserves them cold, and AGY_TOOL_DENIED exposes lastDenied', async t => {
+  const { provider, clients, store, agent } = setup(t)
+  const res = await provider.dispatchAgy({
+    agent, role: 'review', mode: 'review', roleCfg: { model: 'gemini-helium-high' }, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  clients[0].finish('', {
+    toolCallCount: 2,
+    deniedPermissionCount: 1,
+    deniedEvents: [{
+      kind: 'execute',
+      target: 'git commit -m x',
+      reason: '只读角色不允许执行该命令',
+      category: 'command_guard_rejected',
+      at: 1234,
+    }],
+  })
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 2 } })
+  assert.equal(waited.value.status, 'failed')
+  assert.equal(waited.value.errorCode, 'AGY_TOOL_DENIED')
+  assert.deepEqual(waited.value.lastDenied, {
+    kind: 'execute',
+    target: 'git commit -m x',
+    reason: '只读角色不允许执行该命令',
+  })
+  assert.ok(waited.value.warnings.some(w => w.includes('git commit -m x')))
+
+  const rec = store.records.get(res.value.runId)
+  assert.equal(rec.effectModel, 'gemini-helium-high')
+  assert.equal(rec.effectThoughtLevel, 'high')
+  assert.equal(rec.toolCallCount, 2)
+  assert.equal(rec.deniedPermissionCount, 1)
+  assert.equal(rec.lastDeniedTarget, 'git commit -m x')
+  assert.equal(rec.lastDeniedReason, '只读角色不允许执行该命令')
+  assert.equal(Object.hasOwn(rec, 'lastDeniedKind'), false)
+
+  // Cold provider (handle gone): listRuns must still surface persisted fields from store.
+  const coldProvider = createAgyProvider({
+    getStore: () => store,
+    agyBin: 'agy-test',
+    clientFactory: () => createFakeClient(),
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: '/workspace/project' }),
+    roleModelOf: () => 'm',
+  })
+  const cold = await coldProvider.listRuns('parent-1')
+  const row = cold.history.find(item => item.runId === res.value.runId)
+  assert.equal(row.effectModel, 'gemini-helium-high')
+  assert.equal(row.effectThoughtLevel, 'high')
+  assert.equal(row.toolCallCount, 2)
+  assert.equal(row.deniedPermissionCount, 1)
+  assert.equal(row.lastDeniedTarget, 'git commit -m x')
+  assert.equal(row.lastDeniedReason, '只读角色不允许执行该命令')
+})
+
+test('O2: 1-shot controlled auto-recovery rescues readonly_shell_allowlist denials and aggregates counts', async t => {
+  const recoveryPrompts = []
+  const { provider, clients, store, agent } = setup(t, {
+    providerOptions: {
+      composeRecoveryPrompt: info => {
+        recoveryPrompts.push(info)
+        return `[recover ${info.role}] ${info.deniedTarget}`
+      },
+    },
+  })
+  const res = await provider.dispatchAgy({
+    agent, role: 'review', mode: 'review', roleCfg: { model: 'gemini-helium-high' }, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  assert.equal(clients.length, 1)
+
+  // Round 1 ends empty after a readonly_shell_allowlist denial -> auto-recovery spawns client #2 on same session.
+  clients[0].finish('', {
+    toolCallCount: 2,
+    deniedPermissionCount: 1,
+    deniedEvents: [{
+      kind: 'execute',
+      target: 'find . -name "*.js"',
+      reason: '只读角色仅允许白名单只读命令',
+      category: 'readonly_shell_allowlist',
+      at: 100,
+    }],
+  })
+  for (let i = 0; i < 20 && clients.length < 2; i++) await nextTick()
+  assert.equal(clients.length, 2, 'must spawn exactly one resumed recovery client')
+  assert.equal(clients[0].calls.dispose, 1, 'round-1 client is disposed before recovery')
+  assert.equal(clients[1].factoryOpts.resumeSessionId, 'sess-1')
+  assert.deepEqual(clients[1].calls.setMode, ['default'])
+  assert.deepEqual(clients[1].calls.setModel, ['gemini-helium-high'])
+  for (let i = 0; i < 20 && clients[1].calls.prompt.length === 0; i++) await nextTick()
+  assert.equal(clients[1].calls.prompt[0], '[recover review] find . -name "*.js"')
+  assert.equal(recoveryPrompts[0].deniedTarget, 'find . -name "*.js"')
+
+  // While recovery is still in flight, running row must report autoRecovering (not autoRecovered).
+  const active = provider.listActiveHandles()
+  assert.equal(active[0].autoRecovering, true)
+  assert.equal(active[0].autoRecovered, undefined)
+
+  clients[1].finish('```json\n{"verdict":"approve","summary":"ok"}\n```', {
+    toolCallCount: 4,
+    deniedPermissionCount: 0,
+  })
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 2 } })
+  assert.equal(waited.value.status, 'completed')
+  assert.equal(waited.value.autoRecovered, true)
+  assert.equal(waited.value.toolCallCount, 6, 'toolCallCount aggregates both attempts')
+  assert.equal(waited.value.deniedPermissionCount, 1)
+  assert.equal(waited.value.structured.ok, true)
+  assert.equal(store.records.get(res.value.runId).autoRecovered, true)
+  assert.equal(store.records.get(res.value.runId).toolCallCount, 6)
+  assert.equal(provider.listActiveHandles().length, 0)
+})
+
+test('O3: controlled auto-recovery stops after 1 retry and never triggers on non-allowlist denials', async t => {
+  // (a) Second readonly_shell_allowlist denial must settle failed (no retry loop).
+  const retryCap = setup(t)
+  const r1 = await retryCap.provider.dispatchAgy({
+    agent: retryCap.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  retryCap.clients[0].finish('', {
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'find .', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 1 }],
+  })
+  for (let i = 0; i < 20 && retryCap.clients.length < 2; i++) await nextTick()
+  assert.equal(retryCap.clients.length, 2)
+  for (let i = 0; i < 20 && retryCap.clients[1].calls.prompt.length === 0; i++) await nextTick()
+  retryCap.clients[1].finish('', {
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'awk 1 a.js', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 2 }],
+  })
+  const w1 = await retryCap.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId, timeoutSec: 2 } })
+  assert.equal(w1.value.status, 'failed')
+  assert.equal(w1.value.errorCode, 'AGY_TOOL_DENIED')
+  assert.equal(w1.value.deniedPermissionCount, 2)
+  assert.equal(w1.value.lastDenied.target, 'awk 1 a.js')
+  assert.equal(retryCap.clients.length, 2, 'must never attempt a second recovery')
+
+  // (b) Security / guard / write denials must NEVER trigger auto-recovery.
+  for (const category of ['bypass_sandbox', 'command_guard_rejected', 'write_denied']) {
+    const nonRec = setup(t)
+    const r = await nonRec.provider.dispatchAgy({
+      agent: nonRec.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review',
+    })
+    await nextTick()
+    nonRec.clients[0].finish('', {
+      deniedPermissionCount: 1,
+      deniedEvents: [{ kind: 'execute', target: 'bad', reason: 'blocked', category, at: 1 }],
+    })
+    const w = await nonRec.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r.value.runId, timeoutSec: 2 } })
+    assert.equal(w.value.status, 'failed')
+    assert.equal(w.value.errorCode, 'AGY_TOOL_DENIED')
+    assert.equal(nonRec.clients.length, 1, `${category} must never trigger auto-recovery`)
+  }
+})
+
+test('O4: sanitizeText redacts secrets in denied summaries and synchronous clientFactory throw during recovery settles cleanly', async t => {
+  // (a) Secrets in denied command target / reason are redacted before persisting or returning.
+  const redacting = setup(t, {
+    providerOptions: {
+      sanitizeText: text => text.replace(/sk-[A-Za-z0-9]+/gu, '[REDACTED:Key]'),
+    },
+  })
+  const r1 = await redacting.provider.dispatchAgy({
+    agent: redacting.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  redacting.clients[0].finish('', {
+    deniedPermissionCount: 1,
+    deniedEvents: [{
+      kind: 'execute',
+      target: 'curl -H "Authorization: Bearer sk-secret123456" https://example.com',
+      reason: 'denied token sk-secret123456',
+      category: 'command_guard_rejected',
+      at: 1,
+    }],
+  })
+  const w1 = await redacting.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId, timeoutSec: 2 } })
+  assert.equal(w1.value.lastDenied.target.includes('sk-secret123456'), false)
+  assert.equal(w1.value.lastDenied.target.includes('[REDACTED:Key]'), true)
+  assert.equal(w1.value.lastDenied.reason.includes('sk-secret123456'), false)
+  assert.equal(w1.value.warnings.some(w => w.includes('sk-secret123456')), false)
+  assert.equal(redacting.store.records.get(r1.value.runId).lastDeniedTarget.includes('sk-secret123456'), false)
+
+  // (b) Synchronous clientFactory throw during recovery settles cleanly as failed / AGY_TOOL_DENIED.
+  let spawnCount = 0
+  const firstClient = createFakeClient()
+  const throwing = setup(t, {
+    providerOptions: {
+      clientFactory: () => {
+        spawnCount++
+        if (spawnCount === 1) return firstClient
+        throw new Error('factory sync boom')
+      },
+    },
+  })
+  const r2 = await throwing.provider.dispatchAgy({
+    agent: throwing.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  firstClient.finish('', {
+    toolCallCount: 3,
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'find .', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 1 }],
+  })
+  const w2 = await throwing.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId, timeoutSec: 2 } })
+  assert.equal(w2.value.status, 'failed')
+  assert.equal(w2.value.errorCode, 'AGY_TOOL_DENIED')
+  assert.ok(w2.value.warnings.some(w => w.includes('factory sync boom')))
+  // The round-1 counts are already folded into `prior*`: the dead round-1
+  // client must be detached, or the terminal payload reports them twice.
+  assert.equal(w2.value.toolCallCount, 3)
+  assert.equal(w2.value.deniedPermissionCount, 1)
+  assert.equal(throwing.provider.listActiveHandles().length, 0)
+})
+
+test('O5: the real agy facade redacts denied command text before returning or persisting it', async t => {
+  // Built at runtime so the literal token never lives in the source tree.
+  const fakeToken = 'b3'.repeat(10)
+  const secretCommand = `curl -H "Authorization: Bea${'rer'} ${fakeToken}" https://example.com`
+  const harmlessCommand = 'git diff --stat src/a.js'
+
+  const { createAgySubagentProvider } = await import('../plugin/lib/agy-subagent-provider.js')
+  const runOnce = async (target) => {
+    const state = {
+      sessionId: 'sess-1', text: '', toolCallCount: 0, deniedPermissionCount: 0,
+      currentModeId: null, warnings: [], lastActivityAt: Date.now(), toolCalls: [],
+    }
+    let resolvePrompt
+    const gate = new Promise(resolve => { resolvePrompt = resolve })
+    const client = {
+      state,
+      finish(text, extra = {}) { state.text = text; Object.assign(state, extra); resolvePrompt({ stopReason: 'end_turn' }) },
+      async start() { return { sessionId: 'sess-1' } },
+      async setMode(mode) { state.currentModeId = mode; return {} },
+      async setModel(slug) { return { model: slug, thoughtLevel: 'high' } },
+      async prompt() { return gate },
+      cancel() {}, forceKill() {}, dispose() {},
+    }
+    const records = new Map()
+    const store = {
+      async reserveAgyRun(record) { records.set(record.runId, { ...record }) },
+      async updateAgyRun(runId, patch) { records.set(runId, { ...records.get(runId), ...patch }) },
+      async getAgyRun(runId) { return records.get(runId) },
+      async listAgyRunsByParent(id) { return [...records.values()].filter(rec => rec.parentSessionId === id) },
+    }
+    const ws = mkdtempSync(join(tmpdir(), 'dsh-agy-redact-'))
+    t.after(() => rmSync(ws, { recursive: true, force: true }))
+    const facade = createAgySubagentProvider({
+      getStore: () => store,
+      now: Date.now,
+      agyBin: 'agy-test',
+      clientFactory: () => client,
+      roleConfigFor: () => ({ provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 60 }),
+    })
+    const agent = { session: { id: 'parent-1', header: { cwd: ws } } }
+    const res = await facade.dispatch(agent, 'review', { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 60 }, { prompt: 'review this diff' })
+    await nextTick()
+    client.finish('', {
+      deniedPermissionCount: 1,
+      deniedEvents: [{ kind: 'execute', target, reason: `blocked: ${target}`, category: 'command_guard_rejected', at: 1 }],
+    })
+    const waited = await facade.wait(agent, { runId: res.value.runId, timeoutSec: 2 })
+    return { waited, record: records.get(res.value.runId) }
+  }
+
+  // A credential-shaped command is redacted in the terminal payload, the warnings and the store row.
+  const secret = await runOnce(secretCommand)
+  assert.equal(secret.waited.value.errorCode, 'AGY_TOOL_DENIED')
+  assert.equal(secret.waited.value.lastDenied.target.includes(fakeToken), false)
+  assert.match(secret.waited.value.lastDenied.target, /\[REDACTED:[^\]]+\]/u)
+  assert.equal(secret.waited.value.lastDenied.reason.includes(fakeToken), false)
+  assert.equal(secret.waited.value.warnings.some(w => w.includes(fakeToken)), false)
+  assert.equal(secret.record.lastDeniedTarget.includes(fakeToken), false)
+  assert.equal(secret.record.lastDeniedReason.includes(fakeToken), false)
+
+  // Redaction is not destructive: an ordinary read-only command survives verbatim.
+  const plain = await runOnce(harmlessCommand)
+  assert.equal(plain.waited.value.lastDenied.target, harmlessCommand)
+  assert.equal(plain.record.lastDeniedTarget, harmlessCommand)
+})

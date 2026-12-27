@@ -21,8 +21,8 @@ function allow(reason) {
   return { action: 'allow', reason }
 }
 
-function deny(reason) {
-  return { action: 'deny', reason }
+function deny(reason, category = null) {
+  return category ? { action: 'deny', reason, category } : { action: 'deny', reason }
 }
 
 /**
@@ -92,7 +92,7 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
     // `rawInput.BypassSandbox: true`, which would defeat `--sandbox`.
     const bypassKey = findBypassRequest(toolCall)
     if (bypassKey !== null) {
-      return deny(`工具请求绕过沙箱或权限模型（${bypassKey}），一律拒绝`)
+      return deny(`工具请求绕过沙箱或权限模型（${bypassKey}），一律拒绝`, 'bypass_sandbox')
     }
 
     if (kind === 'think') return allow('思考操作直接放行')
@@ -100,45 +100,48 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
     if (kind === 'read' || kind === 'search') {
       const rawPath = resolveToolCallPath(toolCall)
       if (rawPath === null) {
-        return deny(`${kind} 缺少目标路径，拒绝${kind === 'read' ? '读取' : '搜索'}`)
+        return deny(`${kind} 缺少目标路径，拒绝${kind === 'read' ? '读取' : '搜索'}`, 'path_missing')
       }
       return insideCwd(rawPath, { allowSame: true }).ok
         ? allow('工作区内读取/搜索放行')
-        : deny(`禁止读取/搜索工作区外路径：${rawPath}`)
+        : deny(`禁止读取/搜索工作区外路径：${rawPath}`, 'path_outside_workspace')
     }
 
     if (WRITE_KINDS.has(kind)) {
-      if (canWrite !== true) return deny(`未显式授予写权限（只读或未声明），禁止执行 ${kind} 写操作`)
+      if (canWrite !== true) return deny(`未显式授予写权限（只读或未声明），禁止执行 ${kind} 写操作`, 'write_denied')
       const rawPath = resolveToolCallPath(toolCall)
-      if (rawPath === null) return deny(`${kind} 缺少目标路径，拒绝写入`)
+      if (rawPath === null) return deny(`${kind} 缺少目标路径，拒绝写入`, 'path_missing')
       const resolved = insideCwd(rawPath)
-      if (!resolved.ok) return deny(`禁止写入工作区外路径：${rawPath}`)
+      if (!resolved.ok) return deny(`禁止写入工作区外路径：${rawPath}`, 'write_outside_workspace')
       if (hasWriteSet) {
         const relPosix = relative(cwdReal, resolved.targetReal).split(sep).join('/')
-        if (!writeSetRel.has(relPosix)) return deny(`目标路径不在授权 writeSet 白名单内：${relPosix}`)
+        if (!writeSetRel.has(relPosix)) return deny(`目标路径不在授权 writeSet 白名单内：${relPosix}`, 'write_outside_writeset')
       }
       return allow('工作区内写操作符合权限与白名单约束')
     }
 
     if (kind === 'execute') {
       const cmd = toolCall?.rawInput?.CommandLine ?? toolCall?.args?.CommandLine
-      if (typeof cmd !== 'string' || cmd.trim() === '') return deny('execute 缺少 CommandLine，拒绝执行')
-      if (typeof commandCheck !== 'function') return deny('命令审核器不可用，fail-closed 拒绝执行')
+      if (typeof cmd !== 'string' || cmd.trim() === '') return deny('execute 缺少 CommandLine，拒绝执行', 'execute_missing_command')
+      if (typeof commandCheck !== 'function') return deny('命令审核器不可用，fail-closed 拒绝执行', 'command_guard_unavailable')
       if (canShell !== true) {
         if (!isReadOnlyShellCommand(cmd, { cwd })) {
-          return deny(canShell === false
-            ? '只读角色仅允许可证明只读的 shell 检索命令，拒绝执行该命令'
-            : '未显式授予 shell 权限且命令非只读，拒绝执行')
+          return deny(
+            canShell === false
+              ? '只读角色仅允许可证明只读的 shell 检索命令，拒绝执行该命令'
+              : '未显式授予 shell 权限且命令非只读，拒绝执行',
+            'readonly_shell_allowlist',
+          )
         }
         const readonlyRejection = commandCheck(cmd, { cwd })
-        return readonlyRejection ? deny(String(readonlyRejection)) : allow('只读命令放行（通过命令安全检查）')
+        return readonlyRejection ? deny(String(readonlyRejection), 'command_guard_rejected') : allow('只读命令放行（通过命令安全检查）')
       }
       const rejection = commandCheck(cmd, { cwd })
-      return rejection ? deny(String(rejection)) : allow('命令通过安全检查')
+      return rejection ? deny(String(rejection), 'command_guard_rejected') : allow('命令通过安全检查')
     }
 
-    if (kind === 'fetch') return deny('禁止 agy 发起网络 fetch 请求')
+    if (kind === 'fetch') return deny('禁止 agy 发起网络 fetch 请求', 'fetch_denied')
 
-    return deny(`未知或未授权的工具类型：${String(kind)}`)
+    return deny(`未知或未授权的工具类型：${String(kind)}`, 'unknown_kind')
   }
 }

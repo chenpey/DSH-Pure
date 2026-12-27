@@ -190,6 +190,8 @@ export function createAgyAcpClient(options = {}) {
   let text = ''
   const toolCalls = []
   let deniedPermissionCount = 0
+  const deniedEvents = []
+  const MAX_DENIED_EVENTS = 20
   const warnings = []
   let lastActivityAt = now()
   let lastUpdateAt = lastActivityAt
@@ -207,6 +209,7 @@ export function createAgyAcpClient(options = {}) {
     text = ''
     toolCalls.length = 0
     deniedPermissionCount = 0
+    deniedEvents.length = 0
   }
 
   let cancelSent = false
@@ -423,22 +426,56 @@ export function createAgyAcpClient(options = {}) {
       ?? null
   }
 
+  function summarizeDeniedToolCall(toolCall, decision, at) {
+    const kind = typeof toolCall?.kind === 'string' && toolCall.kind.trim() !== '' ? toolCall.kind.trim() : null
+    const rawTarget = toolCall?.rawInput?.CommandLine
+      ?? toolCall?.args?.CommandLine
+      ?? toolCall?.rawInput?.Path
+      ?? toolCall?.args?.Path
+      ?? toolCall?.locations?.[0]?.path
+      ?? toolCall?.rawInput?.Url
+      ?? toolCall?.args?.Url
+      ?? toolCall?.title
+      ?? toolCall?.name
+      ?? null
+    let target = null
+    if (typeof rawTarget === 'string') {
+      const collapsed = rawTarget.replace(/[\r\n\t]+/gu, ' ').trim()
+      if (collapsed !== '') target = collapsed.length > 240 ? `${collapsed.slice(0, 240)}…` : collapsed
+    }
+    const rawReason = typeof decision?.reason === 'string' ? decision.reason.replace(/[\r\n\t]+/gu, ' ').trim() : ''
+    const reason = rawReason !== '' ? (rawReason.length > 300 ? `${rawReason.slice(0, 300)}…` : rawReason) : null
+    const category = typeof decision?.category === 'string' && decision.category.trim() !== ''
+      ? decision.category.trim()
+      : null
+    return { kind, target, reason, category, at }
+  }
+
   async function handleServerRequest(message) {
     if (message.method === 'session/request_permission') {
       const params = message.params ?? {}
       const options = Array.isArray(params.options) ? params.options : []
       let action = 'deny'
+      let decision = null
       if (typeof permissionPolicy === 'function') {
         try {
-          const decision = await permissionPolicy(params.toolCall)
-          if (decision && typeof decision === 'object' && (decision.action === 'allow' || decision.action === 'deny')) {
-            action = decision.action
+          const result = await permissionPolicy(params.toolCall)
+          if (result && typeof result === 'object' && (result.action === 'allow' || result.action === 'deny')) {
+            action = result.action
+            decision = result
           }
         } catch (error) {
+          decision = { action: 'deny', reason: error?.message ? `permissionPolicy 异常：${error.message}` : 'permissionPolicy 异常', category: 'policy_error' }
           log.warn?.('agy permissionPolicy threw; denying tool call:', error?.message)
         }
       }
-      if (action !== 'allow') deniedPermissionCount += 1
+      if (action !== 'allow') {
+        deniedPermissionCount += 1
+        const denial = summarizeDeniedToolCall(params.toolCall, decision, now())
+        if (deniedEvents.length < MAX_DENIED_EVENTS) deniedEvents.push(denial)
+        else deniedEvents[deniedEvents.length - 1] = denial
+        emitEvent({ type: 'permission_denied', denial: { ...denial } })
+      }
       const chosen = pickPermissionOption(options, action === 'allow')
       const optionId = chosen?.optionId ?? (action === 'allow' ? 'allow' : 'deny')
       writeFrame({
@@ -795,6 +832,7 @@ export function createAgyAcpClient(options = {}) {
         toolCalls: toolCalls.map(item => ({ ...item })),
         toolCallCount: toolCalls.length,
         deniedPermissionCount,
+        deniedEvents: deniedEvents.map(item => ({ ...item })),
         warnings: [...warnings],
         lastActivityAt,
         lastUpdateAt,

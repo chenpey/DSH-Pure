@@ -1156,3 +1156,35 @@ test('an explicitly advertised sessionCapabilities.resume === false falls back t
     client.dispose()
   }
 })
+
+test('session/request_permission denial records deniedEvents and emits permission_denied', async () => {
+  const events = []
+  const { client, server } = createHarness({
+    permissionPolicy: toolCall => ({
+      action: 'deny',
+      reason: `blocked ${toolCall.kind}`,
+      category: 'readonly_shell_allowlist',
+    }),
+    onEvent: event => events.push(event),
+  })
+  try {
+    await client.start()
+    const res = await server.serverRequest('session/request_permission', {
+      sessionId: 'sess-test-1',
+      toolCall: { toolCallId: 'tc-deny-1', kind: 'execute', rawInput: { CommandLine: 'find . -name "*.js"' } },
+      options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+    })
+    assert.equal(res.result.outcome.optionId, 'deny')
+    assert.equal(client.state.deniedPermissionCount, 1)
+    assert.equal(client.state.deniedEvents.length, 1)
+    assert.equal(client.state.deniedEvents[0].kind, 'execute')
+    assert.equal(client.state.deniedEvents[0].target, 'find . -name "*.js"')
+    assert.equal(client.state.deniedEvents[0].reason, 'blocked execute')
+    assert.equal(client.state.deniedEvents[0].category, 'readonly_shell_allowlist')
+    const deniedEvent = events.find(e => e.type === 'permission_denied')
+    assert.ok(deniedEvent, 'permission_denied event must be emitted')
+    assert.equal(deniedEvent.denial.target, 'find . -name "*.js"')
+  } finally {
+    client.dispose()
+  }
+})

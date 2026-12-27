@@ -52,6 +52,10 @@ interface AgyRowView {
   effectModel: string | null
   effectThoughtLevel: string | null
   deniedPermissionCount: number
+  lastDeniedTarget: string | null
+  lastDeniedReason: string | null
+  autoRecovering: boolean
+  autoRecovered: boolean
   errorCode: string | null
   toolCallCount: number
   startedAt: number | null
@@ -73,6 +77,10 @@ function runningRowView(row: AgyRunningRow): AgyRowView {
     effectModel: row.effectModel,
     effectThoughtLevel: row.effectThoughtLevel,
     deniedPermissionCount: row.deniedPermissionCount,
+    lastDeniedTarget: row.lastDeniedTarget ?? null,
+    lastDeniedReason: row.lastDeniedReason ?? null,
+    autoRecovering: row.autoRecovering === true,
+    autoRecovered: false,
     errorCode: null,
     toolCallCount: row.toolCallCount,
     startedAt: row.startedAt,
@@ -95,6 +103,10 @@ function historyRowView(row: AgyHistoryRow): AgyRowView {
     effectModel: row.effectModel,
     effectThoughtLevel: row.effectThoughtLevel ?? null,
     deniedPermissionCount: row.deniedPermissionCount ?? 0,
+    lastDeniedTarget: row.lastDeniedTarget ?? null,
+    lastDeniedReason: row.lastDeniedReason ?? null,
+    autoRecovering: false,
+    autoRecovered: row.autoRecovered === true,
     errorCode: row.errorCode,
     toolCallCount: row.toolCallCount ?? 0,
     startedAt: row.createdAt,
@@ -118,8 +130,9 @@ function timeText(at: number | null): string {
 
 /** Follow-up rounds are labelled with their 1-based round number; round 1 stays unlabelled. */
 function roundText(row: AgyRowView): string {
-  if (row.round === null || row.round <= 1) return '首轮'
-  return row.continuedFrom ? `第 ${row.round} 轮（续自 ${row.continuedFrom}）` : `第 ${row.round} 轮`
+  const suffix = row.autoRecovering ? '（自动纠偏中…）' : (row.autoRecovered ? '（已自动纠偏 1 次）' : '')
+  if (row.round === null || row.round <= 1) return `首轮${suffix}`
+  return row.continuedFrom ? `第 ${row.round} 轮（续自 ${row.continuedFrom}）${suffix}` : `第 ${row.round} 轮${suffix}`
 }
 
 export function AgyRunsPanel({
@@ -262,6 +275,14 @@ export function AgyRunsPanel({
               <span className="dsh-pure-agy-detail-label">拒绝授权</span>
               <span className="dsh-pure-agy-detail-value">{row.deniedPermissionCount}</span>
             </div>
+            {(row.lastDeniedTarget || row.lastDeniedReason) && (
+              <div className="dsh-pure-agy-detail-line">
+                <span className="dsh-pure-agy-detail-label">最近拒绝</span>
+                <span className="dsh-pure-agy-detail-value">
+                  {[row.lastDeniedTarget, row.lastDeniedReason].filter(Boolean).join(' — ')}
+                </span>
+              </div>
+            )}
             <div className="dsh-pure-agy-detail-line">
               <span className="dsh-pure-agy-detail-label">错误码</span>
               <span className="dsh-pure-agy-detail-value">{row.errorCode || '—'}</span>

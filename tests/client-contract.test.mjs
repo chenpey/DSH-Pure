@@ -529,12 +529,23 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   for (const [name, text] of [['AgyRunsPanel.tsx', panel], ['bundle.js', bundle]]) {
     assert.ok(text.includes('dsh-pure-agy-round'), `${name} must carry the round pill style`)
     assert.ok(text.includes('续自'), `${name} must render which round a follow-up continues from`)
+    assert.ok(text.includes('lastDeniedTarget'), `${name} must surface lastDeniedTarget`)
+    assert.ok(text.includes('lastDeniedReason'), `${name} must surface lastDeniedReason`)
+    assert.ok(text.includes('最近拒绝'), `${name} must render the 最近拒绝 detail row`)
+    assert.ok(text.includes('autoRecovering'), `${name} must surface autoRecovering`)
+    assert.ok(text.includes('自动纠偏中…'), `${name} must render the in-flight recovery badge`)
+    assert.ok(text.includes('autoRecovered'), `${name} must surface autoRecovered`)
+    assert.ok(text.includes('已自动纠偏 1 次'), `${name} must render the auto-recovery badge`)
   }
   assert.match(panel, /\{row\.round !== null && row\.round > 1 && \(/u)
   assert.match(panel, /<span className="dsh-pure-agy-detail-label">轮次<\/span>/u)
   const agyTypes = readFileSync(join(ROOT, 'client', 'types.ts'), 'utf8')
   assert.match(agyTypes, /round\?: number/u)
   assert.match(agyTypes, /continuedFrom\?: string \| null/u)
+  assert.match(agyTypes, /lastDeniedTarget\?: string \| null/u)
+  assert.match(agyTypes, /lastDeniedReason\?: string \| null/u)
+  assert.match(agyTypes, /autoRecovering\?: boolean/u)
+  assert.match(agyTypes, /autoRecovered\?: boolean/u)
   // Status dot modifier and Chinese status text.
   assert.match(panel, /dsh-pure-agy-status dsh-pure-agy-status--\$\{statusKind\(row\.status\)\}/u)
   assert.match(panel, /running: '运行中'/u)

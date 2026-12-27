@@ -38,7 +38,7 @@ const FLAG_SPECS = {
   rg: {
     booleanShort: 'nilcwxvFESoqshH',
     valueShort: { e: 'text', A: 'digits', B: 'digits', C: 'digits', m: 'digits', g: 'text', t: 'text', T: 'text' },
-    long: ['--glob', '--type', '--type-not', '--no-heading', '--heading', '--hidden', '--no-ignore', '--color', '--no-color', '--line-number', '--ignore-case', '--count', '--files-with-matches', '--fixed-strings', '--invert-match', '--smart-case', '--max-count'],
+    long: ['--files', '--glob', '--type', '--type-not', '--no-heading', '--heading', '--hidden', '--no-ignore', '--color', '--no-color', '--line-number', '--ignore-case', '--count', '--files-with-matches', '--fixed-strings', '--invert-match', '--smart-case', '--max-count'],
   },
   cat: {
     booleanShort: 'nbsETAavet',
@@ -97,7 +97,7 @@ for (const verb of ['egrep', 'fgrep']) FLAG_SPECS[verb] = FLAG_SPECS.grep
 const GIT_FLAG_SPEC = {
   booleanShort: 'pnis',
   valueShort: { n: 'digits', U: 'digits', e: 'text' },
-  long: ['--oneline', '--stat', '--name-only', '--no-color', '--cached', '--staged', '--line-number', '--unified', '--ignore-case'],
+  long: ['--oneline', '--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--no-patch', '--decorate', '--word-diff', '--no-color', '--cached', '--staged', '--line-number', '--unified', '--ignore-case'],
 }
 const READONLY_SHELL_VERBS = new Set(Object.keys(FLAG_SPECS))
 const FORBIDDEN_SHELL_TOKENS = new Set([
@@ -111,6 +111,8 @@ const MAX_SEGMENTS = 6
 const SEARCH_VERBS = new Set(['grep', 'egrep', 'fgrep', 'rg'])
 const GLOB_LONG_FLAGS = new Set(['--include', '--exclude', '--exclude-dir', '--glob'])
 const DIGIT_LONG_FLAGS = new Set(['--max-count', '--lines', '--bytes', '--unified'])
+const NO_VALUE_LONG_FLAGS = new Set(['--files', '--no-patch', '--name-status', '--numstat', '--shortstat'])
+const STDERR_DEVNULL = '2>/dev/null'
 
 function matchesValueShape(value, shape) {
   if (shape === 'digits') return /^\d+$/.test(value)
@@ -163,6 +165,17 @@ function scanCommand(command) {
       if (!closeSegment()) return null
       i += ch === '&' ? 2 : 1
       continue
+    }
+    // Allow ONLY the exact unquoted stderr discard `2>/dev/null` after a command
+    // token and followed by end-of-string, whitespace, or an operator. Any other
+    // `>` / `<` redirection stays refused (fail-closed).
+    if (tokens.length > 0 && command.startsWith(STDERR_DEVNULL, i)) {
+      const afterIdx = i + STDERR_DEVNULL.length
+      const after = command[afterIdx]
+      if (after === undefined || isSeparator(after) || isOperatorChar(after)) {
+        i = afterIdx
+        continue
+      }
     }
     if (isRefusedMetachar(ch)) return null
 
@@ -247,13 +260,18 @@ function checkFlag(token, spec) {
     const flagName = eqIdx >= 0 ? token.slice(0, eqIdx) : token
     if (!spec.long.includes(flagName)) return null
     if (eqIdx >= 0) {
+      if (NO_VALUE_LONG_FLAGS.has(flagName)) return null
       const val = token.slice(eqIdx + 1)
       if (val === '' || val.startsWith('~') || /[{}]/.test(val)) return null
       if (!GLOB_LONG_FLAGS.has(flagName) && /[*?[\]]/.test(val)) return null
       if (DIGIT_LONG_FLAGS.has(flagName) && !/^\d+$/.test(val)) return null
       if (flagName === '--color' && !/^(always|never|auto)$/.test(val)) return null
+      if (flagName === '--word-diff' && !/^(color|plain|porcelain|none)$/.test(val)) return null
+      if (flagName === '--decorate' && !/^(short|full|auto|no)$/.test(val)) return null
     }
-    return { needsValue: false, suppliesPattern: flagName === '--regexp' || flagName === '--file' }
+    // `--files` switches `rg` into file-listing mode with NO pattern slot, so
+    // every positional argument that follows must go through the cwd path check.
+    return { needsValue: false, suppliesPattern: flagName === '--regexp' || flagName === '--file' || flagName === '--files' }
   }
   const cluster = token.slice(1)
   if (cluster === '') return null
@@ -320,6 +338,25 @@ export function isReadOnlyShellCommand(command, { cwd } = {}) {
       let patternSupplied = false
       let patternSeen = false
       let endOfOptions = false
+
+      // Options may legally follow positionals (`rg "<dir>" --files`,
+      // `grep "<file>" -e x`), so the pattern slot must be decided BEFORE the
+      // positional loop below. With a single pass the leading positional was
+      // already consumed as the search pattern (and therefore skipped the cwd
+      // path check) while the pattern-supplying flag was parsed later, letting
+      // those two commands enumerate/search paths outside the workspace.
+      for (let i = firstPositional; i < tokens.length; i++) {
+        const token = tokens[i]
+        if (token.value === '--') break
+        if (!token.value.startsWith('-')) continue
+        if (FORBIDDEN_OPTION_PREFIXES.some(prefix => token.value.startsWith(prefix))) return false
+        if (token.value === '--output' || token.value.startsWith('--output=')) return false
+        const flag = checkFlag(token.value, flagSpec)
+        if (flag === null) return false
+        if (flag.suppliesPattern) patternSupplied = true
+        // A value-taking short flag owns the next token (`-t js`, `-e foo`).
+        if (flag.needsValue) i += 1
+      }
 
       for (let i = firstPositional; i < tokens.length; i++) {
         const token = tokens[i]

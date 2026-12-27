@@ -12,7 +12,8 @@
 import { createAgyProvider } from './agy-provider.js'
 import { buildAgyPermissionPolicy } from './agy-permission.js'
 import { checkCommand } from '../guard/command-guard.js'
-import { composeAgyFollowUp, composeAgyPrompt, validateAgyStructuredShape } from './role-prompt.js'
+import { loadRulePack, redactText } from '../guard/rules.js'
+import { composeAgyFollowUp, composeAgyPrompt, composeAgyRecoveryPrompt, validateAgyStructuredShape } from './role-prompt.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -24,6 +25,18 @@ import {
   roleSlugFor,
   roleToolLabel,
 } from './delegation-boundary.js'
+
+let cachedRedactionPack
+function sanitizeDeniedText(text) {
+  if (typeof text !== 'string' || text === '') return text
+  // Fail-closed, but self-healing: a pack that cannot be loaded right now is
+  // retried on the next call instead of pinning every later denial to the
+  // fallback marker for the rest of the process lifetime.
+  if (!cachedRedactionPack) {
+    try { cachedRedactionPack = loadRulePack() } catch { return '[REDACTED:rules-unavailable]' }
+  }
+  return redactText(text, cachedRedactionPack.local)
+}
 
 export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor }) {
   const agy = createAgyProvider({
@@ -46,6 +59,8 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     validateAgyStructuredShape,
     // Follow-up rounds reuse the conversation's template instead of re-sending it.
     composeFollowUpPrompt: composeAgyFollowUp,
+    composeRecoveryPrompt: composeAgyRecoveryPrompt,
+    sanitizeText: sanitizeDeniedText,
   })
 
   const parentSessionIdOf = agent => agent?.session?.id ?? agent?.id
