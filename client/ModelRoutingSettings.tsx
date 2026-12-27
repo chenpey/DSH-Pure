@@ -14,6 +14,10 @@
  * 「添加条目」row picks one of those `provider/model` pairs and pre-fills the
  * provider's off-peak window from `client/provider-discounts.ts`, then writes
  * the generated line(s) into the rule text (still freely editable there).
+ * Both selects label every option with the id the rule text actually takes
+ * (`routingProviderLabel` / `routingModelLabel`), so look-alike display names
+ * stay distinguishable; a model whose lines are already in the rule text is
+ * marked as such, and the row previews the exact line(s) 「+ 添加条目」 writes.
  * Nothing is pre-selected for the user: a freshly added route has `entries: []`
  * (an empty rule text) and both selects start on a placeholder, so neither the
  * rule text nor the row carries a catalog guess that has to be deleted before
@@ -39,11 +43,13 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   buildRoutingProviderOptions,
+  routingModelLabel,
+  routingProviderLabel,
   validateLogicalModels,
   type RoutingIssue,
   type RoutingProviderOption,
 } from './dsh-model-helpers.ts'
-import { formatRoutingEntries, insertRoutingLines, parseRoutingText } from './routing-text.ts'
+import { formatRoutingEntries, insertRoutingLines, parseRoutingText, routingLineKey, routingLineKeySet } from './routing-text.ts'
 import { discountPresetFor, routingEntriesForModel } from './provider-discounts.ts'
 import { roleLabel } from './role-meta.ts'
 import type { LogicalModelsConfig, RouteEntryConfig, RoleRoutingSummary } from './types.ts'
@@ -201,13 +207,46 @@ function RouteCard({
   const pickedPreset = pickedProvider && pickedModel !== ''
     ? discountPresetFor(pickedProvider.provider, pickedModel)
     : null
+  /** Rule lines 「+ 添加条目」 writes for one catalog model. */
+  const linesForModel = (provider: string, model: string): string[] =>
+    formatRoutingEntries(routingEntriesForModel(provider, model)).split('\n').filter(line => line !== '')
+  // Rule lines already in the textarea, keyed exactly like `insertRoutingLines`
+  // dedupes them, so "already there" and "still to write" can never disagree.
+  const ruleLineKeys = useMemo(() => routingLineKeySet(ruleText), [ruleText])
+  /** The lines of `lines` that 「+ 添加条目」 would still write (deduped, in order). */
+  const missingLines = (lines: string[]): string[] => {
+    const seen = new Set(ruleLineKeys)
+    const missing: string[] = []
+    for (const raw of lines) {
+      const key = routingLineKey(raw)
+      if (key === '' || seen.has(key)) continue
+      seen.add(key)
+      missing.push(raw.trim())
+    }
+    return missing
+  }
   // Lines 「+ 添加条目」 writes for the current pick.
   const pickLines = pickedProvider && pickedModel !== ''
-    ? formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel)).split('\n').filter(line => line !== '')
+    ? linesForModel(pickedProvider.provider, pickedModel)
     : []
   const pickKey = pickLines.join('\n')
   const pickLabel = pickedProvider && pickedModel !== '' ? `${pickedProvider.provider}/${pickedModel}` : ''
-  const pickInRules = pickLines.length > 0 && insertRoutingLines(ruleText, pickLines) === ruleText
+  const missingPickLines = missingLines(pickLines)
+  // Every line of the pick is already in the rule text, so adding it would no-op.
+  const pickInRules = pickLines.length > 0 && missingPickLines.length === 0
+  // Model options carry the exact `provider/model` id the rule text needs (the
+  // catalog display names alone are ambiguous: "… 1214" vs "… 1214 Free", or the
+  // same brand through two gateways) and flag the ones already in the rule text.
+  const modelChoices = pickedProvider
+    ? pickedProvider.models.map(item => {
+        const lines = linesForModel(pickedProvider.provider, item.model)
+        return {
+          model: item.model,
+          label: routingModelLabel(pickedProvider.provider, item.model, item.modelName),
+          inRules: lines.length > 0 && missingLines(lines).length === 0,
+        }
+      })
+    : []
   // A pick is staged for Save only while the user's own selection is still
   // missing from the rule text: the fallback pick (first catalog entry) is not a
   // choice, and once the line landed in the rule text (「+ 添加条目」 or a save
@@ -345,7 +384,9 @@ function RouteCard({
               >
                 <option value="" disabled>选择供应商</option>
                 {providerOptions.map(option => (
-                  <option key={option.provider} value={option.provider}>{option.providerName}</option>
+                  <option key={option.provider} value={option.provider}>
+                    {routingProviderLabel(option.provider, option.providerName)}
+                  </option>
                 ))}
               </select>
               <select
@@ -356,8 +397,10 @@ function RouteCard({
                 onChange={e => { setPickModel(e.target.value); setPickStaged(true) }}
               >
                 <option value="" disabled>{pickedProvider ? '选择模型' : '先选供应商'}</option>
-                {pickedModels.map(item => (
-                  <option key={item.model} value={item.model}>{item.modelName}</option>
+                {modelChoices.map(item => (
+                  <option key={item.model} value={item.model}>
+                    {item.inRules ? `${item.label}（已在规则文本中）` : item.label}
+                  </option>
                 ))}
               </select>
               <button
@@ -377,6 +420,9 @@ function RouteCard({
                     ? `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」立即写入，直接保存也会一并写入。`
                     : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`}
               </span>
+            )}
+            {missingPickLines.length > 0 && (
+              <span className="dsh-pure-inline-note">{`点「+ 添加条目」将写入：${missingPickLines.join('；')}`}</span>
             )}
             <span className="dsh-pure-inline-note">{presetHint}</span>
           </>

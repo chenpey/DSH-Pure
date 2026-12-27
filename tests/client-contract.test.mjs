@@ -1107,6 +1107,28 @@ test('client model routing: auto provider switch, models save payload and routin
   ])
   assert.deepEqual(providerOptions[1].models, [{ model: 'slug-high', modelName: 'Slug High' }])
 
+  // 「添加条目」 option labels carry the exact provider/model the rule text takes:
+  // the display names alone are ambiguous ("… 1214" vs "… 1214 Free", or one
+  // brand through two gateways), and the provider id may differ from its name.
+  assert.equal(helpers.routingProviderLabel('magpie', 'Magpie'), 'Magpie（magpie）')
+  assert.equal(helpers.routingProviderLabel('prov-a', 'prov-a'), 'prov-a', 'a provider named after its id is not repeated')
+  assert.equal(helpers.routingProviderLabel('agy', 'Antigravity (agy)'), 'Antigravity (agy)', 'a name already carrying the id is not repeated')
+  assert.equal(helpers.routingProviderLabel('deepseek', 'deepseek-account'), 'deepseek-account（deepseek）', 'a bare substring is not the id')
+  assert.equal(helpers.routingProviderLabel('ai', 'openai'), 'openai（ai）', 'a bare substring is not the id')
+  assert.equal(helpers.routingProviderLabel('magpie', ''), 'magpie')
+  assert.equal(helpers.routingProviderLabel('magpie', undefined), 'magpie')
+  assert.equal(helpers.routingProviderLabel('', 'Anon'), 'Anon')
+  assert.equal(
+    helpers.routingModelLabel('magpie', 'opencode-go/deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'),
+    'DeepSeek V4.1 Flash · magpie/opencode-go/deepseek-v4.1-flash',
+  )
+  assert.equal(
+    helpers.routingModelLabel('magpie', 'opencode-go/deepseek-v4.1-flash-free', 'DeepSeek V4.1 Flash 1214 Free'),
+    'DeepSeek V4.1 Flash 1214 Free · magpie/opencode-go/deepseek-v4.1-flash-free',
+  )
+  assert.equal(helpers.routingModelLabel('magpie', 'glm-5.4', 'glm-5.4'), 'magpie/glm-5.4', 'a bare id is not repeated')
+  assert.equal(helpers.routingModelLabel('magpie', 'glm-5.4', ''), 'magpie/glm-5.4')
+
   // An entry with neither days nor windows is available at every moment.
   assert.equal(helpers.routingEntryIsAlwaysAvailable({ provider: 'p', model: 'm' }), true)
   assert.equal(helpers.routingEntryIsAlwaysAvailable({ days: [], windows: [] }), true)
@@ -1309,6 +1331,19 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.ok(!routingPanel.includes('pickedModels[0]?.model'), 'the model select must not fall back to the first provider model')
   assert.match(routingPanel, /<option value="" disabled>选择供应商<\/option>/u)
   assert.match(routingPanel, /<option value="" disabled>\{pickedProvider \? '选择模型' : '先选供应商'\}<\/option>/u)
+  // Both selects label options with the id the rule text takes, not just the
+  // catalog display name; models already in the rule text are flagged, and the
+  // row previews exactly the line(s) 「+ 添加条目」 would still write (the keys of
+  // `insertRoutingLines`, so an already-present line is never promised again).
+  assert.match(routingPanel, /routingProviderLabel\(option\.provider, option\.providerName\)/u)
+  assert.match(routingPanel, /routingModelLabel\(pickedProvider\.provider, item\.model, item\.modelName\)/u)
+  assert.match(routingPanel, /\{item\.inRules \? `\$\{item\.label\}（已在规则文本中）` : item\.label\}/u)
+  assert.match(routingPanel, /const ruleLineKeys = useMemo\(\(\) => routingLineKeySet\(ruleText\), \[ruleText\]\)/u)
+  assert.match(routingPanel, /const missingPickLines = missingLines\(pickLines\)/u)
+  assert.match(routingPanel, /const pickInRules = pickLines\.length > 0 && missingPickLines\.length === 0/u)
+  assert.match(routingPanel, /inRules: lines\.length > 0 && missingLines\(lines\)\.length === 0/u)
+  assert.match(routingPanel, /\{missingPickLines\.length > 0 && \(/u)
+  assert.match(routingPanel, /点「\+ 添加条目」将写入：\$\{missingPickLines\.join\('；'\)\}/u)
   assert.match(routingPanel, /disabled=\{!pickedProvider\}/u, 'the model select stays disabled until a provider is picked')
   // The pick is consumed once its line is in the rule text, so a line deleted
   // from the text afterwards is never written back by the next save; 「+ 添加条目」
@@ -1452,7 +1487,7 @@ test('client routing-text: rule parsing, formatting round-trip and per-line erro
 
 test('client provider-discounts: exact provider/prefix matching, boundary truth table and legal rule lines', async () => {
   const { DISCOUNT_PRESETS, discountPresetFor, routingEntriesForModel } = await import('../client/provider-discounts.ts')
-  const { formatRoutingEntries, parseRoutingText, insertRoutingLines } = await import('../client/routing-text.ts')
+  const { formatRoutingEntries, parseRoutingText, insertRoutingLines, routingLineKey, routingLineKeySet } = await import('../client/routing-text.ts')
   const { normalizePureConfig } = await import('../plugin/config.js')
   const { matchEntry, getZonedParts } = await import('../plugin/lib/model-router.js')
 
@@ -1635,6 +1670,17 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
   // No always-available anchor yet: the line is appended at the end.
   assert.equal(insertRoutingLines('1-5 09:00-12:00 prov-a/m1', ['6-7 * prov-a/m2']), '1-5 09:00-12:00 prov-a/m1\n6-7 * prov-a/m2')
   assert.equal(insertRoutingLines('', ['* * prov-a/m1']), '* * prov-a/m1')
+  // The rule-line keys the 「添加条目」 preview shares with `insertRoutingLines`:
+  // whitespace-normalized, blank lines dropped, so the preview promises only the
+  // lines a click would really still write.
+  assert.equal(routingLineKey('  1-5  09:00-12:00\tprov-a/m1 '), '1-5 09:00-12:00 prov-a/m1')
+  assert.equal(routingLineKey('   '), '')
+  assert.deepEqual(
+    [...routingLineKeySet('# 分组注释\n1-5 09:00-12:00  prov-a/m1\n\n* * fallback/always\n')],
+    ['# 分组注释', '1-5 09:00-12:00 prov-a/m1', '* * fallback/always'],
+  )
+  assert.deepEqual([...routingLineKeySet('')], [])
+  assert.deepEqual([...routingLineKeySet(undefined)], [])
   assert.equal(insertRoutingLines('\n\n', ['* * prov-a/m1']), '* * prov-a/m1')
   // Trailing blank lines are noise once the text is rewritten.
   assert.equal(insertRoutingLines('1-5 09:00-12:00 prov-a/m1\n\n', ['6-7 * prov-a/m2']), '1-5 09:00-12:00 prov-a/m1\n6-7 * prov-a/m2')

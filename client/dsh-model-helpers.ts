@@ -218,6 +218,35 @@ export interface RoutingProviderOption {
 }
 
 /**
+ * 「添加条目」 provider option label: the catalog display name plus the real
+ * provider id when they differ, because the rule text takes the id
+ * (`<provider>/<model>`), not the display name.
+ */
+export function routingProviderLabel(provider: string, providerName: string): string {
+  const id = String(provider ?? '')
+  const name = String(providerName ?? '')
+  if (name === '' || id === '') return name === '' ? id : name
+  // The display name already spells the id as its own token (`Antigravity (agy)`),
+  // so repeating it in parentheses would only add noise. A bare substring is not
+  // enough (`deepseek-account` still needs to show `deepseek` as its provider id).
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  const carriesId = new RegExp(`(^|[^A-Za-z0-9._-])${escaped}([^A-Za-z0-9._-]|$)`, 'u').test(name)
+  return name === id || carriesId ? name : `${name}（${id}）`
+}
+
+/**
+ * 「添加条目」 model option label: the catalog display name plus the exact
+ * `provider/model` written into the rule text, so look-alike names (a free
+ * variant next to a paid one, two gateways carrying the same brand) stay
+ * distinguishable and the choice can be read off the rule text afterwards.
+ */
+export function routingModelLabel(provider: string, model: string, modelName: string): string {
+  const id = `${String(provider ?? '')}/${String(model ?? '')}`
+  const name = String(modelName ?? '')
+  return name === '' || name === model ? id : `${name} · ${id}`
+}
+
+/**
  * Entry `provider`/`model` choices for the routing editor, merged from the
  * live `models/list` catalogs (`dshCatalog` + `agyCatalog`). No provider id is
  * hardcoded: a provider is offered only when one of the catalogs reports it.

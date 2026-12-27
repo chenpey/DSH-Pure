@@ -226,6 +226,19 @@ window.__ModuleLoader__.load({
       if (options.includes("high")) return "high";
       return options.includes("inherit") ? "inherit" : options[0] ?? "high";
     }
+    function routingProviderLabel(provider, providerName) {
+      const id = String(provider ?? "");
+      const name2 = String(providerName ?? "");
+      if (name2 === "" || id === "") return name2 === "" ? id : name2;
+      const escaped = id.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+      const carriesId = new RegExp(`(^|[^A-Za-z0-9._-])${escaped}([^A-Za-z0-9._-]|$)`, "u").test(name2);
+      return name2 === id || carriesId ? name2 : `${name2}（${id}）`;
+    }
+    function routingModelLabel(provider, model, modelName) {
+      const id = `${String(provider ?? "")}/${String(model ?? "")}`;
+      const name2 = String(modelName ?? "");
+      return name2 === "" || name2 === model ? id : `${name2} · ${id}`;
+    }
     function buildRoutingProviderOptions(dshCatalog, agyCatalog) {
       const byProvider = /* @__PURE__ */ new Map();
       const entries = [
@@ -571,6 +584,17 @@ window.__ModuleLoader__.load({
       }
       return { drafts: nextDrafts, models: nextModels, applied };
     }
+    function routingLineKey(raw) {
+      return String(raw ?? "").trim().replace(/\s+/gu, " ");
+    }
+    function routingLineKeySet(text) {
+      const keys = /* @__PURE__ */ new Set();
+      for (const raw of String(text ?? "").split(/\r?\n/u)) {
+        const key = routingLineKey(raw);
+        if (key !== "") keys.add(key);
+      }
+      return keys;
+    }
     function isAlwaysAvailableLine(line) {
       const lineTokens = line.trim().split(/\s+/u);
       return lineTokens.length >= 2 && lineTokens[0] === "*" && lineTokens[1] === "*";
@@ -579,13 +603,13 @@ window.__ModuleLoader__.load({
       const source = String(text ?? "");
       const lines = source === "" ? [] : source.split(/\r?\n/u);
       while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
-      const keyOf = (line) => line.trim().replace(/\s+/gu, " ");
-      const present = new Set(lines.map(keyOf).filter((line) => line !== ""));
+      const present = routingLineKeySet(source);
       const fresh = [];
       for (const raw of added) {
         const line = String(raw ?? "").trim();
-        if (line === "" || present.has(keyOf(line))) continue;
-        present.add(keyOf(line));
+        const key = routingLineKey(line);
+        if (line === "" || present.has(key)) continue;
+        present.add(key);
         fresh.push(line);
       }
       if (fresh.length === 0) return source;
@@ -977,10 +1001,32 @@ window.__ModuleLoader__.load({
       const pickedModels = pickedProvider?.models ?? [];
       const pickedModel = pickedModels.some((item) => item.model === pickModel) ? pickModel : "";
       const pickedPreset = pickedProvider && pickedModel !== "" ? discountPresetFor(pickedProvider.provider, pickedModel) : null;
-      const pickLines = pickedProvider && pickedModel !== "" ? formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel)).split("\n").filter((line) => line !== "") : [];
+      const linesForModel = (provider, model) => formatRoutingEntries(routingEntriesForModel(provider, model)).split("\n").filter((line) => line !== "");
+      const ruleLineKeys = (0, import_react2.useMemo)(() => routingLineKeySet(ruleText), [ruleText]);
+      const missingLines = (lines) => {
+        const seen = new Set(ruleLineKeys);
+        const missing = [];
+        for (const raw of lines) {
+          const key = routingLineKey(raw);
+          if (key === "" || seen.has(key)) continue;
+          seen.add(key);
+          missing.push(raw.trim());
+        }
+        return missing;
+      };
+      const pickLines = pickedProvider && pickedModel !== "" ? linesForModel(pickedProvider.provider, pickedModel) : [];
       const pickKey = pickLines.join("\n");
       const pickLabel = pickedProvider && pickedModel !== "" ? `${pickedProvider.provider}/${pickedModel}` : "";
-      const pickInRules = pickLines.length > 0 && insertRoutingLines(ruleText, pickLines) === ruleText;
+      const missingPickLines = missingLines(pickLines);
+      const pickInRules = pickLines.length > 0 && missingPickLines.length === 0;
+      const modelChoices = pickedProvider ? pickedProvider.models.map((item) => {
+        const lines = linesForModel(pickedProvider.provider, item.model);
+        return {
+          model: item.model,
+          label: routingModelLabel(pickedProvider.provider, item.model, item.modelName),
+          inRules: lines.length > 0 && missingLines(lines).length === 0
+        };
+      }) : [];
       const stagedPick = pickStaged && !pickInRules ? pickKey : "";
       (0, import_react2.useEffect)(() => {
         onPickChange(name2, stagedPick);
@@ -1066,7 +1112,7 @@ window.__ModuleLoader__.load({
           }
         },
         /* @__PURE__ */ import_react2.default.createElement("option", { value: "", disabled: true }, "选择供应商"),
-        providerOptions.map((option) => /* @__PURE__ */ import_react2.default.createElement("option", { key: option.provider, value: option.provider }, option.providerName))
+        providerOptions.map((option) => /* @__PURE__ */ import_react2.default.createElement("option", { key: option.provider, value: option.provider }, routingProviderLabel(option.provider, option.providerName)))
       ), /* @__PURE__ */ import_react2.default.createElement(
         "select",
         {
@@ -1080,7 +1126,7 @@ window.__ModuleLoader__.load({
           }
         },
         /* @__PURE__ */ import_react2.default.createElement("option", { value: "", disabled: true }, pickedProvider ? "选择模型" : "先选供应商"),
-        pickedModels.map((item) => /* @__PURE__ */ import_react2.default.createElement("option", { key: item.model, value: item.model }, item.modelName))
+        modelChoices.map((item) => /* @__PURE__ */ import_react2.default.createElement("option", { key: item.model, value: item.model }, item.inRules ? `${item.label}（已在规则文本中）` : item.label))
       ), /* @__PURE__ */ import_react2.default.createElement(
         "button",
         {
@@ -1090,7 +1136,7 @@ window.__ModuleLoader__.load({
           disabled: pickLines.length === 0 || pickInRules
         },
         "+ 添加条目"
-      )), pickLabel !== "" && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, pickInRules ? `「${pickLabel}」已在规则文本中，无需重复添加。` : stagedPick !== "" ? `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」立即写入，直接保存也会一并写入。` : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, presetHint))), /* @__PURE__ */ import_react2.default.createElement("details", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "dsh-pure-label" }, `可写 provider/model（${writable.length} 个，来自当前模型目录）`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, writable.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, "未读取到模型目录，可手动填写 provider/model。") : writable.map((item) => /* @__PURE__ */ import_react2.default.createElement("code", { key: item, className: "dsh-pure-static-tag" }, item)))), issues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, issues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))));
+      )), pickLabel !== "" && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, pickInRules ? `「${pickLabel}」已在规则文本中，无需重复添加。` : stagedPick !== "" ? `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」立即写入，直接保存也会一并写入。` : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`), missingPickLines.length > 0 && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, `点「+ 添加条目」将写入：${missingPickLines.join("；")}`), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, presetHint))), /* @__PURE__ */ import_react2.default.createElement("details", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "dsh-pure-label" }, `可写 provider/model（${writable.length} 个，来自当前模型目录）`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, writable.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, "未读取到模型目录，可手动填写 provider/model。") : writable.map((item) => /* @__PURE__ */ import_react2.default.createElement("code", { key: item, className: "dsh-pure-static-tag" }, item)))), issues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, issues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))));
     }
     function ModelRoutingSettings({
       models,

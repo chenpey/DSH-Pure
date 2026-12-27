@@ -257,6 +257,25 @@ export function applyStagedPicks(
   return { drafts: nextDrafts, models: nextModels, applied }
 }
 
+/**
+ * Whitespace-normalized identity of one rule line (`''` for a blank line): a
+ * hand-written line with extra spaces/tabs counts as the same rule, so these
+ * keys decide what 「+ 添加条目」 would still write.
+ */
+export function routingLineKey(raw: string): string {
+  return String(raw ?? '').trim().replace(/\s+/gu, ' ')
+}
+
+/** Keys of the non-blank rule lines already present in `text`. */
+export function routingLineKeySet(text: string): Set<string> {
+  const keys = new Set<string>()
+  for (const raw of String(text ?? '').split(/\r?\n/u)) {
+    const key = routingLineKey(raw)
+    if (key !== '') keys.add(key)
+  }
+  return keys
+}
+
 /** `* *` in the first two tokens = no `days` and no `windows` (always available). */
 function isAlwaysAvailableLine(line: string): boolean {
   const lineTokens = line.trim().split(/\s+/u)
@@ -279,13 +298,13 @@ export function insertRoutingLines(text: string, added: string[]): string {
   while (lines.length > 0 && lines[lines.length - 1].trim() === '') lines.pop()
   // Dedupe on a whitespace-normalized key so a hand-written line with extra
   // spaces/tabs is recognised as the same rule; the text itself is untouched.
-  const keyOf = line => line.trim().replace(/\s+/gu, ' ')
-  const present = new Set(lines.map(keyOf).filter(line => line !== ''))
+  const present = routingLineKeySet(source)
   const fresh: string[] = []
   for (const raw of added) {
     const line = String(raw ?? '').trim()
-    if (line === '' || present.has(keyOf(line))) continue
-    present.add(keyOf(line))
+    const key = routingLineKey(line)
+    if (line === '' || present.has(key)) continue
+    present.add(key)
     fresh.push(line)
   }
   if (fresh.length === 0) return source
