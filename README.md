@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.30.0`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.30.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件——把**多角色分工协作**、**多模型分时省钱路由**、**运行期安全护栏**与**开箱即用的工程技能**融为一体，让日常开发更省心，复杂项目更可控。
 
@@ -79,6 +79,22 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 - **规则安全同步**：每次加载会自动更新带托管标记的 `$DSH_HOME/AGENTS.md`（写前自动备份到 `$DSH_HOME/.easydev-backups`），绝不覆盖你的自定义文件。如需手动同步或清理 `~/.agents/skills/` 中遮蔽内置技能的同名副本，可运行 `dsh plugin --profile desktop exec easydev-sync --apply`（支持 `--check` 预览与 `--rollback` 回滚）。
 - **干净卸载**：`easydev-uninstall --apply` 会一并清理插件配置、运行状态、模型缓存、备份与托管规则。
+
+## 推荐搭配：EasyDSH（远程访问 DSH）
+
+- **EasyDSH**（`chenpey/easysuite` 仓库内的 [`easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh) 目录，包名 `easydsh`）：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑的浏览器登录后即可直接进入自己的 DSH，**无需开放入站端口**，共享隧道随 DSH Desktop 启动自动同步端口。搭配 EasyDev 使用时，离开电脑也能接着当前会话，查看侧边栏的上下文审计与 `agy` 任务进度。
+- 两者同为独立 DSH 插件、**互不依赖**（EasyDSH 自身文档未提及 EasyDev，可分别安装、更新与卸载），许可同为 MIT + No Capture License (MITNC-1.1)，环境要求相近（DSH `>=0.3.0-rc.4`、Node.js `>=22.19.0`）。EasyDSH 需自备 Cloudflare API Token 与本机 `cloudflared`，凭据保存在 DSH Credentials。
+
+```sh
+# 安装 EasyDSH（与 EasyDev 并存；请用完整仓库路径，避免与同名项目混淆）
+dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"
+
+# 更新 / 卸载（卸载默认 --check 预览，加 --apply 才执行）
+dsh plugin --profile desktop exec easydsh-update
+dsh plugin --profile desktop exec easydsh-uninstall --apply
+```
+
+> 本节是 EasyDev 侧的搭配推荐；EasyDSH 的 Cloudflare 主机名、Access 策略等配置步骤见其 [README](https://github.com/chenpey/easysuite/blob/main/easydsh/README.md)。
 
 ## 模型路由配置示例
 

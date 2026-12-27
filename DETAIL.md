@@ -25,3 +25,12 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 - 卸载默认 `--check` 预览、`--apply` 执行，一次性清理配置、缓存、状态与托管规则。
 
 安装、更新或卸载后重启 DSH，在新会话生效。更多用法与省钱路由模板见 [README.md](./README.md)，完整技术规格见 [SpecDesign.md](./SpecDesign.md)。
+
+## 搭配推荐
+
+- **EasyDSH**（[`chenpey/easysuite/easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh)，包名 `easydsh`）：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，手机、平板或另一台电脑的浏览器即可远程进入自己的 DSH，无需开放入站端口。与 EasyDev 同为独立 DSH 插件、互不依赖，可并存安装：
+
+```sh
+dsh plugin --profile desktop add "github:chenpey/easysuite#main&path:/easydsh"
+```
+

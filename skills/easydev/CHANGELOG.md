@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.30.1 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.30.0→0.30.1。仅新增「搭配推荐」文档与版本号同步，无代码、配置 schema、工具或 RPC 契约变更。
+
+- **推荐搭配 EasyDSH**（根 `README.md` 新增「推荐搭配：EasyDSH（远程访问 DSH）」小节；`DETAIL.md` 新增「搭配推荐」小节）：介绍 [`chenpey/easysuite/easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh)（包名 `easydsh`）——把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到一个固定 HTTPS 域名，手机、平板或另一台电脑的浏览器登录后即可直接进入自己的 DSH，无需开放入站端口；给出其官方安装 / 更新 / 卸载三条 `dsh plugin --profile desktop` 命令（安装用 `github:chenpey/easysuite#main&path:/easydsh`，凭据保存在 DSH Credentials）；并说明两者同为独立 DSH 插件、互不依赖（EasyDSH 侧文档未提及 EasyDev，本推荐为 EasyDev 侧建议）、许可同为 MIT + No Capture License (MITNC-1.1)。
+- **版本**：`package.json`（0.30.0→0.30.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：本次仅文档改动，仍复核 `node --test tests/*.test.mjs`（491 项全部通过）、`node scripts/build-client.mjs --check` 与 `node scripts/compose-rules.mjs --check`。
+
 ## 0.30.0 更新说明（2026-12-27）
 
 按中版本升级：`@local/easydev` 0.29.1→0.30.0。含**破坏性工具面收缩**（主会话移除 `agy_wait` / `agy_cancel` / `agy_continue`，工具面 22→19）与 6 项能力增强，并新增 GitHub Actions CI 门禁。
