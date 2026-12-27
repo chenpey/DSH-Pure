@@ -47,4 +47,4 @@
   - `findings` → `confidence: "high"` 确定发现（附 `reachability`/`e2eImpact`；P3 默认静默，仅 `specScope: "out-of-spec"` 或 brief 显式要求时保留；精简模式按 `category: "simplification"` 末行汇总 `精简：约可净减 N 行`）；
   - `unknowns` → 潜在 P0/P1 待验证风险（≤2 条）；`coverage` → 覆盖账；
   - 带 `specRef` 且 `out-of-spec` 发现 `N > 0` 时终态附 `outOfSpecCount` 与 `outOfSpecNotice`。
-- 修复后终审只起 **1 次** `delegate_review(stage: "dev", specRef)`（见 [review.md](review.md#单次合并终审与条件放行)）；设计复审（`d≥2`）见 [design.md](design.md#设计审查与建议通道)。
+- **终审新实例 vs 续审复用**：`full` 修复后终审必须新起 **1 次** `delegate_review(stage: "dev", specRef)`（见 [review.md](review.md#单次合并终审与条件放行)）；同审查者增量续审（设计 `d≥2` 增量复审与触顶后授权补轮确认、`full` 原审中间复审〔含交原审核证的争议项，需独立复核者除外〕、`normal` 非条件放行局部 P2 定向复审）默认对上轮 `runId` 调 `agy_continue`（免重发冷启动模板，仍按规程计 `d`/`r` 预算或审次；续轮 prompt 仍须附本轮修订/修复 diff、上轮必关项及对应复审范围与 `r≥2` 防漂移口径；遇 `AGY_RUN_NOT_FOUND`/`AGY_SESSION_NOT_FOUND`/`AGY_CONTINUE_UNAVAILABLE` 按对应 `stage` 回退新派发 `delegate_review`，代码复审传 `stage: "dev"`、设计复审传 `stage: "design"`，`normal` 首审未指定 `stage` 则沿用首审口径）。

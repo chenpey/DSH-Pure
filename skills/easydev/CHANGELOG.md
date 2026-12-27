@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.28.0 更新说明（2026-12-27）
+
+按中版本升级：`@local/easydev` 0.27.1→0.28.0。本次只收敛 `skills/easydev` 技能指令的上下文注入开销（三项纯 Markdown 文案规程变更）并把技能版本串并入包版本线，无运行时代码、提示词模板、JSON Schema、配置、工具或 RPC 契约改动。**版本串归一**：技能此前沿用独立 `2.x` 串（2.52.0），即日起与包版本同源——`package.json`、`SpecDesign.md`、根 `README.md` 的「当前版本」、`skills/easydev/SKILL.md` 与 `skills/easydev/README.md` 一律 `0.28.0`，旧 `2.x` 条目仅作历史保留。
+
+- **`review.md` 主代理免整份预载护栏 + 消除硬编码行号**（`skills/easydev/references/{review,full,triage,engineering}.md`）：`review.md` 文首新增引用块，明示本文件与 `review-bar.md` 面向独立审查者（审查者仍照常读全），主代理调度仅传路径（`agy` 自动注入 `review-bar`），确需核定级或条件放行口径时先 `grep` 定位标题再分段读对应小节（如 `## 3. 定级` 至 `## 4.`），禁整份读入主会话；`full.md`、`triage.md`、`engineering.md` 共 4 处硬编码的 review-bar §3 行号区间统一改为标题锚点定位分段读（`review-bar.md#3-定级` 锚点与残余风险口径不变，`review-bar.md` 及其共享标记区间未动）。
+- **`full`/`normal` 分阶段按需加载斩断参考手册链式瀑布读**（`skills/easydev/references/{full,triage}.md`）：`full.md` 新增「按阶段按需加载（禁开局通读全手册）」条目、`triage.md` 的 `normal 流程` 顶部新增「按需加载」引用块——开局只读本页与必读角色/配置页，其余手册（`design.md`、`engineering.md`、`parallel.md`、`agy.md`、`workspace.md`、`clarify.md`）仅在命中触发条件时补读。
+- **同审查者增量续审在 `agy` 路径默认 `agy_continue`**（`skills/easydev/references/{agy,full,triage,design,review}.md`）：`agy.md` 收口「终审新实例 vs 续审复用」单一对照规则——`full` 修复后终审仍必须新起 1 次 `delegate_review(stage: "dev", specRef)`（禁以 `agy_continue` 替代）；`full` 原审中间复审、设计 `d≥2` 增量复审与触顶后授权补轮确认、`normal` 非条件放行局部 P2 定向复审默认对上轮 `runId` 调 `agy_continue`，仍计 `d`/`r` 预算或审次，续轮 prompt 须附本轮修订/修复 diff、上轮必关项及对应复审范围与 `r≥2` 防漂移口径，遇 `AGY_RUN_NOT_FOUND`/`AGY_SESSION_NOT_FOUND`/`AGY_CONTINUE_UNAVAILABLE` 按对应 `stage` 回退新派发 `delegate_review`。
+
 ## 0.27.1 更新说明（2026-12-27）
 
 按小版本（修订）升级：`@local/easydev` 0.27.0→0.27.1。仅补写本更新日志并把 `SpecDesign.md` 的版本号同步到 `0.27.1`，无代码、配置 schema、工具或 RPC 契约变更。

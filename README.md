@@ -1,5 +1,7 @@
 # EasyDev
 
+当前版本：`0.28.0`（DSH 插件包 `@local/easydev` 与内置技能 `easydev` 同一版本串）
+
 面向 DeepSeek Harness 的一站式 AI 工程开发套件——把**多角色分工协作**、**多模型分时省钱路由**、**运行期安全护栏**与**开箱即用的工程技能**融为一体，让日常开发更省心，复杂项目更可控。
 
 > 环境要求：DeepSeek Harness `>=0.3.0-rc.5`、Node.js `>=22.19.0`。包名 `@local/easydev`，模式 ID `easydev`。

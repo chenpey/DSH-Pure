@@ -6,9 +6,11 @@
 
 流程：明验收（缺边界走 [深度追问](clarify.md#深度追问按需触发)）与基线 → 门控设计（[design.md](design.md)，外部终审设计跳过）→ 并发开发验证与文档校准 → 冻结 → 独立并发审 → 核实修复 → 终审（有修兼复审，无修首审即终审）→ 交付。只读 `R`、写片 `W`、初审 `Rev` 与验证批 `V` 按 [parallel.md](parallel.md#并行执行) 并发（高风险过质量闸用独立工作树）。
 
+- **按阶段按需加载（禁开局通读全手册）**：建账/分派仅读本页、[triage.md](triage.md) 与 [roles.md](roles.md)（调 `easydev_get_config` 核配置，遇路由/异常补读 [environment.md](environment.md)）；命中设计门控再读 [design.md](design.md)；施工/验证阶段读 [engineering.md](engineering.md)（纯委派开发时仅指引 `developer` 读）；仅按需触发 [clarify.md](clarify.md)（缺边界）、[parallel.md](parallel.md)（`W≥2`/`M≥2`/`Q≥2`/`F≥6` 或用户指定并发）、[agy.md](agy.md)（用 `agy` 路径）、[workspace.md](workspace.md)（脏基线/工作树/恢复/降级）。
+
 开工 `ledger.py init --dir <任务目录>` 建账（`normal` 升级继已用轮见 [triage](triage.md#normal-流程)），开审前 `bump d|r`、候选修 `bump attempt --issue <号>`；受阻不退；到顶退出 `3` 仅输出单行 JSON。同快照并发审只 `bump r` 1 次。
 
-- **角色与派审**：写入者见 [triage](triage.md#角色与写入者)。有冻结设计委派 `delegate_dev` 时，必传 `specRef` 并按 `change_manifest` 传入 `writeSet`（`change_manifest` 须将所有新增文件与需要修改的测试文件一并纳入 `writeSet`，否则 `write`/`edit` 硬拦截会反复拒写；推荐主代理先按 `test_plan.e2e_cases` 在既有套件落 2–4 条 E2E 失败红测并排除在 `writeSet` 之外——`write`/`edit` 工具受 `writeSet` 硬拦截，`bash` 写入仍为提示词软约束，停写后须由主代理核 `git diff` 兜底；红测依赖未创建导出符号时再将目标测试文件纳入 `writeSet` 并受 `test_plan.budget` 与 `do_not_test` 硬约束）。派 `reviewer` 按 [roles.md](roles.md) 路由 `delegate_review`（施工与终审必传 `stage: "dev"` 及冻结 `specRef`）：DSH 路径在 brief 传 [review-bar.md](review-bar.md) 与 [review.md](review.md) 路径（`agy` 路径由宿主自动注入 `review-bar`），主代理免整份预载这两份文件（仅需定级裁决时按行号读 `review-bar.md` §3 第 37–50 行）；高风险最低「深」。DSH 路径审查子代理无 shell 工具（`agy` 路径只读 shell 见 [agy.md](agy.md)），主代理须先将 diff/材料落盘并在 brief 传路径。
+- **角色与派审**：写入者见 [triage](triage.md#角色与写入者)。有冻结设计委派 `delegate_dev` 时，必传 `specRef` 并按 `change_manifest` 传入 `writeSet`（`change_manifest` 须将所有新增文件与需要修改的测试文件一并纳入 `writeSet`，否则 `write`/`edit` 硬拦截会反复拒写；推荐主代理先按 `test_plan.e2e_cases` 在既有套件落 2–4 条 E2E 失败红测并排除在 `writeSet` 之外——`write`/`edit` 工具受 `writeSet` 硬拦截，`bash` 写入仍为提示词软约束，停写后须由主代理核 `git diff` 兜底；红测依赖未创建导出符号时再将目标测试文件纳入 `writeSet` 并受 `test_plan.budget` 与 `do_not_test` 硬约束）。派 `reviewer` 按 [roles.md](roles.md) 路由 `delegate_review`（施工与终审必传 `stage: "dev"` 及冻结 `specRef`）：DSH 路径在 brief 传 [review-bar.md](review-bar.md) 与 [review.md](review.md) 路径（`agy` 路径由宿主自动注入 `review-bar`），主代理免整份预载这两份文件（仅需定级裁决时先 `grep` 定位 `review-bar.md` 的 `## 3. 定级` 仅分段读至 `## 4.` 止）；高风险最低「深」。DSH 路径审查子代理无 shell 工具（`agy` 路径只读 shell 见 [agy.md](agy.md)），主代理须先将 diff/材料落盘并在 brief 传路径。
 - **审查时机**：命中门控先过 [施工闸](design.md#收敛与施工闸)；实施完优先分片并发初审；高风险公共契约被下游依赖前可阶段增量审。非条件放行项全修完冻结终版须新实例走 [单次合并终审](review.md#单次合并终审与条件放行)（跨片/集成改收敛为 1 整包；`agy` 见 [agy.md](agy.md)）。
 
 ## 审查预算
@@ -23,9 +25,9 @@
 
 1. 送审前按基线核全变更（含未跟踪）与同版证据；归属不明先查不撤。
 2. **盲审后主代理 30 秒源码反证核查（Falsification Check）**：派修前先对照源码逐条核验——① 触发输入是否已被上游 `validation_boundary` 拦截归一化（内部不可达）？② 是否属冻结规格 `non_goals` / `out-of-spec`？③ 是否混入非 `confidence: "high"`（`<80` 分）或 `§5 明确不报` 的伪阻断项？**确认上游已拦或低于门槛的伪阳性 `P2` 由主代理附源码行号直接剔除（不派改代码、不进重审）**；**`P0/P1` 排除/降级/转风险仍须审查者核证**（兼作者争议附证独立复核，前标“作者有争议、未关闭”）。
-3. **条件放行单轮收敛 vs 单次合并终审**：零 `P0/P1` 与验收缺口、仅剩满足 [条件放行](review.md#单次合并终审与条件放行) 的确定性局部 `P2` 时，按锚点原地修完、实测通过且主代理逐行核 `git diff` 零越界即**直接交付（免二轮终审，1 轮收敛）**；含 `P0/P1`、验收缺口或非条件放行 `P2` 时，按 [处理反馈](engineering.md#处理审查反馈) 成组修补验后直走新实例 [单次合并终审](review.md#单次合并终审与条件放行)（免中间轮），仅存争议待原审降级/排除或高风险分阶段修时用原审中间复审（清零仍须新实例终审）。
+3. **条件放行单轮收敛 vs 单次合并终审**：零 `P0/P1` 与验收缺口、仅剩满足 [条件放行](review.md#单次合并终审与条件放行) 的确定性局部 `P2` 时，按锚点原地修完、实测通过且主代理逐行核 `git diff` 零越界即**直接交付（免二轮终审，1 轮收敛）**；含 `P0/P1`、验收缺口或非条件放行 `P2` 时，按 [处理反馈](engineering.md#处理审查反馈) 成组修补验后直走新实例 [单次合并终审](review.md#单次合并终审与条件放行)（免中间轮），仅存争议待原审降级/排除或高风险分阶段修时用原审中间复审（`agy` 路径默认 `agy_continue` 复用原审会话，续审 brief 附修复 diff 并沿用 `r≥2` 防漂移口径，仍 `bump r`，会话失效回退 `delegate_review(stage: "dev", specRef)`；清零仍须新实例终审）。
 
-- **处置与末轮**：确认 P0/P1、未转残余风险的 P2（合 [审查标准 §3](review-bar.md#3-定级)（主代理仅按行号读第 37–50 行，免整份加载）条件者可由主代理记入残余风险后交付）、验收缺口必关补验复审（合条件可条件放行），末轮未关停修报**未完成**（验收缺口可报**部分完成/待确认**）；P3 默认静默不报（仅 `out-of-spec` 或 brief 显式要求时输出，不阻断交付）；潜在 P0/P1 待验证风险做一次最小确认（不占尝试），末轮仍含潜在 P0/P1 报**部分完成/待确认**，主代理自查发现的未确认次要线索按需单列；争议交用户，历史债不扩按验收标态。
+- **处置与末轮**：确认 P0/P1、未转残余风险的 P2（合 [审查标准 §3](review-bar.md#3-定级)（主代理仅定位分段读该节，免整份加载）条件者可由主代理记入残余风险后交付）、验收缺口必关补验复审（合条件可条件放行），末轮未关停修报**未完成**（验收缺口可报**部分完成/待确认**）；P3 默认静默不报（仅 `out-of-spec` 或 brief 显式要求时输出，不阻断交付）；潜在 P0/P1 待验证风险做一次最小确认（不占尝试），末轮仍含潜在 P0/P1 报**部分完成/待确认**，主代理自查发现的未确认次要线索按需单列；争议交用户，历史债不扩按验收标态。
 - **规格外形态冻结闸**：凡命中已定稿规格未定义的新输入形态（或审查标记 `specScope: "out-of-spec"`），禁止直接扩写实现分支，只能二选一：① 记入残余边界并更新文档后交付；② 暂停并向用户出选择题（退回规格简单实现 vs 扩规格继续收窄）。同一函数连续 2 轮审查冒出新形态反例时，强制暂停走选项 ②。
 
 ## 停止与受阻
