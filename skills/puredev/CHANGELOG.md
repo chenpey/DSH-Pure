@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.22.0 更新说明（2026-12-27）
+
+按次版本（Minor）升级：`@local/dsh-pure` 0.21.1→0.22.0（**无破坏性变更**：配置 schema、既有工具与 RPC 契约全部保持兼容，本次只新增能力与一处 UI 展示）。
+
+- **新增 `agy_continue(runId, prompt)` 同会话多轮追问**：对已终态的 agy 运行在同一 ACP 会话里发起下一轮。Host 每轮新起 `agy acp` 子进程并按 agy 通告的能力恢复会话 —— `agentCapabilities.sessionCapabilities.resume` 存在且不为 `false` 时用 `session/resume`（**不回放历史**），否则用 `session/load`（会先以 `session/update` 回放整段历史再回包，回放内容被丢弃且不再外发 `onEvent`）；恢复后照旧钉死 `mode=default` 并重下发配置模型。`role` / `mode` / `cwd` / `writeSet` 权限范围继承源运行，回执是**新的** `runId`，终态仍用 `agy_wait` 收取。
+- **轮次血缘与载荷**：`round` 从 1 起逐轮 +1 并总是锚定该 ACP 会话的**最新一轮**（误传旧轮 `runId` 也会得到正确的 `round` / `continuedFrom`）；`round > 1` 的派发回执、终态载荷、`agy/list` 行（running 与 history，含 store-only 行）与 `pureStateStore` agy 记录都带 `round` / `continuedFrom`。终态 `text` 取 `session/prompt` 返回的本轮增量，回放不会串进新一轮。
+- **路由、并发与校验**：`provider: "auto"` 角色按当前时段重新解析路由并优先复用与源运行同模型（其次首个可用）的 agy 条目，完全无 agy 候选才报 `AGY_CONTINUE_UNAVAILABLE`；续聊占一个 `workflow.maxActiveShards` 槽位（句柄注册即释放占位，结算释放槽位），同一 `acpSessionId` 由带归属令牌的占坑互斥（并发追问只有一次起进程），畸形入参在占槽前即报 `INVALID_ARGS`。
+- **新增错误码**：`AGY_RUN_NOT_TERMINAL`（源运行在途或同会话已有在途追问）、`AGY_CONTINUE_UNAVAILABLE`（无 ACP 会话 / 角色已改投其他 provider）、`AGY_SESSION_NOT_FOUND`（agy 侧会话已不存在，提示重新派发角色工具；**仅续聊上下文**，首轮启动失败仍为 `AGY_START_FAILED` 以保住路由 failover 语义）。
+- **白名单与可观测性**：`agy_continue` 加入 `plugin/policy.js` 的 `OWN_TOOLS`、`cordis.patch.yml` 的 `tool-policy.allow` 与 preset persona；侧栏「Agy 智能体」卡片为追问轮次显示「第 N 轮」徽标与「轮次（续自 …）」明细；启动失败现在把 `errorCode` 写入存储记录，历史行不再显示 `errorCode: null`。
+- **文档校准**：删除「agy 运行是一次性外部进程、不支持续聊」的旧表述；`SpecDesign.md` §3.3、`README.md`、`AGY_ACP_MIGRATION_DESIGN.md`（补记 `session/resume` 与 `session/load` 回放时序的实测结论）、`skills/puredev/references/{agy,roles,environment}.md` 同步新能力。
+
 ## 0.21.1 更新说明（2026-12-26）
 
 按小版本（修订）升级：`@local/dsh-pure` 0.21.0→0.21.1。无配置 schema / 工具 / RPC 破坏性变更，只提升 `agy_wait` 终态载荷的可用性。
