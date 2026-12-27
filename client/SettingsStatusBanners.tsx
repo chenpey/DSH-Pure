@@ -38,48 +38,48 @@ export function SettingsStatusBanners({
   return (
     <>
       {error && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
+        <div className="easydev-alert easydev-alert--error" role="alert">
           <span>{error}</span>
           {!hasConfig && (
-            <button type="button" className="dsh-pure-btn dsh-pure-btn--link" onClick={onRetry} disabled={loading}>重试</button>
+            <button type="button" className="easydev-btn easydev-btn--link" onClick={onRetry} disabled={loading}>重试</button>
           )}
         </div>
       )}
       {notice && (
         <div
-          className={`dsh-pure-alert dsh-pure-alert--${notice.kind} dsh-pure-alert--notice${noticeFading ? ' is-fading' : ''}`}
+          className={`easydev-alert easydev-alert--${notice.kind} easydev-alert--notice${noticeFading ? ' is-fading' : ''}`}
           role="status"
         >
           {notice.text}
         </div>
       )}
       {invalidNumericKeys.length > 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
+        <div className="easydev-alert easydev-alert--error" role="alert">
           存在未完成或非法的数字输入（{invalidNumericKeys.join('、')}），请修正后再保存。
         </div>
       )}
       {modelsError && (hasConfig || !error) && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           模型目录加载失败：{modelsError}。Antigravity (agy) 模型名仍可在卡片中手动填写。
         </div>
       )}
       {agyStatus && (agyStatus.available === false || agyStatus.error) && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           Antigravity（<code>agy models</code>）不可用：{agyStatus.error ?? '未安装或未登录'}。Antigravity (agy) 角色的模型名可手动填写。
         </div>
       )}
       {hasModels && dshSelectionEnabled === false && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。
         </div>
       )}
       {hasModels && dshSelectionEnabled !== false && dshAuthorizedSource !== 'catalog_fallback' && dshAuthorizedCount === 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。
         </div>
       )}
       {dshAuthorizedSource === 'catalog_fallback' && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。
         </div>
       )}

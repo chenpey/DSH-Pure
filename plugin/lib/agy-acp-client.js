@@ -2,7 +2,7 @@
  * Pure JS ACP v1 (JSON-RPC over NDJSON stdio) client for `agy acp`.
  *
  * Pure Node built-ins only (`node:*`): this module must stay reusable outside
- * DSH-Pure and never imports business guards, config or state modules.
+ * EasyDev and never imports business guards, config or state modules.
  * Permission decisions are delegated to an injected `permissionPolicy` callback
  * and fail closed to deny whenever that policy is absent, throws or misbehaves.
  */

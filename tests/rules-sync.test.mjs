@@ -9,7 +9,7 @@ import { applySync } from '../plugin/lib/rules-sync-core.js'
 const REPO_RULES = readFileSync(new URL('../rules/AGENTS.md', import.meta.url), 'utf8')
 
 function makeHome() {
-  const root = mkdtempSync(join(tmpdir(), 'dsh-pure-rules-sync-'))
+  const root = mkdtempSync(join(tmpdir(), 'easydev-rules-sync-'))
   const home = join(root, 'home')
   const dshHome = join(home, '.dsh')
   mkdirSync(dshHome, { recursive: true })
@@ -24,7 +24,7 @@ test('syncGlobalRules writes the managed AGENTS.md when it is missing', () => {
     assert.equal(result.blocked, false)
     const written = readFileSync(join(fixture.dshHome, 'AGENTS.md'), 'utf8')
     assert.equal(written, REPO_RULES)
-    assert.ok(written.startsWith('<!-- dsh-pure:managed'))
+    assert.ok(written.startsWith('<!-- easydev:managed'))
     assert.ok(result.backupDir && existsSync(result.backupDir))
   } finally {
     fixture.cleanup()
@@ -47,7 +47,7 @@ test('syncGlobalRules is a no-op once the file is in sync', () => {
 test('syncGlobalRules refreshes a stale managed AGENTS.md', () => {
   const fixture = makeHome()
   try {
-    writeFileSync(join(fixture.dshHome, 'AGENTS.md'), '<!-- dsh-pure:managed source=rules/base.md+rules/profile-fullstack.md -->\n# old rules\n')
+    writeFileSync(join(fixture.dshHome, 'AGENTS.md'), '<!-- easydev:managed source=rules/base.md+rules/profile-fullstack.md -->\n# old rules\n')
     const result = syncGlobalRules({ home: fixture.home, dshHome: fixture.dshHome })
     assert.equal(result.applied, true)
     assert.equal(readFileSync(join(fixture.dshHome, 'AGENTS.md'), 'utf8'), REPO_RULES)
@@ -83,9 +83,9 @@ test('syncGlobalRules never overwrites an unmanaged AGENTS.md or a symlink', () 
 test('syncGlobalRules leaves shadowed skill copies and legacy symlinks to the explicit sync tool', () => {
   const fixture = makeHome()
   try {
-    const shadow = join(fixture.home, '.agents', 'skills', 'puredev')
+    const shadow = join(fixture.home, '.agents', 'skills', 'easydev')
     mkdirSync(shadow, { recursive: true })
-    writeFileSync(join(shadow, 'SKILL.md'), '---\nname: puredev\n---\n# copy\n')
+    writeFileSync(join(shadow, 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
     const legacy = join(fixture.root, '.config', 'agent-rules')
     mkdirSync(legacy, { recursive: true })
     writeFileSync(join(legacy, 'AGENTS.md'), '# legacy rules\n')
@@ -94,8 +94,8 @@ test('syncGlobalRules leaves shadowed skill copies and legacy symlinks to the ex
     const auto = syncGlobalRules({ home: fixture.home, dshHome: fixture.dshHome })
     assert.equal(auto.applied, false)
     assert.match(auto.skipped, /symlink/u)
-    assert.equal(lstatSync(join(fixture.dshHome, 'AGENTS.md')).isSymbolicLink(), true, 'the legacy symlink stays for dsh-pure-sync')
-    assert.equal(existsSync(join(shadow, 'SKILL.md')), true, 'the shadowed skill copy stays for dsh-pure-sync')
+    assert.equal(lstatSync(join(fixture.dshHome, 'AGENTS.md')).isSymbolicLink(), true, 'the legacy symlink stays for easydev-sync')
+    assert.equal(existsSync(join(shadow, 'SKILL.md')), true, 'the shadowed skill copy stays for easydev-sync')
 
     const explicit = applySync({ home: fixture.home, dshHome: fixture.dshHome })
     assert.equal(explicit.applied, true)
@@ -191,7 +191,7 @@ test('the rules-sync plugin is mounted and exported', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   assert.equal(pkg.exports['./rules-sync'], './plugin/rules-sync.js')
   const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
-  assert.match(patch, /- id: pure-rules-sync\n {6}name: '@local\/dsh-pure\/rules-sync'/u)
+  assert.match(patch, /- id: easydev-rules-sync\n {6}name: '@local\/easydev\/rules-sync'/u)
 })
 
 test('the plugin entry swallows a sync failure and only logs a warning', () => {

@@ -17,7 +17,7 @@ import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
 import { isMainModule } from './lib/cli-utils.mjs'
 
 const ROOT = PACKAGE_ROOT
-const BUNDLE_ID = '@local/dsh-pure'
+const BUNDLE_ID = '@local/easydev'
 const BUNDLE_PATH = join(ROOT, 'client', 'bundle.js')
 
 const GENERATED_HEADER = [

@@ -1,13 +1,13 @@
 /**
- * DSH-Pure global rules sync core (`plugin/lib/rules-sync-core.js`).
+ * EasyDev global rules sync core (`plugin/lib/rules-sync-core.js`).
  *
  * The single implementation behind both `plugin/rules-sync.js` (auto mode on
- * profile load) and the `scripts/dsh-pure-sync.mjs` CLI:
+ * profile load) and the `scripts/easydev-sync.mjs` CLI:
  *  1. Take over `$DSH_HOME/AGENTS.md` (including legacy symlinks pointing to
  *     `~/.config/agent-rules/AGENTS.md` or `easy_ai`), writing the composed
  *     `rules/AGENTS.md` with the ownership marker.
  *  2. Safely clean up shadowed skill copies in
- *     `~/.agents/skills/{puredev,pureagy,easyresearch}` so DSH-Pure's zero-copy
+ *     `~/.agents/skills/{easydev,pureagy,easyresearch}` so EasyDev's zero-copy
  *     `bundledSkillDir` skills are not shadowed.
  *  3. Enforce strict ownership checks, conflict blocking on unmanaged user edits,
  *     unique timestamped backups with incremental manifests and path-bounded
@@ -35,9 +35,9 @@ import { MANAGED_MARKER, PACKAGE_ROOT, isStrictlyInside, resolveRealWithTail, wr
 
 export { resolveDshHome } from './shared.js'
 
-const SHADOWED_SKILLS = Object.freeze(['puredev', 'pureagy', 'easyresearch'])
+const SHADOWED_SKILLS = Object.freeze(['easydev', 'puredev', 'pureagy', 'easyresearch'])
 
-const KNOWN_LEGACY_LINK_RE = /(?:^|[\\/])(?:\.config[\\/]agent-rules|easy_ai|DSH-Pure)(?:$|[\\/])/u
+const KNOWN_LEGACY_LINK_RE = /(?:^|[\\/])(?:\.config[\\/]agent-rules|easy_ai|DSH-Pure|EasyDev)(?:$|[\\/])/u
 
 function sha256(content) {
   return createHash('sha256').update(content).digest('hex')
@@ -176,7 +176,7 @@ function inspectShadowedSkillDir(skillDir, skillName) {
 export function planSync({ home = homedir(), dshHome = join(home, '.dsh'), skillsRoot = join(home, '.agents', 'skills'), repoRoot = PACKAGE_ROOT, auto = false } = {}) {
   const dshDir = dshHome
   const agentsTarget = join(dshDir, 'AGENTS.md')
-  const backupRoot = join(dshDir, '.dsh-pure-backups')
+  const backupRoot = join(dshDir, '.easydev-backups')
   const desiredAgents = composeRulesText({
     base: readFileSync(join(repoRoot, 'rules', 'base.md'), 'utf8'),
     profile: readFileSync(join(repoRoot, 'rules', 'profile-fullstack.md'), 'utf8'),
@@ -189,14 +189,14 @@ export function planSync({ home = homedir(), dshHome = join(home, '.dsh'), skill
   if (auto) {
     // Profile-load / update path: only ever (re)write the marked file itself.
     // Legacy symlinks, marker-less files and shadowed skill copies stay with the
-    // explicit `dsh-pure-sync --apply` run.
+    // explicit `easydev-sync --apply` run.
     let skipped
     if (agentsInfo.exists && agentsInfo.kind !== 'file') {
       skipped = agentsInfo.kind === 'unreadable'
         ? `${agentsTarget} could not be read; left untouched`
         : agentsInfo.managed
-          ? `${agentsTarget} is a ${agentsInfo.kind}; run dsh-pure-sync --apply to take it over`
-          : `${agentsTarget} (${agentsInfo.kind}) is not managed by DSH-Pure; left untouched`
+          ? `${agentsTarget} is a ${agentsInfo.kind}; run easydev-sync --apply to take it over`
+          : `${agentsTarget} (${agentsInfo.kind}) is not managed by EasyDev; left untouched`
     } else if (agentsInfo.exists && agentsInfo.hasMarker !== true) {
       skipped = `unmanaged AGENTS.md at ${agentsTarget} (no ownership marker); left untouched`
     } else if (!agentsInfo.exists || agentsInfo.sha256 !== sha256(desiredAgents)) {
@@ -273,7 +273,7 @@ export function planSync({ home = homedir(), dshHome = join(home, '.dsh'), skill
 }
 
 /**
- * Apply a `planSync` plan and record backups under `$DSH_HOME/.dsh-pure-backups`.
+ * Apply a `planSync` plan and record backups under `$DSH_HOME/.easydev-backups`.
  * Throws before creating any backup directory or file when an existing backup
  * root is a symlink or its realpath escapes the realpath of `dshHome` (unlike
  * target conflicts, which are returned as `blocked: true`).
@@ -311,7 +311,7 @@ export function applySync(options = {}) {
     entries: [],
   }
   const flushManifest = () => {
-    writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n', { tempTag: 'dsh-pure-manifest', mode: 0o600 })
+    writeFileAtomic(manifestPath, JSON.stringify(manifest, null, 2) + '\n', { tempTag: 'easydev-manifest', mode: 0o600 })
   }
   flushManifest()
 
@@ -347,7 +347,7 @@ export function applySync(options = {}) {
           flushManifest()
         }
         writeFileAtomic(action.target, plan.desiredAgents, {
-          tempTag: 'dsh-pure-sync',
+          tempTag: 'easydev-sync',
           mode: 0o600,
           preserveMode: false,
           replaceLinkOnWindows: action.previousKind === 'symlink' || action.previousKind === 'dangling-symlink',
@@ -464,7 +464,7 @@ export function undoManifestEntries(entries) {
         if (isOwnedManagedContent(entry.target, entry.managedSha256)) {
           const backupText = readFileSync(entry.backupPath, 'utf8')
           writeFileAtomic(entry.target, backupText, {
-            tempTag: 'dsh-pure-undo',
+            tempTag: 'easydev-undo',
             mode: 0o600,
             preserveMode: false,
           })
@@ -492,7 +492,7 @@ export function undoManifestEntries(entries) {
           warnings.push(`left ${entry.target} untouched: target exists, cannot recreate symlink`)
         }
       } else if (entry.type === 'dir') {
-        // The backup is the authoritative pre-apply copy of a DSH-Pure-managed
+        // The backup is the authoritative pre-apply copy of a EasyDev-managed
         // shadowed-skill directory. Only restore a missing target or rebuild a
         // half-removed remnant that is a strict subset of the backup; never wipe
         // a target that gained user files or became a symlink or a non-directory.
@@ -544,7 +544,7 @@ export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), s
       return { rolledBack: false, error: `Invalid backupId: ${String(backupId)}` }
     }
   }
-  const backupRoot = join(dshHome, '.dsh-pure-backups')
+  const backupRoot = join(dshHome, '.easydev-backups')
   if (!existsSync(backupRoot)) {
     return { rolledBack: false, error: `No backup directory found at ${backupRoot}` }
   }
@@ -662,7 +662,7 @@ export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), s
           }
           return {
             rolledBack: false,
-            error: `Refusing to roll back ${entry.target}: current file was modified outside DSH-Pure management, or was already restored to its pre-sync content by the automatic undo of a failed apply; restore it manually from the backup if needed`,
+            error: `Refusing to roll back ${entry.target}: current file was modified outside EasyDev management, or was already restored to its pre-sync content by the automatic undo of a failed apply; restore it manually from the backup if needed`,
           }
         }
         if (expectedHash === null) {
@@ -696,7 +696,7 @@ export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), s
       if (entry.type === 'file') {
         const backupText = readFileSync(entry.backupPath, 'utf8')
         writeFileAtomic(entry.target, backupText, {
-          tempTag: 'dsh-pure-rollback',
+          tempTag: 'easydev-rollback',
           mode: 0o600,
           preserveMode: false,
         })
@@ -720,7 +720,7 @@ export function rollbackSync({ home = homedir(), dshHome = join(home, '.dsh'), s
   let markerPersisted = true
   try {
     manifest.rolledBackAt = new Date().toISOString()
-    writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { tempTag: 'dsh-pure-manifest', mode: 0o600 })
+    writeFileAtomic(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { tempTag: 'easydev-manifest', mode: 0o600 })
   } catch (error) {
     markerPersisted = false
     warnings.push(`failed to mark manifest as rolled back: ${error instanceof Error ? error.message : String(error)}`)

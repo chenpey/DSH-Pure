@@ -1,5 +1,5 @@
 ---
-name: puredev
+name: easydev
 description: >-
   跨模块或公共契约变更、高风险边界（鉴权/支付与敏感数据/并发与迁移/密码学/CI与IaC/供应链/生产日志）、独立代码审查与审计、系统设计与计划、复杂根因排障或并发分片时启用（cross-module, high-risk, review, design, debug）。日常局部低风险编码直接遵配套全局 AGENTS.md，无需启动本技能（显式点名亦启用）。
 license: LicenseRef-MITNC-1.1
@@ -7,7 +7,7 @@ metadata:
   version: "2.52.0"
 ---
 
-# puredev
+# easydev
 
 > **子代理抑制**：若你作为子代理被委派执行具体角色任务，忽略本技能入口分流，仅按委派简报与角色规程执行。
 

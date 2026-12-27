@@ -1,7 +1,7 @@
 import { getService } from './ctx-service.js'
 import { STORAGE_DOMAIN } from './lib/shared.js'
 /**
- * DSH-Pure persistent state store backed by DSH 0.3.0-rc.5
+ * EasyDev persistent state store backed by DSH 0.3.0-rc.5
  * `ctx.storageDomain` (the schema-validated KV domain form over `ctx.storage`).
  *
  * Manages:
@@ -18,12 +18,12 @@ import { STORAGE_DOMAIN } from './lib/shared.js'
  *     - Non-terminal records are never GC'd; terminal records are retained 7 days.
  *  3. Per-instance in-process `activeHandles: Map<childId, SubagentActivation>`
  *     shared between `role-delegation.js` and the state store through
- *     the `pureStateStore` service (never a module-level singleton).
+ *     the `easydevStateStore` service (never a module-level singleton).
  *
  * Fail-closed: any storage read/write error propagates so callers refuse to
  * dispatch or resume unverified subagents.
  */
-export const name = 'dsh-pure-state-store'
+export const name = 'easydev-state-store'
 // Cordis inject is a service-key array; optional probes use ctx.get().
 export const inject = ['storage']
 
@@ -52,7 +52,7 @@ export const TERMINAL_AGY_STATUSES = Object.freeze(new Set([
 const RECORD_VALUE_SCHEMA = Object.freeze({
   parse(value) {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-      throw new TypeError('dsh-pure storage record must be a plain object')
+      throw new TypeError('easydev storage record must be a plain object')
     }
     return value
   },
@@ -135,7 +135,7 @@ async function resolveDomain(ctx, explicitDomain) {
     const domain = await facility.open(STORAGE_DOMAIN_SPEC)
     return createDshDomainAdapter(domain)
   }
-  throw new Error('dsh-pure state-store: DSH storageDomain/storage is unavailable (fail-closed)')
+  throw new Error('easydev state-store: DSH storageDomain/storage is unavailable (fail-closed)')
 }
 
 /**
@@ -233,7 +233,7 @@ export function createStateStore(ctx, options = {}) {
     if (raw === undefined || raw === null) return undefined
     if (typeof raw === 'string') return JSON.parse(raw)
     if (typeof raw === 'object') return raw
-    throw new Error(`dsh-pure state-store: corrupt record for key ${key}`)
+    throw new Error(`easydev state-store: corrupt record for key ${key}`)
   }
 
   const writeJson = async (key, value) => {
@@ -266,7 +266,7 @@ export function createStateStore(ctx, options = {}) {
     }
     if (!warnedNoEnumeration) {
       warnedNoEnumeration = true
-      ctx.logger?.warn?.('dsh-pure state-store: storage domain does not support keys()/list(); record enumeration (GC/audit) is unavailable')
+      ctx.logger?.warn?.('easydev state-store: storage domain does not support keys()/list(); record enumeration (GC/audit) is unavailable')
     }
     return []
   }
@@ -296,7 +296,7 @@ export function createStateStore(ctx, options = {}) {
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
         if (existing) {
-          throw new Error(`dsh-pure state-store: subagent record already exists for ${record.childId} (status=${String(existing.status)}); refusing to overwrite`)
+          throw new Error(`easydev state-store: subagent record already exists for ${record.childId} (status=${String(existing.status)}); refusing to overwrite`)
         }
         let normalizedWriteSet = null
         if (record.writeSet !== undefined && record.writeSet !== null) {
@@ -383,7 +383,7 @@ export function createStateStore(ctx, options = {}) {
       return withKeyLock(key, async () => {
         const existing = await readJson(key)
         if (existing) {
-          throw new Error(`dsh-pure state-store: agy run already exists for ${record.runId}; refusing to overwrite`)
+          throw new Error(`easydev state-store: agy run already exists for ${record.runId}; refusing to overwrite`)
         }
         const ts = now()
         const createdAt = Number.isFinite(record.createdAt) ? record.createdAt : ts
@@ -447,7 +447,7 @@ export function createStateStore(ctx, options = {}) {
       try {
         keys = await listKeys(AGY_PREFIX)
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure state-store: abortStaleAgyRuns could not list agy runs: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.warn?.(`easydev state-store: abortStaleAgyRuns could not list agy runs: ${error instanceof Error ? error.message : String(error)}`)
         return { scanned: 0, aborted: 0 }
       }
       let scanned = 0
@@ -461,7 +461,7 @@ export function createStateStore(ctx, options = {}) {
           await store.updateAgyRun(rec.runId, { status: 'failed', stopReason: 'host_restart' }, { onlyIfNonTerminal: true })
           aborted++
         } catch (error) {
-          ctx.logger?.warn?.(`dsh-pure state-store: abortStaleAgyRuns skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+          ctx.logger?.warn?.(`easydev state-store: abortStaleAgyRuns skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
       return { scanned, aborted }
@@ -499,7 +499,7 @@ export function createStateStore(ctx, options = {}) {
             }
           })
         } catch (error) {
-          ctx.logger?.warn?.(`dsh-pure state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+          ctx.logger?.warn?.(`easydev state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
 
@@ -519,7 +519,7 @@ export function createStateStore(ctx, options = {}) {
             }
           })
         } catch (error) {
-          ctx.logger?.warn?.(`dsh-pure state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+          ctx.logger?.warn?.(`easydev state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
         }
       }
 
@@ -553,9 +553,9 @@ export function createStateStore(ctx, options = {}) {
 export function apply(ctx) {
   const store = createStateStore(ctx)
   if (typeof ctx.provide === 'function') {
-    ctx.provide('pureStateStore', store)
+    ctx.provide('easydevStateStore', store)
   } else {
-    ctx.pureStateStore = store
+    ctx.easydevStateStore = store
   }
   ctx.effect?.(() => () => {
     store.activeHandles.clear()

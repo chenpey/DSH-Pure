@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url'
 export const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 /** DSH storage domain name (underscores only: DSH UNIT_NAME_RE forbids hyphens). */
-export const STORAGE_DOMAIN = 'dsh_pure'
+export const STORAGE_DOMAIN = 'easydev'
 
 /** Hard cap for any tool/command payload that crosses into a Session log. */
 export const MAX_PAYLOAD_BYTES = 32 * 1024
@@ -22,8 +22,8 @@ export const MAX_PAYLOAD_BYTES = 32 * 1024
 /** Legal Cordis command / tool name shape. */
 export const COMMAND_NAME_RE = /^[a-z][a-z0-9_-]*$/
 
-/** Prefix that marks a file as owned (written) by DSH-Pure. */
-export const MANAGED_MARKER = '<!-- dsh-pure:managed'
+/** Prefix that marks a file as owned (written) by EasyDev. */
+export const MANAGED_MARKER = '<!-- easydev:managed'
 
 export function isPlainObject(value) {
   if (value === null || typeof value !== 'object') return false
@@ -173,7 +173,7 @@ export function resolveDshHome(home = homedir(), { profileDir = null, preferProf
  * Any failure removes the temp file and rethrows with the target untouched.
  */
 export function writeFileAtomic(targetPath, text, {
-  tempTag = 'dsh-pure-atomic',
+  tempTag = 'easydev-atomic',
   mode = 0o600,
   preserveMode = false,
   replaceLinkOnWindows = false,

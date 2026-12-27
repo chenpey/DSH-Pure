@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { normalizePureConfig } from '../plugin/config.js'
+import { normalizeEasyDevConfig } from '../plugin/config.js'
 import { createStateStore, SEVEN_DAYS_MS, TERMINAL_AGY_STATUSES } from '../plugin/state-store.js'
 import {
   apply as applyRoleDelegation,
@@ -12,7 +12,7 @@ import {
 } from '../plugin/role-delegation.js'
 import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
-import { createPureService } from '../plugin/pure-service.js'
+import { createEasyDevService } from '../plugin/easydev-service.js'
 
 function createMemoryStorage({ failOnGet = false } = {}) {
   const map = new Map()
@@ -29,7 +29,7 @@ function createMemoryStorage({ failOnGet = false } = {}) {
   }
 }
 
-function makeHarness({ storage = createMemoryStorage(), sessions = null, subagents = null, now = () => 1_000_000, config = DEFAULT_CONFIG, agyClientFactory, agyBin, maxActiveShards, pureServiceOverrides } = {}) {
+function makeHarness({ storage = createMemoryStorage(), sessions = null, subagents = null, now = () => 1_000_000, config = DEFAULT_CONFIG, agyClientFactory, agyBin, maxActiveShards, easydevServiceOverrides } = {}) {
   const services = new Map()
   const ctx = {
     get(key) { return services.get(key) },
@@ -43,10 +43,10 @@ function makeHarness({ storage = createMemoryStorage(), sessions = null, subagen
   if (subagents) services.set('subagents', subagents)
   applyConfig(ctx, config)
   const store = createStateStore(ctx, { now, activeHandles: new Map() })
-  services.set('pureStateStore', store)
-  const svc = createPureService(ctx)
-  if (pureServiceOverrides) Object.assign(svc, pureServiceOverrides)
-  services.set('pureService', svc)
+  services.set('easydevStateStore', store)
+  const svc = createEasyDevService(ctx)
+  if (easydevServiceOverrides) Object.assign(svc, easydevServiceOverrides)
+  services.set('easydevService', svc)
   const delegation = createRoleDelegation(ctx, {
     activeHandles: store.activeHandles,
     now,
@@ -82,7 +82,7 @@ test('delegate_* uses delivery:"parent" and returns {childId,name,role,runner} i
   // Default dev profile inherits provider+model from the parent session.
   assert.equal(res.value.model, 'inherit')
   assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"dev")')
-  assert.ok(res.value.childId.startsWith('pure-dev-'))
+  assert.ok(res.value.childId.startsWith('easydev-dev-'))
   assert.ok(store.activeHandles.has(res.value.childId))
 
   const rec = await store.getSubagent(res.value.childId)
@@ -317,7 +317,7 @@ test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-sub
     type: 'subagent/descriptor',
     seq: 0,
     time: 1000,
-    data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'DSH-Pure scout' },
+    data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'EasyDev scout' },
   }
   const managed = {
     id: 'child-real-1',
@@ -403,7 +403,7 @@ test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-sub
         type: 'subagent/descriptor',
         seq: 3,
         time: 2000,
-        data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'DSH-Pure dev' },
+        data: { version: 3, mode: 'continuable', provider: 'spawn', label: 'EasyDev dev' },
       }],
     },
     ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
@@ -463,7 +463,7 @@ test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-sub
       id: 'fast-path-user-fork-1',
       header: { version: 4, id: 'fast-path-user-fork-1', createdAt: 7, isSeeded: true },
       inheritedEventCount: 2,
-      subagentDescriptor: { version: 3, mode: 'continuable', provider: 'spawn', label: 'DSH-Pure dev' },
+      subagentDescriptor: { version: 3, mode: 'continuable', provider: 'spawn', label: 'EasyDev dev' },
       snapshotEvents: () => [descriptorEvent],
     },
     ctx: { tools: { restrict() {}, getAll: () => [] }, on() {} },
@@ -684,7 +684,7 @@ test('dispatchDshSubagent passes signal/cwd/agentOptions and honors DSH rc.5 sta
   const { mkdtempSync, realpathSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
-  const workdir = mkdtempSync(join(tmpdir(), 'dsh-pure-subagent-cwd-'))
+  const workdir = mkdtempSync(join(tmpdir(), 'easydev-subagent-cwd-'))
   try {
     let captured = null
     const subagents = {
@@ -696,7 +696,7 @@ test('dispatchDshSubagent passes signal/cwd/agentOptions and honors DSH rc.5 sta
       },
     }
     const { ctx, delegation } = makeHarness({ subagents })
-    await ctx.get('pureConfig').update({
+    await ctx.get('easydevConfig').update({
       ...DEFAULT_CONFIG,
       roles: {
         ...DEFAULT_CONFIG.roles,
@@ -709,7 +709,7 @@ test('dispatchDshSubagent passes signal/cwd/agentOptions and honors DSH rc.5 sta
     assert.equal(res.isError, false)
     assert.equal(res.value.model, 'deepseek-official/deepseek-flash')
     assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"dev")')
-    const devRecord = await ctx.get('pureStateStore').getSubagent(res.value.childId)
+    const devRecord = await ctx.get('easydevStateStore').getSubagent(res.value.childId)
     assert.equal(devRecord.runner, 'dsh_subagent')
     assert.equal(devRecord.model, 'deepseek-official/deepseek-flash')
     assert.ok(captured, 'startActivation must be called')
@@ -738,7 +738,7 @@ test('delegate_design on the dsh_subagent provider carries the design pairing re
     startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
   }
   const { ctx, delegation } = makeHarness({ subagents })
-  await ctx.get('pureConfig').update({
+  await ctx.get('easydevConfig').update({
     ...DEFAULT_CONFIG,
     roles: {
       ...DEFAULT_CONFIG.roles,
@@ -754,7 +754,7 @@ test('delegate_design on the dsh_subagent provider carries the design pairing re
   assert.equal(res.value.model, 'deepseek-official/deepseek-flash')
   // design must be followed by a design-stage review regardless of runner.
   assert.equal(res.value.nextRequiredStep, 'delegate_review(stage:"design")')
-  const rec = await ctx.get('pureStateStore').getSubagent(res.value.childId)
+  const rec = await ctx.get('easydevStateStore').getSubagent(res.value.childId)
   assert.equal(rec.role, 'design')
   assert.equal(rec.runner, 'dsh_subagent')
 
@@ -783,12 +783,12 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
     logger: { warn() {} },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyRoleDelegation(ctx)
 
   assert.equal(registered.size, 9)
-  assert.ok(registered.has('pure_get_config'), 'pure_get_config must be registered alongside delegation tools')
+  assert.ok(registered.has('easydev_get_config'), 'easydev_get_config must be registered alongside delegation tools')
   assert.ok(registered.has('agy_continue'), 'agy_continue must be registered alongside agy_wait/agy_cancel')
   for (const [name, def] of registered) {
     assert.ok(def.output && typeof def.output.render === 'function', `${name} must declare DSH output render`)
@@ -805,7 +805,7 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   const parent = { id: 'parent-tool', session: { id: 'parent-tool', header: { cwd: process.cwd() }, events: [] } }
   // Canonical ToolDefinition.execute returns the declared value, not a ToolExecutionResult envelope.
   const value = await registered.get('delegate_dev').execute({ prompt: 'Do work' }, { agent: parent, signal: new AbortController().signal })
-  assert.ok(value.childId.startsWith('pure-dev-'))
+  assert.ok(value.childId.startsWith('easydev-dev-'))
   assert.equal(value.role, 'dev')
   assert.equal(value.runner, 'dsh_subagent')
   assert.equal(value.model, 'inherit')
@@ -837,7 +837,7 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
   }
   services.set('storage', createMemoryStorage())
   const roleCalls = []
-  services.set('pureConfig', {
+  services.set('easydevConfig', {
     getRole(role) {
       roleCalls.push(role)
       if (role === 'designReview') {
@@ -864,22 +864,22 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
       return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
     },
   })
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
-  const delegation = createRoleDelegation(ctx, { activeHandles: services.get('pureStateStore').activeHandles })
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
+  const delegation = createRoleDelegation(ctx, { activeHandles: services.get('easydevStateStore').activeHandles })
   const agent = { id: 'parent-review', session: { id: 'parent-review', header: { cwd: process.cwd() }, events: [] } }
 
   const designReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review design', stage: 'design' })
   assert.equal(designReview.isError, false)
   assert.equal(designReview.value.role, 'designReview')
-  assert.ok(designReview.value.childId.startsWith('pure-design-review-'))
+  assert.ok(designReview.value.childId.startsWith('easydev-design-review-'))
   // Review roles close the pairing loop, so they never ask for another review.
   assert.equal(designReview.value.model, 'provider-a/model-A')
   assert.equal(Object.hasOwn(designReview.value, 'nextRequiredStep'), false)
   assert.equal(activations[0].agentOptions.model, 'model-A')
   assert.equal(activations[0].agentOptions.provider, 'provider-a')
   assert.equal(activations[0].agentOptions.reasoningEffort, 'high')
-  const designReviewRecord = await services.get('pureStateStore').getSubagent(designReview.value.childId)
+  const designReviewRecord = await services.get('easydevStateStore').getSubagent(designReview.value.childId)
   assert.equal(designReviewRecord.role, 'designReview')
   assert.equal(designReviewRecord.runner, 'dsh_subagent')
   assert.equal(designReviewRecord.model, 'provider-a/model-A')
@@ -887,7 +887,7 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
   const devReview = await delegation.dispatchRole(agent, 'review', { prompt: 'Review code', stage: 'dev' })
   assert.equal(devReview.isError, false)
   assert.equal(devReview.value.role, 'review')
-  assert.ok(devReview.value.childId.startsWith('pure-review-'))
+  assert.ok(devReview.value.childId.startsWith('easydev-review-'))
   assert.equal(activations[1].agentOptions.model, 'model-B')
   assert.equal(activations[1].agentOptions.reasoningEffort, 'low')
 
@@ -895,10 +895,10 @@ test('delegate_review stage selects distinct standaloneReview/designReview/revie
   const standalone = await delegation.dispatchRole(agent, 'review', { prompt: 'Review this change on its own' })
   assert.equal(standalone.isError, false)
   assert.equal(standalone.value.role, 'standaloneReview')
-  assert.ok(standalone.value.childId.startsWith('pure-standalone-review-'))
+  assert.ok(standalone.value.childId.startsWith('easydev-standalone-review-'))
   assert.equal(activations[2].agentOptions.model, 'model-C')
   assert.equal(activations[2].agentOptions.reasoningEffort, 'high')
-  const standaloneRecord = await services.get('pureStateStore').getSubagent(standalone.value.childId)
+  const standaloneRecord = await services.get('easydevStateStore').getSubagent(standalone.value.childId)
   assert.equal(standaloneRecord.role, 'standaloneReview')
   assert.deepEqual(standaloneRecord.allowedTools, ROLE_TOOL_ALLOWLISTS.standaloneReview)
 
@@ -929,7 +929,7 @@ test('delegation fails closed without a parentSessionId and validates maxActiveS
   }
 })
 
-test('state-store opens the real DSH rc.5 storageDomain contract (dsh_pure / per-record / KvTable)', async () => {
+test('state-store opens the real DSH rc.5 storageDomain contract (easydev / per-record / KvTable)', async () => {
   const records = new Map()
   const assertPathSafe = key => {
     assert.match(key, /^[a-zA-Z0-9_-]+$/u, `DSH per-record key must be path-safe, got ${key}`)
@@ -961,7 +961,7 @@ test('state-store opens the real DSH rc.5 storageDomain contract (dsh_pure / per
   const store = createStateStore(ctx)
   await store.reserveSubagent({ childId: 'child-dsh-domain', parentSessionId: 'p1', role: 'scout', allowedTools: ['read'] })
 
-  assert.equal(openedSpec.name, 'dsh_pure', 'DSH UNIT_NAME_RE requires an underscore domain id')
+  assert.equal(openedSpec.name, 'easydev', 'DSH UNIT_NAME_RE requires an underscore domain id')
   assert.equal(openedSpec.version, 1)
   assert.equal(openedSpec.layout, 'per-record')
   assert.equal(typeof openedSpec.tables.records.valueSchema.parse, 'function')
@@ -1100,10 +1100,10 @@ test('workflow.maxActiveShards caps dispatches and a volatile config edit raises
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   const roles = { dev: { provider: 'p', model: 'm' } }
-  applyConfig(ctx, normalizePureConfig({ roles, workflow: { maxActiveShards: 1 } }))
+  applyConfig(ctx, normalizeEasyDevConfig({ roles, workflow: { maxActiveShards: 1 } }))
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', store)
+  services.set('easydevService', createEasyDevService(ctx))
   const delegation = createRoleDelegation(ctx)
   const agent = { id: 'cap-sess', session: { id: 'cap-sess', header: { cwd: process.cwd() }, events: [] } }
 
@@ -1115,7 +1115,7 @@ test('workflow.maxActiveShards caps dispatches and a volatile config edit raises
   assert.match(blocked.error.message, /1 个在途分片/u)
 
   // A `.volatile()` edit is re-read on the next dispatch (no preset re-mount).
-  await ctx.get('pureConfig').update(normalizePureConfig({ roles, workflow: { maxActiveShards: 2 } }), { persist: false })
+  await ctx.get('easydevConfig').update(normalizeEasyDevConfig({ roles, workflow: { maxActiveShards: 2 } }), { persist: false })
   const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2 after raise' })
   assert.equal(second.isError, false)
   const blockedAgain = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 3' })
@@ -1129,7 +1129,7 @@ test('workflow.maxActiveShards fails closed with INVALID_CONFIG and the internal
     const storage = createMemoryStorage()
     const services = new Map([
       ['storage', storage],
-      ['pureConfig', {
+      ['easydevConfig', {
         get: () => ({ workflow: { maxActiveShards } }),
         getRole: () => ({ provider: 'p', model: 'm', reasoningEffort: 'high' }),
       }],
@@ -1140,8 +1140,8 @@ test('workflow.maxActiveShards fails closed with INVALID_CONFIG and the internal
     ])
     const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
     const store = createStateStore(ctx, { activeHandles: new Map() })
-    services.set('pureStateStore', store)
-    services.set('pureService', createPureService(ctx))
+    services.set('easydevStateStore', store)
+    services.set('easydevService', createEasyDevService(ctx))
     return createRoleDelegation(ctx, override)
   }
   const agent = id => ({ id, session: { id, header: { cwd: process.cwd() }, events: [] } })
@@ -1176,10 +1176,10 @@ test('concurrent Promise.all fan-out enforces the 6-shard ceiling without race c
     }],
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
-  applyConfig(ctx, normalizePureConfig({ roles: { dev: { provider: 'p', model: 'm' } } }))
+  applyConfig(ctx, normalizeEasyDevConfig({ roles: { dev: { provider: 'p', model: 'm' } } }))
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', store)
+  services.set('easydevService', createEasyDevService(ctx))
   const delegation = createRoleDelegation(ctx)
   const agent = { id: 'sess-race', session: { id: 'sess-race', header: { cwd: '/tmp' }, events: [] } }
 
@@ -1204,8 +1204,8 @@ test('dsh_subagent activation without result promise marks store record terminal
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', store)
+  services.set('easydevService', createEasyDevService(ctx))
   const delegation = createRoleDelegation(ctx, {})
   const agent = { id: 'sess-no-promise', session: { id: 'sess-no-promise', header: { cwd: process.cwd() }, events: [] } }
   const res = await delegation.dispatchRole(agent, 'scout', { prompt: 'recon' })
@@ -1215,7 +1215,7 @@ test('dsh_subagent activation without result promise marks store record terminal
   assert.equal(subs[0].status, 'failed')
 })
 
-test('pure_get_config tool exposes active sanitized { roles, workflow, models, routing } config to the main agent', async () => {
+test('easydev_get_config tool exposes active sanitized { roles, workflow, models, routing } config to the main agent', async () => {
   const registered = new Map()
   const services = new Map()
   const ctx = {
@@ -1232,15 +1232,15 @@ test('pure_get_config tool exposes active sanitized { roles, workflow, models, r
       return () => registered.delete(def.name)
     },
   })
-  applyConfig(ctx, normalizePureConfig({
+  applyConfig(ctx, normalizeEasyDevConfig({
     workflow: { defaultDesignRounds: 3, defaultReviewRounds: 4, maxActiveShards: 8 },
   }))
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyRoleDelegation(ctx)
 
-  const tool = registered.get('pure_get_config')
-  assert.ok(tool, 'pure_get_config must be registered on ctx.tools')
+  const tool = registered.get('easydev_get_config')
+  assert.ok(tool, 'easydev_get_config must be registered on ctx.tools')
   const value = await tool.execute({}, {})
   assert.deepEqual(Object.keys(value).sort(), ['models', 'roles', 'routing', 'workflow'])
   assert.deepEqual(value.models, {})
@@ -1252,11 +1252,11 @@ test('pure_get_config tool exposes active sanitized { roles, workflow, models, r
   assert.equal(value.workflow.maxActiveShards, 8)
   assert.equal(value.roles.dev.provider, 'inherit')
   assert.equal(value.roles.dev.reasoningEffort, 'inherit')
-  // Live config updates propagate immediately on the next pure_get_config call.
+  // Live config updates propagate immediately on the next easydev_get_config call.
   // `routing` is a derived read-only view: it must be stripped before feeding the
   // payload back into `update()` (config/save rejects unknown top-level keys).
   const { routing: _routing, ...writable } = value
-  await ctx.get('pureConfig').update({
+  await ctx.get('easydevConfig').update({
     ...writable,
     workflow: { defaultDesignRounds: 2, defaultReviewRounds: 5, maxActiveShards: 4 },
   })
@@ -1275,10 +1275,10 @@ test('dsh_subagent review injects normalized specRef header into prompt without 
     },
   }
   const { ctx, delegation } = makeHarness({ subagents })
-  await ctx.get('pureConfig').update({
-    ...ctx.get('pureConfig').get(),
+  await ctx.get('easydevConfig').update({
+    ...ctx.get('easydevConfig').get(),
     roles: {
-      ...ctx.get('pureConfig').get().roles,
+      ...ctx.get('easydevConfig').get().roles,
       review: { provider: 'inherit', model: 'inherit', reasoningEffort: 'high' },
     },
   })
@@ -1305,8 +1305,8 @@ test('dsh_subagent review injects normalized specRef header into prompt without 
 })
 
 test('delegate_dev E2E tool execution injects specRef and canonical writeSet headers and rejects escaping writeSet paths', async () => {
-  const wsDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dev-writeset-'))
-  const outsideDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dev-outside-'))
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-dev-writeset-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'easydev-dev-outside-'))
   try {
     symlinkSync(outsideDir, join(wsDir, 'escape-link'))
     const capturedPrompts = []
@@ -1329,8 +1329,8 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
       },
     })
     applyConfig(ctx, {})
-    services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-    services.set('pureService', createPureService(ctx))
+    services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+    services.set('easydevService', createEasyDevService(ctx))
     applyRoleDelegation(ctx)
 
     const devTool = registered.get('delegate_dev')
@@ -1345,12 +1345,12 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
     // 1. E2E happy path: specRef + deduplicated workspace-relative writeSet (red test excluded)
     const out = await devTool.execute({
       prompt: 'Implement cache module to pass pre-locked red tests',
-      specRef: '  .puredev/task-1/\ndesign.md  ',
+      specRef: '  .easydev/task-1/\ndesign.md  ',
       writeSet: ['./src/cache.js', 'src/index.js', 'src/cache.js'],
     }, { agent: parent, signal: new AbortController().signal })
     assert.equal(out.role, 'dev')
     assert.equal(out.nextRequiredStep, 'delegate_review(stage:"dev")')
-    assert.match(capturedPrompts[0], /^冻结规格（specRef）：\.puredev\/task-1\/ design\.md\n施工硬约束：/u)
+    assert.match(capturedPrompts[0], /^冻结规格（specRef）：\.easydev\/task-1\/ design\.md\n施工硬约束：/u)
     assert.match(capturedPrompts[0], /\n授权写集（writeSet）：src\/cache\.js, src\/index\.js\n写集硬约束：/u)
     assert.ok(capturedPrompts[0].endsWith('\n\nImplement cache module to pass pre-locked red tests'))
 
@@ -1425,10 +1425,10 @@ test('handleParents cache is not populated for children that settle during getSu
     }],
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
-  applyConfig(ctx, normalizePureConfig({}))
+  applyConfig(ctx, normalizeEasyDevConfig({}))
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', store)
+  services.set('easydevService', createEasyDevService(ctx))
   const delegation = createRoleDelegation(ctx, {
     activeHandles: store.activeHandles,
     maxActiveShards: 1,
@@ -1541,7 +1541,7 @@ test('provider agy routes to agy provider with composed prompt and never calls s
     subagents,
     agyClientFactory,
     agyBin: 'agy-custom',
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -1578,7 +1578,7 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   // agy dev path validates writeSet and prepends specRef/writeSet header without templates.
   const devHarness = makeHarness({
     agyClientFactory: makeAgyClientFactory().agyClientFactory,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { dev: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -1610,12 +1610,12 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
     effect(fn) { effects.push(fn) },
     logger: { warn() {} },
   }
-  applyConfig(ctx, normalizePureConfig({
+  applyConfig(ctx, normalizeEasyDevConfig({
     roles: { design: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
   }))
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', store)
+  services.set('easydevService', createEasyDevService(ctx))
 
   await store.reserveAgyRun({ runId: 'agy-stale-1', parentSessionId: 'other', role: 'design', model: '' })
   await store.reserveAgyRun({ runId: 'agy-done-1', parentSessionId: 'other', role: 'design', model: '' })
@@ -1709,7 +1709,7 @@ test('6-shard active concurrency cap spans mixed dsh_subagent and agy shards and
   const { delegation } = makeHarness({
     subagents,
     agyClientFactory,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: {
         dev: { provider: 'p', model: 'm' },
         design: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
@@ -1762,7 +1762,7 @@ test('provider agy design terminal payload carries nextRequiredStep and review o
   const { agyClientFactory, clients } = makeAgyClientFactory()
   const { delegation, store } = makeHarness({
     agyClientFactory,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: {
         design: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
         review: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
@@ -1817,14 +1817,14 @@ test('provider agy never calls validateDshModelAllowlist and skips DSH startActi
       listAuthorizedModels: async () => [],
       startActivation: async () => { startActivationCalls++; return {} },
     },
-    pureServiceOverrides: {
+    easydevServiceOverrides: {
       validateDshModelAllowlist: async () => {
         allowlistCalls++
         return { ok: false, reason: 'not in DSH allowlist' }
       },
     },
     agyClientFactory,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { design: { provider: 'agy', model: 'gemini-custom-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -1853,7 +1853,7 @@ test('F2: agy handle registration releases pending placeholder immediately (no d
   const { delegation } = makeHarness({
     agyClientFactory,
     maxActiveShards: 2,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { design: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -1887,7 +1887,7 @@ test('F8/F11: role-delegation injects shape validator and uses role slug in agy 
   const { agyClientFactory, clients } = makeAgyClientFactory()
   const { delegation } = makeHarness({
     agyClientFactory,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: {
         designReview: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
         standaloneReview: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
@@ -1971,7 +1971,7 @@ test('agy state-store records drop legacy fields, abortStaleAgyRuns isolates per
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 const shanghaiMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, minute) - SHANGHAI_OFFSET_MS
 
-const ROUTED_CONFIG = (roles, entries) => normalizePureConfig({
+const ROUTED_CONFIG = (roles, entries) => normalizeEasyDevConfig({
   models: {
     logical: {
       entries: entries ?? [
@@ -2232,7 +2232,7 @@ test('handleGetConfig reports a read-only routing summary per role and degrades 
   // A role whose routing cannot be resolved degrades to { error }; the tool still succeeds.
   const broken = makeHarness({
     config: ROUTED_CONFIG(),
-    pureServiceOverrides: {
+    easydevServiceOverrides: {
       getConfig: () => ({
         roles: ROUTED_CONFIG().roles,
         workflow: ROUTED_CONFIG().workflow,
@@ -2249,7 +2249,7 @@ test('agy_continue resumes a settled agy run through delegation with a composed 
   const { agyClientFactory, clients, factoryOpts } = makeAgyClientFactory()
   const { delegation } = makeHarness({
     agyClientFactory,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -2304,7 +2304,7 @@ test('agy_continue counts against workflow.maxActiveShards and releases its slot
   const { delegation } = makeHarness({
     agyClientFactory,
     maxActiveShards: 1,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -2484,7 +2484,7 @@ test('agy_continue rejects malformed args before taking a shard slot (INVALID_AR
   const { delegation } = makeHarness({
     agyClientFactory,
     maxActiveShards: 1,
-    config: normalizePureConfig({
+    config: normalizeEasyDevConfig({
       roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
     }),
   })
@@ -2555,8 +2555,8 @@ test('a routed first-round start failure that mentions the session still fails o
 })
 
 test('DSH dev writeSet is persisted across normal and reconciled reserves and enforced on write/edit tools', async () => {
-  const wsDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dsh-writeset-'))
-  const outsideDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dsh-outside-'))
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-dsh-writeset-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'easydev-dsh-outside-'))
   try {
     mkdirSync(join(wsDir, 'src'), { recursive: true })
     mkdirSync(join(wsDir, 'tests'), { recursive: true })
@@ -2688,14 +2688,14 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
     assert.equal((await scopedGuard({ name: 'edit', arguments: { file_path: 'src/other.js' }, agent: alignedExecAgent }, pass)).kind, 'deny')
 
     // 2. Reconciled effectiveChildId branch also preserves writeSet and writeSetCwd.
-    nextChildOverride = 'pure-dev-reconciled-1'
+    nextChildOverride = 'easydev-dev-reconciled-1'
     const reconciled = await delegation.dispatchRole(parent, 'dev', {
       prompt: 'Reconciled writeSet',
       writeSet: ['src/allowed.js'],
     })
     assert.equal(reconciled.isError, false, JSON.stringify(reconciled.error ?? {}))
-    assert.equal(reconciled.value.childId, 'pure-dev-reconciled-1')
-    const reconciledRec = await store.getSubagent('pure-dev-reconciled-1')
+    assert.equal(reconciled.value.childId, 'easydev-dev-reconciled-1')
+    const reconciledRec = await store.getSubagent('easydev-dev-reconciled-1')
     assert.deepEqual(reconciledRec.writeSet, ['src/allowed.js'])
     assert.equal(reconciledRec.writeSetCwd, rec.writeSetCwd)
     nextChildOverride = null

@@ -57,7 +57,7 @@ export function resolveRoleForArgs(role, args) {
     return { ok: false, unknown: false, reason: 'delegate_review stage must be "design", "dev" or "standalone"' }
   }
   if (ROLES.includes(role)) return { ok: true, role }
-  return { ok: false, unknown: true, reason: `Unknown DSH-Pure role: ${String(role)}` }
+  return { ok: false, unknown: true, reason: `Unknown EasyDev role: ${String(role)}` }
 }
 
 export const ROLE_TOOL_NAMES = Object.freeze({
@@ -72,7 +72,7 @@ export function makeToolError(message, code = 'DELEGATION_ERROR') {
   return {
     isError: true,
     content: [{ type: 'text', text: `Error: ${message}` }],
-    error: { message, info: { name: 'DshPureDelegationError', code } },
+    error: { message, info: { name: 'EasyDevDelegationError', code } },
   }
 }
 
@@ -182,8 +182,8 @@ export function resolveDelegationScope(agent, role, args) {
 }
 
 /**
- * Model descriptor for a role, recorded in `pureStateStore` and echoed in the
- * delegation tool result so `pure-audit` can report which models a session
+ * Model descriptor for a role, recorded in `easydevStateStore` and echoed in the
+ * delegation tool result so `easydev-audit` can report which models a session
  * actually delegated to (the only authoritative source for that report).
  */
 export function roleModelOf(roleCfg) {
@@ -193,7 +193,7 @@ export function roleModelOf(roleCfg) {
 }
 
 /**
- * Map DSH-Pure's discriminated role config onto the DSH 0.3.0-rc.5
+ * Map EasyDev's discriminated role config onto the DSH 0.3.0-rc.5
  * `startActivation({ agentOptions })` contract. Inherit fields are omitted so
  * the Host merges them over the parent's current route.
  */
@@ -210,14 +210,14 @@ export function buildDshAgentOptions(roleCfg) {
 // DSH 0.3.0-rc.5 `tools.register()` requires a ToolDefinition with a mandatory
 // `output: { schema, render }`; tool bodies return the canonical value and
 // throw on failure (the Host materializes the isError envelope).
-export const PURE_TOOL_OUTPUT_SCHEMA = Object.freeze({ type: 'object' })
-export function renderPureToolOutput(_args, value) {
+export const EASYDEV_TOOL_OUTPUT_SCHEMA = Object.freeze({ type: 'object' })
+export function renderEasyDevToolOutput(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
 export function canonicalToolValue(result) {
   if (result?.isError) {
     const info = result.error?.info
-    const message = result.error?.message ?? 'dsh-pure tool failed'
+    const message = result.error?.message ?? 'easydev tool failed'
     const error = new Error(info?.code ? `[${info.code}] ${message}` : message)
     if (info?.code) error.code = info.code
     throw error
@@ -226,7 +226,7 @@ export function canonicalToolValue(result) {
 }
 
 /**
- * Build the 9 `tools.register()` definitions (5 role tools + pure_get_config +
+ * Build the 9 `tools.register()` definitions (5 role tools + easydev_get_config +
  * agy_wait / agy_cancel / agy_continue). Pure envelope construction: every
  * `execute` forwards to the injected delegation router and canonicalizes its
  * envelope.
@@ -277,16 +277,16 @@ export function buildDelegationTools(delegation) {
     definitions.push({
       name: toolName,
       description: role === 'review'
-        ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). stage:"design" for design/architecture review, stage:"dev" for implementation/code review, omit for a standalone review; optional specRef enables out-of-spec counting.`
+        ? `Delegate a task to the EasyDev "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). stage:"design" for design/architecture review, stage:"dev" for implementation/code review, omit for a standalone review; optional specRef enables out-of-spec counting.`
         : role === 'dev'
-          ? `Delegate a task to the DSH-Pure "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file scope (bash writes remain soft-constrained).`
-          : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
+          ? `Delegate a task to the EasyDev "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file scope (bash writes remain soft-constrained).`
+          : `Delegate a task to the EasyDev "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
       parameters: {
         type: 'object',
         required: ['prompt'],
         properties,
       },
-      output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
+      output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
       execute: async (args, execCtx) => canonicalToolValue(
         await delegation.dispatchRole(execCtx?.agent, role, args, execCtx?.signal ?? null),
       ),
@@ -294,13 +294,13 @@ export function buildDelegationTools(delegation) {
   }
 
   definitions.push({
-    name: 'pure_get_config',
-    description: 'Read active sanitized DSH-Pure config ({ roles, workflow, models, routing }): role routes/effort, round/shard limits, model routing table, and per-role routing summary.',
+    name: 'easydev_get_config',
+    description: 'Read active sanitized EasyDev config ({ roles, workflow, models, routing }): role routes/effort, round/shard limits, model routing table, and per-role routing summary.',
     parameters: {
       type: 'object',
       properties: {},
     },
-    output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async () => canonicalToolValue(delegation.handleGetConfig()),
   })
 
@@ -315,7 +315,7 @@ export function buildDelegationTools(delegation) {
         timeoutSec: { type: 'integer', description: 'Poll window in seconds (1-300, default 120; clamped).' },
       },
     },
-    output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async (args, execCtx) => canonicalToolValue(
       await delegation.handleAgyWait(execCtx?.agent, args),
     ),
@@ -331,7 +331,7 @@ export function buildDelegationTools(delegation) {
         runId: { type: 'string', description: 'Run ID from delegate_design / delegate_review / delegate_dev.' },
       },
     },
-    output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async (args, execCtx) => canonicalToolValue(
       await delegation.handleAgyCancel(execCtx?.agent, args),
     ),
@@ -348,7 +348,7 @@ export function buildDelegationTools(delegation) {
         prompt: { type: 'string', description: 'Follow-up message for the same agy conversation.' },
       },
     },
-    output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async (args, execCtx) => canonicalToolValue(
       await delegation.handleAgyContinue(execCtx?.agent, args),
     ),

@@ -1,16 +1,16 @@
 /**
  * Model-catalog + config surface shared by `settings-rpc.js` (root realm) and
- * `pure-service.js` (preset-isolated realm).
+ * `easydev-service.js` (preset-isolated realm).
  *
- * Deliberately depends on no preset-isolated service (`pureStateStore`), so
+ * Deliberately depends on no preset-isolated service (`easydevStateStore`), so
  * the root-scoped settings RPC can reuse it without instantiating a second
- * full PureService.
+ * full EasyDevService.
  */
 import { execFile } from 'node:child_process'
 import { mkdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
-import { normalizePureConfig } from '../config.js'
+import { normalizeEasyDevConfig } from '../config.js'
 import { getService } from '../ctx-service.js'
 import { buildRoutingSummary } from './model-router.js'
 import { resolveDshHome, writeFileAtomic } from './shared.js'
@@ -59,7 +59,7 @@ const MAX_AGY_ERROR_CHARS = 1024
 // `models/list { refresh: true }` call behind the settings card's
 // 「刷新模型列表」button.
 function defaultAgyModelsCachePath() {
-  return join(resolveDshHome(), 'cache', 'dsh-pure', 'agy-models.json')
+  return join(resolveDshHome(), 'cache', 'easydev', 'agy-models.json')
 }
 
 /**
@@ -97,7 +97,7 @@ function writeAgyModelsCacheFile(path, models, savedAt, onError, entries = null)
     const payload = Array.isArray(entries) && entries.length > 0
       ? { savedAt, models, entries }
       : { savedAt, models }
-    writeFileAtomic(path, `${JSON.stringify(payload)}\n`, { tempTag: 'dsh-pure-agy-models', mode: 0o600 })
+    writeFileAtomic(path, `${JSON.stringify(payload)}\n`, { tempTag: 'easydev-agy-models', mode: 0o600 })
   } catch (error) {
     // A cache write failure must never break models/list, but it must stay visible.
     // The reporter itself is isolated too: a throwing logger must not reject the
@@ -152,7 +152,7 @@ function normalizeDshCatalogEntry(raw) {
     : []
   const entry = { provider, providerName, model, modelName }
   if (efforts.length > 0) entry.reasoningEfforts = efforts
-  // `off` is retired in DSH-Pure (DSH subagent roles default to `high`); never
+  // `off` is retired in EasyDev (DSH subagent roles default to `high`); never
   // surface it as a default hint either.
   if (typeof reasoning?.defaultEffort === 'string' && reasoning.defaultEffort
     && reasoning.defaultEffort.toLowerCase() !== 'off') {
@@ -195,7 +195,7 @@ function normalizeDshCatalog(result) {
 
 const DEFAULT_AGY_MODELS_TTL_MS = 30_000
 // Shared default `agy models` cache across `createModelCatalog` instances
-// (root `settings-rpc` + preset-scoped `pure-service`) so opening the Plugins
+// (root `settings-rpc` + preset-scoped `easydev-service`) so opening the Plugins
 // page and querying models inside a session do not spawn duplicate probes.
 // Callers injecting custom `listAgyModels`/`now`/`agyModelsTtlMs` — or an
 // explicit `agyModelsCachePath` — keep an isolated per-instance cache and never
@@ -227,7 +227,7 @@ export function createModelCatalog(ctx, internals = {}) {
     return value
   }
 
-  // `pure-models` is user-refreshed, never polled. The disk cache plus in-flight
+  // `easydev-models` is user-refreshed, never polled. The disk cache plus in-flight
   // de-duplication keep `agy models` (a ~4s network probe) off the
   // settings-page load path; `{ refresh: true }` re-probes and rewrites it.
   const listAgyModelsCached = ({ refresh = false } = {}) => {
@@ -257,7 +257,7 @@ export function createModelCatalog(ctx, internals = {}) {
         if (value.available === true && Array.isArray(value.models) && value.models.length > 0) {
           if (agyCaching) {
             writeAgyModelsCacheFile(agyModelsCachePath, value.models, now(), error => {
-              ctx.logger?.warn?.(`dsh-pure model-catalog: failed to persist agy models cache: ${error instanceof Error ? error.message : String(error)}`)
+              ctx.logger?.warn?.(`easydev model-catalog: failed to persist agy models cache: ${error instanceof Error ? error.message : String(error)}`)
             }, Array.isArray(value.entries) ? value.entries : null)
           }
           return rememberAgyModels(value)
@@ -285,7 +285,7 @@ export function createModelCatalog(ctx, internals = {}) {
           return { provider: route.provider, model: route.model }
         }
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure service: failed to read DSH default subagent route: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.warn?.(`easydev service: failed to read DSH default subagent route: ${error instanceof Error ? error.message : String(error)}`)
       }
       return undefined
     }
@@ -324,7 +324,7 @@ export function createModelCatalog(ctx, internals = {}) {
         return { models: Array.isArray(list) ? list : [], source: 'catalog_fallback', enabled: null, defaultRoute: readDefaultRoute() }
       }
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-pure service: failed to read DSH model allowlist: ${error instanceof Error ? error.message : String(error)}`)
+      ctx.logger?.warn?.(`easydev service: failed to read DSH model allowlist: ${error instanceof Error ? error.message : String(error)}`)
     }
     return { models: [], source: 'unavailable', enabled: null, defaultRoute: readDefaultRoute() }
   }
@@ -339,7 +339,7 @@ export function createModelCatalog(ctx, internals = {}) {
       try {
         return { models: normalizeDshCatalog(await controller.catalog()), source: 'modelController' }
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure service: failed to read modelController catalog: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.warn?.(`easydev service: failed to read modelController catalog: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
     const llm = getService(ctx, 'llm')
@@ -356,7 +356,7 @@ export function createModelCatalog(ctx, internals = {}) {
           try {
             listed = await llm.listModels(providerId)
           } catch (error) {
-            ctx.logger?.warn?.(`dsh-pure service: failed to list models for provider "${providerId}": ${error instanceof Error ? error.message : String(error)}`)
+            ctx.logger?.warn?.(`easydev service: failed to list models for provider "${providerId}": ${error instanceof Error ? error.message : String(error)}`)
             continue
           }
           for (const model of Array.isArray(listed) ? listed : []) {
@@ -367,7 +367,7 @@ export function createModelCatalog(ctx, internals = {}) {
               try {
                 resolved = await llm.resolveModelInfo(providerId, modelId)
               } catch (error) {
-                ctx.logger?.warn?.(`dsh-pure service: failed to resolve model "${providerId}/${modelId}": ${error instanceof Error ? error.message : String(error)}`)
+                ctx.logger?.warn?.(`easydev service: failed to resolve model "${providerId}/${modelId}": ${error instanceof Error ? error.message : String(error)}`)
               }
             }
             models.push(normalizeDshCatalogEntry({
@@ -381,7 +381,7 @@ export function createModelCatalog(ctx, internals = {}) {
         }
         return { models, source: 'llm' }
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure service: failed to read llm model catalog: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.warn?.(`easydev service: failed to read llm model catalog: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
     const catalog = getService(ctx, 'modelCatalog')
@@ -389,7 +389,7 @@ export function createModelCatalog(ctx, internals = {}) {
       try {
         return { models: normalizeDshCatalog(await catalog.list()), source: 'catalog_fallback' }
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure service: failed to read legacy modelCatalog: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.warn?.(`easydev service: failed to read legacy modelCatalog: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
     return { models: [], source: 'unavailable' }
@@ -397,13 +397,13 @@ export function createModelCatalog(ctx, internals = {}) {
 
   return {
     getConfig() {
-      const cfgSvc = getService(ctx, 'pureConfig')
-      return cfgSvc ? cfgSvc.get() : normalizePureConfig({})
+      const cfgSvc = getService(ctx, 'easydevConfig')
+      return cfgSvc ? cfgSvc.get() : normalizeEasyDevConfig({})
     },
 
     async saveConfig(nextConfig) {
-      const cfgSvc = getService(ctx, 'pureConfig')
-      if (!cfgSvc) throw new Error('dsh-pure config service is unavailable')
+      const cfgSvc = getService(ctx, 'easydevConfig')
+      if (!cfgSvc) throw new Error('easydev config service is unavailable')
       // The read-only routing summary rides along so the settings card keeps
       // showing what is live after a save instead of blanking out. Clients strip
       // it from their snapshot: `config/save` rejects unknown top-level keys.

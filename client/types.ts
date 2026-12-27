@@ -71,7 +71,7 @@ export interface AgyRunsSnapshot {
 }
 
 /** Session-scoped command RPC face consumed by the Context Audit view. */
-export interface PureRpcClient {
+export interface EasyDevRpcClient {
   getAudit(): Promise<any>
 }
 

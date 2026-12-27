@@ -1,5 +1,5 @@
 /**
- * DSH-Pure role delegation routing and tool registration
+ * EasyDev role delegation routing and tool registration
  * (`plugin/role-delegation.js`).
  *
  * Three layers, deliberately separated:
@@ -15,7 +15,7 @@
  * on every call and fails over between the entries available now),
  * enforces the per-parent-session concurrency cap under a dispatch lock,
  * registers the tools on the Cordis context, and publishes the preset-realm
- * agy runs to the root-realm `/dsh-pure` RPC via `plugin/lib/agy-feeds.js`.
+ * agy runs to the root-realm `/easydev` RPC via `plugin/lib/agy-feeds.js`.
  */
 import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS } from './config.js'
 import { getService } from './ctx-service.js'
@@ -32,20 +32,20 @@ import { registerAgyFeed } from './lib/agy-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
 
-export const name = 'dsh-pure-role-delegation'
+export const name = 'easydev-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
 // and resolved through ctx.get() at call time.
-export const inject = ['tools', 'pureConfig', 'pureStateStore', 'pureService']
+export const inject = ['tools', 'easydevConfig', 'easydevStateStore', 'easydevService']
 export { DEFAULT_MAX_ACTIVE_SHARDS, REVIEW_ROLES, ROLE_TOOL_ALLOWLISTS, resolveRoleForArgs }
 
 export function createRoleDelegation(ctx, internals = {}) {
   let handles = internals.activeHandles ?? null
   const now = internals.now ?? (() => Date.now())
-  const presetId = internals.presetId ?? 'dsh-pure'
+  const presetId = internals.presetId ?? 'easydev'
   const maxActiveShardsOverride = internals.maxActiveShards ?? null
   if (maxActiveShardsOverride !== null
     && (!Number.isInteger(maxActiveShardsOverride) || maxActiveShardsOverride < 1 || maxActiveShardsOverride > 20)) {
-    throw new Error(`dsh-pure role-delegation: maxActiveShards must be an integer in 1..20, got ${String(maxActiveShardsOverride)}`)
+    throw new Error(`easydev role-delegation: maxActiveShards must be an integer in 1..20, got ${String(maxActiveShardsOverride)}`)
   }
   const pendingDispatches = new Map()
   const dispatchLocks = new Map()
@@ -62,12 +62,12 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   const getStore = () => {
-    const store = getService(ctx, 'pureStateStore')
-    if (!store) throw new Error('dsh-pure role-delegation: pureStateStore is unavailable (fail-closed)')
+    const store = getService(ctx, 'easydevStateStore')
+    if (!store) throw new Error('easydev role-delegation: easydevStateStore is unavailable (fail-closed)')
     return store
   }
 
-  // Share the per-store handle map owned by `pureStateStore`; never a module
+  // Share the per-store handle map owned by `easydevStateStore`; never a module
   // singleton, so overlapping plugin instances/reloads cannot clear each other.
   const getHandles = () => {
     if (handles) return handles
@@ -78,18 +78,18 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   const getConfig = () => {
-    const cfg = getService(ctx, 'pureConfig')
-    if (!cfg) throw new Error('dsh-pure role-delegation: pureConfig is unavailable')
+    const cfg = getService(ctx, 'easydevConfig')
+    if (!cfg) throw new Error('easydev role-delegation: easydevConfig is unavailable')
     return cfg
   }
 
-  const getPureService = () => {
-    const svc = getService(ctx, 'pureService')
-    if (!svc) throw new Error('dsh-pure role-delegation: pureService is unavailable')
+  const getEasyDevService = () => {
+    const svc = getService(ctx, 'easydevService')
+    if (!svc) throw new Error('easydev role-delegation: easydevService is unavailable')
     return svc
   }
 
-  const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getPureService, presetId })
+  const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId })
   /**
    * Current concrete binding of a role for a follow-up round: hot-reloaded
    * model / `totalTimeoutSec` take effect on the next round, and a
@@ -141,11 +141,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     const cfg = getConfig()
     const configured = typeof cfg.get === 'function' ? cfg.get()?.workflow?.maxActiveShards : undefined
     const value = configured ?? DEFAULT_MAX_ACTIVE_SHARDS
-    // Same 1..20 range as `normalizePureConfig`; only embedder/test fakes can
+    // Same 1..20 range as `normalizeEasyDevConfig`; only embedder/test fakes can
     // reach an out-of-range value here, and that fails closed instead of
     // silently falling back to the default cap.
     if (!Number.isInteger(value) || value < 1 || value > 20) {
-      throw new Error(`dsh-pure role-delegation: workflow.maxActiveShards must be an integer in 1..20, got ${String(value)}`)
+      throw new Error(`easydev role-delegation: workflow.maxActiveShards must be an integer in 1..20, got ${String(value)}`)
     }
     return value
   }
@@ -321,7 +321,7 @@ export function createRoleDelegation(ctx, internals = {}) {
 
   const handleGetConfig = () => {
     try {
-      const config = getPureService().getConfig()
+      const config = getEasyDevService().getConfig()
       return makeJsonToolResult({
         roles: config.roles,
         workflow: config.workflow,
@@ -330,7 +330,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       })
     } catch (error) {
       return makeToolError(
-        `Failed to read DSH-Pure config: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to read EasyDev config: ${error instanceof Error ? error.message : String(error)}`,
         'CONFIG_UNAVAILABLE',
       )
     }
@@ -354,7 +354,7 @@ export function apply(ctx) {
   const delegation = createRoleDelegation(ctx)
   const tools = getService(ctx, 'tools')
   const disposers = []
-  // Preset realm owns the agy runs; the root-realm `/dsh-pure` handler reads
+  // Preset realm owns the agy runs; the root-realm `/easydev` handler reads
   // them through the shared `lib/agy-feeds.js` module instance.
   const disposeAgyFeed = registerAgyFeed({
     listRuns: sessionId => delegation.listAgyRuns(sessionId),
@@ -363,13 +363,13 @@ export function apply(ctx) {
 
   // Reconcile non-terminal agy rows left by a previous Host process (best-effort).
   void Promise.resolve()
-    .then(() => getService(ctx, 'pureStateStore')?.abortStaleAgyRuns?.())
-    .catch(error => ctx.logger?.warn?.(`dsh-pure role-delegation: abortStaleAgyRuns failed: ${error instanceof Error ? error.message : String(error)}`))
+    .then(() => getService(ctx, 'easydevStateStore')?.abortStaleAgyRuns?.())
+    .catch(error => ctx.logger?.warn?.(`easydev role-delegation: abortStaleAgyRuns failed: ${error instanceof Error ? error.message : String(error)}`))
 
   // Register `agent/created` listener (serial awaited before step 1)
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
 
-  // Register the 9 tools: 5 role delegation tools + pure_get_config + agy_wait / agy_cancel / agy_continue
+  // Register the 9 tools: 5 role delegation tools + easydev_get_config + agy_wait / agy_cancel / agy_continue
   if (tools && typeof tools.register === 'function') {
     for (const definition of buildDelegationTools(delegation)) {
       disposers.push(tools.register(definition))
@@ -377,9 +377,9 @@ export function apply(ctx) {
   }
 
   if (typeof ctx.provide === 'function') {
-    ctx.provide('pureRoleDelegation', delegation)
+    ctx.provide('easydevRoleDelegation', delegation)
   } else {
-    ctx.pureRoleDelegation = delegation
+    ctx.easydevRoleDelegation = delegation
   }
 
   ctx.effect?.(() => () => {

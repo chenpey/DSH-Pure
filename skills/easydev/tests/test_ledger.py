@@ -1,4 +1,4 @@
-"""Regression tests for skills/puredev/scripts/ledger.py (pytest-style, stdlib only)."""
+"""Regression tests for skills/easydev/scripts/ledger.py (pytest-style, stdlib only)."""
 
 from __future__ import annotations
 

@@ -6,14 +6,14 @@ import {
   SETTINGS_REQUEST_MAX_BYTES,
   apply as applySettingsRpc,
 } from '../plugin/settings-rpc.js'
-import { normalizePureConfig } from '../plugin/config.js'
+import { normalizeEasyDevConfig } from '../plugin/config.js'
 import { listAgyFeeds, registerAgyFeed } from '../plugin/lib/agy-feeds.js'
 
 const ownerPeer = { principal: { kind: 'owner' } }
 const guestPeer = { principal: { kind: 'guest' } }
 
 function fakeService() {
-  let config = normalizePureConfig({})
+  let config = normalizeEasyDevConfig({})
   const calls = []
   return {
     calls,
@@ -23,7 +23,7 @@ function fakeService() {
     },
     async saveConfig(next) {
       calls.push('saveConfig')
-      config = normalizePureConfig(next)
+      config = normalizeEasyDevConfig(next)
       return { ...config, persisted: true }
     },
     async listModels() {
@@ -39,7 +39,7 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
 
   const denied = await handler('config/get', {}, new AbortController().signal, guestPeer)
   assert.equal(denied.ok, false)
-  assert.equal(denied.error.code, 'dsh-pure/forbidden')
+  assert.equal(denied.error.code, 'easydev/forbidden')
   assert.equal(service.calls.length, 0, 'non-owner calls must not touch configuration')
 
   const got = await handler('config/get', {}, new AbortController().signal, ownerPeer)
@@ -84,7 +84,7 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
 
   const badSave = await handler('config/save', { config: 'nope' }, new AbortController().signal, ownerPeer)
   assert.equal(badSave.ok, false)
-  assert.equal(badSave.error.code, 'dsh-pure/invalid-args')
+  assert.equal(badSave.error.code, 'easydev/invalid-args')
   const unknownRole = await handler('config/save', { config: { roles: { designer: {} } } }, new AbortController().signal, ownerPeer)
   assert.equal(unknownRole.ok, false)
   assert.match(unknownRole.error.message, /unknown role "designer"/)
@@ -95,7 +95,7 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
 
   const unknownMethod = await handler('config/delete', {}, new AbortController().signal, ownerPeer)
   assert.equal(unknownMethod.ok, false)
-  assert.equal(unknownMethod.error.code, 'dsh-pure/unknown-method')
+  assert.equal(unknownMethod.error.code, 'easydev/unknown-method')
 })
 
 test('settings RPC rejects oversized requests/responses and reports handler failures', async () => {
@@ -104,7 +104,7 @@ test('settings RPC rejects oversized requests/responses and reports handler fail
   const huge = { config: { padding: 'x'.repeat(SETTINGS_REQUEST_MAX_BYTES + 10) } }
   const tooBig = await handler('config/save', huge, new AbortController().signal, ownerPeer)
   assert.equal(tooBig.ok, false)
-  assert.equal(tooBig.error.code, 'dsh-pure/invalid-args')
+  assert.equal(tooBig.error.code, 'easydev/invalid-args')
 
   // A large multi-provider model catalog (~100 KiB) passes cleanly over settings RPC.
   const largeCatalog = createSettingsRpcHandler({
@@ -118,15 +118,15 @@ test('settings RPC rejects oversized requests/responses and reports handler fail
   })
   const tooLarge = await noisy('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(tooLarge.ok, false)
-  assert.equal(tooLarge.error.code, 'dsh-pure/response-too-large')
+  assert.equal(tooLarge.error.code, 'easydev/response-too-large')
 
   const failing = createSettingsRpcHandler({
-    getConfig() { throw new Error('pureConfig unavailable') },
+    getConfig() { throw new Error('easydevConfig unavailable') },
   })
   const failed = await failing('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(failed.ok, false)
-  assert.equal(failed.error.code, 'dsh-pure/request-failed')
-  assert.match(failed.error.message, /pureConfig unavailable/)
+  assert.equal(failed.error.code, 'easydev/request-failed')
+  assert.match(failed.error.message, /easydevConfig unavailable/)
 })
 
 test('models/list forwards refresh and rejects a non-boolean refresh', async () => {
@@ -146,7 +146,7 @@ test('models/list forwards refresh and rejects a non-boolean refresh', async () 
 
   const bad = await handler('models/list', { refresh: 'yes' }, new AbortController().signal, ownerPeer)
   assert.equal(bad.ok, false)
-  assert.equal(bad.error.code, 'dsh-pure/invalid-args')
+  assert.equal(bad.error.code, 'easydev/invalid-args')
   assert.match(bad.error.message, /refresh must be a boolean/u)
 })
 
@@ -161,7 +161,7 @@ test('config/save distinguishes non-object payload, bad config field, and extra 
 
   for (const res of [nonObjectPayload, missingConfig, nonObjectConfig, extraKeys]) {
     assert.equal(res.ok, false)
-    assert.equal(res.error.code, 'dsh-pure/invalid-args')
+    assert.equal(res.error.code, 'easydev/invalid-args')
   }
   assert.notEqual(nonObjectPayload.error.message, missingConfig.error.message)
   assert.equal(missingConfig.error.message, nonObjectConfig.error.message)
@@ -174,21 +174,21 @@ test('config/save distinguishes non-object payload, bad config field, and extra 
   // Offending key names in errors are bounded so hostile keys cannot flood logs/UI.
   const giantKey = `${'k'.repeat(5000)}secret-suffix`
   const manyExtra = await handler('config/save', { config: {}, [giantKey]: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: 1 }, new AbortController().signal, ownerPeer)
-  assert.equal(manyExtra.error.code, 'dsh-pure/invalid-args')
+  assert.equal(manyExtra.error.code, 'easydev/invalid-args')
   assert.ok(manyExtra.error.message.length < 500, 'extra key message must stay bounded')
   assert.ok(!manyExtra.error.message.includes('secret-suffix'))
 })
 
 test('settings RPC plugin registers the authenticated channel on connection.rpc.handle', async () => {
   const registered = []
-  const rootConfig = normalizePureConfig({})
+  const rootConfig = normalizeEasyDevConfig({})
   const services = new Map([
     ['connection', { rpc: { handle(channel, handler) { registered.push({ channel, handler }); return () => {} } } }],
-    ['pureConfig', {
+    ['easydevConfig', {
       get: () => rootConfig,
       async updateWithMeta(next, opts) {
         assert.equal(opts.persist, true)
-        return { config: normalizePureConfig(next), persisted: true }
+        return { config: normalizeEasyDevConfig(next), persisted: true }
       },
     }],
   ])
@@ -206,7 +206,7 @@ test('settings RPC plugin registers the authenticated channel on connection.rpc.
   applySettingsRpc(ctx)
   assert.equal(registered.length, 1)
   assert.equal(registered[0].channel, SETTINGS_RPC_CHANNEL)
-  assert.equal(SETTINGS_RPC_CHANNEL, '/dsh-pure')
+  assert.equal(SETTINGS_RPC_CHANNEL, '/easydev')
   const got = await registered[0].handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
   assert.equal(got.value.roles.designReview.provider, 'agy')
@@ -269,7 +269,7 @@ test('agy/list is owner-only and degrades to available:false when no feed is reg
       const payload = method === 'agy/list' ? { sessionId: 'sess-1' } : { sessionId: 'sess-1', runId: 'run-1' }
       const denied = await handler(method, payload, agySignal(), guestPeer)
       assert.equal(denied.ok, false)
-      assert.equal(denied.error.code, 'dsh-pure/forbidden')
+      assert.equal(denied.error.code, 'easydev/forbidden')
     }
     assert.deepEqual(touched, [], 'non-owner calls must not reach any agy feed')
   } finally {
@@ -287,7 +287,7 @@ test('agy/list is owner-only and degrades to available:false when no feed is reg
 
   const cancel = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-1' }, agySignal(), ownerPeer)
   assert.equal(cancel.ok, false)
-  assert.equal(cancel.error.code, 'dsh-pure/not-found')
+  assert.equal(cancel.error.code, 'easydev/not-found')
 })
 
 test('agy/list and agy/cancel validate their ids before touching any feed', async () => {
@@ -308,7 +308,7 @@ test('agy/list and agy/cancel validate their ids before touching any feed', asyn
     for (const payload of badList) {
       const res = await handler('agy/list', payload, agySignal(), ownerPeer)
       assert.equal(res.ok, false, `agy/list must reject ${JSON.stringify(payload)}`)
-      assert.equal(res.error.code, 'dsh-pure/invalid-args')
+      assert.equal(res.error.code, 'easydev/invalid-args')
       assert.equal(res.error.message, 'agy/list requires payload.sessionId to be a non-empty string')
     }
 
@@ -329,7 +329,7 @@ test('agy/list and agy/cancel validate their ids before touching any feed', asyn
     for (const payload of badCancel) {
       const res = await handler('agy/cancel', payload, agySignal(), ownerPeer)
       assert.equal(res.ok, false, `agy/cancel must reject ${JSON.stringify(payload)}`)
-      assert.equal(res.error.code, 'dsh-pure/invalid-args')
+      assert.equal(res.error.code, 'easydev/invalid-args')
       assert.equal(res.error.message, 'agy/cancel requires payload.sessionId and payload.runId to be non-empty strings')
     }
     assert.deepEqual(touched, [], 'invalid payloads must not reach any agy feed')
@@ -478,7 +478,7 @@ test('agy/cancel probes feeds in order, maps not-found and other failures', asyn
   try {
     const res = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-x' }, agySignal(), ownerPeer)
     assert.equal(res.ok, false)
-    assert.equal(res.error.code, 'dsh-pure/not-found')
+    assert.equal(res.error.code, 'easydev/not-found')
     assert.match(res.error.message, /run-x/u)
   } finally {
     disposeMissing()
@@ -492,7 +492,7 @@ test('agy/cancel probes feeds in order, maps not-found and other failures', asyn
   try {
     const res = await handler('agy/cancel', { sessionId: 'sess-1', runId: 'run-1' }, agySignal(), ownerPeer)
     assert.equal(res.ok, false)
-    assert.equal(res.error.code, 'dsh-pure/request-failed')
+    assert.equal(res.error.code, 'easydev/request-failed')
     assert.match(res.error.message, /不属于当前会话/u)
   } finally {
     disposeDenied()

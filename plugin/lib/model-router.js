@@ -302,7 +302,7 @@ export function isFailoverError(resultOrError) {
 }
 
 /**
- * Read-only per-role routing summary shared by `pure_get_config` and the
+ * Read-only per-role routing summary shared by `easydev_get_config` and the
  * settings RPC `config/get`. Direct roles are `null`; a role whose routing
  * cannot be evaluated reports `{ error }` so callers still succeed.
  */

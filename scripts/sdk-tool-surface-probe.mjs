@@ -12,12 +12,12 @@
  */
 import { writeFileSync } from 'node:fs'
 
-export const name = 'dsh-pure-sdk-tool-surface-probe'
+export const name = 'easydev-sdk-tool-surface-probe'
 export const inject = ['tools', 'agents']
 
 export function apply(ctx, config = {}) {
   const outFile = config?.outFile
-  const presetId = config?.presetId ?? 'dsh-pure'
+  const presetId = config?.presetId ?? 'easydev'
   if (typeof outFile !== 'string' || outFile.length === 0) return
 
   let started = false
@@ -149,12 +149,12 @@ export function apply(ctx, config = {}) {
       return { ok: false, error: 'commands service unavailable' }
     }
     const names = typeof commands.list === 'function'
-      ? commands.list(agent).map(item => item.name).filter(name => name.startsWith('pure-')).sort()
+      ? commands.list(agent).map(item => item.name).filter(name => name.startsWith('easydev-')).sort()
       : []
     const runs = [
-      ['pure-config', '/pure-config {"schemaVersion":1,"op":"get"}'],
-      ['pure-models', '/pure-models {"schemaVersion":1,"op":"list"}'],
-      ['pure-audit', '/pure-audit {"schemaVersion":1,"op":"audit"}'],
+      ['easydev-config', '/easydev-config {"schemaVersion":1,"op":"get"}'],
+      ['easydev-models', '/easydev-models {"schemaVersion":1,"op":"list"}'],
+      ['easydev-audit', '/easydev-audit {"schemaVersion":1,"op":"audit"}'],
     ]
     const commandsOut = {}
     for (const [name, line] of runs) {
@@ -173,7 +173,7 @@ export function apply(ctx, config = {}) {
     }
     // Probe config persistence through DSH's ConfigEditor as well.
     let configSave = null
-    const configExecution = await commands.execute(agent, '/pure-config {"schemaVersion":1,"op":"get"}', [], new AbortController().signal)
+    const configExecution = await commands.execute(agent, '/easydev-config {"schemaVersion":1,"op":"get"}', [], new AbortController().signal)
     let currentConfig = null
     try { currentConfig = JSON.parse(configExecution?.result?.text ?? '').data } catch {}
     let configProbe = null
@@ -186,7 +186,7 @@ export function apply(ctx, config = {}) {
         reviewTotalTimeoutSec: review?.totalTimeoutSec ?? null,
         hasBudgets: Object.hasOwn(currentConfig, 'budgets'),
       }
-      const saveExec = await commands.execute(agent, '/pure-config ' + JSON.stringify({ schemaVersion: 1, op: 'save', config: currentConfig }), [], new AbortController().signal)
+      const saveExec = await commands.execute(agent, '/easydev-config ' + JSON.stringify({ schemaVersion: 1, op: 'save', config: currentConfig }), [], new AbortController().signal)
       let parsedSave = null
       try { parsedSave = JSON.parse(saveExec?.result?.text ?? '') } catch {}
       configSave = { kind: saveExec?.result?.kind ?? null, ok: parsedSave?.ok ?? null, persisted: parsedSave?.data?.persisted ?? null, error: parsedSave?.error ?? null }
@@ -210,7 +210,7 @@ export function apply(ctx, config = {}) {
   ctx.on('agent/created', ({ agent }) => {
     if (started || !agent || typeof agent !== 'object') return
     started = true
-    // Run after the serial creation listeners (including dsh-pure policy and
+    // Run after the serial creation listeners (including easydev policy and
     // role-delegation restrictions) have settled.
     setTimeout(async () => {
       try {

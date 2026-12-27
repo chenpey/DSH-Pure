@@ -1,4 +1,4 @@
-<!-- dsh-pure:managed source=rules/base.md+rules/profile-fullstack.md -->
+<!-- easydev:managed source=rules/base.md+rules/profile-fullstack.md -->
 # 全局工作规则
 
 **最高原则：正确性与安全优于速度。** 冲突时以此为准。

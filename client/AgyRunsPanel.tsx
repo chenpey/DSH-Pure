@@ -1,5 +1,5 @@
 /**
- * DSH-Pure session-scoped Agy run list (`AgyRunsPanel.tsx`).
+ * EasyDev session-scoped Agy run list (`AgyRunsPanel.tsx`).
  *
  * Renders the session's in-flight and terminal agy runs as one expandable row
  * per run, mirroring the native 子智能体 rows (status dot, role, model, elapsed
@@ -202,58 +202,58 @@ export function AgyRunsPanel({
 
   if (!sessionId) {
     return (
-      <div className="dsh-pure-audit-empty">缺少会话 ID，无法读取 Agy 运行。</div>
+      <div className="easydev-audit-empty">缺少会话 ID，无法读取 Agy 运行。</div>
     )
   }
 
   const rows = [...running.map(runningRowView), ...history.map(historyRowView)]
 
   return (
-    <div className="dsh-pure-agy">
-      <div className="dsh-pure-audit-toolbar">
-        <span className="dsh-pure-section-hint">会话级 · 有在途运行时每 4 秒刷新，全部结束后自动停止</span>
-        <button type="button" className="dsh-pure-btn" disabled={busy} onClick={() => refresh()} aria-busy={busy}>
-          {busy && <span className="dsh-pure-spinner" aria-hidden="true" />}
+    <div className="easydev-agy">
+      <div className="easydev-audit-toolbar">
+        <span className="easydev-section-hint">会话级 · 有在途运行时每 4 秒刷新，全部结束后自动停止</span>
+        <button type="button" className="easydev-btn" disabled={busy} onClick={() => refresh()} aria-busy={busy}>
+          {busy && <span className="easydev-spinner" aria-hidden="true" />}
           {busy ? '刷新中...' : '刷新'}
         </button>
       </div>
 
       {error && (
-        <div role="alert" className="dsh-pure-alert dsh-pure-alert--error">
+        <div role="alert" className="easydev-alert easydev-alert--error">
           {error}
         </div>
       )}
 
       {snapshot?.available === false && (
-        <div className="dsh-pure-audit-empty">Agy 运行源不可用（预设未加载或正在重载）。</div>
+        <div className="easydev-audit-empty">Agy 运行源不可用（预设未加载或正在重载）。</div>
       )}
 
       {snapshot?.available !== false && snapshot !== null && rows.length === 0 && (
-        <div className="dsh-pure-audit-empty">暂无 Agy 运行</div>
+        <div className="easydev-audit-empty">暂无 Agy 运行</div>
       )}
 
       {rows.map(row => (
-        <details key={row.key} className="dsh-pure-agy-row">
-          <summary className="dsh-pure-agy-summary">
+        <details key={row.key} className="easydev-agy-row">
+          <summary className="easydev-agy-summary">
             <span
-              className={`dsh-pure-agy-status dsh-pure-agy-status--${statusKind(row.status)}`}
+              className={`easydev-agy-status easydev-agy-status--${statusKind(row.status)}`}
               role="img"
               aria-label={statusText(row.status)}
               title={statusText(row.status)}
             />
-            <span className="dsh-pure-agy-role">{roleLabel(row.role)}</span>
-            <span className="dsh-pure-agy-model">{row.model || '—'}</span>
+            <span className="easydev-agy-role">{roleLabel(row.role)}</span>
+            <span className="easydev-agy-model">{row.model || '—'}</span>
             {row.round !== null && row.round > 1 && (
-              <span className="dsh-pure-agy-round">第 {row.round} 轮</span>
+              <span className="easydev-agy-round">第 {row.round} 轮</span>
             )}
-            <span className="dsh-pure-agy-meta">
-              <span className="dsh-pure-agy-elapsed">{row.elapsedText}</span>
-              <span className="dsh-pure-agy-tools">工具 {row.toolCallCount}</span>
+            <span className="easydev-agy-meta">
+              <span className="easydev-agy-elapsed">{row.elapsedText}</span>
+              <span className="easydev-agy-tools">工具 {row.toolCallCount}</span>
             </span>
             {row.status === 'running' && (
               <button
                 type="button"
-                className="dsh-pure-btn"
+                className="easydev-btn"
                 disabled={cancelingId === row.runId}
                 onClick={(e) => {
                   // The button sits inside <summary>: stop the row from folding.
@@ -266,51 +266,51 @@ export function AgyRunsPanel({
               </button>
             )}
           </summary>
-          <div className="dsh-pure-agy-details">
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">生效模型</span>
-              <span className="dsh-pure-agy-detail-value">{effectModelText(row)}</span>
+          <div className="easydev-agy-details">
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">生效模型</span>
+              <span className="easydev-agy-detail-value">{effectModelText(row)}</span>
             </div>
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">拒绝授权</span>
-              <span className="dsh-pure-agy-detail-value">{row.deniedPermissionCount}</span>
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">拒绝授权</span>
+              <span className="easydev-agy-detail-value">{row.deniedPermissionCount}</span>
             </div>
             {(row.lastDeniedTarget || row.lastDeniedReason) && (
-              <div className="dsh-pure-agy-detail-line">
-                <span className="dsh-pure-agy-detail-label">最近拒绝</span>
-                <span className="dsh-pure-agy-detail-value">
+              <div className="easydev-agy-detail-line">
+                <span className="easydev-agy-detail-label">最近拒绝</span>
+                <span className="easydev-agy-detail-value">
                   {[row.lastDeniedTarget, row.lastDeniedReason].filter(Boolean).join(' — ')}
                 </span>
               </div>
             )}
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">错误码</span>
-              <span className="dsh-pure-agy-detail-value">{row.errorCode || '—'}</span>
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">错误码</span>
+              <span className="easydev-agy-detail-value">{row.errorCode || '—'}</span>
             </div>
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">runId</span>
-              <span className="dsh-pure-agy-detail-value">{row.runId}</span>
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">runId</span>
+              <span className="easydev-agy-detail-value">{row.runId}</span>
             </div>
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">轮次</span>
-              <span className="dsh-pure-agy-detail-value">{roundText(row)}</span>
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">轮次</span>
+              <span className="easydev-agy-detail-value">{roundText(row)}</span>
             </div>
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">状态</span>
-              <span className="dsh-pure-agy-detail-value">{statusText(row.status)}（{row.status}）</span>
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">状态</span>
+              <span className="easydev-agy-detail-value">{statusText(row.status)}（{row.status}）</span>
             </div>
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">开始 / 结束</span>
-              <span className="dsh-pure-agy-detail-value">{timeText(row.startedAt)} → {timeText(row.endedAt)}</span>
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">开始 / 结束</span>
+              <span className="easydev-agy-detail-value">{timeText(row.startedAt)} → {timeText(row.endedAt)}</span>
             </div>
-            <div className="dsh-pure-agy-detail-line">
-              <span className="dsh-pure-agy-detail-label">输出摘要</span>
-              <div className="dsh-pure-agy-detail-value">
+            <div className="easydev-agy-detail-line">
+              <span className="easydev-agy-detail-label">输出摘要</span>
+              <div className="easydev-agy-detail-value">
                 {row.outputSummary
                   ? (
                     <>
-                      <pre className="dsh-pure-agy-output">{row.outputSummary}</pre>
-                      {row.outputTruncated && <span className="dsh-pure-audit-sub">（摘要已截断）</span>}
+                      <pre className="easydev-agy-output">{row.outputSummary}</pre>
+                      {row.outputTruncated && <span className="easydev-audit-sub">（摘要已截断）</span>}
                     </>
                   )
                   : '—'}

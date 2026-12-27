@@ -1,5 +1,5 @@
 /**
- * Sensitive path detection (`.env*`, credential directories) for the DSH-Pure
+ * Sensitive path detection (`.env*`, credential directories) for the EasyDev
  * guard. Shared by the path tools, the bash guard and the result filter.
  */
 import { homedir } from 'node:os'

@@ -1,9 +1,9 @@
 /**
  * Cross-realm agy feed registry (`plugin/lib/agy-feeds.js`).
  *
- * `cordis.patch.yml` isolates `pureStateStore` / `pureService` /
- * `pureRoleDelegation` in the preset realm, so `ctx.get('pureStateStore')` in
- * the root realm is always undefined — yet the `/dsh-pure` RPC handler lives in
+ * `cordis.patch.yml` isolates `easydevStateStore` / `easydevService` /
+ * `easydevRoleDelegation` in the preset realm, so `ctx.get('easydevStateStore')` in
+ * the root realm is always undefined — yet the `/easydev` RPC handler lives in
  * the root realm (`plugin/settings-rpc.js`). Both realms import this module by
  * the same package-relative path, so they share ONE ESM module instance (the
  * same mechanism as `sharedAgyModelsState` in `plugin/lib/model-catalog.js`),

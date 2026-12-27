@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PureDev 任务账本：原子递增 d/r/尝试计数并校验上限（Python 3.9+）。
+"""EasyDev 任务账本：原子递增 d/r/尝试计数并校验上限（Python 3.9+）。
 
 账本 `ledger.json` 落在任务目录，由本脚本独占写入；主代理只调命令推进阶段，
 不再靠提示词记忆预算。默认软预算为 d/2、r/2 与同根因尝试 3 次（可通过
@@ -222,7 +222,7 @@ def bump(directory: str, kind: str, issue: str, note: str, verbose: bool) -> int
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="PureDev 任务账本（ledger.json）")
+    parser = argparse.ArgumentParser(description="EasyDev 任务账本（ledger.json）")
     sub = parser.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--verbose", action="store_true", help="输出全量账本与剩余额度（{ledger, remaining}）")

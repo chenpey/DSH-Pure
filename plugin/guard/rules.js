@@ -1,6 +1,6 @@
 /**
  * Redaction rule pack loading, integrity verification and text/JSON sanitizing
- * for the DSH-Pure guard.
+ * for the EasyDev guard.
  *
  * `guards/redaction-rules.json` (+ `.sha256`) is the single rule source; every
  * helper here is synchronous and free of Host/Cordis dependencies.
@@ -115,7 +115,7 @@ const VARIABLE_REF_RE = /^\$(?:\{[A-Za-z_][A-Za-z0-9_]*(?:[:?+-][^}]*)?\}|[A-Za-
 
 function compileRule(pattern) {
   if (!isPlainObject(pattern) || typeof pattern.name !== 'string' || typeof pattern.regex !== 'string') {
-    throw new Error('dsh-pure redaction rule has invalid shape')
+    throw new Error('easydev redaction rule has invalid shape')
   }
   const flags = typeof pattern.flags === 'string' ? pattern.flags : ''
   return Object.freeze({
@@ -150,29 +150,29 @@ const CONTEXTUAL_BARE_VALUE_SRC = [
  */
 function compileContextualSecret(spec) {
   if (!isPlainObject(spec) || typeof spec.name !== 'string' || spec.name.length === 0) {
-    throw new Error('dsh-pure contextual secret rule has invalid shape')
+    throw new Error('easydev contextual secret rule has invalid shape')
   }
   // The name becomes the `[REDACTED:<name>]` marker, which must keep the protected-range
   // shape (`[REDACTED:[^\]]+]`).
   if (/[[\]]/u.test(spec.name)) {
-    throw new Error('dsh-pure contextual secret name must not contain brackets')
+    throw new Error('easydev contextual secret name must not contain brackets')
   }
   if (!Array.isArray(spec.keyNames) || spec.keyNames.length === 0
     || spec.keyNames.some(name => typeof name !== 'string' || name.length === 0)) {
-    throw new Error('dsh-pure contextual secret keyNames are invalid')
+    throw new Error('easydev contextual secret keyNames are invalid')
   }
   // A capturing group inside a key name would shift the value capture indices below.
   if (spec.keyNames.some(name => /\((?!\?:)/u.test(name))) {
-    throw new Error('dsh-pure contextual secret keyNames must not contain capturing groups')
+    throw new Error('easydev contextual secret keyNames must not contain capturing groups')
   }
   if (!Number.isInteger(spec.minLength) || spec.minLength < 1) {
-    throw new Error('dsh-pure contextual secret minLength is invalid')
+    throw new Error('easydev contextual secret minLength is invalid')
   }
   // An empty ignore prefix would make `startsWith('')` true for every value and silently
   // disable the rule, so reject it.
   if (!Array.isArray(spec.ignoreValues)
     || spec.ignoreValues.some(value => typeof value !== 'string' || value.length === 0)) {
-    throw new Error('dsh-pure contextual secret ignoreValues are invalid')
+    throw new Error('easydev contextual secret ignoreValues are invalid')
   }
   // Key-name boundary: `.` is allowed in front so member key names (`this.api_key`,
   // `config.<key>`) are covered. `_` and `-` stay excluded from the lookbehind (they would
@@ -195,12 +195,12 @@ function compileContextualSecret(spec) {
 export function loadRulePack({ packFile = PACK_FILE, hashFile = HASH_FILE } = {}) {
   const raw = readFileSync(packFile)
   const hashLine = readFileSync(hashFile, 'utf8').trim().split(/\s+/u)[0].toLowerCase()
-  if (!/^[0-9a-f]{64}$/u.test(hashLine)) throw new Error('dsh-pure redaction pack hash file is invalid')
+  if (!/^[0-9a-f]{64}$/u.test(hashLine)) throw new Error('easydev redaction pack hash file is invalid')
   const digest = createHash('sha256').update(raw).digest('hex')
-  if (digest !== hashLine) throw new Error('dsh-pure redaction pack hash mismatch')
+  if (digest !== hashLine) throw new Error('easydev redaction pack hash mismatch')
   const data = JSON.parse(raw.toString('utf8'))
   if (data.version !== '1' || !Array.isArray(data.fixedPrefixPatterns) || !Array.isArray(data.contextualPatterns)) {
-    throw new Error('dsh-pure redaction pack has an unsupported schema/version')
+    throw new Error('easydev redaction pack has an unsupported schema/version')
   }
   const fixed = data.fixedPrefixPatterns.map(compileRule)
   const contextual = data.contextualPatterns.map(compileRule)

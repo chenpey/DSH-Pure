@@ -5,7 +5,7 @@ import test from 'node:test'
 import { composeAgyPrompt, extractReviewBar } from '../plugin/lib/role-prompt.js'
 import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
 
-const REFS = join(PACKAGE_ROOT, 'skills', 'puredev', 'references')
+const REFS = join(PACKAGE_ROOT, 'skills', 'easydev', 'references')
 const REVIEW_BAR_SOURCE = join(REFS, 'review-bar.md')
 const PROMPTS_DIR = join(PACKAGE_ROOT, 'plugin', 'lib', 'prompts')
 const CATEGORIES = ['functional', 'data', 'reliability', 'security', 'performance', 'architecture', 'compatibility', 'safeguard']
@@ -65,7 +65,7 @@ test('review template injects the shared standard into composed agy prompts inst
 
 test('role-review.md is merged into review-bar.md and no reference is left dangling', () => {
   assert.equal(existsSync(join(REFS, 'role-review.md')), false)
-  const docs = [...readdirSync(REFS).map(name => join(REFS, name)), join(PACKAGE_ROOT, 'skills', 'puredev', 'README.md'), join(PACKAGE_ROOT, 'skills', 'puredev', 'SKILL.md')]
+  const docs = [...readdirSync(REFS).map(name => join(REFS, name)), join(PACKAGE_ROOT, 'skills', 'easydev', 'README.md'), join(PACKAGE_ROOT, 'skills', 'easydev', 'SKILL.md')]
   for (const file of docs) {
     assert.doesNotMatch(readFileSync(file, 'utf8'), /role-review\.md/u, file)
   }

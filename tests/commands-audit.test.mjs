@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createStateStore } from '../plugin/state-store.js'
-import { createPureService, AUDIT_TARGET_BYTES } from '../plugin/pure-service.js'
+import { createEasyDevService, AUDIT_TARGET_BYTES } from '../plugin/easydev-service.js'
 import { apply as applyCommands, COMMAND_NAME_RE, MAX_INPUT_BYTES, MAX_RESULT_BYTES } from '../plugin/commands.js'
 
 function createMemoryStorage() {
@@ -34,31 +34,31 @@ test('commands register legal names, set recordInput=false on all three, and enf
     logger: { warn() {} },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx, {
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx, {
     listAgyModels: () => ({ available: true, models: ['gemini-helium-high'], error: null }),
   }))
   applyCommands(ctx)
 
-  assert.deepEqual([...registered.keys()].sort(), ['pure-audit', 'pure-config', 'pure-models'])
+  assert.deepEqual([...registered.keys()].sort(), ['easydev-audit', 'easydev-config', 'easydev-models'])
   for (const [cmdName, def] of registered) {
     assert.match(cmdName, COMMAND_NAME_RE)
     assert.equal(def.recordInput, false, `${cmdName} must set recordInput: false`)
   }
 
-  // pure-config get
-  const cfgRes = await registered.get('pure-config').execute(null, JSON.stringify({ schemaVersion: 1, op: 'get' }))
+  // easydev-config get
+  const cfgRes = await registered.get('easydev-config').execute(null, JSON.stringify({ schemaVersion: 1, op: 'get' }))
   const cfgParsed = JSON.parse(cfgRes.text)
   assert.equal(cfgParsed.schemaVersion, 1)
   assert.equal(cfgParsed.ok, true)
   assert.equal(cfgParsed.data.roles.dev.provider, 'inherit')
 
-  // pure-config invalid version rejected
-  const badRes = await registered.get('pure-config').execute(null, JSON.stringify({ schemaVersion: 99, op: 'get' }))
+  // easydev-config invalid version rejected
+  const badRes = await registered.get('easydev-config').execute(null, JSON.stringify({ schemaVersion: 99, op: 'get' }))
   assert.equal(JSON.parse(badRes.text).ok, false)
 
-  // pure-models separates DSH authorized models and Antigravity CLI models
-  const mdlRes = await registered.get('pure-models').execute(null, '')
+  // easydev-models separates DSH authorized models and Antigravity CLI models
+  const mdlRes = await registered.get('easydev-models').execute(null, '')
   const mdlParsed = JSON.parse(mdlRes.text)
   assert.equal(mdlParsed.ok, true)
   assert.equal(mdlParsed.data.dshAuthorized[0].model, 'deepseek-flash')
@@ -68,12 +68,12 @@ test('commands register legal names, set recordInput=false on all three, and enf
   ])
   assert.ok(!mdlParsed.data.dshCatalog.some(entry => entry.provider === 'agy'), 'agy models must not mix into dshCatalog')
   // `refresh` must be a boolean, same contract as `models/list`.
-  const badRefresh = JSON.parse((await registered.get('pure-models').execute(null, JSON.stringify({ schemaVersion: 1, op: 'list', refresh: 'yes' }))).text)
+  const badRefresh = JSON.parse((await registered.get('easydev-models').execute(null, JSON.stringify({ schemaVersion: 1, op: 'list', refresh: 'yes' }))).text)
   assert.equal(badRefresh.ok, false)
   assert.match(badRefresh.error, /refresh/u)
 })
 
-test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristic breakdown, omits raw text, and stays <=4 KiB', async () => {
+test('easydev-audit aggregates from ctx.tokenMeter + child sessions, marks heuristic breakdown, omits raw text, and stays <=4 KiB', async () => {
   const registered = new Map()
   const storage = createMemoryStorage()
   const SECRET_PROMPT = 'SUPER_SECRET_USER_PROMPT_DO_NOT_LEAK'
@@ -118,14 +118,14 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   }
   applyConfig(ctx, DEFAULT_CONFIG)
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
+  services.set('easydevStateStore', store)
   await store.reserveSubagent({ childId: 'child-dev-1', parentSessionId: 'main-sess-1', role: 'dev', allowedTools: ['edit'] })
   await store.updateSubagentStatus('child-dev-1', 'completed')
 
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
-  const res = await registered.get('pure-audit').execute({ id: 'main-sess-1', session: mainSession }, '')
+  const res = await registered.get('easydev-audit').execute({ id: 'main-sess-1', session: mainSession }, '')
   assert.ok(Buffer.byteLength(res.text, 'utf8') <= AUDIT_TARGET_BYTES, 'audit payload should fit within 4 KiB target')
   assert.ok(Buffer.byteLength(res.text, 'utf8') <= MAX_RESULT_BYTES)
   assert.ok(!res.text.includes(SECRET_PROMPT), 'audit must never leak raw prompt/args')
@@ -166,7 +166,7 @@ test('pure-audit aggregates from ctx.tokenMeter + child sessions, marks heuristi
   assert.equal(parsed.data.hasDevWithoutReview, true)
 })
 
-test('pure-config save rejects null/malformed payloads and surfaces persisted=false without configEditor', async () => {
+test('easydev-config save rejects null/malformed payloads and surfaces persisted=false without configEditor', async () => {
   const registered = new Map()
   const services = new Map([
     ['storage', createMemoryStorage()],
@@ -180,11 +180,11 @@ test('pure-config save rejects null/malformed payloads and surfaces persisted=fa
     logger: { warn() {} },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
-  const saveCmd = registered.get('pure-config')
+  const saveCmd = registered.get('easydev-config')
   const nullRes = JSON.parse((await saveCmd.execute(null, JSON.stringify({ schemaVersion: 1, op: 'save', config: null }))).text)
   assert.equal(nullRes.ok, false)
 
@@ -200,7 +200,7 @@ test('pure-config save rejects null/malformed payloads and surfaces persisted=fa
   assert.equal(okRes.data.persisted, false)
 })
 
-test('pure-audit reports wallDurationMs and missingSessions when child session is unavailable', async () => {
+test('easydev-audit reports wallDurationMs and missingSessions when child session is unavailable', async () => {
   const registered = new Map()
   const storage = createMemoryStorage()
   const services = new Map([
@@ -217,14 +217,14 @@ test('pure-audit reports wallDurationMs and missingSessions when child session i
   }
   applyConfig(ctx, DEFAULT_CONFIG)
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
+  services.set('easydevStateStore', store)
   await store.reserveSubagent({ childId: 'child-missing-1', parentSessionId: 'main-2', role: 'scout', allowedTools: ['read'] })
   await store.updateSubagentStatus('child-missing-1', 'completed')
 
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
-  const res = JSON.parse((await registered.get('pure-audit').execute({ id: 'main-2', session: { id: 'main-2', events: [] } }, '')).text)
+  const res = JSON.parse((await registered.get('easydev-audit').execute({ id: 'main-2', session: { id: 'main-2', events: [] } }, '')).text)
   assert.equal(res.ok, true)
   assert.equal(res.data.byRole.scout.runs, 1)
   assert.equal(res.data.byRole.scout.missingSessions, 1)
@@ -232,7 +232,7 @@ test('pure-audit reports wallDurationMs and missingSessions when child session i
 })
 
 
-test('pure-audit handles missing session without invoking tokenMeter and marks mainSessionMissing', async () => {
+test('easydev-audit handles missing session without invoking tokenMeter and marks mainSessionMissing', async () => {
   const registered = new Map()
   let tokenMeterCalls = 0
   const services = new Map([
@@ -250,18 +250,18 @@ test('pure-audit handles missing session without invoking tokenMeter and marks m
     on() {}, effect() {}, logger: { warn() {} },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
-  const res = JSON.parse((await registered.get('pure-audit').execute(null, '')).text)
+  const res = JSON.parse((await registered.get('easydev-audit').execute(null, '')).text)
   assert.equal(res.ok, true)
   assert.equal(tokenMeterCalls, 0)
   assert.equal(res.data.mainSessionMissing, true)
   assert.equal(res.data.tokenSource, 'unavailable')
 })
 
-test('pure-config save rejects incomplete/unknown config and reports persisted=true when configEditor persists', async () => {
+test('easydev-config save rejects incomplete/unknown config and reports persisted=true when configEditor persists', async () => {
   const registered = new Map()
   const edits = []
   const services = new Map([
@@ -275,10 +275,10 @@ test('pure-config save rejects incomplete/unknown config and reports persisted=t
     on() {}, effect() {}, logger: { warn() {} },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
-  const saveCmd = registered.get('pure-config')
+  const saveCmd = registered.get('easydev-config')
   const call = async config => JSON.parse((await saveCmd.execute(null, JSON.stringify({ schemaVersion: 1, op: 'save', config }))).text)
 
   const incomplete = await call({ roles: DEFAULT_CONFIG.roles })
@@ -308,14 +308,14 @@ test('pure-config save rejects incomplete/unknown config and reports persisted=t
   assert.equal(edits.length, 1)
 })
 
-test('pure-models marks catalog fallback source while allowlist validation stays fail-closed', async () => {
+test('easydev-models marks catalog fallback source while allowlist validation stays fail-closed', async () => {
   const services = new Map([
     ['storage', createMemoryStorage()],
     ['modelCatalog', { list: async () => [{ provider: 'p', model: 'm' }] }],
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
   const listed = await svc.listModels()
   assert.equal(listed.dshAuthorizedSource, 'catalog_fallback')
   assert.equal(listed.dshAuthorized.length, 1)
@@ -324,7 +324,7 @@ test('pure-models marks catalog fallback source while allowlist validation stays
 })
 
 
-test('pure-models returns the full model catalog without truncating and bounds agy CLI errors', async () => {
+test('easydev-models returns the full model catalog without truncating and bounds agy CLI errors', async () => {
   const longName = 'x'.repeat(60)
   const catalogGroups = [{
     id: 'magpie',
@@ -342,7 +342,7 @@ test('pure-models returns the full model catalog without truncating and bounds a
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, {
+  const svc = createEasyDevService(ctx, {
     listAgyModels: () => ({ available: false, models: [], error: 'E'.repeat(5000) }),
   })
 
@@ -354,7 +354,7 @@ test('pure-models returns the full model catalog without truncating and bounds a
   assert.ok(listed.agyStatus.error.endsWith('…'))
 
   // A rejecting listAgyModels provider must degrade to agyStatus.available=false instead of failing models/list.
-  const svcErr = createPureService(ctx, {
+  const svcErr = createEasyDevService(ctx, {
     listAgyModels: async () => { throw new Error('agy binary crashed') },
   })
   const degraded = await svcErr.listModels()
@@ -422,7 +422,7 @@ test('pure-models returns the full model catalog without truncating and bounds a
   assert.deepEqual(parseAgyModelsOutput('gemini-4-neon-high\tGemini Neon (High)'), parseAgyModelEntries('gemini-4-neon-high\tGemini Neon (High)').map(e => e.model))
 
   // Live probe labels feed agyCatalog.modelName while agyStatus stays a slug list.
-  const labeled = createPureService(ctx, {
+  const labeled = createEasyDevService(ctx, {
     listAgyModels: () => ({
       available: true,
       models: ['gemini-4-neon-high', 'bare-slug'],
@@ -449,10 +449,10 @@ test('commands enforce the 32 KiB hard cap with a structured error envelope', as
     on() {}, effect() {}, logger: { warn() {} },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
-  const svc = services.get('pureConfig')
+  const svc = services.get('easydevConfig')
   const huge = {
     ...DEFAULT_CONFIG,
     roles: {
@@ -461,7 +461,7 @@ test('commands enforce the 32 KiB hard cap with a structured error envelope', as
     },
   }
   await svc.update(huge, { persist: false })
-  const res = JSON.parse((await registered.get('pure-config').execute(null, JSON.stringify({ schemaVersion: 1, op: 'get' }))).text)
+  const res = JSON.parse((await registered.get('easydev-config').execute(null, JSON.stringify({ schemaVersion: 1, op: 'get' }))).text)
   assert.equal(res.ok, false)
   assert.match(res.error, /hard cap/)
   assert.ok(Buffer.byteLength(JSON.stringify(res)) < MAX_RESULT_BYTES)
@@ -475,8 +475,8 @@ test('commands expose the DSH rc.5 handler(invocation) contract alongside the en
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx, { activeHandles: new Map() }))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
   for (const [name, def] of registered) {
@@ -484,7 +484,7 @@ test('commands expose the DSH rc.5 handler(invocation) contract alongside the en
     assert.equal(def.recordInput, false)
   }
   const agent = { id: 'sess-handler', session: { id: 'sess-handler', events: [] } }
-  const ok = await registered.get('pure-config').handler({
+  const ok = await registered.get('easydev-config').handler({
     commandId: 'cmd-1',
     agent,
     rawInput: JSON.stringify({ schemaVersion: 1, op: 'get' }),
@@ -494,7 +494,7 @@ test('commands expose the DSH rc.5 handler(invocation) contract alongside the en
   assert.equal(ok.kind, 'success')
   assert.equal(JSON.parse(ok.text).ok, true)
 
-  const bad = await registered.get('pure-config').handler({
+  const bad = await registered.get('easydev-config').handler({
     commandId: 'cmd-2',
     agent,
     rawInput: '{not json',
@@ -506,7 +506,7 @@ test('commands expose the DSH rc.5 handler(invocation) contract alongside the en
   assert.equal(typeof bad.text, 'string')
 })
 
-test('pure-models uses DSH rc.5 subagentModelSelection.allowedRoutes and fail-closes when disabled', async () => {
+test('easydev-models uses DSH rc.5 subagentModelSelection.allowedRoutes and fail-closes when disabled', async () => {
   let routes = [{ provider: 'deepseek-official', model: 'deepseek-flash' }]
   const services = new Map([
     ['storage', createMemoryStorage()],
@@ -514,7 +514,7 @@ test('pure-models uses DSH rc.5 subagentModelSelection.allowedRoutes and fail-cl
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: ['agy-m'], error: null }) })
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: ['agy-m'], error: null }) })
 
   const listed = await svc.listModels()
   assert.equal(listed.dshAuthorizedSource, 'allowlist')
@@ -527,7 +527,7 @@ test('pure-models uses DSH rc.5 subagentModelSelection.allowedRoutes and fail-cl
   assert.equal((await svc.validateDshModelAllowlist('deepseek-official', 'deepseek-flash')).ok, false)
 })
 
-test('pure-models mirrors official subagent model options from modelController.catalog and the live allowlist', async () => {
+test('easydev-models mirrors official subagent model options from modelController.catalog and the live allowlist', async () => {
   let routes = [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214' }]
   const services = new Map([
     ['storage', createMemoryStorage()],
@@ -557,7 +557,7 @@ test('pure-models mirrors official subagent model options from modelController.c
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
 
   const listed = await svc.listModels()
   assert.equal(listed.dshSelectionEnabled, true)
@@ -585,7 +585,7 @@ test('pure-models mirrors official subagent model options from modelController.c
   assert.equal(disabled.dshCatalog.length, 3)
 })
 
-test('pure-models falls back to the llm registry when modelController.catalog is unavailable', async () => {
+test('easydev-models falls back to the llm registry when modelController.catalog is unavailable', async () => {
   const services = new Map([
     ['storage', createMemoryStorage()],
     ['modelController', { catalog: async () => { throw new Error('boom') } }],
@@ -600,7 +600,7 @@ test('pure-models falls back to the llm registry when modelController.catalog is
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
 
   const listed = await svc.listModels()
   assert.equal(listed.dshCatalogSource, 'llm')
@@ -613,7 +613,7 @@ test('pure-models falls back to the llm registry when modelController.catalog is
   }])
 })
 
-test('pure-models caches agy models for 30s and deduplicates concurrent refreshes', async () => {
+test('easydev-models caches agy models for 30s and deduplicates concurrent refreshes', async () => {
   let calls = 0
   let clock = 1_000_000
   let releaseFirst
@@ -621,7 +621,7 @@ test('pure-models caches agy models for 30s and deduplicates concurrent refreshe
   const services = new Map([['storage', createMemoryStorage()]])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, {
+  const svc = createEasyDevService(ctx, {
     now: () => clock,
     agyModelsTtlMs: 30_000,
     listAgyModels: async () => {
@@ -652,12 +652,12 @@ test('pure-models caches agy models for 30s and deduplicates concurrent refreshe
   assert.deepEqual(r4.agyStatus.models, ['agy-2'])
 })
 
-test('pure-models retries after an unavailable agy result instead of caching the failure', async () => {
+test('easydev-models retries after an unavailable agy result instead of caching the failure', async () => {
   let calls = 0
   const services = new Map([['storage', createMemoryStorage()]])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createPureService(ctx, {
+  const svc = createEasyDevService(ctx, {
     now: () => 1_000_000,
     agyModelsTtlMs: 30_000,
     listAgyModels: async () => {
@@ -679,9 +679,9 @@ test('pure-models retries after an unavailable agy result instead of caching the
   assert.deepEqual(cached.agyStatus.models, ['agy-ready'])
 })
 
-test('pure-models persists agy models to disk, skips the probe across instances, and re-probes on refresh', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-agy-'))
-  const cachePath = join(dir, 'cache', 'dsh-pure', 'agy-models.json')
+test('easydev-models persists agy models to disk, skips the probe across instances, and re-probes on refresh', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-agy-'))
+  const cachePath = join(dir, 'cache', 'easydev', 'agy-models.json')
   const ctxFor = () => {
     const services = new Map([['storage', createMemoryStorage()]])
     return { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
@@ -689,7 +689,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
   const makeService = ({ now, calls }) => {
     const ctx = ctxFor()
     applyConfig(ctx, DEFAULT_CONFIG)
-    return createPureService(ctx, {
+    return createEasyDevService(ctx, {
       now,
       agyModelsTtlMs: 30_000,
       agyModelsCachePath: cachePath,
@@ -753,7 +753,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
 
     // A failed probe never overwrites the cached catalog.
     writeFileSync(cachePath, JSON.stringify({ savedAt: clock, models: ['agy-last-good'] }), 'utf8')
-    const broken = createPureService(ctxFor(), {
+    const broken = createEasyDevService(ctxFor(), {
       now: () => clock,
       agyModelsTtlMs: 30_000,
       agyModelsCachePath: cachePath,
@@ -764,8 +764,8 @@ test('pure-models persists agy models to disk, skips the probe across instances,
     assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')).models, ['agy-last-good'], 'a failed refresh keeps the last good cache')
 
     // `agyModelsTtlMs: 0` disables caching entirely (no read, no write).
-    const cacheless = join(dir, 'cache', 'dsh-pure', 'cacheless.json')
-    const noCache = createPureService(ctxFor(), {
+    const cacheless = join(dir, 'cache', 'easydev', 'cacheless.json')
+    const noCache = createEasyDevService(ctxFor(), {
       now: () => clock,
       agyModelsTtlMs: 0,
       agyModelsCachePath: cacheless,
@@ -778,7 +778,7 @@ test('pure-models persists agy models to disk, skips the probe across instances,
   }
 })
 
-test('pure-audit reads DSH SessionEvent shapes, sessionProjections usage, and cold sessions via sessionQuery', async () => {
+test('easydev-audit reads DSH SessionEvent shapes, sessionProjections usage, and cold sessions via sessionQuery', async () => {
   const registered = new Map()
   const storage = createMemoryStorage()
   const mainEvents = [
@@ -815,13 +815,13 @@ test('pure-audit reads DSH SessionEvent shapes, sessionProjections usage, and co
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
+  services.set('easydevStateStore', store)
   await store.reserveSubagent({ childId: 'cold-child', parentSessionId: 'main-rc5', role: 'dev', allowedTools: ['read'] })
   await store.updateSubagentStatus('cold-child', 'completed')
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
-  const res = await registered.get('pure-audit').handler({
+  const res = await registered.get('easydev-audit').handler({
     commandId: 'audit-1',
     agent: { id: 'main-rc5', session: mainSession },
     rawInput: '',
@@ -842,7 +842,7 @@ test('pure-audit reads DSH SessionEvent shapes, sessionProjections usage, and co
   assert.ok(!res.text.includes('DO_NOT_LEAK'))
 })
 
-test('pure-audit reads cold child observations with bounded concurrency and releases every lease', async () => {
+test('easydev-audit reads cold child observations with bounded concurrency and releases every lease', async () => {
   let active = 0
   let maxActive = 0
   const disposed = []
@@ -870,14 +870,14 @@ test('pure-audit reads cold child observations with bounded concurrency and rele
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   const store = createStateStore(ctx, { activeHandles: new Map() })
-  services.set('pureStateStore', store)
+  services.set('easydevStateStore', store)
   for (let i = 0; i < 8; i++) {
     const childId = `child-conc-${i}`
     await store.reserveSubagent({ childId, parentSessionId: 'main-conc', role: 'dev', allowedTools: ['read'] })
     await store.updateSubagentStatus(childId, 'completed')
   }
 
-  const svc = createPureService(ctx)
+  const svc = createEasyDevService(ctx)
   const audit = await svc.getAudit('main-conc')
   assert.equal(audit.byRole.dev.runs, 8)
   assert.equal(audit.byRole.dev.missingSessions, 0)
@@ -914,7 +914,7 @@ test('optional service lookup uses ctx.get and never touches uninjected Cordis p
     },
   })
 
-  const svc = createPureService(ctx, { listAgyModels: () => ({ available: false, models: [], error: 'not installed' }) })
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: false, models: [], error: 'not installed' }) })
   const models = await svc.listModels()
   assert.equal(models.dshAuthorizedSource, 'unavailable', 'missing optional modelCatalog must resolve to unavailable')
   assert.equal((await svc.validateDshModelAllowlist('p', 'm')).ok, false)
@@ -925,7 +925,7 @@ test('optional service lookup uses ctx.get and never touches uninjected Cordis p
   assert.ok(Array.isArray(await store.listSubagentsByParent('p')))
 })
 
-test('pure-audit reports delegation rows newest-first and clears hasDevWithoutReview only after a completed review', async () => {
+test('easydev-audit reports delegation rows newest-first and clears hasDevWithoutReview only after a completed review', async () => {
   const registered = new Map()
   const storage = createMemoryStorage()
   const services = new Map([
@@ -937,7 +937,7 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
   applyConfig(ctx, DEFAULT_CONFIG)
   let clock = 1_000_000
   const store = createStateStore(ctx, { activeHandles: new Map(), now: () => clock })
-  services.set('pureStateStore', store)
+  services.set('easydevStateStore', store)
 
   await store.reserveSubagent({
     childId: 'child-dev-1',
@@ -951,17 +951,17 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
   clock += 1000
   await store.reserveAgyRun({
     runId: 'agy-design-1',
-    runDir: '/tmp/dsh-pure-audit-design',
+    runDir: '/tmp/easydev-audit-design',
     parentSessionId: 'main-del',
     role: 'design',
     model: 'design-x-high',
   })
   await store.updateAgyRun('agy-design-1', { status: 'running' })
 
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
   const runAudit = async () => JSON.parse(
-    (await registered.get('pure-audit').execute({ id: 'main-del', session: { id: 'main-del', events: [] } }, '')).text,
+    (await registered.get('easydev-audit').execute({ id: 'main-del', session: { id: 'main-del', events: [] } }, '')).text,
   )
 
   const before = await runAudit()
@@ -998,7 +998,7 @@ test('pure-audit reports delegation rows newest-first and clears hasDevWithoutRe
 test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation with a later stage-matched completed review', async () => {
   const auditFor = async (childRecords, pureagyRecords = []) => {
     const services = new Map([
-      ['pureStateStore', {
+      ['easydevStateStore', {
         listSubagentsByParent: async () => childRecords,
         listAgyRunsByParent: async () => pureagyRecords,
       }],
@@ -1006,7 +1006,7 @@ test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation wit
     ])
     const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
     applyConfig(ctx, DEFAULT_CONFIG)
-    return createPureService(ctx).getAudit('main-pair')
+    return createEasyDevService(ctx).getAudit('main-pair')
   }
   const child = (childId, role, status, createdAt) => ({ childId, role, status, createdAt })
   const run = (runId, role, status, createdAt) => ({ runId, role, status, createdAt })
@@ -1152,7 +1152,7 @@ test('hasDevWithoutReview pairs the newest non-aborted dev/design delegation wit
   assert.equal(failedSubagentDesign.hasDevWithoutReview, true, 'the exemption is scoped to pureagy design runs')
 })
 
-test('pure-audit ignores failed/canceled pureagy design runs stored in the real state store', async () => {
+test('easydev-audit ignores failed/canceled pureagy design runs stored in the real state store', async () => {
   const registered = new Map()
   const services = new Map([
     ['storage', createMemoryStorage()],
@@ -1163,7 +1163,7 @@ test('pure-audit ignores failed/canceled pureagy design runs stored in the real 
   applyConfig(ctx, DEFAULT_CONFIG)
   let clock = 2_000_000
   const store = createStateStore(ctx, { activeHandles: new Map(), now: () => clock })
-  services.set('pureStateStore', store)
+  services.set('easydevStateStore', store)
 
   await store.reserveSubagent({
     childId: 'child-dev-1',
@@ -1187,17 +1187,17 @@ test('pure-audit ignores failed/canceled pureagy design runs stored in the real 
   clock += 1000
   await store.reserveAgyRun({
     runId: 'agy-design-dead',
-    runDir: '/tmp/dsh-pure-audit-dead-design',
+    runDir: '/tmp/easydev-audit-dead-design',
     parentSessionId: 'main-design-dead',
     role: 'design',
     model: 'design-x-high',
   })
   await store.updateAgyRun('agy-design-dead', { status: 'failed' })
 
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
   const audit = JSON.parse(
-    (await registered.get('pure-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
+    (await registered.get('easydev-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
   )
   assert.equal(audit.ok, true)
   assert.equal(audit.data.delegations[0].id, 'agy-design-dead', 'the newest record still heads the delegation summary')
@@ -1207,15 +1207,15 @@ test('pure-audit ignores failed/canceled pureagy design runs stored in the real 
   // Flipping the same run to `completed` (a real design to review) reopens it.
   await store.updateAgyRun('agy-design-dead', { status: 'completed' })
   const reviewed = JSON.parse(
-    (await registered.get('pure-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
+    (await registered.get('easydev-audit').execute({ id: 'main-design-dead', session: { id: 'main-design-dead', events: [] } }, '')).text,
   )
   assert.equal(reviewed.data.hasDevWithoutReview, true, 'a completed design run with only a dev review still needs a design review')
 })
 
-test('pure-audit caps delegation rows at 12, sorts undated records last, and trims detail before aggregate stats', async () => {
+test('easydev-audit caps delegation rows at 12, sorts undated records last, and trims detail before aggregate stats', async () => {
   const auditFor = async ({ childRecords, pureagyRecords, mainEvents = [] }) => {
     const services = new Map([
-      ['pureStateStore', {
+      ['easydevStateStore', {
         listSubagentsByParent: async () => childRecords,
         listAgyRunsByParent: async () => pureagyRecords,
       }],
@@ -1223,7 +1223,7 @@ test('pure-audit caps delegation rows at 12, sorts undated records last, and tri
     ])
     const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
     applyConfig(ctx, DEFAULT_CONFIG)
-    return createPureService(ctx).getAudit('main-cap')
+    return createEasyDevService(ctx).getAudit('main-cap')
   }
 
   // 16 dated runs + 1 undated record: the cap keeps the 12 newest, so the
@@ -1316,7 +1316,7 @@ test('subagentModelSelection.allowedRoutes takes priority over legacy subagents 
     applyConfig(ctx, DEFAULT_CONFIG)
     // Stub the agy probe: this case only asserts the DSH allowlist, and a real
     // `agy models` run would spawn a ~4s network probe against the user's cache.
-    return createPureService(ctx, { listAgyModels: async () => ({ available: true, models: ['agy-stub'], error: null }) })
+    return createEasyDevService(ctx, { listAgyModels: async () => ({ available: true, models: ['agy-stub'], error: null }) })
   }
 
   const svcEnabled = makeCtx(() => [{ provider: 'official', model: 'only-authorized' }])
@@ -1345,11 +1345,11 @@ test('commands enforce MAX_INPUT_BYTES UTF-8 byte cap before JSON.parse with str
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  services.set('pureStateStore', createStateStore(ctx))
-  services.set('pureService', createPureService(ctx))
+  services.set('easydevStateStore', createStateStore(ctx))
+  services.set('easydevService', createEasyDevService(ctx))
   applyCommands(ctx)
 
-  const cmd = registered.get('pure-config')
+  const cmd = registered.get('easydev-config')
   // Exactly MAX_INPUT_BYTES UTF-8 (multi-byte CJK padding inside valid JSON) is accepted.
   const baseObj = '{"schemaVersion":1,"op":"get","pad":""}'
   const baseBytes = Buffer.byteLength(baseObj, 'utf8')
@@ -1371,9 +1371,9 @@ test('commands enforce MAX_INPUT_BYTES UTF-8 byte cap before JSON.parse with str
   assert.match(badRes.error, new RegExp(`exceeded ${MAX_INPUT_BYTES} bytes`))
 })
 
-test('pure-models keeps agy model labels across a disk-cache round trip and tolerates legacy caches', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-agy-label-'))
-  const cachePath = join(dir, 'cache', 'dsh-pure', 'agy-models.json')
+test('easydev-models keeps agy model labels across a disk-cache round trip and tolerates legacy caches', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-agy-label-'))
+  const cachePath = join(dir, 'cache', 'easydev', 'agy-models.json')
   const ctxFor = () => {
     const services = new Map([['storage', createMemoryStorage()]])
     return { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
@@ -1381,7 +1381,7 @@ test('pure-models keeps agy model labels across a disk-cache round trip and tole
   const makeService = ({ now, listAgyModels }) => {
     const ctx = ctxFor()
     applyConfig(ctx, DEFAULT_CONFIG)
-    return createPureService(ctx, { now, agyModelsTtlMs: 30_000, agyModelsCachePath: cachePath, listAgyModels })
+    return createEasyDevService(ctx, { now, agyModelsTtlMs: 30_000, agyModelsCachePath: cachePath, listAgyModels })
   }
   try {
     const entries = [{ model: 'gemini-4-neon-high', label: 'Gemini Neon (High)' }]
@@ -1416,11 +1416,11 @@ test('pure-models keeps agy model labels across a disk-cache round trip and tole
   }
 })
 
-test('pure-models still returns the catalog when persisting the agy cache fails', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-agy-badcache-'))
+test('easydev-models still returns the catalog when persisting the agy cache fails', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-agy-badcache-'))
   const blocker = join(dir, 'blocker')
   writeFileSync(blocker, 'not a directory')
-  const cachePath = join(blocker, 'dsh-pure', 'agy-models.json')
+  const cachePath = join(blocker, 'easydev', 'agy-models.json')
   const services = new Map([['storage', createMemoryStorage()]])
   const warns = []
   const ctx = {
@@ -1429,7 +1429,7 @@ test('pure-models still returns the catalog when persisting the agy cache fails'
   }
   try {
     applyConfig(ctx, DEFAULT_CONFIG)
-    const svc = createPureService(ctx, {
+    const svc = createEasyDevService(ctx, {
       now: () => 5_000_000,
       agyModelsTtlMs: 30_000,
       agyModelsCachePath: cachePath,

@@ -94,7 +94,7 @@ test('sensitive path guard blocks .env and private SSH keys', () => {
 })
 
 test('loadRulePack accepts uppercase sha256 hex digest', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-hash-'))
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-hash-'))
   try {
     const packFile = join(dir, 'pack.json')
     const hashFile = join(dir, 'pack.sha256')
@@ -145,7 +145,7 @@ test('pure-JS checkCommand blocks dangerous deletions, disk writes, destructive 
   assert.ok(checkCommand('rm -rf src/', opts))
   assert.ok(checkCommand('rm -rf $TARGET_DIR', opts))
   assert.equal(checkCommand('rm -rf dist', opts), undefined)
-  assert.equal(checkCommand('rm -rf /tmp/dsh-pure-test-dir', opts), undefined)
+  assert.equal(checkCommand('rm -rf /tmp/easydev-test-dir', opts), undefined)
 
   // Bulk find delete & root chmod
   assert.ok(checkCommand('find . -name "*.log" -delete', opts))
@@ -362,7 +362,7 @@ test('pure-JS checkCommand fails closed on combined, attached, and trailing ssh/
 
 test('pure-JS checkCommand denies an .ssh entry that symlinks into another credential dir', () => {
   const pack = loadRulePack()
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-ssh-link-'))
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-ssh-link-'))
   try {
     mkdirSync(join(dir, '.ssh'))
     mkdirSync(join(dir, '.aws'))
@@ -445,7 +445,7 @@ test('pure-JS checkCommand denies option-attached and `=`-bearing credential pat
 
 test('pure-JS checkCommand denies a bare relative credential file when cwd is a credential dir', () => {
   const pack = loadRulePack()
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-cred-cwd-'))
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-cred-cwd-'))
   try {
     const awsDir = join(dir, '.aws')
     mkdirSync(awsDir)
@@ -497,7 +497,7 @@ test('redactText replaces complete PEM private-key blocks for local and web pack
   const pgp = [
     pemBegin('PGP PRIVATE KEY BLOCK'),
     'Version: GnuPG v2',
-    'Comment: dsh-pure test',
+    'Comment: easydev test',
     '',
     ...pemBody,
     '=AbCd',
@@ -881,7 +881,7 @@ test('splitting around protected ranges does not create fake line starts', () =>
 })
 
 test('loadRulePack rejects an empty contextualSecret ignoreValues entry', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-ignore-'))
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-ignore-'))
   try {
     const packFile = join(dir, 'pack.json')
     const hashFile = join(dir, 'pack.sha256')

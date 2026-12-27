@@ -129,7 +129,7 @@ function byteLength(value) {
 
 function defaultOverflowDir() {
   const uid = typeof process.getuid === 'function' ? `-${process.getuid()}` : ''
-  return join(tmpdir(), `dsh-pure-agy-overflow${uid}`)
+  return join(tmpdir(), `easydev-agy-overflow${uid}`)
 }
 
 function pruneOverflowDir(dir, nowMs) {

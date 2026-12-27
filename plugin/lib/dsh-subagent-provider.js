@@ -57,7 +57,7 @@ function formatWriteSetDenyReason(attempted, writeSet) {
     + '严禁使用 bash（如 sed -i、重定向或脚本）绕过写入；若确需越界改动，请立即停写并在终态汇报给主代理。'
 }
 
-export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureService, presetId }) {
+export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId }) {
   // Child session id -> parent session id, filled at dispatch time. Untracked
   // handles are reconciled against the store record on demand.
   const handleParents = new Map()
@@ -79,28 +79,28 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
       restrict.call(agent.ctx.tools, { allow: [] })
     } catch (error) {
       allowFailed = true
-      ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 1 restrict({ allow: [] }) failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
+      ctx.logger?.warn?.(`easydev role-delegation: lockdown layer 1 restrict({ allow: [] }) failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
       try {
         if (typeof restrict !== 'function') throw new Error('tools.restrict is not available')
         const visible = agent.ctx?.tools?.getAll?.(agent)?.map(t => t.name) ?? []
         if (visible.length > 0) restrict.call(agent.ctx.tools, { deny: visible })
       } catch (denyError) {
         denyFailed = true
-        ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 2 restrict({ deny }) failed for subagent ${agent?.id}: ${denyError instanceof Error ? denyError.message : String(denyError)} (reason: ${reason})`)
+        ctx.logger?.warn?.(`easydev role-delegation: lockdown layer 2 restrict({ deny }) failed for subagent ${agent?.id}: ${denyError instanceof Error ? denyError.message : String(denyError)} (reason: ${reason})`)
       }
     }
     try {
       if (typeof on !== 'function') throw new Error('ctx.on is not available')
       on.call(agent.ctx, 'tools/pre-execute', async () => ({
         kind: 'deny',
-        reason: `dsh-pure fail-closed: ${reason}`,
+        reason: `easydev fail-closed: ${reason}`,
       }))
     } catch (error) {
       hookFailed = true
-      ctx.logger?.warn?.(`dsh-pure role-delegation: lockdown layer 3 tools/pre-execute hook failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
+      ctx.logger?.warn?.(`easydev role-delegation: lockdown layer 3 tools/pre-execute hook failed for subagent ${agent?.id}: ${error instanceof Error ? error.message : String(error)} (reason: ${reason})`)
     }
     if (allowFailed && denyFailed && hookFailed) {
-      ctx.logger?.warn?.(`dsh-pure role-delegation: all three lockdown layers failed for subagent ${agent?.id} (reason: ${reason}); subagent may remain unlocked`)
+      ctx.logger?.warn?.(`easydev role-delegation: all three lockdown layers failed for subagent ${agent?.id} (reason: ${reason}); subagent may remain unlocked`)
     }
   }
 
@@ -110,7 +110,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
   const onAgentCreated = async ({ agent }) => {
     if (!agent || typeof agent !== 'object') return { action: 'ignore' }
 
-    // Scope to dsh-pure preset when host exposes agentPresets.composedPreset
+    // Scope to easydev preset when host exposes agentPresets.composedPreset
     try {
       const presets = getService(ctx, 'agentPresets')
       if (presets && typeof presets.composedPreset === 'function' && agent.ctx) {
@@ -120,7 +120,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
         }
       }
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-pure role-delegation: composedPreset probe failed, continuing fail-closed: ${error instanceof Error ? error.message : String(error)}`)
+      ctx.logger?.warn?.(`easydev role-delegation: composedPreset probe failed, continuing fail-closed: ${error instanceof Error ? error.message : String(error)}`)
     }
 
     let classification
@@ -129,7 +129,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     } catch (error) {
       const reason = `session classification failed: ${error instanceof Error ? error.message : String(error)}`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
     if (classification.kind === 'main' || classification.kind === 'user_fork_root') {
       return { action: 'allow', kind: classification.kind }
@@ -138,14 +138,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     if (classification.childIdMismatch) {
       const reason = `managed subagent descriptor childId (${classification.childId}) does not match session id (${agent?.session?.id ?? agent?.id})`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
 
     const childId = classification.childId
     if (!childId) {
       const reason = 'managed subagent is missing childId in subagent/descriptor'
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
 
     let record
@@ -154,19 +154,19 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     } catch (error) {
       const reason = `storage unavailable while verifying subagent ${childId}: ${error instanceof Error ? error.message : String(error)}`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
 
     if (!record) {
       const reason = `no role record found in storage for managed subagent ${childId}`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
 
     if (record.status === 'aborted') {
       const reason = `subagent ${childId} was aborted`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
 
     // Valid managed subagent: require a known role and restrict tools to the
@@ -175,12 +175,12 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     if (typeof record.role !== 'string' || !Object.hasOwn(ROLE_TOOL_ALLOWLISTS, record.role)) {
       const reason = `subagent ${childId} has unknown or invalid role "${String(record.role)}"`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
     if (record.allowedTools !== undefined && record.allowedTools !== null && !Array.isArray(record.allowedTools)) {
       const reason = `subagent ${childId} has invalid allowedTools shape`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
     const roleAllow = ROLE_TOOL_ALLOWLISTS[record.role]
     const roleAllowSet = new Set(roleAllow)
@@ -196,14 +196,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
       if (subset.length === 0) {
         const reason = `failed to apply tools.restrict for role ${record.role}: ${error instanceof Error ? error.message : String(error)}`
         lockDownSubagent(agent, reason)
-        throw new Error(`dsh-pure fail-closed: ${reason}`)
+        throw new Error(`easydev fail-closed: ${reason}`)
       }
       try {
         agent.ctx.tools.restrict({ allow: subset })
       } catch (subsetError) {
         const reason = `failed to apply fallback tools.restrict for role ${record.role}: ${subsetError instanceof Error ? subsetError.message : String(subsetError)}`
         lockDownSubagent(agent, reason)
-        throw new Error(`dsh-pure fail-closed: ${reason}`)
+        throw new Error(`easydev fail-closed: ${reason}`)
       }
     }
 
@@ -211,7 +211,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     if (!writeSetCheck.ok) {
       const reason = `subagent ${childId} has ${writeSetCheck.reason}`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
     if (
       record.writeSetCwd !== undefined
@@ -220,7 +220,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     ) {
       const reason = `subagent ${childId} has invalid stored writeSetCwd`
       lockDownSubagent(agent, reason)
-      throw new Error(`dsh-pure fail-closed: ${reason}`)
+      throw new Error(`easydev fail-closed: ${reason}`)
     }
     if (record.role === 'dev' && writeSetCheck.paths !== null) {
       const writeSet = writeSetCheck.paths
@@ -230,7 +230,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
       if (typeof agent.ctx?.on !== 'function') {
         const reason = `cannot enforce writeSet for dev subagent ${childId}: ctx.on is not available`
         lockDownSubagent(agent, reason)
-        throw new Error(`dsh-pure fail-closed: ${reason}`)
+        throw new Error(`easydev fail-closed: ${reason}`)
       }
       const prevDisposer = writeSetDisposers.get(agent)
       if (typeof prevDisposer === 'function') {
@@ -262,7 +262,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
                 allowedReal.add(entryReal)
               } else if (!warnedEscapedEntries.has(entry)) {
                 warnedEscapedEntries.add(entry)
-                ctx.logger?.warn?.(`dsh-pure role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
+                ctx.logger?.warn?.(`easydev role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
               }
             }
             const targetReal = resolveRealWithTail(resolve(execCwdReal, rawPath.trim()))
@@ -281,7 +281,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
       } catch (error) {
         const reason = `failed to register writeSet pre-execute guard for dev subagent ${childId}: ${error instanceof Error ? error.message : String(error)}`
         lockDownSubagent(agent, reason)
-        throw new Error(`dsh-pure fail-closed: ${reason}`)
+        throw new Error(`easydev fail-closed: ${reason}`)
       }
       if (typeof disposer === 'function') {
         writeSetDisposers.set(agent, disposer)
@@ -302,7 +302,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
    */
   const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null) => {
     if (!CONFIG_ROLES.includes(role)) {
-      return makeToolError(`Unknown DSH-Pure role: ${String(role)}`, 'INVALID_ROLE')
+      return makeToolError(`Unknown EasyDev role: ${String(role)}`, 'INVALID_ROLE')
     }
     const subagents = getService(ctx, 'subagents')
     if (!subagents || typeof subagents.startActivation !== 'function') {
@@ -310,7 +310,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     }
 
     // 1. Pre-check Host subagentModelSelection allowlist
-    const allowCheck = await getPureService().validateDshModelAllowlist(roleCfg.provider, roleCfg.model)
+    const allowCheck = await getEasyDevService().validateDshModelAllowlist(roleCfg.provider, roleCfg.model)
     if (!allowCheck.ok) {
       return makeToolError(allowCheck.reason, 'MODEL_NOT_AUTHORIZED')
     }
@@ -319,7 +319,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     const allowedTools = [...ROLE_TOOL_ALLOWLISTS[role]]
     const roleSlug = roleSlugFor(role)
     const model = roleModelOf(roleCfg)
-    const childId = `pure-${roleSlug}-${randomUUID()}`
+    const childId = `easydev-${roleSlug}-${randomUUID()}`
     const parentSessionId = agent?.session?.id ?? agent?.id ?? null
     const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
     if (requestedName !== null && (!/^[a-z][a-z0-9-]{0,31}$/u.test(requestedName) || requestedName === 'lead')) {
@@ -328,7 +328,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
     const agentName = requestedName ?? `${roleSlug}-${childId.slice(-6)}`
     const label = typeof args?.description === 'string' && args.description.trim()
       ? args.description.trim()
-      : `DSH-Pure ${role}`
+      : `EasyDev ${role}`
     const rawPromptText = typeof args?.prompt === 'string' ? args.prompt : ''
     if (!rawPromptText.trim()) {
       return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
@@ -406,7 +406,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
         await store.updateSubagentStatus(childId, 'aborted')
       } catch (error) {
         const reason = `failed to reconcile mismatched childId ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`
-        ctx.logger?.warn?.(`dsh-pure role-delegation: ${reason}`)
+        ctx.logger?.warn?.(`easydev role-delegation: ${reason}`)
         try { await activation?.dispose?.() } catch {}
         try {
           const subagentsSvc = getService(ctx, 'subagents')

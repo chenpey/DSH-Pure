@@ -1,7 +1,7 @@
 /**
- * DSH-Pure main-session tool whitelist (`policy.js`).
+ * EasyDev main-session tool whitelist (`policy.js`).
  *
- * Enforces the main `dsh-pure` allowlist while explicitly forbidding generic
+ * Enforces the main `easydev` allowlist while explicitly forbidding generic
  * `subagent` and `run_code`. Managed subagents (identified by the single
  * `subagent/descriptor` truth table) are skipped here because
  * `role-delegation.js` installs each role's narrower `tools.restrict` mask.
@@ -10,13 +10,13 @@ import { getService } from './ctx-service.js'
 import { classifySession } from './lib/session-classifier.js'
 import { COMMAND_NAME_RE, isPlainObject } from './lib/shared.js'
 
-export const name = 'dsh-pure-policy'
+export const name = 'easydev-policy'
 export const inject = ['tools', 'agentPresets']
 
 export const OWN_TOOLS = Object.freeze([
   'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill',
   'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-  'pure_get_config', 'agy_wait', 'agy_cancel', 'agy_continue',
+  'easydev_get_config', 'agy_wait', 'agy_cancel', 'agy_continue',
   'send_message', 'list_agents', 'interrupt_agent', 'wait_agent',
 ])
 
@@ -25,24 +25,24 @@ const CUA_HOST_TOOL = 'cua_run_code'
 
 export function normalizeConfig(config) {
   if (!isPlainObject(config)) {
-    throw new TypeError('dsh-pure policy config must be an object with presetId and allow')
+    throw new TypeError('easydev policy config must be an object with presetId and allow')
   }
   const { presetId, allow } = config
   if (typeof presetId !== 'string' || presetId.trim() === '' || presetId !== presetId.trim()) {
-    throw new TypeError('dsh-pure policy presetId must be a non-empty string without surrounding whitespace')
+    throw new TypeError('easydev policy presetId must be a non-empty string without surrounding whitespace')
   }
   if (!Array.isArray(allow) || allow.length === 0) {
-    throw new TypeError('dsh-pure policy allow must be a non-empty array of tool names')
+    throw new TypeError('easydev policy allow must be a non-empty array of tool names')
   }
   const seen = new Set()
   for (const tool of allow) {
     if (typeof tool !== 'string' || !COMMAND_NAME_RE.test(tool)) {
-      throw new TypeError(`dsh-pure policy allow contains an invalid tool name: ${String(tool)}`)
+      throw new TypeError(`easydev policy allow contains an invalid tool name: ${String(tool)}`)
     }
     if (FORBIDDEN_TOOLS.has(tool)) {
-      throw new TypeError(`dsh-pure policy allow must not name forbidden tool "${tool}"`)
+      throw new TypeError(`easydev policy allow must not name forbidden tool "${tool}"`)
     }
-    if (seen.has(tool)) throw new TypeError(`dsh-pure policy allow contains duplicate tool "${tool}"`)
+    if (seen.has(tool)) throw new TypeError(`easydev policy allow contains duplicate tool "${tool}"`)
     seen.add(tool)
   }
   return { presetId, allow: [...allow] }
@@ -78,7 +78,7 @@ export function apply(ctx, config) {
         }
       }
       if (pendingSync && syncBudget === 0) {
-        ctx.logger?.warn?.(`dsh-pure policy (${presetId}): sync deferred for this instance; external tools/change is still pending after sync budget exhausted`)
+        ctx.logger?.warn?.(`easydev policy (${presetId}): sync deferred for this instance; external tools/change is still pending after sync budget exhausted`)
       }
     } finally {
       drainingPending = false
@@ -108,15 +108,15 @@ export function apply(ctx, config) {
   // the deny and pre-execute fallbacks filter on `allow` directly.
   const restrictAllow = allow.filter(name => name !== CUA_HOST_TOOL)
   if (restrictAllow.length === 0) {
-    throw new TypeError('dsh-pure policy allow must name at least one restrictable tool')
+    throw new TypeError('easydev policy allow must name at least one restrictable tool')
   }
   const presets = getService(ctx, 'agentPresets')
   if (presets === undefined || typeof presets.composedPreset !== 'function') {
-    throw new Error('dsh-pure policy requires agentPresets.composedPreset')
+    throw new Error('easydev policy requires agentPresets.composedPreset')
   }
   const messageOf = error => (error instanceof Error ? error.message : String(error))
   const reportFailure = (label, error) => {
-    ctx.logger?.warn?.(`dsh-pure policy (${presetId}): ${label} failed: ${messageOf(error)}`)
+    ctx.logger?.warn?.(`easydev policy (${presetId}): ${label} failed: ${messageOf(error)}`)
   }
   const suppressToolsChange = fn => {
     toolsChangeDepth++
@@ -193,7 +193,7 @@ export function apply(ctx, config) {
       if (typeof toolName !== 'string' || FORBIDDEN_TOOLS.has(toolName) || !allowedSet.has(toolName)) {
         return {
           kind: 'deny',
-          reason: `dsh-pure policy (${presetId}) fail-closed fallback denied tool "${String(toolName)}"`,
+          reason: `easydev policy (${presetId}) fail-closed fallback denied tool "${String(toolName)}"`,
         }
       }
       return next()
@@ -245,9 +245,9 @@ export function apply(ctx, config) {
       } catch (error) {
         lastError = error
       }
-      ctx.logger?.warn?.(`dsh-pure policy (${presetId}) could not restrict tools for ${agent.id}, installing pre-execute fail-closed guard: ${messageOf(lastError)}`)
+      ctx.logger?.warn?.(`easydev policy (${presetId}) could not restrict tools for ${agent.id}, installing pre-execute fail-closed guard: ${messageOf(lastError)}`)
       if (!installPreExecuteFallback(agent, entry)) {
-        const reason = `dsh-pure policy (${presetId}) could not restrict tools or install pre-execute fail-closed guard for ${agent.id}: ${messageOf(lastError)}`
+        const reason = `easydev policy (${presetId}) could not restrict tools or install pre-execute fail-closed guard for ${agent.id}: ${messageOf(lastError)}`
         ctx.logger?.warn?.(reason)
         throw new Error(reason)
       }
@@ -305,7 +305,7 @@ export function apply(ctx, config) {
     if (typeof agent.ctx?.on !== 'function') return false
     const disposer = agent.ctx.on('tools/pre-execute', async exec => ({
       kind: 'deny',
-      reason: `dsh-pure policy (${presetId}) fail-closed lockdown denied tool "${String(exec?.name)}"`,
+      reason: `easydev policy (${presetId}) fail-closed lockdown denied tool "${String(exec?.name)}"`,
     }))
     entry.dispose = typeof disposer === 'function' ? disposer : null
     entry.kind = 'lockdown'
@@ -320,9 +320,9 @@ export function apply(ctx, config) {
       entry.installed = true
       return
     } catch (restrictError) {
-      ctx.logger?.warn?.(`dsh-pure policy (${presetId}) lockdown restrict failed for ${agent.id}, installing pre-execute deny-all guard: ${messageOf(restrictError)}`)
+      ctx.logger?.warn?.(`easydev policy (${presetId}) lockdown restrict failed for ${agent.id}, installing pre-execute deny-all guard: ${messageOf(restrictError)}`)
       if (!installPreExecuteDenyAll(agent, entry)) {
-        const reason = `dsh-pure policy (${presetId}) could not lock down tools for ${agent.id}: ${messageOf(restrictError)}`
+        const reason = `easydev policy (${presetId}) could not lock down tools for ${agent.id}: ${messageOf(restrictError)}`
         ctx.logger?.warn?.(reason)
         throw new Error(reason)
       }
@@ -432,7 +432,7 @@ export function apply(ctx, config) {
       try {
         governAgent(agent)
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure policy (${presetId}): sync failed for agent ${agent?.id}: ${messageOf(error)}`)
+        ctx.logger?.warn?.(`easydev policy (${presetId}): sync failed for agent ${agent?.id}: ${messageOf(error)}`)
       }
     }
     for (const entry of [...live]) {

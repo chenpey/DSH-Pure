@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "EasyDev",
+    "description": "Full-stack engineering mode with 5 isolated roles (scout, design, dev, review, research), time-based model routing, safety guardrails, and session audit."
+  }
+}

@@ -23,7 +23,7 @@ function makeToolError(message, code = 'DELEGATION_ERROR') {
   return {
     isError: true,
     content: [{ type: 'text', text: `Error: ${message}` }],
-    error: { message, info: { name: 'DshPureDelegationError', code } },
+    error: { message, info: { name: 'EasyDevDelegationError', code } },
   }
 }
 

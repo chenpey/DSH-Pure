@@ -13,7 +13,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   DEFAULT_CONFIG,
-  normalizePureConfig,
+  normalizeEasyDevConfig,
   validateRoleConfig,
   migrateLegacyConfig,
   apply as applyConfig,
@@ -37,7 +37,7 @@ function createMemoryStorage() {
 }
 
 test('three scenario profiles: standaloneReview exists, budgets are gone, agy effort is inherit', () => {
-  const defaults = normalizePureConfig({})
+  const defaults = normalizeEasyDevConfig({})
   assert.deepEqual(
     Object.keys(defaults.roles).sort(),
     ['design', 'designReview', 'dev', 'research', 'review', 'scout', 'standaloneReview'],
@@ -67,7 +67,7 @@ test('agy provider rejects non-inherit effort; DSH provider keeps the effort sel
     validateRoleConfig('dev', { provider: 'p', model: 'm', reasoningEffort: 'high' }).reasoningEffort,
     'high',
   )
-  assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/u)
+  assert.throws(() => normalizeEasyDevConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/u)
 })
 
 test('legacy config migration strips budgets and normalizes legacy runner to provider agy; writes stay strict', async () => {
@@ -90,7 +90,7 @@ test('legacy config migration strips budgets and normalizes legacy runner to pro
   const services = new Map()
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
   applyConfig(ctx, legacy)
-  const svc = services.get('pureConfig')
+  const svc = services.get('easydevConfig')
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
   assert.equal(svc.getRole('design').provider, 'agy')
   assert.equal(svc.getRole('design').reasoningEffort, 'inherit')
@@ -154,14 +154,14 @@ test('settings page groups three scenarios, drops the budget section, and pins a
 })
 
 test('preset metadata, patch and README no longer advertise the removed circuit breaker', () => {
-  const zh = readFileSync(join(ROOT, 'plugin', 'preset-locale', 'dsh-pure', 'zh.json'), 'utf8')
-  const en = readFileSync(join(ROOT, 'plugin', 'preset-locale', 'dsh-pure', 'en.json'), 'utf8')
+  const zh = readFileSync(join(ROOT, 'plugin', 'preset-locale', 'easydev', 'zh.json'), 'utf8')
+  const en = readFileSync(join(ROOT, 'plugin', 'preset-locale', 'easydev', 'en.json'), 'utf8')
   const patch = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   const readme = readFileSync(join(ROOT, 'README.md'), 'utf8')
   for (const [name, text] of [['zh locale', zh], ['en locale', en], ['cordis.patch.yml', patch], ['README.md', readme]]) {
     assert.ok(!/三层(联动)?硬?熔断/u.test(text), `${name} still mentions the removed circuit breaker`)
     assert.ok(!/three-layer|circuit breaker/iu.test(text), `${name} still mentions the removed circuit breaker`)
   }
-  assert.ok(!patch.includes('pureLivenessGovernor'), 'cordis.patch.yml must not isolate pureLivenessGovernor')
+  assert.ok(!patch.includes('easydevLivenessGovernor'), 'cordis.patch.yml must not isolate easydevLivenessGovernor')
   assert.ok(!patch.includes('liveness-governor'), 'cordis.patch.yml must not mount liveness-governor')
 })

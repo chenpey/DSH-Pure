@@ -1,20 +1,20 @@
 import { getService } from './ctx-service.js'
 import { COMMAND_NAME_RE, MAX_PAYLOAD_BYTES, isPlainObject } from './lib/shared.js'
 /**
- * DSH-Pure Session Commands Remote interface (`commands.js`).
+ * EasyDev Session Commands Remote interface (`commands.js`).
  *
  * Registers three legal command names matching `/^[a-z][a-z0-9_-]*$/`:
- *  - `pure-config` (`op: "get" | "save"`)
- *  - `pure-models` (`op: "list"`, optional)
- *  - `pure-audit`  (`op: "audit"`, optional)
+ *  - `easydev-config` (`op: "get" | "save"`)
+ *  - `easydev-models` (`op: "list"`, optional)
+ *  - `easydev-audit`  (`op: "audit"`, optional)
  *
  * Contract (§4.4):
  *  - ALL three commands set `recordInput: false` (still acknowledging that DSH
  *    logs `command/done` with `result.text`), so outputs are minimized, never
  *    carry secrets/credentials, and are hard-capped at 32 KiB.
- *  - `pure-config` / `pure-models` are kept as a Session-command fallback (the
+ *  - `easydev-config` / `easydev-models` are kept as a Session-command fallback (the
  *    Plugins-page settings card talks to `settings-rpc.js` instead); the
- *    session panel only uses `pure-audit`.
+ *    session panel only uses `easydev-audit`.
  *  - Both `rawInput` and `CommandResult.text` use versioned JSON envelopes
  *    (`schemaVersion: 1`).
  *
@@ -22,17 +22,17 @@ import { COMMAND_NAME_RE, MAX_PAYLOAD_BYTES, isPlainObject } from './lib/shared.
  * `CommandResult` (`{ kind: 'success' | 'error', text }`). The `execute` alias
  * is retained for local tests/embedders that call the legacy shape directly.
  */
-export const name = 'dsh-pure-commands'
-export const inject = ['commands', 'pureService']
+export const name = 'easydev-commands'
+export const inject = ['commands', 'easydevService']
 
 const SCHEMA_VERSION = 1
 export const MAX_RESULT_BYTES = MAX_PAYLOAD_BYTES
 export { COMMAND_NAME_RE }
 
 const COMMAND_NAMES = Object.freeze({
-  CONFIG: 'pure-config',
-  MODELS: 'pure-models',
-  AUDIT: 'pure-audit',
+  CONFIG: 'easydev-config',
+  MODELS: 'easydev-models',
+  AUDIT: 'easydev-audit',
 })
 
 function encodeEnvelope(envelope) {
@@ -96,12 +96,12 @@ function parseCommandEnvelope(rawInput, { allowEmpty = false, defaultOp = null }
 
 export function apply(ctx) {
   const commands = getService(ctx, 'commands')
-  const service = getService(ctx, 'pureService')
+  const service = getService(ctx, 'easydevService')
   if (!commands || typeof commands.register !== 'function') {
-    throw new Error('dsh-pure commands requires ctx.commands.register')
+    throw new Error('easydev commands requires ctx.commands.register')
   }
   if (!service) {
-    throw new Error('dsh-pure commands requires ctx.pureService')
+    throw new Error('easydev commands requires ctx.easydevService')
   }
 
   const disposers = []
@@ -135,7 +135,7 @@ export function apply(ctx) {
 
   register({
     name: COMMAND_NAMES.CONFIG,
-    description: 'DSH-Pure role/model config RPC (JSON envelope)',
+    description: 'EasyDev role/model config RPC (JSON envelope)',
     async run(_agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: false })
       if (!parsed.ok) return errorResult(parsed.error)
@@ -157,7 +157,7 @@ export function apply(ctx) {
           const persisted = saved?.persisted !== false
           return okResult({ ...saved, persisted })
         }
-        return errorResult(`Unsupported pure-config op: ${op}`)
+        return errorResult(`Unsupported easydev-config op: ${op}`)
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }
@@ -166,15 +166,15 @@ export function apply(ctx) {
 
   register({
     name: COMMAND_NAMES.MODELS,
-    description: 'DSH-Pure authorized DSH + Antigravity CLI models RPC (JSON envelope)',
+    description: 'EasyDev authorized DSH + Antigravity CLI models RPC (JSON envelope)',
     async run(_agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: true, defaultOp: 'list' })
       if (!parsed.ok) return errorResult(parsed.error)
       if (parsed.envelope.op !== 'list') {
-        return errorResult(`Unsupported pure-models op: ${parsed.envelope.op}`)
+        return errorResult(`Unsupported easydev-models op: ${parsed.envelope.op}`)
       }
       if (parsed.envelope.refresh !== undefined && typeof parsed.envelope.refresh !== 'boolean') {
-        return errorResult('pure-models "refresh" must be a boolean')
+        return errorResult('easydev-models "refresh" must be a boolean')
       }
       try {
         return okResult(await service.listModels({ refresh: parsed.envelope.refresh === true }))
@@ -186,12 +186,12 @@ export function apply(ctx) {
 
   register({
     name: COMMAND_NAMES.AUDIT,
-    description: 'DSH-Pure zero-context-overhead session audit RPC (JSON envelope)',
+    description: 'EasyDev zero-context-overhead session audit RPC (JSON envelope)',
     async run(agent, rawInput) {
       const parsed = parseCommandEnvelope(rawInput, { allowEmpty: true, defaultOp: 'audit' })
       if (!parsed.ok) return errorResult(parsed.error)
       if (parsed.envelope.op !== 'audit') {
-        return errorResult(`Unsupported pure-audit op: ${parsed.envelope.op}`)
+        return errorResult(`Unsupported easydev-audit op: ${parsed.envelope.op}`)
       }
       try {
         return okResult(await service.getAudit(agent))

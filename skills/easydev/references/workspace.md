@@ -17,7 +17,7 @@
 
 ## 任务目录与恢复
 
-- 非敏感记录优先宿主 scratch/产物目录，否则系统临时目录 `puredev/<repo-id>/<task-id>/`。产物含 `ledger.json`、`plan.md`、`baseline/`、`design.md`/`design.vN.md`、`findings.md`、`review_pack.md`；`demo/` 标 `throwaway`。
+- 非敏感记录优先宿主 scratch/产物目录，否则系统临时目录 `easydev/<repo-id>/<task-id>/`。产物含 `ledger.json`、`plan.md`、`baseline/`、`design.md`/`design.vN.md`、`findings.md`、`review_pack.md`；`demo/` 标 `throwaway`。
 - **分节落盘**：长产物完一节即追加，中断续写，未完不送审。恢复须凭账本与 `findings.md` 路径；缺失或无法核基线/预算时暂停报受阻，不默认新任务。
 
 ## 工作区隔离与分支收尾

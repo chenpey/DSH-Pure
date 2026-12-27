@@ -1,5 +1,5 @@
 /**
- * DSH-Pure lightweight pure-JS guard (`guard.js`) — thin Cordis assembly layer.
+ * EasyDev lightweight pure-JS guard (`guard.js`) — thin Cordis assembly layer.
  *
  * Replaces the external 5,200-line Python `check_command.py` subprocess with a
  * zero-cold-start in-process Node guard, relying on DSH's OS sandbox (Seatbelt)
@@ -40,33 +40,33 @@ import { evaluateToolResult } from './guard/result-guard.js'
 
 export { checkCommand, checkWritePayload, isSensitivePath, loadRulePack, redactText }
 
-export const name = 'dsh-pure-guard'
+export const name = 'easydev-guard'
 export const inject = ['tools']
 
 const PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'grep', 'glob'])
 const WRITE_TOOLS = new Set(['write', 'edit'])
 
 function normalizeConfig(config = {}) {
-  if (!isPlainObject(config)) throw new TypeError('dsh-pure guard config must be an object')
+  if (!isPlainObject(config)) throw new TypeError('easydev guard config must be an object')
   const enableChecker = config.enableChecker ?? true
-  if (typeof enableChecker !== 'boolean') throw new TypeError('dsh-pure guard enableChecker must be a boolean')
+  if (typeof enableChecker !== 'boolean') throw new TypeError('easydev guard enableChecker must be a boolean')
   return Object.freeze({ enableChecker })
 }
 
 function withhold(reason) {
   return {
     kind: 'block',
-    feedback: [{ type: 'text', text: `Result withheld by dsh-pure guard: ${reason}` }],
-    info: { name: 'DshPureGuardError', code: 'RESULT_WITHHELD' },
+    feedback: [{ type: 'text', text: `Result withheld by easydev guard: ${reason}` }],
+    info: { name: 'EasyDevGuardError', code: 'RESULT_WITHHELD' },
   }
 }
 
 function withheldToolResult(reason) {
-  const message = `Result withheld by dsh-pure guard: ${reason}`
+  const message = `Result withheld by easydev guard: ${reason}`
   return {
     isError: true,
     content: [{ type: 'text', text: `Error: ${message}` }],
-    error: { message, info: { name: 'DshPureGuardError', code: 'RESULT_WITHHELD' } },
+    error: { message, info: { name: 'EasyDevGuardError', code: 'RESULT_WITHHELD' } },
   }
 }
 
@@ -139,7 +139,7 @@ export function apply(ctx, config = {}, internals = {}) {
     pack = loadPack()
   } catch (error) {
     pack = undefined
-    logger?.warn?.(`dsh-pure guard: static redaction pack unavailable; fail-closed active: ${error instanceof Error ? error.message : String(error)}`)
+    logger?.warn?.(`easydev guard: static redaction pack unavailable; fail-closed active: ${error instanceof Error ? error.message : String(error)}`)
   }
 
   ctx.on('tools/post-execute', async (exec, result, next) =>
@@ -155,7 +155,7 @@ export function apply(ctx, config = {}, internals = {}) {
     if (pack === undefined) {
       return {
         kind: 'deny',
-        reason: 'dsh-pure guard: static redaction rules unavailable; path access is fail-closed.',
+        reason: 'easydev guard: static redaction rules unavailable; path access is fail-closed.',
       }
     }
     const args = isRecord(exec?.arguments) ? exec.arguments : {}
@@ -180,7 +180,7 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (!WRITE_TOOLS.has(exec?.name)) return next()
     if (pack === undefined) {
-      return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
+      return { kind: 'deny', reason: 'easydev guard: redaction rules unavailable (fail-closed).' }
     }
     const denied = checkWritePayload(exec, pack)
     if (denied) return { kind: 'deny', reason: denied }
@@ -193,7 +193,7 @@ export function apply(ctx, config = {}, internals = {}) {
   ctx.on('tools/pre-execute', async (exec, next) => {
     if (exec?.name !== 'bash') return next()
     if (pack === undefined) {
-      return { kind: 'deny', reason: 'dsh-pure guard: redaction rules unavailable (fail-closed).' }
+      return { kind: 'deny', reason: 'easydev guard: redaction rules unavailable (fail-closed).' }
     }
     const cmd = isRecord(exec?.arguments) ? exec.arguments.command : ''
     const denied = checkCommand(cmd, { cwd: cwdOf(exec), pack })

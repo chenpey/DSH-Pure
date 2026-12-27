@@ -13,8 +13,8 @@ const SKIP_POSIX_PERMS = process.platform === 'win32' || process.getuid?.() === 
   ? 'POSIX chmod permission checks do not apply on Windows or as root'
   : false
 
-test('dsh-pure-sync takes over legacy symlink, removes managed shadowing skills, backs up, and rolls back cleanly', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-'))
+test('easydev-sync takes over legacy symlink, removes managed shadowing skills, backs up, and rolls back cleanly', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     const skillsDir = join(fakeHome, '.agents', 'skills')
@@ -25,9 +25,9 @@ test('dsh-pure-sync takes over legacy symlink, removes managed shadowing skills,
     symlinkSync(join(legacyRulesDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
 
     // Create managed shadowing skill copy
-    const legacyPuredev = join(skillsDir, 'puredev')
+    const legacyPuredev = join(skillsDir, 'easydev')
     mkdirSync(legacyPuredev, { recursive: true })
-    writeFileSync(join(legacyPuredev, 'SKILL.md'), '---\nname: puredev\n---\n# legacy\n')
+    writeFileSync(join(legacyPuredev, 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
 
     const plan = planSync({ home: fakeHome })
     assert.equal(plan.ok, true)
@@ -38,15 +38,15 @@ test('dsh-pure-sync takes over legacy symlink, removes managed shadowing skills,
     assert.equal(applied.applied, true)
     assert.ok(applied.backupDir && existsSync(applied.backupDir))
     assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isFile(), true)
-    assert.ok(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8').includes('dsh-pure:managed'))
-    assert.equal(existsSync(legacyPuredev), false, 'shadowing puredev copy should be removed')
+    assert.ok(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8').includes('easydev:managed'))
+    assert.equal(existsSync(legacyPuredev), false, 'shadowing easydev copy should be removed')
 
     // Second check should be in sync
     const planAfter = planSync({ home: fakeHome })
     assert.equal(planAfter.ok, true)
     assert.equal(planAfter.inSync, true)
 
-    // Rollback restores original symlink AND shadowing puredev directory
+    // Rollback restores original symlink AND shadowing easydev directory
     const rolled = rollbackSync({ home: fakeHome })
     assert.equal(rolled.rolledBack, true)
     assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isSymbolicLink(), true)
@@ -57,8 +57,8 @@ test('dsh-pure-sync takes over legacy symlink, removes managed shadowing skills,
   }
 })
 
-test('dsh-pure-sync blocks on unmanaged user AGENTS.md or unmanaged skill directory', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-conflict-'))
+test('easydev-sync blocks on unmanaged user AGENTS.md or unmanaged skill directory', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-conflict-'))
   try {
     mkdirSync(join(fakeHome, '.dsh'), { recursive: true })
     writeFileSync(join(fakeHome, '.dsh', 'AGENTS.md'), '# My custom personal notes\n')
@@ -75,8 +75,8 @@ test('dsh-pure-sync blocks on unmanaged user AGENTS.md or unmanaged skill direct
   }
 })
 
-test('dsh-pure-sync rejects unrelated dangling symlink and backupId path traversal', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sec-'))
+test('easydev-sync rejects unrelated dangling symlink and backupId path traversal', () => {
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sec-'))
   try {
     mkdirSync(join(fakeHome, '.dsh'), { recursive: true })
     symlinkSync('/nonexistent/user/personal/notes.md', join(fakeHome, '.dsh', 'AGENTS.md'))
@@ -95,10 +95,10 @@ test('dsh-pure-sync rejects unrelated dangling symlink and backupId path travers
 })
 
 
-test('dsh-pure-sync rollback refuses corrupted or tampered manifests before deleting targets', () => {
+test('easydev-sync rollback refuses corrupted or tampered manifests before deleting targets', () => {
   const variants = ['invalid-json', 'unknown-type', 'missing-link-target', 'symlink-backup-path']
   for (const variant of variants) {
-    const fakeHome = mkdtempSync(join(tmpdir(), `dsh-pure-badmanifest-${variant}-`))
+    const fakeHome = mkdtempSync(join(tmpdir(), `easydev-badmanifest-${variant}-`))
     try {
       const dshDir = join(fakeHome, '.dsh')
       const skillsDir = join(fakeHome, '.agents', 'skills')
@@ -107,9 +107,9 @@ test('dsh-pure-sync rollback refuses corrupted or tampered manifests before dele
       mkdirSync(legacyRulesDir, { recursive: true })
       writeFileSync(join(legacyRulesDir, 'AGENTS.md'), '# legacy rules\n')
       symlinkSync(join(legacyRulesDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
-      const legacyPuredev = join(skillsDir, 'puredev')
+      const legacyPuredev = join(skillsDir, 'easydev')
       mkdirSync(legacyPuredev, { recursive: true })
-      writeFileSync(join(legacyPuredev, 'SKILL.md'), '---\nname: puredev\n---\n# legacy\n')
+      writeFileSync(join(legacyPuredev, 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
 
       const applied = applySync({ home: fakeHome })
       assert.equal(applied.applied, true)
@@ -137,7 +137,7 @@ test('dsh-pure-sync rollback refuses corrupted or tampered manifests before dele
       const rolled = rollbackSync({ home: fakeHome })
       assert.equal(rolled.rolledBack, false, `${variant}: rollback must be refused`)
       assert.equal(existsSync(join(dshDir, 'AGENTS.md')), true, `${variant}: current target must not be deleted`)
-      assert.equal(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8').includes('dsh-pure:managed'), true)
+      assert.equal(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8').includes('easydev:managed'), true)
     } finally {
       rmSync(fakeHome, { recursive: true, force: true })
     }
@@ -145,13 +145,13 @@ test('dsh-pure-sync rollback refuses corrupted or tampered manifests before dele
 })
 
 test('auto mode only rewrites the marked AGENTS.md and leaves the rest to the explicit tool', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-auto-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-auto-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     const skillsDir = join(fakeHome, '.agents', 'skills')
     mkdirSync(dshDir, { recursive: true })
-    mkdirSync(join(skillsDir, 'puredev'), { recursive: true })
-    writeFileSync(join(skillsDir, 'puredev', 'SKILL.md'), '---\nname: puredev\n---\n# copy\n')
+    mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
+    writeFileSync(join(skillsDir, 'easydev', 'SKILL.md'), '---\nname: easydev\n---\n# copy\n')
 
     // Missing file: the marked file is written, the shadowed copy is not touched.
     const created = planSync({ home: fakeHome, auto: true })
@@ -159,7 +159,7 @@ test('auto mode only rewrites the marked AGENTS.md and leaves the rest to the ex
     assert.deepEqual(created.actions.map(action => action.type), ['write_agents_md'])
     applySync({ home: fakeHome, auto: true })
     assert.equal(existsSync(join(dshDir, 'AGENTS.md')), true)
-    assert.equal(existsSync(join(skillsDir, 'puredev', 'SKILL.md')), true)
+    assert.equal(existsSync(join(skillsDir, 'easydev', 'SKILL.md')), true)
 
     // Marker-less file: skipped, never overwritten.
     writeFileSync(join(dshDir, 'AGENTS.md'), '# my rules\n')
@@ -191,11 +191,11 @@ test('auto mode only rewrites the marked AGENTS.md and leaves the rest to the ex
 })
 
 test('the sync CLI honours DSH_HOME instead of always writing ~/.dsh', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-cli-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-cli-'))
   try {
     const customDsh = join(fakeHome, 'custom-dsh')
     mkdirSync(customDsh, { recursive: true })
-    const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+    const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
     const result = spawnSync(process.execPath, [script, '--apply'], {
       encoding: 'utf8',
       env: { ...process.env, HOME: fakeHome, DSH_HOME: customDsh },
@@ -215,15 +215,15 @@ test('the sync CLI honours DSH_HOME instead of always writing ~/.dsh', () => {
 })
 
 test('the sync CLI derives DSH_HOME from the profile directory when run through a profile', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-profile-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-profile-'))
   try {
     const profileDsh = join(fakeHome, 'profile-dsh')
     const profileDir = join(profileDsh, 'profiles', 'desktop')
     mkdirSync(profileDir, { recursive: true })
-    const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
-    // `dsh plugin --profile desktop exec dsh-pure-sync` runs with cwd = profile dir;
+    const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
+    // `dsh plugin --profile desktop exec easydev-sync` runs with cwd = profile dir;
     // the profile layout must win over an ambient DSH_HOME, exactly like
-    // dsh-pure-update / dsh-pure-uninstall.
+    // easydev-update / easydev-uninstall.
     const env = { ...process.env, HOME: fakeHome, DSH_HOME: join(fakeHome, 'ambient-dsh') }
     const result = spawnSync(process.execPath, [script, '--apply'], { encoding: 'utf8', cwd: profileDir, env })
     assert.equal(result.status, 0, result.stderr)
@@ -236,7 +236,7 @@ test('the sync CLI derives DSH_HOME from the profile directory when run through 
 })
 
 test('rollbackSync accepts the same custom skillsRoot as planSync', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-skills-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-skills-'))
   try {
     const skillsRoot = join(fakeHome, 'custom-skills')
     mkdirSync(join(skillsRoot, 'pureagy'), { recursive: true })
@@ -253,12 +253,12 @@ test('rollbackSync accepts the same custom skillsRoot as planSync', () => {
 })
 
 test('the sync CLI works through a symlink and its --rollback honours DSH_HOME', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-link-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-link-'))
   try {
     const customDsh = join(fakeHome, 'custom-dsh')
     mkdirSync(customDsh, { recursive: true })
-    const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
-    const link = join(fakeHome, 'dsh-pure-sync-link')
+    const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
+    const link = join(fakeHome, 'easydev-sync-link')
     symlinkSync(script, link)
     const env = { ...process.env, HOME: fakeHome, DSH_HOME: customDsh }
 
@@ -277,13 +277,13 @@ test('the sync CLI works through a symlink and its --rollback honours DSH_HOME',
 })
 
 test('auto mode skips an AGENTS.md that is neither a regular file nor a symlink', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-other-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-other-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     mkdirSync(join(dshDir, 'AGENTS.md'), { recursive: true })
     const plan = planSync({ home: fakeHome, auto: true })
     assert.equal(plan.inSync, false)
-    assert.match(plan.skipped, /not managed by DSH-Pure/u)
+    assert.match(plan.skipped, /not managed by EasyDev/u)
     assert.deepEqual(plan.actions, [])
     assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isDirectory(), true)
   } finally {
@@ -292,16 +292,16 @@ test('auto mode skips an AGENTS.md that is neither a regular file nor a symlink'
 })
 
 test('an unreadable AGENTS.md or SKILL.md is reported as unreadable instead of crashing', { skip: SKIP_POSIX_PERMS }, () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-unreadable-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-unreadable-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     const skillsDir = join(fakeHome, '.agents', 'skills')
     mkdirSync(dshDir, { recursive: true })
-    mkdirSync(join(skillsDir, 'puredev'), { recursive: true })
+    mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
     const agents = join(dshDir, 'AGENTS.md')
-    const skillMd = join(skillsDir, 'puredev', 'SKILL.md')
+    const skillMd = join(skillsDir, 'easydev', 'SKILL.md')
     writeFileSync(agents, '# 全局工作规则\n')
-    writeFileSync(skillMd, '---\nname: puredev\n---\n')
+    writeFileSync(skillMd, '---\nname: easydev\n---\n')
     chmodSync(agents, 0o000)
     chmodSync(skillMd, 0o000)
     try {
@@ -321,10 +321,10 @@ test('an unreadable AGENTS.md or SKILL.md is reported as unreadable instead of c
 })
 
 test('isMainModule matches the launched script by realpath and rejects anything else', () => {
-  const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+  const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
   const scriptUrl = pathToFileURL(script).href
   const saved = process.argv[1]
-  const root = mkdtempSync(join(tmpdir(), 'dsh-pure-main-module-'))
+  const root = mkdtempSync(join(tmpdir(), 'easydev-main-module-'))
   try {
     process.argv[1] = script
     assert.equal(isMainModule(scriptUrl), true)
@@ -355,12 +355,12 @@ test('isMainModule matches the launched script by realpath and rejects anything 
 })
 
 test('rollbackSync refuses to delete user-modified AGENTS.md (including tail edits) or user-recreated shadowed skill dirs, and is idempotent', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-rollback-own-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-rollback-own-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     const skillsDir = join(fakeHome, '.agents', 'skills')
-    mkdirSync(join(skillsDir, 'puredev'), { recursive: true })
-    writeFileSync(join(skillsDir, 'puredev', 'SKILL.md'), '---\nname: puredev\n---\n')
+    mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
+    writeFileSync(join(skillsDir, 'easydev', 'SKILL.md'), '---\nname: easydev\n---\n')
 
     const applied = applySync({ home: fakeHome })
     assert.equal(applied.applied, true)
@@ -370,20 +370,20 @@ test('rollbackSync refuses to delete user-modified AGENTS.md (including tail edi
     writeFileSync(join(dshDir, 'AGENTS.md'), `${managedText}\n## My custom tail rules\n`)
     const blockedAgents = rollbackSync({ home: fakeHome })
     assert.equal(blockedAgents.rolledBack, false)
-    assert.match(blockedAgents.error, /modified outside DSH-Pure management/u)
+    assert.match(blockedAgents.error, /modified outside EasyDev management/u)
     assert.match(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8'), /My custom tail rules/u)
 
-    // Restore exact managed AGENTS.md, then simulate user recreating ~/.agents/skills/puredev.
+    // Restore exact managed AGENTS.md, then simulate user recreating ~/.agents/skills/easydev.
     writeFileSync(join(dshDir, 'AGENTS.md'), managedText)
-    mkdirSync(join(skillsDir, 'puredev'), { recursive: true })
-    writeFileSync(join(skillsDir, 'puredev', 'custom.txt'), 'keep me\n')
+    mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
+    writeFileSync(join(skillsDir, 'easydev', 'custom.txt'), 'keep me\n')
     const blockedSkill = rollbackSync({ home: fakeHome })
     assert.equal(blockedSkill.rolledBack, false)
     assert.match(blockedSkill.error, /recreated after sync/u)
-    assert.equal(readFileSync(join(skillsDir, 'puredev', 'custom.txt'), 'utf8'), 'keep me\n')
+    assert.equal(readFileSync(join(skillsDir, 'easydev', 'custom.txt'), 'utf8'), 'keep me\n')
 
     // Clean up recreated skill dir: first rollback succeeds, second rollback is idempotent.
-    rmSync(join(skillsDir, 'puredev'), { recursive: true, force: true })
+    rmSync(join(skillsDir, 'easydev'), { recursive: true, force: true })
     const first = rollbackSync({ home: fakeHome })
     assert.equal(first.rolledBack, true)
     assert.equal(first.restoredCount > 0, true)
@@ -399,14 +399,14 @@ test('rollbackSync refuses to delete user-modified AGENTS.md (including tail edi
 test('rollbackSync anchors ownership on manifest managedSha256 across versions, restores file backups, and surfaces legacy warnings via CLI', async () => {
   const { createHash } = await import('node:crypto')
   const sha = text => createHash('sha256').update(text, 'utf8').digest('hex')
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-v4-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-v4-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     mkdirSync(dshDir, { recursive: true })
     const agentsPath = join(dshDir, 'AGENTS.md')
 
     // Case 1: previous managed regular file -> applySync backs up as `file` -> cross-version rollback succeeds via managedSha256 (case-insensitive hex).
-    const prevManaged = '<!-- dsh-pure:managed v1 -->\n# old managed rules\n'
+    const prevManaged = '<!-- easydev:managed v1 -->\n# old managed rules\n'
     writeFileSync(agentsPath, prevManaged, 'utf8')
     const applied = applySync({ home: fakeHome })
     assert.equal(applied.applied, true)
@@ -416,7 +416,7 @@ test('rollbackSync anchors ownership on manifest managedSha256 across versions, 
     assert.ok(fileEntry && typeof fileEntry.managedSha256 === 'string', 'applySync must persist managedSha256 for file entries')
 
     // Simulate a cross-version file on disk whose hash matches the manifest (uppercased) even though it differs from current composeRulesText().
-    const olderApplied = '<!-- dsh-pure:managed v2 -->\n# rules from previous release\n'
+    const olderApplied = '<!-- easydev:managed v2 -->\n# rules from previous release\n'
     writeFileSync(agentsPath, olderApplied, 'utf8')
     fileEntry.managedSha256 = sha(olderApplied).toUpperCase()
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2))
@@ -436,7 +436,7 @@ test('rollbackSync anchors ownership on manifest managedSha256 across versions, 
     assert.match(tamperedAlready.error, /out-of-bounds target/u)
 
     // Case 2: malformed (present but invalid) managedSha256 fails closed rather than downgrading to marker-only.
-    rmSync(join(dshDir, '.dsh-pure-backups'), { recursive: true, force: true })
+    rmSync(join(dshDir, '.easydev-backups'), { recursive: true, force: true })
     writeFileSync(agentsPath, prevManaged, 'utf8')
     const appliedBadHash = applySync({ home: fakeHome })
     const manifestBadHashPath = join(appliedBadHash.backupDir, 'manifest.json')
@@ -451,13 +451,13 @@ test('rollbackSync anchors ownership on manifest managedSha256 across versions, 
     delete manifestBadHash.entries[0].managedSha256
     writeFileSync(manifestBadHashPath, JSON.stringify(manifestBadHash, null, 2))
 
-    const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+    const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
     const cli = spawnSync(process.execPath, [script, '--rollback'], {
       encoding: 'utf8',
       env: { ...process.env, HOME: fakeHome, DSH_HOME: dshDir },
     })
     assert.equal(cli.status, 0, cli.stderr)
-    assert.match(cli.stderr, /dsh-pure-sync warning: legacy backup .* has no managedSha256/u)
+    assert.match(cli.stderr, /easydev-sync warning: legacy backup .* has no managedSha256/u)
     assert.match(cli.stdout, /with 1 warning\(s\)/u)
     assert.equal(readFileSync(agentsPath, 'utf8'), prevManaged)
 
@@ -474,11 +474,11 @@ test('rollbackSync anchors ownership on manifest managedSha256 across versions, 
 })
 
 test('rollbackSync returns an error result instead of throwing if restore fails mid-way', { skip: SKIP_POSIX_PERMS }, () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-sync-restore-err-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-sync-restore-err-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     mkdirSync(dshDir, { recursive: true })
-    const prevManaged = '<!-- dsh-pure:managed v1 -->\n# prev\n'
+    const prevManaged = '<!-- easydev:managed v1 -->\n# prev\n'
     writeFileSync(join(dshDir, 'AGENTS.md'), prevManaged, 'utf8')
     const applied = applySync({ home: fakeHome })
     assert.equal(applied.applied, true)
@@ -500,16 +500,16 @@ function setupFailingSecondAction(fakeHome) {
   const dshDir = join(fakeHome, '.dsh')
   const skillsDir = join(fakeHome, '.agents', 'skills')
   mkdirSync(skillsDir, { recursive: true })
-  symlinkSync(join(fakeHome, '.config', 'agent-rules', 'puredev'), join(skillsDir, 'puredev'))
+  symlinkSync(join(fakeHome, '.config', 'agent-rules', 'easydev'), join(skillsDir, 'easydev'))
   chmodSync(skillsDir, 0o500)
   return { dshDir, skillsDir, agentsPath: join(dshDir, 'AGENTS.md') }
 }
 
 test('applySync undoes earlier actions when a later mutation throws and marks the manifest rolled back', { skip: SKIP_POSIX_PERMS }, () => {
   for (const previousKind of ['missing', 'file']) {
-    const fakeHome = mkdtempSync(join(tmpdir(), `dsh-pure-apply-undo-${previousKind}-`))
+    const fakeHome = mkdtempSync(join(tmpdir(), `easydev-apply-undo-${previousKind}-`))
     try {
-      const prevManaged = '<!-- dsh-pure:managed v1 -->\n# previous managed rules\n'
+      const prevManaged = '<!-- easydev:managed v1 -->\n# previous managed rules\n'
       const agentsPath = join(fakeHome, '.dsh', 'AGENTS.md')
       if (previousKind === 'file') {
         mkdirSync(join(fakeHome, '.dsh'), { recursive: true })
@@ -534,7 +534,7 @@ test('applySync undoes earlier actions when a later mutation throws and marks th
         assert.equal(existsSync(agentsPath), false, 'created AGENTS.md was removed by undo')
       }
 
-      const backupRoot = join(dshDir, '.dsh-pure-backups')
+      const backupRoot = join(dshDir, '.easydev-backups')
       const backups = readdirSync(backupRoot)
       assert.equal(backups.length, 1)
       const manifest = JSON.parse(readFileSync(join(backupRoot, backups[0], 'manifest.json'), 'utf8'))
@@ -555,10 +555,10 @@ test('applySync undoes earlier actions when a later mutation throws and marks th
 })
 
 test('applySync leaves manifest unmarked when undo only warns so rollbackSync can restore a missing file target', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-undo-warn-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-undo-warn-'))
   const dshDir = join(fakeHome, '.dsh')
   const agentsPath = join(dshDir, 'AGENTS.md')
-  const prevManaged = '<!-- dsh-pure:managed v1 -->\n# previous managed rules\n'
+  const prevManaged = '<!-- easydev:managed v1 -->\n# previous managed rules\n'
   mkdirSync(dshDir, { recursive: true })
   writeFileSync(agentsPath, prevManaged, 'utf8')
 
@@ -566,7 +566,7 @@ test('applySync leaves manifest unmarked when undo only warns so rollbackSync ca
   let injected = false
   try {
     fs.renameSync = (from, to) => {
-      if (!injected && String(from).includes('dsh-pure-sync') && to === agentsPath) {
+      if (!injected && String(from).includes('easydev-sync') && to === agentsPath) {
         injected = true
         fs.rmSync(to, { force: true })
         throw new Error('injected AGENTS.md rename failure after target removal')
@@ -589,7 +589,7 @@ test('applySync leaves manifest unmarked when undo only warns so rollbackSync ca
     assert.match(thrown.message, /undo of completed actions finished with warnings/u)
     assert.ok(Array.isArray(thrown.undoWarnings) && thrown.undoWarnings.length > 0)
 
-    const backupRoot = join(dshDir, '.dsh-pure-backups')
+    const backupRoot = join(dshDir, '.easydev-backups')
     const backups = readdirSync(backupRoot)
     assert.equal(backups.length, 1)
     const manifestPath = join(backupRoot, backups[0], 'manifest.json')
@@ -612,13 +612,13 @@ test('applySync leaves manifest unmarked when undo only warns so rollbackSync ca
 test('applySync undo never deletes a pristine user file at the target', async () => {
   const { createHash } = await import('node:crypto')
   const sha = text => createHash('sha256').update(text).digest('hex')
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-pristine-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-pristine-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     mkdirSync(dshDir, { recursive: true })
     const agentsPath = join(dshDir, 'AGENTS.md')
     const pristine = '# pristine user notes, never managed\n'
-    const managed = '<!-- dsh-pure:managed v1 -->\n# managed\n'
+    const managed = '<!-- easydev:managed v1 -->\n# managed\n'
     writeFileSync(agentsPath, pristine, 'utf8')
 
     const createdUndo = undoManifestEntries([
@@ -633,7 +633,7 @@ test('applySync undo never deletes a pristine user file at the target', async ()
 })
 
 test('applySync fails with EACCES before any mutation when legacy dshHome is read-only and keeps AGENTS.md intact', { skip: SKIP_POSIX_PERMS }, () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-pristine-perm-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-pristine-perm-'))
   try {
     const legacyManaged = '# 全局工作规则\n最高原则：正确性与安全优于速度\n'
     const legacyDsh = join(fakeHome, 'legacy-dsh')
@@ -659,12 +659,12 @@ test('applySync fails with EACCES before any mutation when legacy dshHome is rea
 })
 
 test('the sync CLI --apply reports failures to stderr with exit 1 instead of a stack trace', { skip: SKIP_POSIX_PERMS }, () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-apply-cli-err-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-apply-cli-err-'))
   try {
     const { dshDir, skillsDir, agentsPath } = setupFailingSecondAction(fakeHome)
     let cli
     try {
-      const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+      const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
       cli = spawnSync(process.execPath, [script, '--apply'], {
         encoding: 'utf8',
         cwd: fakeHome,
@@ -674,7 +674,7 @@ test('the sync CLI --apply reports failures to stderr with exit 1 instead of a s
       chmodSync(skillsDir, 0o700)
     }
     assert.equal(cli.status, 1, cli.stderr)
-    assert.match(cli.stderr, /dsh-pure-sync apply failed: .*undo of completed actions succeeded/u)
+    assert.match(cli.stderr, /easydev-sync apply failed: .*undo of completed actions succeeded/u)
     // The symlink that was never removed is already the pre-apply state, so undo stays quiet.
     assert.doesNotMatch(cli.stderr, /undo warning/u)
     assert.doesNotMatch(cli.stderr, /\n\s+at /u, 'no raw stack trace frames on stderr')
@@ -686,7 +686,7 @@ test('the sync CLI --apply reports failures to stderr with exit 1 instead of a s
 
 test('rollbackSync restores files but reports markerPersisted: false when the manifest cannot be written', { skip: SKIP_POSIX_PERMS }, () => {
   for (const viaCli of [false, true]) {
-    const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-marker-fail-'))
+    const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-marker-fail-'))
     try {
       const dshDir = join(fakeHome, '.dsh')
       const skillsDir = join(fakeHome, '.agents', 'skills')
@@ -695,8 +695,8 @@ test('rollbackSync restores files but reports markerPersisted: false when the ma
       mkdirSync(legacyRulesDir, { recursive: true })
       writeFileSync(join(legacyRulesDir, 'AGENTS.md'), '# legacy rules\n')
       symlinkSync(join(legacyRulesDir, 'AGENTS.md'), join(dshDir, 'AGENTS.md'))
-      mkdirSync(join(skillsDir, 'puredev'), { recursive: true })
-      writeFileSync(join(skillsDir, 'puredev', 'SKILL.md'), '---\nname: puredev\n---\n# legacy\n')
+      mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
+      writeFileSync(join(skillsDir, 'easydev', 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
 
       const applied = applySync({ home: fakeHome })
       assert.equal(applied.applied, true)
@@ -706,7 +706,7 @@ test('rollbackSync restores files but reports markerPersisted: false when the ma
       chmodSync(applied.backupDir, 0o500)
       try {
         if (viaCli) {
-          const script = fileURLToPath(new URL('../scripts/dsh-pure-sync.mjs', import.meta.url))
+          const script = fileURLToPath(new URL('../scripts/easydev-sync.mjs', import.meta.url))
           const cli = spawnSync(process.execPath, [script, '--rollback'], {
             encoding: 'utf8',
             cwd: fakeHome,
@@ -726,7 +726,7 @@ test('rollbackSync restores files but reports markerPersisted: false when the ma
 
       // Files really were restored, but the manifest on disk is unmarked.
       assert.equal(lstatSync(join(dshDir, 'AGENTS.md')).isSymbolicLink(), true)
-      assert.equal(existsSync(join(skillsDir, 'puredev', 'SKILL.md')), true)
+      assert.equal(existsSync(join(skillsDir, 'easydev', 'SKILL.md')), true)
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'))
       assert.equal(manifest.rolledBackAt, undefined)
 
@@ -743,16 +743,16 @@ test('rollbackSync restores files but reports markerPersisted: false when the ma
 
 test('undoManifestEntries rebuilds a half-removed shadowed-skill dir and leaves an already-restored symlink alone', async () => {
   const { undoManifestEntries } = await import('../plugin/lib/rules-sync-core.js')
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-undo-tree-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-undo-tree-'))
   try {
     const backup = join(fakeHome, 'backup-skill')
     mkdirSync(backup, { recursive: true })
-    writeFileSync(join(backup, 'SKILL.md'), '---\nname: puredev\n---\n# body\n', 'utf8')
+    writeFileSync(join(backup, 'SKILL.md'), '---\nname: easydev\n---\n# body\n', 'utf8')
     writeFileSync(join(backup, 'notes.md'), 'extra\n', 'utf8')
-    const target = join(fakeHome, 'skills', 'puredev')
+    const target = join(fakeHome, 'skills', 'easydev')
     mkdirSync(target, { recursive: true })
     // Simulates an rmSync that removed part of the managed copy before failing.
-    writeFileSync(join(target, 'SKILL.md'), '---\nname: puredev\n---\n# body\n', 'utf8')
+    writeFileSync(join(target, 'SKILL.md'), '---\nname: easydev\n---\n# body\n', 'utf8')
 
     const linkDir = join(fakeHome, 'agents')
     mkdirSync(linkDir, { recursive: true })
@@ -774,12 +774,12 @@ test('undoManifestEntries rebuilds a half-removed shadowed-skill dir and leaves 
 })
 
 test('applySync refuses a symlinked backup root without writing outside dshHome', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-backup-root-link-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-backup-root-link-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
-    const backupRoot = join(dshDir, '.dsh-pure-backups')
+    const backupRoot = join(dshDir, '.easydev-backups')
     const outside = join(fakeHome, 'outside-backups')
-    const prevManaged = '<!-- dsh-pure:managed v1 -->\n# previous rules\n'
+    const prevManaged = '<!-- easydev:managed v1 -->\n# previous rules\n'
     mkdirSync(dshDir, { recursive: true })
     mkdirSync(outside, { recursive: true })
     writeFileSync(join(dshDir, 'AGENTS.md'), prevManaged, 'utf8')
@@ -795,11 +795,11 @@ test('applySync refuses a symlinked backup root without writing outside dshHome'
 })
 
 test('rollbackSync treats a file target already equal to its backup as restored but still refuses user edits', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-rollback-already-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-rollback-already-'))
   try {
     const dshDir = join(fakeHome, '.dsh')
     const agentsPath = join(dshDir, 'AGENTS.md')
-    const prevManaged = '<!-- dsh-pure:managed v1 -->\n# previous rules\n'
+    const prevManaged = '<!-- easydev:managed v1 -->\n# previous rules\n'
     mkdirSync(dshDir, { recursive: true })
     writeFileSync(agentsPath, prevManaged, 'utf8')
 
@@ -811,7 +811,7 @@ test('rollbackSync treats a file target already equal to its backup as restored 
     writeFileSync(agentsPath, userEdited, 'utf8')
     const refused = rollbackSync({ home: fakeHome })
     assert.equal(refused.rolledBack, false)
-    assert.match(refused.error, /modified outside DSH-Pure management/u)
+    assert.match(refused.error, /modified outside EasyDev management/u)
     assert.equal(readFileSync(agentsPath, 'utf8'), userEdited)
 
     // Target already holds the exact backup bytes (e.g. crash after manifest flush
@@ -830,26 +830,26 @@ test('rollbackSync treats a file target already equal to its backup as restored 
 })
 
 test('undoManifestEntries rebuilds only subset remnants and leaves user additions, symlinks and files untouched with warnings', () => {
-  const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-undo-subset-'))
+  const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-undo-subset-'))
   try {
     const backup = join(fakeHome, 'backup-skill')
     mkdirSync(backup, { recursive: true })
-    writeFileSync(join(backup, 'SKILL.md'), '---\nname: puredev\n---\n# body\n', 'utf8')
+    writeFileSync(join(backup, 'SKILL.md'), '---\nname: easydev\n---\n# body\n', 'utf8')
     writeFileSync(join(backup, 'notes.md'), 'extra\n', 'utf8')
 
     // Half-removed remnant (strict subset of backup): rebuilt from backup.
-    const subsetTarget = join(fakeHome, 'subset', 'puredev')
+    const subsetTarget = join(fakeHome, 'subset', 'easydev')
     mkdirSync(subsetTarget, { recursive: true })
-    writeFileSync(join(subsetTarget, 'SKILL.md'), '---\nname: puredev\n---\n# body\n', 'utf8')
+    writeFileSync(join(subsetTarget, 'SKILL.md'), '---\nname: easydev\n---\n# body\n', 'utf8')
     const subsetUndo = undoManifestEntries([{ type: 'dir', target: subsetTarget, backupPath: backup }])
     assert.deepEqual(subsetUndo.failures, [])
     assert.deepEqual(subsetUndo.warnings, [])
     assert.equal(readFileSync(join(subsetTarget, 'notes.md'), 'utf8'), 'extra\n')
 
     // User-added file alongside backup files: must not be wiped or rebuilt.
-    const userDirTarget = join(fakeHome, 'with-user-file', 'puredev')
+    const userDirTarget = join(fakeHome, 'with-user-file', 'easydev')
     mkdirSync(userDirTarget, { recursive: true })
-    writeFileSync(join(userDirTarget, 'SKILL.md'), '---\nname: puredev\n---\n# body\n', 'utf8')
+    writeFileSync(join(userDirTarget, 'SKILL.md'), '---\nname: easydev\n---\n# body\n', 'utf8')
     writeFileSync(join(userDirTarget, 'user-new.txt'), 'user data\n', 'utf8')
     const userDirUndo = undoManifestEntries([{ type: 'dir', target: userDirTarget, backupPath: backup }])
     assert.deepEqual(userDirUndo.failures, [])
@@ -858,7 +858,7 @@ test('undoManifestEntries rebuilds only subset remnants and leaves user addition
     assert.equal(readFileSync(join(userDirTarget, 'user-new.txt'), 'utf8'), 'user data\n')
 
     // Same-name file with modified content also reports the generic diff warning.
-    const modifiedTarget = join(fakeHome, 'modified-skill', 'puredev')
+    const modifiedTarget = join(fakeHome, 'modified-skill', 'easydev')
     mkdirSync(modifiedTarget, { recursive: true })
     writeFileSync(join(modifiedTarget, 'SKILL.md'), 'modified body\n', 'utf8')
     const modifiedUndo = undoManifestEntries([{ type: 'dir', target: modifiedTarget, backupPath: backup }])
@@ -903,11 +903,11 @@ test('undoManifestEntries rebuilds only subset remnants and leaves user addition
 test('rollbackSync refuses file/dir backup payloads of the wrong type before mutating any target', () => {
   // dir entry whose backupPath was replaced by a regular file inside backupDir
   {
-    const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-bad-payload-dir-'))
+    const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-bad-payload-dir-'))
     try {
       const skillsDir = join(fakeHome, '.agents', 'skills')
-      mkdirSync(join(skillsDir, 'puredev'), { recursive: true })
-      writeFileSync(join(skillsDir, 'puredev', 'SKILL.md'), '---\nname: puredev\n---\n# legacy\n')
+      mkdirSync(join(skillsDir, 'easydev'), { recursive: true })
+      writeFileSync(join(skillsDir, 'easydev', 'SKILL.md'), '---\nname: easydev\n---\n# legacy\n')
       const applied = applySync({ home: fakeHome })
       assert.equal(applied.applied, true)
       const manifestPath = join(applied.backupDir, 'manifest.json')
@@ -928,11 +928,11 @@ test('rollbackSync refuses file/dir backup payloads of the wrong type before mut
 
   // file entry whose backupPath was replaced by a directory inside backupDir
   {
-    const fakeHome = mkdtempSync(join(tmpdir(), 'dsh-pure-bad-payload-file-'))
+    const fakeHome = mkdtempSync(join(tmpdir(), 'easydev-bad-payload-file-'))
     try {
       const dshDir = join(fakeHome, '.dsh')
       mkdirSync(dshDir, { recursive: true })
-      writeFileSync(join(dshDir, 'AGENTS.md'), '<!-- dsh-pure:managed v1 -->\n# prev\n', 'utf8')
+      writeFileSync(join(dshDir, 'AGENTS.md'), '<!-- easydev:managed v1 -->\n# prev\n', 'utf8')
       const applied = applySync({ home: fakeHome })
       assert.equal(applied.applied, true)
       const manifestPath = join(applied.backupDir, 'manifest.json')
@@ -945,7 +945,7 @@ test('rollbackSync refuses file/dir backup payloads of the wrong type before mut
       const rolled = rollbackSync({ home: fakeHome })
       assert.equal(rolled.rolledBack, false)
       assert.match(rolled.error, /not a regular file/u)
-      assert.match(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8'), /dsh-pure:managed/u, 'current managed AGENTS.md stays untouched')
+      assert.match(readFileSync(join(dshDir, 'AGENTS.md'), 'utf8'), /easydev:managed/u, 'current managed AGENTS.md stays untouched')
     } finally {
       rmSync(fakeHome, { recursive: true, force: true })
     }

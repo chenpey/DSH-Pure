@@ -4,7 +4,7 @@
  * Symmetric to `dsh-subagent-provider.js`: it owns everything agy-specific
  * business wiring while `agy-provider.js` stays business-free (only Node
  * built-ins + its ACP client):
- *  - injects the DSH-Pure permission policy (role allowlist → `canWrite`/
+ *  - injects the EasyDev permission policy (role allowlist → `canWrite`/
  *    `canShell` + workspace `writeSet`) and the shared command guard;
  *  - composes the agy prompt through `role-prompt.js`;
  *  - exposes the same per-parent-session `countActive` query as the DSH provider.

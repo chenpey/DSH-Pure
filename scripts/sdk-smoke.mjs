@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Isolated SDK smoke test for `@local/dsh-pure`.
+ * Isolated SDK smoke test for `@local/easydev`.
  *
  * Boots the shipped DSH SDK profile in a throw-away per-run root under `.test/`
  * and verifies, over the real JSON-RPC stdio protocol:
  *  1. `initialize` succeeds and returns the SDK runtime identity.
- *  2. `session/working-directory/get` creates an Agent under the `dsh-pure`
+ *  2. `session/working-directory/get` creates an Agent under the `easydev`
  *     preset, exercising preset mount, tool registration (including mandatory
  *     DSH ToolDefinition output contracts), `agent/created`, and policy.
  *
@@ -38,8 +38,8 @@ if (!existsSync(cliEntry) && !process.env.DSH_CLI_ENTRY) {
 
 const testRoot = join(root, '.test')
 mkdirSync(testRoot, { recursive: true })
-const runRoot = mkdtempSync(join(testRoot, 'smoke-pure-'))
-const runId = `smoke-pure-${randomUUID()}`
+const runRoot = mkdtempSync(join(testRoot, 'smoke-easydev-'))
+const runId = `smoke-easydev-${randomUUID()}`
 const home = join(runRoot, 'home')
 const workdir = join(runRoot, 'workspace')
 
@@ -48,14 +48,14 @@ try {
   mkdirSync(home, { recursive: true })
   mkdirSync(workdir, { recursive: true })
 
-  const profileDir = join(home, 'profiles', 'sdk-pure')
+  const profileDir = join(home, 'profiles', 'sdk-easydev')
   const profileModules = join(profileDir, 'node_modules', '@local')
   mkdirSync(profileModules, { recursive: true })
-  const linkPath = join(profileModules, 'dsh-pure')
+  const linkPath = join(profileModules, 'easydev')
   if (!existsSync(linkPath)) symlinkSync(root, linkPath, 'dir')
 
   writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
-    name: 'dsh-profile-sdk-pure',
+    name: 'dsh-profile-sdk-easydev',
     private: true,
     dsh: {
       profile: {
@@ -63,7 +63,7 @@ try {
           '@deepseek-ai/dsh-base',
           '@deepseek-ai/dsh-sdk-app',
           '@deepseek-ai/dsh-sdk-preset',
-          '@local/dsh-pure',
+          '@local/easydev',
         ],
       },
     },
@@ -74,14 +74,14 @@ try {
   writeFileSync(join(profileDir, 'cordis.patch.yml'), [
     '- id: agent-preset-registry',
     '  config:',
-    '    default: dsh-pure',
-    '    selectedDefault: dsh-pure',
+    '    default: easydev',
+    '    selectedDefault: easydev',
     // A partial role override (only model, provider omitted) must resolve through
     // the root-volatile role schema to a valid provider config. The second role
     // selects the agy provider with its pinned effort/timeout shape, and the
     // config carries a retired top-level `budgets` block that must be dropped
     // before validation.
-    '- id: pure-config',
+    '- id: easydev-config',
     '  config:',
     '    roles:',
     '      design:',
@@ -95,14 +95,14 @@ try {
     '      review:',
     '        maxModelSteps: 5',
     '- insert:',
-    '    - id: dsh-pure-tool-surface-probe',
+    '    - id: easydev-tool-surface-probe',
     `      name: '${probePlugin.replaceAll("'", "''")}'`,
     '      config:',
     `        outFile: '${probeOut.replaceAll("'", "''")}'`,
     '',
   ].join('\n'))
 
-  child = spawn(node, [cliEntry, '--profile', 'sdk-pure'], {
+  child = spawn(node, [cliEntry, '--profile', 'sdk-easydev'], {
     cwd: workdir,
     env: {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -183,15 +183,15 @@ try {
   if (init?.serverInfo?.name !== 'deepseek-harness-sdk-runtime') {
     throw new Error(`initialize returned unexpected serverInfo: ${JSON.stringify(init)}`)
   }
-  console.log(`DSH-Pure smoke initialize ok (${runId})`)
+  console.log(`EasyDev smoke initialize ok (${runId})`)
 
-  // Exercises preset mount + all dsh-pure plugin registrations + agent/created
+  // Exercises preset mount + all easydev plugin registrations + agent/created
   // + policy. `working-directory/get` creates an Agent without a model turn.
   const wd = await rpc('session/working-directory/get', { sessionId: runId }, 30_000)
   if (!wd || typeof wd.cwd !== 'string' || wd.cwd.length === 0) {
     throw new Error(`session/working-directory/get returned unexpected result: ${JSON.stringify(wd)}`)
   }
-  console.log(`DSH-Pure smoke dsh-pure preset mount + agent creation ok (cwd=${wd.cwd})`)
+  console.log(`EasyDev smoke easydev preset mount + agent creation ok (cwd=${wd.cwd})`)
 
   // The probe plugin writes the model-facing tool surface after the serial
   // agent/created listeners settle. Verify live zero-generic-subagent isolation.
@@ -205,13 +205,13 @@ try {
   }
   if (!surface) throw new Error('tool-surface probe did not produce a report')
   if (surface.ok !== true) throw new Error(`tool-surface probe failed: ${surface.error ?? 'unknown error'}`)
-  if (surface.composedPreset !== 'dsh-pure') {
+  if (surface.composedPreset !== 'easydev') {
     throw new Error(`smoke agent composed unexpected preset: ${JSON.stringify(surface.composedPreset)}`)
   }
   const tools = new Set(Array.isArray(surface.tools) ? surface.tools : [])
   for (const required of [
     'delegate_scout', 'delegate_design', 'delegate_dev', 'delegate_review', 'delegate_research',
-    'pure_get_config', 'agy_wait', 'agy_cancel',
+    'easydev_get_config', 'agy_wait', 'agy_cancel',
   ]) {
     if (!tools.has(required)) throw new Error(`live tool surface missing required tool: ${required}`)
   }
@@ -238,7 +238,7 @@ try {
   if (!cmdProbe || cmdProbe.ok !== true) {
     throw new Error(`live commands probe failed: ${JSON.stringify(cmdProbe)}`)
   }
-  for (const requiredCommand of ['pure-audit', 'pure-config', 'pure-models']) {
+  for (const requiredCommand of ['easydev-audit', 'easydev-config', 'easydev-models']) {
     if (!cmdProbe.names?.includes(requiredCommand)) {
       throw new Error(`live command catalog missing ${requiredCommand}: ${JSON.stringify(cmdProbe.names)}`)
     }
@@ -252,7 +252,7 @@ try {
   if (cmdProbe.recordInputFalse !== true) throw new Error('live command/run events recorded raw input despite recordInput:false')
   if (cmdProbe.doneTextPersisted !== true) throw new Error('live command/done events did not persist result.text')
   if (!cmdProbe.configSave || cmdProbe.configSave.kind !== 'success' || cmdProbe.configSave.ok !== true || cmdProbe.configSave.persisted !== true) {
-    throw new Error(`live pure-config save did not persist through ConfigEditor: ${JSON.stringify(cmdProbe.configSave)}`)
+    throw new Error(`live easydev-config save did not persist through ConfigEditor: ${JSON.stringify(cmdProbe.configSave)}`)
   }
   if (!cmdProbe.configProbe || cmdProbe.configProbe.provider !== 'agy'
     || cmdProbe.configProbe.reviewEffort !== 'inherit' || cmdProbe.configProbe.reviewHasRunner !== false
@@ -260,12 +260,12 @@ try {
     throw new Error(`agy provider role config or retired budgets were not normalized before validation: ${JSON.stringify(cmdProbe.configProbe)}`)
   }
   if (cmdProbe.maxDoneBytes > 32768) throw new Error(`command/done result exceeded 32 KiB: ${cmdProbe.maxDoneBytes}`)
-  const auditBytes = cmdProbe.commands?.['pure-audit']?.dataBytes
+  const auditBytes = cmdProbe.commands?.['easydev-audit']?.dataBytes
   if (typeof auditBytes !== 'number' || auditBytes > 4096) {
-    throw new Error(`pure-audit data exceeded 4 KiB target: ${auditBytes}`)
+    throw new Error(`easydev-audit data exceeded 4 KiB target: ${auditBytes}`)
   }
-  console.log(`DSH-Pure smoke live tool surface ok (${tools.size} tools, no generic subagent; descriptor orphan fail-closed; seeded fork boundary ok)`)
-  console.log(`DSH-Pure smoke live commands ok (recordInput:false, done.text bounded ${cmdProbe.maxDoneBytes}B, audit data ${auditBytes}B, config persisted)`)
+  console.log(`EasyDev smoke live tool surface ok (${tools.size} tools, no generic subagent; descriptor orphan fail-closed; seeded fork boundary ok)`)
+  console.log(`EasyDev smoke live commands ok (recordInput:false, done.text bounded ${cmdProbe.maxDoneBytes}B, audit data ${auditBytes}B, config persisted)`)
 
   if (process.env.DSH_SMOKE_REPORT) {
     writeFileSync(process.env.DSH_SMOKE_REPORT, JSON.stringify({

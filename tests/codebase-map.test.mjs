@@ -10,7 +10,7 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const SCRIPT = join(ROOT, 'guards', 'codebase-map.mjs')
 
 function withTmpDir(fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'dsh-pure-map-'))
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-map-'))
   try {
     return fn(dir)
   } finally {

@@ -1,4 +1,4 @@
-# 子代理角色（DSH-Pure）
+# 子代理角色（EasyDev）
 
 主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具。DSH 子代理路径（配置 `provider` 为 `'inherit'` 或 DSH provider id）立即返回派发回执并由 DSH completion notice 异步投递结果；`agy` 路径（配置 `provider: 'agy'`）立即返回 `{ runId, ... }`，由主代理用 `agy_wait` / `agy_cancel` 收取或取消，已终态后可用 `agy_continue(runId, prompt)` 在同一会话追问下一轮（回执为新的 `runId`）：
 

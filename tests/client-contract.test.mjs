@@ -21,7 +21,7 @@ test('client bundle registers the Plugins settings card and the session audit se
   await import(bundleUrl)
 
   assert.equal(loaded.length, 1)
-  assert.equal(loaded[0].id, '@local/dsh-pure')
+  assert.equal(loaded[0].id, '@local/easydev')
   assert.equal(typeof loaded[0].factory, 'function')
 
   const ReactStub = {
@@ -35,11 +35,11 @@ test('client bundle registers the Plugins settings card and the session audit se
     assert.equal(name, 'react')
     return ReactStub
   })
-  assert.equal(exports.name, 'dsh-pure-client')
+  assert.equal(exports.name, 'easydev-client')
   assert.equal(typeof exports.apply, 'function')
   assert.deepEqual(exports.inject, ['slots', 'connection', 'remote', 'remote.commands'])
-  assert.equal(exports.BUNDLE_ID, '@local/dsh-pure')
-  assert.equal(exports.SETTINGS_RPC_CHANNEL, '/dsh-pure')
+  assert.equal(exports.BUNDLE_ID, '@local/easydev')
+  assert.equal(exports.SETTINGS_RPC_CHANNEL, '/easydev')
   assert.equal(
     exports.default,
     undefined,
@@ -95,21 +95,21 @@ test('client bundle registers the Plugins settings card and the session audit se
   // The session panel slot is registered twice (audit + agy runs), so every
   // lookup must key on `definition.id` rather than on the slot name.
   const auditRegistration = registrations.find(
-    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'dsh-pure',
+    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev',
   )
   const agyRegistration = registrations.find(
-    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'dsh-pure-agy',
+    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-agy',
   )
-  assert.equal(settingsRegistration?.definition.key, '@local/dsh-pure')
+  assert.equal(settingsRegistration?.definition.key, '@local/easydev')
   assert.equal(
     registrations.filter(item => item.definition.name === 'conversation.session.panel.section').length,
     2,
     'the session panel registers exactly the audit and agy sections',
   )
-  assert.equal(auditRegistration?.definition.id, 'dsh-pure')
+  assert.equal(auditRegistration?.definition.id, 'easydev')
   assert.equal(auditRegistration?.definition.order, 50)
-  assert.equal(auditRegistration?.definition.label(), 'DSH-Pure 审计')
-  assert.equal(agyRegistration?.definition.id, 'dsh-pure-agy')
+  assert.equal(auditRegistration?.definition.label(), 'EasyDev 审计')
+  assert.equal(agyRegistration?.definition.id, 'easydev-agy')
   assert.equal(agyRegistration?.definition.order, 55)
   assert.equal(agyRegistration?.definition.label(), 'Agy 智能体')
 
@@ -117,19 +117,19 @@ test('client bundle registers the Plugins settings card and the session audit se
   const hostRpc = exports.createHostRpcClient(ctx)
   assert.equal(hostRpc.transport, 'connection-rpc')
   const cfg = await hostRpc.getConfig()
-  assert.deepEqual(cfg, { channel: '/dsh-pure', endpoint: 'config/get', payload: {} })
+  assert.deepEqual(cfg, { channel: '/easydev', endpoint: 'config/get', payload: {} })
   const saved = await hostRpc.saveConfig({ roles: {} })
-  assert.deepEqual(saved, { channel: '/dsh-pure', endpoint: 'config/save', payload: { config: { roles: {} } } })
+  assert.deepEqual(saved, { channel: '/easydev', endpoint: 'config/save', payload: { config: { roles: {} } } })
   const models = await hostRpc.listModels()
-  assert.deepEqual(models, { channel: '/dsh-pure', endpoint: 'models/list', payload: {} })
+  assert.deepEqual(models, { channel: '/easydev', endpoint: 'models/list', payload: {} })
   const refreshedModels = await hostRpc.listModels({ refresh: true })
-  assert.deepEqual(refreshedModels, { channel: '/dsh-pure', endpoint: 'models/list', payload: { refresh: true } })
+  assert.deepEqual(refreshedModels, { channel: '/easydev', endpoint: 'models/list', payload: { refresh: true } })
   // Agy runs stay on the same Host channel (no `/command` envelope).
   const agyRuns = await hostRpc.listAgyRuns('session-A')
-  assert.deepEqual(agyRuns, { channel: '/dsh-pure', endpoint: 'agy/list', payload: { sessionId: 'session-A' } })
+  assert.deepEqual(agyRuns, { channel: '/easydev', endpoint: 'agy/list', payload: { sessionId: 'session-A' } })
   const canceled = await hostRpc.cancelAgyRun('session-A', 'run-1')
   assert.deepEqual(canceled, {
-    channel: '/dsh-pure',
+    channel: '/easydev',
     endpoint: 'agy/cancel',
     payload: { sessionId: 'session-A', runId: 'run-1' },
   })
@@ -138,7 +138,7 @@ test('client bundle registers the Plugins settings card and the session audit se
 
   const failingHost = {
     connection: {
-      rpc: { async call() { return { ok: false, error: { code: 'dsh-pure/forbidden', message: 'owner only', details: {} } } } },
+      rpc: { async call() { return { ok: false, error: { code: 'easydev/forbidden', message: 'owner only', details: {} } } } },
     },
   }
   await assert.rejects(() => exports.createHostRpcClient(failingHost).getConfig(), /owner only/)
@@ -151,7 +151,7 @@ test('client bundle registers the Plugins settings card and the session audit se
   const rpc1 = exports.createCommandRpcClient(ctx, 'session-A')
   const audit = await rpc1.getAudit()
   assert.equal(audit.sessionId, 'session-A')
-  assert.match(calls.find(item => item.kind === 'command').line, /^\/pure-audit \{/u)
+  assert.match(calls.find(item => item.kind === 'command').line, /^\/easydev-audit \{/u)
   assert.deepEqual(calls.find(item => item.kind === 'command').attachments, [])
   const rpc2 = exports.createCommandRpcClient(ctx, 'session-B')
   const auditB = await rpc2.getAudit()
@@ -170,7 +170,7 @@ test('client bundle registers the Plugins settings card and the session audit se
   // Subagent sessions refuse commands on the Host (`session/agent-busy`). The
   // client maps that single transport error to an actionable Chinese hint
   // pointing at the parent session, instead of leaking the raw English error.
-  const subagentSession = 'pure-dev-1b2c3d4e'
+  const subagentSession = 'easydev-dev-1b2c3d4e'
   const assertSubagentHint = error => {
     assert.match(error.message, /子代理会话.*父会话/u)
     // The Host is not verified to raise this code only on subagent sessions,
@@ -312,7 +312,7 @@ test('client bundle is generated from the TSX single source and stays in sync', 
 
 test('transient save notices auto-dismiss after a TTL while persistent and state warnings stay on screen', async () => {
   const { noticeTtlMs, noticeAutoDismisses, NOTICE_FADE_MS } = await import('../client/notice-timing.ts')
-  const { PURE_STYLES } = await import('../client/styles.ts')
+  const { EASYDEV_STYLES } = await import('../client/styles.ts')
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   const banners = readFileSync(join(ROOT, 'client', 'SettingsStatusBanners.tsx'), 'utf8')
   const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
@@ -347,23 +347,23 @@ test('transient save notices auto-dismiss after a TTL while persistent and state
   // Only the transient save notice fades: state-derived warnings and errors
   // must never carry fade/opacity-0 rules, and CSS transition duration stays
   // single-sourced from NOTICE_FADE_MS.
-  assert.equal(banners.match(/dsh-pure-alert--notice/gu)?.length, 1, 'only the notice banner may carry the fading class')
-  assert.match(banners, /dsh-pure-alert--notice\$\{noticeFading \? ' is-fading' : ''\}/u)
-  const errorBlock = PURE_STYLES.match(/\.dsh-pure-alert--error\s*\{[^}]*\}/u)
-  const warnBlock = PURE_STYLES.match(/\.dsh-pure-alert--warn\s*\{[^}]*\}/u)
+  assert.equal(banners.match(/easydev-alert--notice/gu)?.length, 1, 'only the notice banner may carry the fading class')
+  assert.match(banners, /easydev-alert--notice\$\{noticeFading \? ' is-fading' : ''\}/u)
+  const errorBlock = EASYDEV_STYLES.match(/\.easydev-alert--error\s*\{[^}]*\}/u)
+  const warnBlock = EASYDEV_STYLES.match(/\.easydev-alert--warn\s*\{[^}]*\}/u)
   assert.ok(errorBlock && warnBlock, 'persistent error and warn alert rules must exist')
-  assert.ok(!/transition|opacity\s*:\s*0|dsh-pure-alert--notice/u.test(errorBlock[0]), 'error alert rule must never fade')
-  assert.ok(!/transition|opacity\s*:\s*0|dsh-pure-alert--notice/u.test(warnBlock[0]), 'warn alert rule must never fade')
+  assert.ok(!/transition|opacity\s*:\s*0|easydev-alert--notice/u.test(errorBlock[0]), 'error alert rule must never fade')
+  assert.ok(!/transition|opacity\s*:\s*0|easydev-alert--notice/u.test(warnBlock[0]), 'warn alert rule must never fade')
   assert.match(stylesSource, /transition: opacity \$\{NOTICE_FADE_MS\}ms ease-in;/u, 'styles.ts must derive fade duration from NOTICE_FADE_MS')
-  assert.match(PURE_STYLES, new RegExp(`\\.dsh-pure-alert--notice \\{\\s*transition: opacity ${NOTICE_FADE_MS}ms ease-in;`, 'u'))
-  assert.match(PURE_STYLES, /\.dsh-pure-alert--notice\.is-fading \{\s*opacity: 0;/u)
+  assert.match(EASYDEV_STYLES, new RegExp(`\\.easydev-alert--notice \\{\\s*transition: opacity ${NOTICE_FADE_MS}ms ease-in;`, 'u'))
+  assert.match(EASYDEV_STYLES, /\.easydev-alert--notice\.is-fading \{\s*opacity: 0;/u)
   // Reduced motion drops the fade and keeps the notice readable until unmount.
-  assert.match(PURE_STYLES, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]{0,400}\.dsh-pure-alert--notice \{ transition: none; \}[\s\S]{0,200}\.dsh-pure-alert--notice\.is-fading \{ opacity: 1; \}/u)
+  assert.match(EASYDEV_STYLES, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]{0,400}\.easydev-alert--notice \{ transition: none; \}[\s\S]{0,200}\.easydev-alert--notice\.is-fading \{ opacity: 1; \}/u)
 
   // The generated bundle carries the same wiring.
   assert.match(bundle, /noticeAutoDismisses\(notice\)/u)
   assert.match(bundle, /noticeTtlMs\(notice\.kind\)/u)
-  assert.ok(bundle.includes('dsh-pure-alert--notice'), 'generated bundle must carry the fading notice class')
+  assert.ok(bundle.includes('easydev-alert--notice'), 'generated bundle must carry the fading notice class')
   assert.ok(bundle.includes('is-fading'), 'generated bundle must carry the fade-out class')
 })
 
@@ -481,7 +481,7 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   assert.match(source, /import \{ AgyRunsPanel \} from '\.\/AgyRunsPanel\.tsx'/u)
   assert.match(source, /key=\{`agy:\$\{sessionId \?\? 'none'\}`\}/u)
   assert.match(source, /<AgyRunsPanel key=\{`agy:\$\{sessionId \?\? 'none'\}`\} rpc=\{rpc\} sessionId=\{sessionId\} \/>/u)
-  assert.match(source, /id: 'dsh-pure-agy',\s*\n\s*order: 55,\s*\n\s*label: \(\) => 'Agy 智能体',/u)
+  assert.match(source, /id: 'easydev-agy',\s*\n\s*order: 55,\s*\n\s*label: \(\) => 'Agy 智能体',/u)
   assert.match(source, /listAgyRuns: \(sessionId: string\) => invoke\('agy\/list', \{ sessionId \}\)/u)
   assert.match(source, /cancelAgyRun: \(sessionId: string, runId: string\) => invoke\('agy\/cancel', \{ sessionId, runId \}\)/u)
 
@@ -509,9 +509,9 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
       'deniedPermissionCount',
       'errorCode',
       'outputSummary',
-      'dsh-pure-agy-row',
-      'dsh-pure-agy-summary',
-      'dsh-pure-agy-output',
+      'easydev-agy-row',
+      'easydev-agy-summary',
+      'easydev-agy-output',
       '取消',
       '暂无 Agy 运行',
       '摘要已截断',
@@ -527,7 +527,7 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   assert.match(panel, /\{roleLabel\(row\.role\)\}/u)
   // Follow-up round lineage: summary pill for round > 1, detail line for all rounds.
   for (const [name, text] of [['AgyRunsPanel.tsx', panel], ['bundle.js', bundle]]) {
-    assert.ok(text.includes('dsh-pure-agy-round'), `${name} must carry the round pill style`)
+    assert.ok(text.includes('easydev-agy-round'), `${name} must carry the round pill style`)
     assert.ok(text.includes('续自'), `${name} must render which round a follow-up continues from`)
     assert.ok(text.includes('lastDeniedTarget'), `${name} must surface lastDeniedTarget`)
     assert.ok(text.includes('lastDeniedReason'), `${name} must surface lastDeniedReason`)
@@ -538,7 +538,7 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
     assert.ok(text.includes('已自动纠偏 1 次'), `${name} must render the auto-recovery badge`)
   }
   assert.match(panel, /\{row\.round !== null && row\.round > 1 && \(/u)
-  assert.match(panel, /<span className="dsh-pure-agy-detail-label">轮次<\/span>/u)
+  assert.match(panel, /<span className="easydev-agy-detail-label">轮次<\/span>/u)
   const agyTypes = readFileSync(join(ROOT, 'client', 'types.ts'), 'utf8')
   assert.match(agyTypes, /round\?: number/u)
   assert.match(agyTypes, /continuedFrom\?: string \| null/u)
@@ -547,7 +547,7 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   assert.match(agyTypes, /autoRecovering\?: boolean/u)
   assert.match(agyTypes, /autoRecovered\?: boolean/u)
   // Status dot modifier and Chinese status text.
-  assert.match(panel, /dsh-pure-agy-status dsh-pure-agy-status--\$\{statusKind\(row\.status\)\}/u)
+  assert.match(panel, /easydev-agy-status easydev-agy-status--\$\{statusKind\(row\.status\)\}/u)
   assert.match(panel, /running: '运行中'/u)
   assert.match(panel, /completed: '已完成'/u)
   assert.match(panel, /failed: '失败'/u)
@@ -560,7 +560,7 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   assert.match(panel, /await rpc\.cancelAgyRun\(sessionId, runId\)/u)
   assert.match(panel, /disabled=\{cancelingId === row\.runId\}/u)
   // Errors are announced and keep the last snapshot on screen.
-  assert.match(panel, /role="alert" className="dsh-pure-alert dsh-pure-alert--error"/u)
+  assert.match(panel, /role="alert" className="easydev-alert easydev-alert--error"/u)
   assert.match(panel, /\.toLocaleString\(\)/u)
 })
 
@@ -569,11 +569,11 @@ test('settings page orders workflow budget → model routing → core scenarios 
   // Only the `{config && (...)}` body is ordered; the loading skeleton above it
   // still owns the first 核心场景 heading.
   const body = settings.slice(settings.indexOf('{config && ('))
-  const workflowIdx = body.indexOf('className="dsh-pure-workflow"')
+  const workflowIdx = body.indexOf('className="easydev-workflow"')
   const routingIdx = body.indexOf('data-scenario="modelRouting"')
   const coreIdx = body.indexOf('核心场景')
   const auxIdx = body.indexOf('辅助角色')
-  const footnoteIdx = body.indexOf('className="dsh-pure-footnote"')
+  const footnoteIdx = body.indexOf('className="easydev-footnote"')
   assert.ok(workflowIdx >= 0 && routingIdx >= 0 && coreIdx >= 0 && auxIdx >= 0 && footnoteIdx >= 0)
   assert.ok(workflowIdx < routingIdx, 'the workflow budget card must come before model routing')
   assert.ok(routingIdx < coreIdx, 'model routing must come before the core scenarios')
@@ -663,7 +663,7 @@ test('audit panel renders delegation records and the missing independent review 
     assert.ok(text.includes('委派明细已截断以控制审计体积'), `${name} must render the truncation note`)
   }
   // The warning reuses the existing warn alert chrome and is announced.
-  assert.match(auditPanel, /className="dsh-pure-alert dsh-pure-alert--warn" role="status"/u)
+  assert.match(auditPanel, /className="easydev-alert easydev-alert--warn" role="status"/u)
   assert.match(auditPanel, /audit\.hasDevWithoutReview === true/u)
   assert.match(auditPanel, /audit\.delegationsTruncated === true/u)
   // A trimmed-to-empty `delegations` list must not show the empty placeholder:
@@ -689,7 +689,7 @@ test('audit panel renders delegation records and the missing independent review 
   assert.match(bundle, /暂无委派记录/u)
 })
 
-test('persona, base rules and puredev skill require an independent review before delivery', () => {
+test('persona, base rules and easydev skill require an independent review before delivery', () => {
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.match(yaml, /`delegate_review` with stage: "dev" is REQUIRED before reporting completion/u)
   assert.match(yaml, /design work is reviewed with stage: "design"/u)
@@ -707,7 +707,7 @@ test('persona, base rules and puredev skill require an independent review before
     if (line.trim() === '') continue
     assert.match(line, /^ {16}/u, `persona prefix line must stay inside the 16-space block: ${line}`)
   }
-  const triageBullet = lines.find(line => line.startsWith('                - Follow puredev triage'))
+  const triageBullet = lines.find(line => line.startsWith('                - Follow easydev triage'))
   assert.ok(triageBullet && triageBullet.includes('`delegate_review`'), 'the triage bullet must sit at top-level indent')
 
   // The tool-agnostic floor rule lives in rules/base.md and reaches AGENTS.md
@@ -723,14 +723,14 @@ test('persona, base rules and puredev skill require an independent review before
     assert.ok(!base.includes(toolName), `rules/base.md must stay tool-agnostic (found ${toolName})`)
   }
 
-  const skill = readFileSync(join(ROOT, 'skills', 'puredev', 'SKILL.md'), 'utf8')
+  const skill = readFileSync(join(ROOT, 'skills', 'easydev', 'SKILL.md'), 'utf8')
   assert.ok(
     skill.includes('外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。'),
-    'skills/puredev/SKILL.md must state that pasted reviews never replace delegate_review',
+    'skills/easydev/SKILL.md must state that pasted reviews never replace delegate_review',
   )
 })
 
-test('persona, rules, puredev references and allowlists enforce research-before-design and web tool containment', async () => {
+test('persona, rules, easydev references and allowlists enforce research-before-design and web tool containment', async () => {
   const { ROLE_TOOL_ALLOWLISTS } = await import('../plugin/role-delegation.js')
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.match(yaml, /Research-before-design & proactive web lookup/u)
@@ -767,11 +767,11 @@ test('persona, rules, puredev references and allowlists enforce research-before-
   assert.ok(composed.includes('主动先委派只读联网调研查一手依据，不必等到连续修复 3 次失败才触发'))
   assert.ok(!base.includes('delegate_research'), 'rules/base.md must stay tool-agnostic')
 
-  const designRef = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'design.md'), 'utf8')
+  const designRef = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'design.md'), 'utf8')
   assert.ok(designRef.includes('## 设计前外部调研（先查再设计）'))
   assert.ok(designRef.includes('delegate_research'))
 
-  const debugRef = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'debug.md'), 'utf8')
+  const debugRef = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'debug.md'), 'utf8')
   assert.ok(debugRef.includes('不必等到累计修复 3 次失败才触发'))
   assert.ok(debugRef.includes('delegate_research'))
 })
@@ -806,8 +806,8 @@ test('client service lookups and role labels are single-sourced helpers', () => 
   )
 })
 
-test('puredev full.md documents spec-out-of-form freeze gate and evidence/doc calibration rules', () => {
-  const full = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'full.md'), 'utf8')
+test('easydev full.md documents spec-out-of-form freeze gate and evidence/doc calibration rules', () => {
+  const full = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'full.md'), 'utf8')
   for (const phrase of [
     '规格外形态冻结闸',
     'out-of-spec',
@@ -824,7 +824,7 @@ test('puredev full.md documents spec-out-of-form freeze gate and evidence/doc ca
 
 test('review prompting tells the reviewer to mark specScope so out-of-spec findings are machine-visible', () => {
   const reviewPrompt = readFileSync(join(ROOT, 'plugin', 'lib', 'prompts', 'review-prompt.md'), 'utf8')
-  const roleReview = readFileSync(join(ROOT, 'skills', 'puredev', 'references', 'review-bar.md'), 'utf8')
+  const roleReview = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'review-bar.md'), 'utf8')
   for (const phrase of ['specScope', 'out-of-spec', 'in-spec']) {
     assert.ok(reviewPrompt.includes(phrase), `review-prompt.md must mention ${phrase}`)
     assert.ok(roleReview.includes(phrase), `review-bar.md must mention ${phrase}`)
@@ -1284,7 +1284,7 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.equal(helpers.renameRoutingDraft(renamedDraft, 'renamed', 'renamed'), renamedDraft, 'same name is a no-op')
   assert.match(roleCard, /<option value="auto">按模型路由<\/option>/u)
   assert.match(roleCard, /providerValue === 'inherit' \|\| providerValue === 'agy' \|\| providerValue === 'auto'/u)
-  assert.match(roleCard, /<span className="dsh-pure-label">路由<\/span>/u)
+  assert.match(roleCard, /<span className="easydev-label">路由<\/span>/u)
   // No provider id is hardcoded in the routing panel: options come from the catalogs.
   assert.ok(!/['"]agy['"]|['"]magpie['"]/u.test(routingPanel), 'the routing panel must not hardcode provider ids')
   assert.match(routingPanel, /buildRoutingProviderOptions\(dshCatalog, agyCatalog\)/u)
@@ -1296,9 +1296,9 @@ test('client model routing: auto provider switch, models save payload and routin
   // row, with no 「路由 1 / 路由 2」 numbering and no duplicate name pill.
   assert.ok(!routingPanel.includes('路由 {index + 1}'), 'route cards must not number routes')
   assert.ok(!routingPanel.includes('index={index}'), 'route cards no longer take a positional index')
-  assert.match(routingPanel, /<header className="dsh-pure-card-head dsh-pure-route-head">\s*<label className="dsh-pure-route-name">\s*<span className="dsh-pure-label">路由名<\/span>\s*<input/u)
-  assert.ok(!routingPanel.includes('dsh-pure-workflow-fields'), 'the route name is no longer a separate field row')
-  assert.ok(!routingPanel.includes('dsh-pure-role-key'), 'the duplicate route-name pill is gone')
+  assert.match(routingPanel, /<header className="easydev-card-head easydev-route-head">\s*<label className="easydev-route-name">\s*<span className="easydev-label">路由名<\/span>\s*<input/u)
+  assert.ok(!routingPanel.includes('easydev-workflow-fields'), 'the route name is no longer a separate field row')
+  assert.ok(!routingPanel.includes('easydev-role-key'), 'the duplicate route-name pill is gone')
   assert.ok(!/routes|兜底路由/u.test(routingPanel), 'the routing panel must not keep the removed routes/兜底 wording')
   // Routing windows are always Beijing time: no time-zone input survives, and
   // the 「添加条目」row prefills the matched provider's off-peak window.
@@ -1388,13 +1388,13 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.ok(bundle.includes('按模型路由'), 'the built bundle must carry the auto provider option')
   assert.ok(bundle.includes('模型路由配置有误'), 'the built bundle must carry the local routing validation hint')
   assert.ok(bundle.includes('路由名'), 'the built bundle must carry the routing panel')
-  assert.ok(bundle.includes('dsh-pure-route-name'), 'the built bundle must carry the inline route-name header')
+  assert.ok(bundle.includes('easydev-route-name'), 'the built bundle must carry the inline route-name header')
 })
 
 test('client routing-text: rule parsing, formatting round-trip and per-line errors', async () => {
   const { parseRoutingText, formatRoutingEntries } = await import('../client/routing-text.ts')
-  const { normalizePureConfig } = await import('../plugin/config.js')
-  const normalizeEntries = entries => normalizePureConfig({ models: { r: { entries } } }).models.r.entries
+  const { normalizeEasyDevConfig } = await import('../plugin/config.js')
+  const normalizeEntries = entries => normalizeEasyDevConfig({ models: { r: { entries } } }).models.r.entries
   const errorsOf = text => parseRoutingText(text).errors
 
   // An empty textarea is a legal parse: `entries: []` is then flagged by
@@ -1495,7 +1495,7 @@ test('client routing-text: rule parsing, formatting round-trip and per-line erro
 test('client provider-discounts: exact provider/prefix matching, boundary truth table and legal rule lines', async () => {
   const { DISCOUNT_PRESETS, discountPresetFor, routingEntriesForModel } = await import('../client/provider-discounts.ts')
   const { formatRoutingEntries, parseRoutingText, insertRoutingLines, routingLineKey, routingLineKeySet } = await import('../client/routing-text.ts')
-  const { normalizePureConfig } = await import('../plugin/config.js')
+  const { normalizeEasyDevConfig } = await import('../plugin/config.js')
   const { matchEntry, getZonedParts } = await import('../plugin/lib/model-router.js')
 
   // Beijing wall clock -> epoch ms (Asia/Shanghai has no DST).
@@ -1664,7 +1664,7 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
     assert.deepEqual(parseRoutingText(text).errors, [], `${preset.id} lines parse`)
     const entries = parseRoutingText(text).entries
     assert.doesNotThrow(
-      () => normalizePureConfig({ models: { r: { entries } } }),
+      () => normalizeEasyDevConfig({ models: { r: { entries } } }),
       `${preset.id} lines are accepted by the Host schema`,
     )
     // Order invariant: the always-available entries form the tail, so no
@@ -1734,7 +1734,7 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
 test('client routing-text: a staged 「添加条目」 pick reaches the saved rule text instead of being dropped', async () => {
   const { applyStagedPicks, formatRoutingEntries, routingDraftErrors } =
     await import('../client/routing-text.ts')
-  const { normalizePureConfig } = await import('../plugin/config.js')
+  const { normalizeEasyDevConfig } = await import('../plugin/config.js')
 
   // The reported defect: the card showed a freshly picked model
   // (`magpie/opendesign/kimi-k3.2-flash`) while its rule text still held the
@@ -1763,7 +1763,7 @@ test('client routing-text: a staged 「添加条目」 pick reaches the saved ru
   ])
   // The other route is untouched, and the merged entries are Host-valid.
   assert.deepEqual(merged.models['deepseek-v4.1-flash'], models['deepseek-v4.1-flash'])
-  assert.doesNotThrow(() => normalizePureConfig({ models: merged.models }))
+  assert.doesNotThrow(() => normalizeEasyDevConfig({ models: merged.models }))
   assert.deepEqual(Object.keys(merged.drafts), ['kimi-k3.2-flash'])
 
   // A pick the rule text already contains is a no-op, so re-saving is stable.
@@ -1780,7 +1780,7 @@ test('client routing-text: a staged 「添加条目」 pick reaches the saved ru
     timedMerge.drafts['kimi-k3.2-flash'],
     [timed, '* * deepseek-account/deepseek-flash'].join('\n'),
   )
-  assert.doesNotThrow(() => normalizePureConfig({ models: timedMerge.models }))
+  assert.doesNotThrow(() => normalizeEasyDevConfig({ models: timedMerge.models }))
 
   // Nothing staged / unknown route / blank pick: nothing is written.
   assert.deepEqual(applyStagedPicks(models, {}, {}).applied, [])

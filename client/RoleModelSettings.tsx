@@ -1,8 +1,8 @@
 /**
- * DSH-Pure role model settings page (`RoleModelSettings.tsx`).
+ * EasyDev role model settings page (`RoleModelSettings.tsx`).
  *
  * Rendered from the Plugins page bundle card via `plugins.bundle.config`,
- * backed by the owner-only Host RPC channel `/dsh-pure` (`config/get`,
+ * backed by the owner-only Host RPC channel `/easydev` (`config/get`,
  * `config/save`, `models/list`). It loads the configuration on mount so the
  * form is visible immediately; the model catalog loads independently and never
  * blocks editing or saving.
@@ -347,7 +347,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     const appliedPicks: Record<string, string> = Object.fromEntries(
       staged.applied.map(name => [name, routePicks[name]]),
     )
-    // Same rules as the Host (`normalizePureConfig`) plus every unparsed rule
+    // Same rules as the Host (`normalizeEasyDevConfig`) plus every unparsed rule
     // draft line, surfaced locally so a broken routing config never reaches
     // `config/save` as a raw English error.
     const routingIssues = [
@@ -490,36 +490,36 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   )
 
   return (
-    <div className="dsh-pure-page">
-      <div className="dsh-pure-hero">
-        <div className="dsh-pure-hero-main">
-          <h4 className="dsh-pure-title">模型与运行配置</h4>
-          <p className="dsh-pure-subtitle">
+    <div className="easydev-page">
+      <div className="easydev-hero">
+        <div className="easydev-hero-main">
+          <h4 className="easydev-title">模型与运行配置</h4>
+          <p className="easydev-subtitle">
             按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。
           </p>
         </div>
-        <div className="dsh-pure-actions">
-          {loading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载配置…</span>}
-          {!loading && modelsLoading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载模型目录…</span>}
-          {config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
-          {config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
+        <div className="easydev-actions">
+          {loading && <span className="easydev-chip"><span className="easydev-spinner" aria-hidden="true" />正在加载配置…</span>}
+          {!loading && modelsLoading && <span className="easydev-chip"><span className="easydev-spinner" aria-hidden="true" />正在加载模型目录…</span>}
+          {config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && <span className="easydev-chip easydev-chip--dirty">● 有未保存的更改</span>}
+          {config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && <span className="easydev-chip easydev-chip--ok">✓ 已与 Host 同步</span>}
           <button
             type="button"
-            className="dsh-pure-btn"
+            className="easydev-btn"
             onClick={refreshModels}
             disabled={saving || modelsLoading}
             aria-busy={modelsLoading}
             title="重新执行 agy models 并更新本地模型缓存（约 4 秒）"
           >
-            {modelsLoading ? <span className="dsh-pure-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
+            {modelsLoading ? <span className="easydev-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
             刷新模型列表
           </button>
-          <button type="button" className="dsh-pure-btn" onClick={refreshAll} disabled={loading || saving} aria-busy={loading}>
-            {loading ? <span className="dsh-pure-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
+          <button type="button" className="easydev-btn" onClick={refreshAll} disabled={loading || saving} aria-busy={loading}>
+            {loading ? <span className="easydev-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
             重新加载
           </button>
-          <button type="button" className="dsh-pure-btn dsh-pure-btn--primary" onClick={handleSave} disabled={saveDisabled} aria-busy={saving}>
-            {saving && <span className="dsh-pure-spinner" aria-hidden="true" />}
+          <button type="button" className="easydev-btn easydev-btn--primary" onClick={handleSave} disabled={saveDisabled} aria-busy={saving}>
+            {saving && <span className="easydev-spinner" aria-hidden="true" />}
             保存更改
           </button>
         </div>
@@ -543,35 +543,35 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
       {!config && loading && (
         <>
-          <div className="dsh-pure-section-head">
-            <span className="dsh-pure-section-title">核心场景</span>
-            <span className="dsh-pure-section-hint">正在读取 Host 配置…</span>
+          <div className="easydev-section-head">
+            <span className="easydev-section-title">核心场景</span>
+            <span className="easydev-section-hint">正在读取 Host 配置…</span>
           </div>
-          <div className="dsh-pure-grid" aria-hidden="true">
-            {ROLE_META.filter(meta => meta.core).map(meta => <div key={meta.key} className="dsh-pure-skeleton" />)}
+          <div className="easydev-grid" aria-hidden="true">
+            {ROLE_META.filter(meta => meta.core).map(meta => <div key={meta.key} className="easydev-skeleton" />)}
           </div>
         </>
       )}
 
       {!config && !loading && !error && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
-          <span>未能读取 DSH-Pure 配置。请确认 Host 插件已启用，或点击「重试」。</span>
-          <button type="button" className="dsh-pure-btn dsh-pure-btn--link" onClick={refreshAll}>重试</button>
+        <div className="easydev-alert easydev-alert--error" role="alert">
+          <span>未能读取 EasyDev 配置。请确认 Host 插件已启用，或点击「重试」。</span>
+          <button type="button" className="easydev-btn easydev-btn--link" onClick={refreshAll}>重试</button>
         </div>
       )}
 
       {config && (
         <>
-          <article className="dsh-pure-workflow">
-            <div className="dsh-pure-workflow-copy">
-              <div className="dsh-pure-section-title">工作流软预算与并发上限</div>
-              <p className="dsh-pure-section-hint">审查轮次是 puredev 的默认上限，可由任务或用户显式覆盖；单会话并发分片上限是硬上限，开发、审查与全部委派角色共用。</p>
+          <article className="easydev-workflow">
+            <div className="easydev-workflow-copy">
+              <div className="easydev-section-title">工作流软预算与并发上限</div>
+              <p className="easydev-section-hint">审查轮次是 easydev 的默认上限，可由任务或用户显式覆盖；单会话并发分片上限是硬上限，开发、审查与全部委派角色共用。</p>
             </div>
-            <div className="dsh-pure-workflow-fields">
-              <label className="dsh-pure-field">
-                <span className="dsh-pure-label">默认设计审查轮次</span>
+            <div className="easydev-workflow-fields">
+              <label className="easydev-field">
+                <span className="easydev-label">默认设计审查轮次</span>
                 <input
-                  className="dsh-pure-input"
+                  className="easydev-input"
                   type="number"
                   min={1}
                   max={20}
@@ -580,10 +580,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
                   onChange={e => updateNumericDraft('workflow.defaultDesignRounds', e.target.value, value => updateWorkflowField('defaultDesignRounds', value))}
                 />
               </label>
-              <label className="dsh-pure-field">
-                <span className="dsh-pure-label">默认代码终审轮次</span>
+              <label className="easydev-field">
+                <span className="easydev-label">默认代码终审轮次</span>
                 <input
-                  className="dsh-pure-input"
+                  className="easydev-input"
                   type="number"
                   min={1}
                   max={20}
@@ -592,10 +592,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
                   onChange={e => updateNumericDraft('workflow.defaultReviewRounds', e.target.value, value => updateWorkflowField('defaultReviewRounds', value))}
                 />
               </label>
-              <label className="dsh-pure-field">
-                <span className="dsh-pure-label">单会话并发分片上限</span>
+              <label className="easydev-field">
+                <span className="easydev-label">单会话并发分片上限</span>
                 <input
-                  className="dsh-pure-input"
+                  className="easydev-input"
                   type="number"
                   min={1}
                   max={20}
@@ -607,7 +607,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
             </div>
           </article>
 
-          <section className="dsh-pure-scenario" data-scenario="modelRouting">
+          <section className="easydev-scenario" data-scenario="modelRouting">
             <ModelRoutingSettings
               models={configModels}
               routing={config.routing ?? null}
@@ -622,27 +622,27 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
             />
           </section>
 
-          <div className="dsh-pure-section-head">
-            <span className="dsh-pure-section-title">核心场景</span>
-            <span className="dsh-pure-section-hint">设计 → 设计审查 / 开发 → 开发审查 / 独立审查</span>
+          <div className="easydev-section-head">
+            <span className="easydev-section-title">核心场景</span>
+            <span className="easydev-section-hint">设计 → 设计审查 / 开发 → 开发审查 / 独立审查</span>
           </div>
           {SCENARIOS.map(scenario => (
-            <section key={scenario.key} className="dsh-pure-scenario" data-scenario={scenario.key}>
-              <div className="dsh-pure-section-head">
-                <span className="dsh-pure-section-title">{scenario.title}</span>
-                <span className="dsh-pure-section-hint">{scenario.hint}</span>
+            <section key={scenario.key} className="easydev-scenario" data-scenario={scenario.key}>
+              <div className="easydev-section-head">
+                <span className="easydev-section-title">{scenario.title}</span>
+                <span className="easydev-section-hint">{scenario.hint}</span>
               </div>
-              <div className="dsh-pure-grid">{scenario.roles.map(renderRoleCard)}</div>
+              <div className="easydev-grid">{scenario.roles.map(renderRoleCard)}</div>
             </section>
           ))}
 
-          <div className="dsh-pure-section-head">
-            <span className="dsh-pure-section-title">辅助角色</span>
-            <span className="dsh-pure-section-hint">按需启用的只读支持角色</span>
+          <div className="easydev-section-head">
+            <span className="easydev-section-title">辅助角色</span>
+            <span className="easydev-section-hint">按需启用的只读支持角色</span>
           </div>
-          <div className="dsh-pure-grid">{AUX_ROLES.map(renderRoleCard)}</div>
+          <div className="easydev-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
-          <p className="dsh-pure-footnote">
+          <p className="easydev-footnote">
             Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，派发时按该路由的条目（每行的星期 / 时间段 / provider-model）按序解析真实供应商：当前时段可用的条目中第一条即首选，额度或不可用类失败在同一路由内顺次 failover 到后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（写作 * *），且必须排在所有带时间条件的条目之后。agy 调用后返回 runId，用 agy_wait / agy_cancel 管理；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
           </p>
         </>

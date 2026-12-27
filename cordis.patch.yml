@@ -1,15 +1,15 @@
-# DSH-Pure bundle patch (v3.5):
-# Exposes ONLY ONE visible preset (`dsh-pure`).
+# EasyDev bundle patch (v3.5):
+# Exposes ONLY ONE visible preset (`easydev`).
 # Generic `@deepseek-ai/dsh-tool-subagent` is deliberately NOT mounted to prevent
 # role-bypass. Five role-delegation tools + subagent-control + agy_wait/cancel
 # are mounted instead, with bundled skills mounted zero-copy via `bundledSkillDir`.
 - insert:
-    - id: preset-dsh-pure
-      name: '@local/dsh-pure/presets/dsh-pure'
+    - id: preset-easydev
+      name: '@local/easydev/presets/easydev'
       config:
-        id: dsh-pure
-        name: DSH-Pure
-        description: 全栈单模式：5 角色委派、内置规则护栏与 Skills、`agy acp` 适配器与配置/审计面板。
+        id: easydev
+        name: EasyDev
+        description: 全栈工程模式：侦察 / 设计 / 开发 / 审查 / 调研 5 角色隔离协作，支持多模型分时路由、安全护栏与会话审计。
         order: 4.5
         plugins:
           - id: agent-instructions
@@ -20,7 +20,7 @@
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: |-
-                You are a helpful software engineer assistant operating in DSH-Pure full-stack mode.
+                You are a helpful software engineer assistant operating in EasyDev full-stack mode.
                 - For local, single-module low-risk edits, work directly with official fs/fs-search/bash tools.
                 - Generic `subagent` is intentionally absent. Use the five role delegation tools instead:
                   - `delegate_scout`: read-only local reconnaissance (read, glob, grep).
@@ -29,10 +29,10 @@
                   - `delegate_review`: independent read-only review; pass stage:"design" for design review, stage:"dev" for development review, or omit stage for a standalone review (supports `agy` or `dsh_subagent`).
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
-                - Use `pure_get_config` to inspect active `{ roles, workflow, models, routing }` settings (role provider/model/reasoningEffort, `defaultDesignRounds`, `defaultReviewRounds`, `maxActiveShards`, model routing table, and per-role routing summary) before delegating or initializing a `puredev` ledger.
+                - Use `easydev_get_config` to inspect active `{ roles, workflow, models, routing }` settings (role provider/model/reasoningEffort, `defaultDesignRounds`, `defaultReviewRounds`, `maxActiveShards`, model routing table, and per-role routing summary) before delegating or initializing a `easydev` ledger.
                 - Use `agy_wait` and `agy_cancel` to collect or cancel in-flight `agy` delegations; use `agy_continue` (runId + prompt) to send a follow-up round to a SETTLED agy run in the same conversation (it returns a new runId to collect with `agy_wait`); never spawn the `agy` CLI directly via bash.
-                - Parallel sharding (shared across dev, review, and all delegated roles) has a hard per-session ceiling of active in-flight shards (default 6, configurable via DSH-Pure settings `workflow.maxActiveShards`; `CONCURRENCY_LIMIT_REACHED` if exceeded; completed shards free slots immediately). Treat the cap as an upper bound, not a default target—autonomously choose between 1 shard and the configured cap based on task size and module independence, and avoid fanning out small or tightly coupled work.
-                - Follow puredev triage (quick/normal/full). For cross-module, shared-contract or high-risk changes, `delegate_review` with stage: "dev" is REQUIRED before reporting completion (after `delegate_dev` or direct main-agent edits); design work is reviewed with stage: "design". Reviews or audits pasted by the user or an external source are reference only and never replace `delegate_review`.
+                - Parallel sharding (shared across dev, review, and all delegated roles) has a hard per-session ceiling of active in-flight shards (default 6, configurable via EasyDev settings `workflow.maxActiveShards`; `CONCURRENCY_LIMIT_REACHED` if exceeded; completed shards free slots immediately). Treat the cap as an upper bound, not a default target—autonomously choose between 1 shard and the configured cap based on task size and module independence, and avoid fanning out small or tightly coupled work.
+                - Follow easydev triage (quick/normal/full). For cross-module, shared-contract or high-risk changes, `delegate_review` with stage: "dev" is REQUIRED before reporting completion (after `delegate_dev` or direct main-agent edits); design work is reviewed with stage: "design". Reviews or audits pasted by the user or an external source are reference only and never replace `delegate_review`.
                 - When `delegate_dev` or `delegate_design` returns `nextRequiredStep`, do it before finishing. An `agy` delegation returns a `runId` and settles asynchronously: poll the same `runId` with `agy_wait` until `terminal:true` instead of dispatching a second run; `AGY_RUN_NOT_FOUND` means that `runId` is unknown, so check the audit view before re-dispatching.
                 - Research-before-design & proactive web lookup: keep web tools restricted to `delegate_research` only (main agent and `dev`/other roles have no web tools so all external lookups stay on the unified Web redaction and audit path). When encountering unclear third-party library/external API behavior, version changes, or unfamiliar error codes—or before `delegate_design` on non-confidential design/selection work to check whether mature solutions already exist—proactively dispatch `delegate_research` first (do not wait for 3 failed fix attempts), abstracting the query without internal code/secrets, then pass the summarized findings into `delegate_design` or debugging.
                 - Keep work within the active sandbox and global rules.
@@ -103,31 +103,31 @@
           # mounts reject any service leaked into the root realm. Roles,
           # commands and tools inside this group resolve the isolated services
           # while still inheriting root `tools` / `commands` / `subagents`.
-          - id: pure-runtime
+          - id: easydev-runtime
             name: cordis:group
             group: true
             isolate:
-              pureStateStore: true
-              pureService: true
-              pureRoleDelegation: true
+              easydevStateStore: true
+              easydevService: true
+              easydevRoleDelegation: true
             config:
-              - id: pure-state-store
-                name: '@local/dsh-pure/state-store'
-              - id: pure-service
-                name: '@local/dsh-pure/pure-service'
-              - id: pure-commands
-                name: '@local/dsh-pure/commands'
+              - id: easydev-state-store
+                name: '@local/easydev/state-store'
+              - id: easydev-service
+                name: '@local/easydev/easydev-service'
+              - id: easydev-commands
+                name: '@local/easydev/commands'
               # Dispatches roles by provider ('agy' via agy acp, otherwise DSH subagents).
-              - id: pure-role-delegation
-                name: '@local/dsh-pure/role-delegation'
+              - id: easydev-role-delegation
+                name: '@local/easydev/role-delegation'
           - id: guard
-            name: '@local/dsh-pure/guard'
+            name: '@local/easydev/guard'
             config:
               enableChecker: true
           - id: tool-policy
-            name: '@local/dsh-pure/policy'
+            name: '@local/easydev/policy'
             config:
-              presetId: dsh-pure
+              presetId: easydev
               allow:
                 - read
                 - read_image
@@ -142,7 +142,7 @@
                 - delegate_dev
                 - delegate_review
                 - delegate_research
-                - pure_get_config
+                - easydev_get_config
                 - agy_wait
                 - agy_cancel
                 - agy_continue
@@ -154,21 +154,21 @@
 
 # The config schema row stays at the profile root so DSH's ConfigEditor can
 # address it (preset-internal rows are not editable Loader entries). Every
-# preset plugin inherits this root service through ctx.get('pureConfig').
+# preset plugin inherits this root service through ctx.get('easydevConfig').
 - insert:
     # A bare package row makes dsh-client-modules resolve this package's
     # dsh.client declaration and serve ./client/bundle.js to the Web shell.
     # The package-root host entry is an intentional no-op placeholder.
-    - id: pure-client-host
-      name: '@local/dsh-pure'
-    - id: pure-config
-      name: '@local/dsh-pure/config'
+    - id: easydev-client-host
+      name: '@local/easydev'
+    - id: easydev-config
+      name: '@local/easydev/config'
     # Keeps the managed $DSH_HOME/AGENTS.md in step with the bundled rules on
     # every profile load, so install and update need no separate sync step.
-    - id: pure-rules-sync
-      name: '@local/dsh-pure/rules-sync'
+    - id: easydev-rules-sync
+      name: '@local/easydev/rules-sync'
     # Authenticated generic Connection RPC for the Plugins-page settings card.
     # Root-scoped because the page is global (no Session context) and uses the
-    # root `pureConfig` service written by ConfigEditor.
-    - id: pure-settings-rpc
-      name: '@local/dsh-pure/settings-rpc'
+    # root `easydevConfig` service written by ConfigEditor.
+    - id: easydev-settings-rpc
+      name: '@local/easydev/settings-rpc'

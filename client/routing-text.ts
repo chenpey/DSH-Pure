@@ -6,7 +6,7 @@
  *   <星期> <时间段> <provider>/<模型> [推理深度] [超时秒]
  *
  * `*` omits `days`/`windows`. This is a local pre-save mirror of the Host
- * grammar — `plugin/config.js` (`normalizePureConfig`) stays the single
+ * grammar — `plugin/config.js` (`normalizeEasyDevConfig`) stays the single
  * validation boundary; these errors only gate Save and give per-line feedback.
  *
  * Types come from `./types.ts` via `import type` so Node can strip them when

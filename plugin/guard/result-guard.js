@@ -108,7 +108,7 @@ export function evaluateToolResult({ exec, result, candidate, pack, logger, mode
     }
     return changed ? decision : { kind: 'unchanged' }
   } catch (error) {
-    logger?.warn?.(`dsh-pure guard withheld a result after redaction error: ${error instanceof Error ? error.message : String(error)}`)
+    logger?.warn?.(`easydev guard withheld a result after redaction error: ${error instanceof Error ? error.message : String(error)}`)
     return { kind: 'withhold', reason: 'redaction failed closed' }
   }
 }

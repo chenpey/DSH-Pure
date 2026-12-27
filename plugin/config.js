@@ -1,5 +1,5 @@
 /**
- * DSH-Pure configuration schema and volatile runtime config service.
+ * EasyDev configuration schema and volatile runtime config service.
  *
  * Roles are validated per `provider` (`agy` vs DSH providers): the Cordis
  * schema runs the same `validateRoleConfig` used at load time and applies
@@ -10,7 +10,7 @@ import { createRequire } from 'node:module'
 import { getService } from './ctx-service.js'
 import { isPlainObject } from './lib/shared.js'
 
-export const name = 'dsh-pure-config'
+export const name = 'easydev-config'
 // Cordis inject declarations are service-key arrays; configEditor is read
 // opportunistically via ctx.get() so config still loads without it.
 export const inject = []
@@ -34,7 +34,7 @@ export const DEFAULT_ROLE_EFFORT = 'high'
 // live value is read from `workflow.maxActiveShards` on every dispatch.
 export const DEFAULT_MAX_ACTIVE_SHARDS = 6
 // agy couples model and reasoning effort: the agy model slug carries its
-// tier suffix (e.g. `-high`), so the only effort DSH-Pure forwards is "inherit".
+// tier suffix (e.g. `-high`), so the only effort EasyDev forwards is "inherit".
 const AGY_PROVIDER = 'agy'
 const AGY_DEFAULT_TIMEOUT_SEC = 1200
 // `provider: 'auto'` selects a logical model from `models` instead of a concrete
@@ -55,7 +55,7 @@ const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/u
 function assertOnlyKeys(obj, allowed, label) {
   for (const key of Object.keys(obj)) {
     if (!allowed.includes(key)) {
-      throw new TypeError(`dsh-pure config ${label} has unknown field "${key}"`)
+      throw new TypeError(`easydev config ${label} has unknown field "${key}"`)
     }
   }
 }
@@ -93,13 +93,13 @@ export const DEFAULT_CONFIG = Object.freeze({
 
 function validateSafeString(value, label, { allowEmpty = false } = {}) {
   if (typeof value !== 'string') {
-    throw new TypeError(`dsh-pure config ${label} must be a string`)
+    throw new TypeError(`easydev config ${label} must be a string`)
   }
   if (value.includes('\0')) {
-    throw new TypeError(`dsh-pure config ${label} must not contain NUL`)
+    throw new TypeError(`easydev config ${label} must not contain NUL`)
   }
   if (!allowEmpty && value.trim().length === 0) {
-    throw new TypeError(`dsh-pure config ${label} must be a non-empty string`)
+    throw new TypeError(`easydev config ${label} must be a non-empty string`)
   }
   return value.trim()
 }
@@ -107,7 +107,7 @@ function validateSafeString(value, label, { allowEmpty = false } = {}) {
 function validateEffort(value, label, allowedEfforts = EFFORTS) {
   const effort = validateSafeString(value ?? DEFAULT_ROLE_EFFORT, label)
   if (!allowedEfforts.includes(effort)) {
-    throw new TypeError(`dsh-pure config ${label} must be one of: ${allowedEfforts.join(', ')}`)
+    throw new TypeError(`easydev config ${label} must be one of: ${allowedEfforts.join(', ')}`)
   }
   return effort
 }
@@ -126,7 +126,7 @@ function validateEffort(value, label, allowedEfforts = EFFORTS) {
 function validateProviderBinding(provider, merged, label, { allowOmittedEffort = false } = {}) {
   if (provider !== AGY_PROVIDER) {
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
-      throw new TypeError(`dsh-pure config ${label} with provider "${provider}" must not specify totalTimeoutSec`)
+      throw new TypeError(`easydev config ${label} with provider "${provider}" must not specify totalTimeoutSec`)
     }
     const model = validateSafeString(merged.model ?? 'inherit', `${label}.model`)
     if (allowOmittedEffort) {
@@ -134,7 +134,7 @@ function validateProviderBinding(provider, merged, label, { allowOmittedEffort =
       // `null` is a bad value, never a silent fallback to the default.
       if (merged.reasoningEffort === undefined) return Object.freeze({ provider, model })
       if (merged.reasoningEffort === null) {
-        throw new TypeError(`dsh-pure config ${label}.reasoningEffort must be one of: ${EFFORTS.join(', ')}`)
+        throw new TypeError(`easydev config ${label}.reasoningEffort must be one of: ${EFFORTS.join(', ')}`)
       }
     }
     const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `${label}.reasoningEffort`, EFFORTS)
@@ -143,53 +143,53 @@ function validateProviderBinding(provider, merged, label, { allowOmittedEffort =
   // provider === 'agy': model slug carries the tier, so effort is pinned to "inherit".
   const model = validateSafeString(merged.model ?? '', `${label}.model`, { allowEmpty: true })
   if (model === 'inherit') {
-    throw new TypeError(`dsh-pure config ${label}.model must not be "inherit" when provider is "agy" (use "" for the agy default model)`)
+    throw new TypeError(`easydev config ${label}.model must not be "inherit" when provider is "agy" (use "" for the agy default model)`)
   }
   if (model.startsWith('-')) {
-    throw new TypeError(`dsh-pure config ${label}.model must not start with "-"`)
+    throw new TypeError(`easydev config ${label}.model must not start with "-"`)
   }
   if (model && !SAFE_MODEL_RE.test(model)) {
-    throw new TypeError(`dsh-pure config ${label}.model must not contain whitespace or control characters`)
+    throw new TypeError(`easydev config ${label}.model must not contain whitespace or control characters`)
   }
   const rawEffort = merged.reasoningEffort ?? 'inherit'
   if (rawEffort !== 'inherit') {
-    throw new TypeError(`dsh-pure config ${label}.reasoningEffort must be "inherit" when provider is "agy"`)
+    throw new TypeError(`easydev config ${label}.reasoningEffort must be "inherit" when provider is "agy"`)
   }
   const totalTimeoutSec = merged.totalTimeoutSec ?? AGY_DEFAULT_TIMEOUT_SEC
   if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
-    throw new TypeError(`dsh-pure config ${label}.totalTimeoutSec must be an integer in 30..7200`)
+    throw new TypeError(`easydev config ${label}.totalTimeoutSec must be an integer in 30..7200`)
   }
   return Object.freeze({ provider, model, reasoningEffort: 'inherit', totalTimeoutSec })
 }
 
 export function validateRoleConfig(role, raw) {
   if (!CONFIG_ROLES.includes(role)) {
-    throw new TypeError(`dsh-pure config unknown role: ${String(role)}`)
+    throw new TypeError(`easydev config unknown role: ${String(role)}`)
   }
   if (raw !== undefined && !isPlainObject(raw)) {
-    throw new TypeError(`dsh-pure config roles.${role} must be an object`)
+    throw new TypeError(`easydev config roles.${role} must be an object`)
   }
   const merged = raw === undefined ? DEFAULT_CONFIG.roles[role] : raw
   assertOnlyKeys(merged, ROLE_FIELDS, `roles.${role}`)
   const provider = validateSafeString(merged.provider ?? 'inherit', `roles.${role}.provider`)
   if (!PROVIDER_ID_RE.test(provider)) {
-    throw new TypeError(`dsh-pure config roles.${role}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
+    throw new TypeError(`easydev config roles.${role}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
   }
   if (provider === AUTO_PROVIDER) {
     // Syntax-level only: `model` is a logical model name here. The cross-field
-    // rule (it must exist in `models`) lives in `normalizePureConfig` and
+    // rule (it must exist in `models`) lives in `normalizeEasyDevConfig` and
     // `recoverConfigOnLoad`, which see both blocks; this function is called per
     // role from the loader and `recoverRoleConfigOnLoad` without `models`, so a
     // check here would silently reset valid routed roles to their defaults.
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
-      throw new TypeError(`dsh-pure config roles.${role} with provider "${provider}" must not specify totalTimeoutSec`)
+      throw new TypeError(`easydev config roles.${role} with provider "${provider}" must not specify totalTimeoutSec`)
     }
     const model = validateSafeString(merged.model ?? '', `roles.${role}.model`)
     if (model === 'inherit') {
-      throw new TypeError(`dsh-pure config roles.${role}.model must not be "inherit" when provider is "auto"`)
+      throw new TypeError(`easydev config roles.${role}.model must not be "inherit" when provider is "auto"`)
     }
     if (!SAFE_MODEL_RE.test(model)) {
-      throw new TypeError(`dsh-pure config roles.${role}.model must not contain whitespace or control characters`)
+      throw new TypeError(`easydev config roles.${role}.model must not contain whitespace or control characters`)
     }
     const reasoningEffort = validateEffort(merged.reasoningEffort ?? DEFAULT_ROLE_EFFORT, `roles.${role}.reasoningEffort`, EFFORTS)
     return Object.freeze({ provider, model, reasoningEffort })
@@ -200,22 +200,22 @@ export function validateRoleConfig(role, raw) {
 /** Logical model name (a `models` key): SAFE_MODEL_RE, never `inherit`. */
 function validateModelName(key) {
   if (key === 'inherit') {
-    throw new TypeError('dsh-pure config models key must not be "inherit"')
+    throw new TypeError('easydev config models key must not be "inherit"')
   }
   if (!SAFE_MODEL_RE.test(key)) {
-    throw new TypeError('dsh-pure config models key must not contain whitespace or control characters')
+    throw new TypeError('easydev config models key must not contain whitespace or control characters')
   }
   return key
 }
 
 function validateDays(days, label) {
   if (!Array.isArray(days) || days.length === 0) {
-    throw new TypeError(`dsh-pure config ${label} must be a non-empty array of ISO weekdays 1..7`)
+    throw new TypeError(`easydev config ${label} must be a non-empty array of ISO weekdays 1..7`)
   }
   const unique = new Set()
   for (const day of days) {
     if (!Number.isInteger(day) || day < 1 || day > 7) {
-      throw new TypeError(`dsh-pure config ${label} must contain integers in 1..7 (1 = Monday)`)
+      throw new TypeError(`easydev config ${label} must contain integers in 1..7 (1 = Monday)`)
     }
     unique.add(day)
   }
@@ -224,19 +224,19 @@ function validateDays(days, label) {
 
 function validateWindows(windows, label) {
   if (!Array.isArray(windows) || windows.length === 0) {
-    throw new TypeError(`dsh-pure config ${label} must be a non-empty array of [start, end] pairs`)
+    throw new TypeError(`easydev config ${label} must be a non-empty array of [start, end] pairs`)
   }
   const out = []
   for (const window of windows) {
     if (!Array.isArray(window) || window.length !== 2 || typeof window[0] !== 'string' || typeof window[1] !== 'string') {
-      throw new TypeError(`dsh-pure config ${label} entries must be [start, end] "HH:MM" string pairs`)
+      throw new TypeError(`easydev config ${label} entries must be [start, end] "HH:MM" string pairs`)
     }
     const [start, end] = window
     if (!HH_MM_RE.test(start) || !HH_MM_RE.test(end)) {
-      throw new TypeError(`dsh-pure config ${label} entries must be "HH:MM" in 00:00..23:59`)
+      throw new TypeError(`easydev config ${label} entries must be "HH:MM" in 00:00..23:59`)
     }
     if (start === end) {
-      throw new TypeError(`dsh-pure config ${label} entries must have different start and end (use one span instead of two)`)
+      throw new TypeError(`easydev config ${label} entries must have different start and end (use one span instead of two)`)
     }
     // start > end is a cross-midnight window and is allowed.
     out.push(Object.freeze([start, end]))
@@ -246,22 +246,22 @@ function validateWindows(windows, label) {
 
 function validateEntry(raw, label) {
   if (!isPlainObject(raw)) {
-    throw new TypeError(`dsh-pure config ${label} must be an object`)
+    throw new TypeError(`easydev config ${label} must be an object`)
   }
   assertOnlyKeys(raw, ENTRY_FIELDS, label)
   const provider = validateSafeString(raw.provider ?? '', `${label}.provider`)
   if (provider === AUTO_PROVIDER || provider === 'inherit') {
-    throw new TypeError(`dsh-pure config ${label}.provider must be a real provider, not "${provider}"`)
+    throw new TypeError(`easydev config ${label}.provider must be a real provider, not "${provider}"`)
   }
   if (!PROVIDER_ID_RE.test(provider)) {
-    throw new TypeError(`dsh-pure config ${label}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
+    throw new TypeError(`easydev config ${label}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
   }
   const binding = validateProviderBinding(provider, raw, label, { allowOmittedEffort: true })
   if (binding.model === 'inherit') {
-    throw new TypeError(`dsh-pure config ${label}.model must not be "inherit"`)
+    throw new TypeError(`easydev config ${label}.model must not be "inherit"`)
   }
   if (provider !== AGY_PROVIDER && !SAFE_MODEL_RE.test(binding.model)) {
-    throw new TypeError(`dsh-pure config ${label}.model must not contain whitespace or control characters`)
+    throw new TypeError(`easydev config ${label}.model must not contain whitespace or control characters`)
   }
   // Key order is frozen: provider, model, [reasoningEffort], [totalTimeoutSec], [days], [windows].
   const entry = { ...binding }
@@ -276,23 +276,23 @@ const isAlwaysAvailableEntry = entry => entry.days === undefined && entry.window
 function validateModelEntry(key, raw) {
   const label = `models.${key}`
   if (!isPlainObject(raw)) {
-    throw new TypeError(`dsh-pure config ${label} must be an object`)
+    throw new TypeError(`easydev config ${label} must be an object`)
   }
   assertOnlyKeys(raw, MODEL_FIELDS, label)
   const model = {}
   if (!Array.isArray(raw.entries) || raw.entries.length === 0) {
-    throw new TypeError(`dsh-pure config ${label}.entries must be a non-empty array`)
+    throw new TypeError(`easydev config ${label}.entries must be a non-empty array`)
   }
   model.entries = Object.freeze(raw.entries.map((entry, index) => validateEntry(entry, `${label}.entries[${index}]`)))
   if (!model.entries.some(isAlwaysAvailableEntry)) {
-    throw new TypeError(`dsh-pure config ${label}.entries must contain at least one always-available entry (no days and no windows)`)
+    throw new TypeError(`easydev config ${label}.entries must contain at least one always-available entry (no days and no windows)`)
   }
   // Every time-windowed entry must come before the first always-available one:
   // an always-available entry matches every moment, so a time-windowed entry
   // listed after it could never become the preferred (first available) one.
   const firstAlwaysAvailable = model.entries.findIndex(isAlwaysAvailableEntry)
   if (!model.entries.slice(firstAlwaysAvailable).every(isAlwaysAvailableEntry)) {
-    throw new TypeError(`dsh-pure config ${label}.entries must list all time-windowed entries before the first always-available entry`)
+    throw new TypeError(`easydev config ${label}.entries must list all time-windowed entries before the first always-available entry`)
   }
   return Object.freeze(model)
 }
@@ -300,7 +300,7 @@ function validateModelEntry(key, raw) {
 function normalizeModels(rawModels) {
   if (rawModels === undefined) return DEFAULT_CONFIG.models
   if (!isPlainObject(rawModels)) {
-    throw new TypeError('dsh-pure config models must be an object')
+    throw new TypeError('easydev config models must be an object')
   }
   const models = {}
   for (const [key, raw] of Object.entries(rawModels)) {
@@ -317,26 +317,26 @@ function normalizeModels(rawModels) {
   return Object.freeze(models)
 }
 
-export function normalizePureConfig(raw = {}) {
+export function normalizeEasyDevConfig(raw = {}) {
   if (!isPlainObject(raw)) {
-    throw new TypeError('dsh-pure config must be an object')
+    throw new TypeError('easydev config must be an object')
   }
   const input = raw
   for (const key of Object.keys(input)) {
     if (!TOP_FIELDS.includes(key)) {
-      throw new TypeError(`dsh-pure config has unknown top-level field "${key}"`)
+      throw new TypeError(`easydev config has unknown top-level field "${key}"`)
     }
   }
   if (input.roles !== undefined && !isPlainObject(input.roles)) {
-    throw new TypeError('dsh-pure config roles must be an object')
+    throw new TypeError('easydev config roles must be an object')
   }
   if (input.workflow !== undefined && !isPlainObject(input.workflow)) {
-    throw new TypeError('dsh-pure config workflow must be an object')
+    throw new TypeError('easydev config workflow must be an object')
   }
   const rolesInput = input.roles ?? {}
   const workflowInput = input.workflow ?? {}
   for (const key of Object.keys(rolesInput)) {
-    if (!CONFIG_ROLES.includes(key)) throw new TypeError(`dsh-pure config roles has unknown role "${key}"`)
+    if (!CONFIG_ROLES.includes(key)) throw new TypeError(`easydev config roles has unknown role "${key}"`)
   }
   assertOnlyKeys(workflowInput, WORKFLOW_FIELDS, 'workflow')
   // `models` first: `provider: 'auto'` roles reference logical models by name.
@@ -346,7 +346,7 @@ export function normalizePureConfig(raw = {}) {
   for (const role of CONFIG_ROLES) {
     const roleCfg = validateRoleConfig(role, rolesInput[role])
     if (roleCfg.provider === AUTO_PROVIDER && !Object.hasOwn(models, roleCfg.model)) {
-      throw new TypeError(`dsh-pure config roles.${role}.model "${roleCfg.model}" must reference a logical model defined in models`)
+      throw new TypeError(`easydev config roles.${role}.model "${roleCfg.model}" must reference a logical model defined in models`)
     }
     roles[role] = roleCfg
   }
@@ -354,14 +354,14 @@ export function normalizePureConfig(raw = {}) {
   const defaultReviewRounds = workflowInput.defaultReviewRounds ?? DEFAULT_CONFIG.workflow.defaultReviewRounds
   const defaultDesignRounds = workflowInput.defaultDesignRounds ?? DEFAULT_CONFIG.workflow.defaultDesignRounds
   if (!Number.isInteger(defaultReviewRounds) || defaultReviewRounds < 1 || defaultReviewRounds > 20) {
-    throw new TypeError('dsh-pure config workflow.defaultReviewRounds must be an integer in 1..20')
+    throw new TypeError('easydev config workflow.defaultReviewRounds must be an integer in 1..20')
   }
   if (!Number.isInteger(defaultDesignRounds) || defaultDesignRounds < 1 || defaultDesignRounds > 20) {
-    throw new TypeError('dsh-pure config workflow.defaultDesignRounds must be an integer in 1..20')
+    throw new TypeError('easydev config workflow.defaultDesignRounds must be an integer in 1..20')
   }
   const maxActiveShards = workflowInput.maxActiveShards ?? DEFAULT_CONFIG.workflow.maxActiveShards
   if (!Number.isInteger(maxActiveShards) || maxActiveShards < 1 || maxActiveShards > 20) {
-    throw new TypeError('dsh-pure config workflow.maxActiveShards must be an integer in 1..20')
+    throw new TypeError('easydev config workflow.maxActiveShards must be an integer in 1..20')
   }
 
   return Object.freeze({
@@ -672,7 +672,7 @@ const summarizeInvalidFieldValue = value => {
 
 const defaultLoaderWarn = message => {
   try {
-    console.warn(`[dsh-pure] Config loader recovery: ${message}`)
+    console.warn(`[easydev] Config loader recovery: ${message}`)
   } catch { /* console may be unavailable */ }
 }
 
@@ -690,7 +690,7 @@ const defaultLoaderWarn = message => {
  * through while a plain object still resolves every field schema first.
  * `preserve: true` keeps the callback single-invocation (Schemastery otherwise
  * calls it twice, once with the resolved value and once with the raw one,
- * duplicating warnings). Write paths (`normalizePureConfig` / `updateWithMeta`)
+ * duplicating warnings). Write paths (`normalizeEasyDevConfig` / `updateWithMeta`)
  * remain strictly validated.
  */
 export function buildCordisConfigSchema(Schema, { warn = defaultLoaderWarn } = {}) {
@@ -858,13 +858,13 @@ try {
 }
 if (_cordisConfigSchema === null && _cordisConfigError) {
   try {
-    console.warn(`[dsh-pure] Config schema export disabled (volatile metadata unavailable): ${_cordisConfigError}`)
+    console.warn(`[easydev] Config schema export disabled (volatile metadata unavailable): ${_cordisConfigError}`)
   } catch { /* console may be unavailable */ }
 }
 export const Config = _cordisConfigSchema
 
 /**
- * Cordis plugin entry: exposes `ctx.pureConfig` with volatile in-place updates
+ * Cordis plugin entry: exposes `ctx.easydevConfig` with volatile in-place updates
  * and optional `configEditor.edit()` persistence.
  */
 export function apply(ctx, config = {}) {
@@ -872,7 +872,7 @@ export function apply(ctx, config = {}) {
   // Volatile ref; legacy callers/tests pass a plain object.
   const resolveHostConfig = (raw, label) => {
     try {
-      return normalizePureConfig(migrateLegacyConfig(raw))
+      return normalizeEasyDevConfig(migrateLegacyConfig(raw))
     } catch (error) {
       const dropped = []
       const notes = []
@@ -880,7 +880,7 @@ export function apply(ctx, config = {}) {
         dropped.push(`roles.${role}.${field}=${summarizeInvalidFieldValue(value)}`)
       }, note => notes.push(note))
       const droppedNote = `${dropped.length > 0 ? `; dropped invalid field(s): ${dropped.join(', ')}` : ''}${notes.length > 0 ? `; ${notes.join('; ')}` : ''}`
-      ctx.logger?.warn?.(`dsh-pure config ${label} fell back after validation error: ${error instanceof Error ? error.message : String(error)}${droppedNote}`)
+      ctx.logger?.warn?.(`easydev config ${label} fell back after validation error: ${error instanceof Error ? error.message : String(error)}${droppedNote}`)
       return recovered
     }
   }
@@ -892,7 +892,7 @@ export function apply(ctx, config = {}) {
   try {
     current = readHostConfig('load')
   } catch (error) {
-    ctx.logger?.warn?.(`dsh-pure config load fell back after host config.get() error: ${error instanceof Error ? error.message : String(error)}`)
+    ctx.logger?.warn?.(`easydev config load fell back after host config.get() error: ${error instanceof Error ? error.message : String(error)}`)
     current = DEFAULT_CONFIG
   }
   let lastPersisted = false
@@ -926,14 +926,14 @@ export function apply(ctx, config = {}) {
       return current
     },
     getRole(role) {
-      if (!CONFIG_ROLES.includes(role)) throw new TypeError(`Unknown DSH-Pure role: ${String(role)}`)
+      if (!CONFIG_ROLES.includes(role)) throw new TypeError(`Unknown EasyDev role: ${String(role)}`)
       return current.roles[role]
     },
-    async updateWithMeta(nextRaw, { persist = true, entryId = 'pure-config' } = {}) {
+    async updateWithMeta(nextRaw, { persist = true, entryId = 'easydev-config' } = {}) {
       return enqueue(async () => {
         // Writes are strict: migration belongs to the read/hot-reload paths, so a
         // caller sending retired fields (e.g. `budgets`) is rejected, not rewritten.
-        const validated = normalizePureConfig(nextRaw)
+        const validated = normalizeEasyDevConfig(nextRaw)
         let persisted = false
         if (persist) {
           const editor = getService(ctx, 'configEditor')
@@ -976,9 +976,9 @@ export function apply(ctx, config = {}) {
   }
 
   if (typeof ctx.provide === 'function') {
-    ctx.provide('pureConfig', service)
+    ctx.provide('easydevConfig', service)
   } else {
-    ctx.pureConfig = service
+    ctx.easydevConfig = service
   }
 
   // DSH 0.3.0-rc.5 Loader commits volatile-only edits in place and emits
@@ -992,7 +992,7 @@ export function apply(ctx, config = {}) {
       try {
         applyConfig(readHostConfig('loader volatile update'))
       } catch (error) {
-        ctx.logger?.warn?.(`dsh-pure config rejected volatile update: ${error instanceof Error ? error.message : String(error)}`)
+        ctx.logger?.warn?.(`easydev config rejected volatile update: ${error instanceof Error ? error.message : String(error)}`)
       }
     }).catch(() => {})
   })
@@ -1008,7 +1008,7 @@ export function apply(ctx, config = {}) {
     try {
       applyConfig(resolveHostConfig(next, 'config update'))
     } catch (error) {
-      ctx.logger?.warn?.(`dsh-pure config rejected volatile update: ${error instanceof Error ? error.message : String(error)}`)
+      ctx.logger?.warn?.(`easydev config rejected volatile update: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
   ctx.on?.('config/update', next => {

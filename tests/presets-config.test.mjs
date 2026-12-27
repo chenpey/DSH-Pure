@@ -9,7 +9,7 @@ import {
   DEFAULT_MAX_ACTIVE_SHARDS,
   DEFAULT_ROLE_EFFORT,
   EFFORTS,
-  normalizePureConfig,
+  normalizeEasyDevConfig,
   validateRoleConfig,
   buildCordisConfigSchema,
   migrateLegacyConfig,
@@ -20,9 +20,9 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('package.json pins engines.dsh to a >=0.3.0-rc.5 lower bound and names @local/dsh-pure', () => {
+test('package.json pins engines.dsh to a >=0.3.0-rc.5 lower bound and names @local/easydev', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
-  assert.equal(pkg.name, '@local/dsh-pure')
+  assert.equal(pkg.name, '@local/easydev')
   assert.equal(pkg.engines.dsh, '>=0.3.0-rc.5')
   assert.equal(pkg.engines.node, '>=22.19.0')
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
@@ -31,21 +31,21 @@ test('package.json pins engines.dsh to a >=0.3.0-rc.5 lower bound and names @loc
   assert.ok(pkg.dsh.client.inject.includes('@deepseek-ai/dsh-client-connection'))
 })
 
-test('cordis.patch.yml exposes only 1 visible preset dsh-pure, mounts bundledSkillDir, and omits generic subagent', () => {
+test('cordis.patch.yml exposes only 1 visible preset easydev, mounts bundledSkillDir, and omits generic subagent', () => {
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
-  const presetMatches = yaml.match(/name:\s*['"]@local\/dsh-pure\/presets\/[^'"]+['"]/gu) ?? []
+  const presetMatches = yaml.match(/name:\s*['"]@local\/easydev\/presets\/[^'"]+['"]/gu) ?? []
   assert.equal(presetMatches.length, 1, 'must expose exactly one visible preset')
-  assert.match(presetMatches[0], /presets\/dsh-pure/)
+  assert.match(presetMatches[0], /presets\/easydev/)
   assert.ok(!yaml.includes('@deepseek-ai/dsh-tool-subagent\n'), 'must not mount generic dsh-tool-subagent')
   assert.ok(!yaml.includes("'@deepseek-ai/dsh-tool-subagent'"), 'must not mount generic dsh-tool-subagent')
   assert.ok(yaml.includes('@deepseek-ai/dsh-tool-subagent-control'), 'must mount dsh-tool-subagent-control')
   assert.ok(yaml.includes('bundledSkillDir: ./skills'), 'must mount bundled skills zero-copy')
-  assert.match(yaml, /- id: pure-settings-rpc\n\s+name: '@local\/dsh-pure\/settings-rpc'/u, 'must mount the Plugins-page settings Host RPC')
+  assert.match(yaml, /- id: easydev-settings-rpc\n\s+name: '@local\/easydev\/settings-rpc'/u, 'must mount the Plugins-page settings Host RPC')
   assert.ok(!/^\s*-\s+subagent\s*$/mu.test(yaml), 'policy allowlist must not include generic subagent')
 })
 
 test('unified provider role config enforces agy and DSH provider rules and new defaults', () => {
-  const defaults = normalizePureConfig({})
+  const defaults = normalizeEasyDevConfig({})
   assert.deepEqual(DEFAULT_CONFIG.roles.design, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
   for (const role of ['design', 'designReview', 'review', 'standaloneReview']) {
     assert.deepEqual(defaults.roles[role], { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
@@ -82,14 +82,14 @@ test('unified provider role config enforces agy and DSH provider rules and new d
   assert.deepEqual(validateRoleConfig('dev', { provider: 'magpie', model: 'm1', reasoningEffort: 'medium' }), {
     provider: 'magpie', model: 'm1', reasoningEffort: 'medium',
   })
-  const flexible = normalizePureConfig({ roles: { designReview: { provider: 'deepseek-official', model: 'review-model', reasoningEffort: 'high' } } })
+  const flexible = normalizeEasyDevConfig({ roles: { designReview: { provider: 'deepseek-official', model: 'review-model', reasoningEffort: 'high' } } })
   assert.equal(flexible.roles.designReview.provider, 'deepseek-official')
   assert.equal(flexible.roles.designReview.model, 'review-model')
   // Legacy `runner` field is no longer part of the schema on write.
   assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'x' }), /unknown field "runner"/)
 })
 
-test('pureConfig supports volatile in-place updates and persists via configEditor.edit()', async () => {
+test('easydevConfig supports volatile in-place updates and persists via configEditor.edit()', async () => {
   const edits = []
   const ctx = {
     services: new Map([['configEditor', { edit: async (id, val) => edits.push({ id, val }) }]]),
@@ -98,7 +98,7 @@ test('pureConfig supports volatile in-place updates and persists via configEdito
     on() {},
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = ctx.get('pureConfig')
+  const svc = ctx.get('easydevConfig')
 
   const updated = await svc.update({
     ...DEFAULT_CONFIG,
@@ -110,18 +110,18 @@ test('pureConfig supports volatile in-place updates and persists via configEdito
   assert.equal(updated.roles.design.provider, 'deepseek-official')
   assert.equal(svc.getRole('design').model, 'deepseek-r1')
   assert.equal(edits.length, 1)
-  assert.equal(edits[0].id, 'pure-config')
+  assert.equal(edits[0].id, 'easydev-config')
 })
 
 
 test('workflow.maxActiveShards defaults to 6 and only accepts integers in 1..20', () => {
   assert.equal(DEFAULT_MAX_ACTIVE_SHARDS, 6)
-  assert.equal(normalizePureConfig({}).workflow.maxActiveShards, 6)
-  assert.equal(normalizePureConfig({ workflow: { maxActiveShards: 1 } }).workflow.maxActiveShards, 1)
-  assert.equal(normalizePureConfig({ workflow: { maxActiveShards: 20 } }).workflow.maxActiveShards, 20)
+  assert.equal(normalizeEasyDevConfig({}).workflow.maxActiveShards, 6)
+  assert.equal(normalizeEasyDevConfig({ workflow: { maxActiveShards: 1 } }).workflow.maxActiveShards, 1)
+  assert.equal(normalizeEasyDevConfig({ workflow: { maxActiveShards: 20 } }).workflow.maxActiveShards, 20)
   for (const bad of [0, 21, -1, 1.5, '6']) {
     assert.throws(
-      () => normalizePureConfig({ workflow: { maxActiveShards: bad } }),
+      () => normalizeEasyDevConfig({ workflow: { maxActiveShards: bad } }),
       /workflow\.maxActiveShards must be an integer in 1\.\.20/,
       `maxActiveShards=${String(bad)} must be rejected`,
     )
@@ -129,9 +129,9 @@ test('workflow.maxActiveShards defaults to 6 and only accepts integers in 1..20'
 })
 
 test('config rejects unknown fields, unknown roles, and typo keys instead of silently dropping them', () => {
-  assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, extra: 1 }), /unknown top-level field "extra"/)
-  assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, roles: { ...DEFAULT_CONFIG.roles, developer: DEFAULT_CONFIG.roles.dev } }), /unknown role "developer"/)
-  assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, workflow: { ...DEFAULT_CONFIG.workflow, reviewRounds: 3 } }), /unknown field "reviewRounds"/)
+  assert.throws(() => normalizeEasyDevConfig({ ...DEFAULT_CONFIG, extra: 1 }), /unknown top-level field "extra"/)
+  assert.throws(() => normalizeEasyDevConfig({ ...DEFAULT_CONFIG, roles: { ...DEFAULT_CONFIG.roles, developer: DEFAULT_CONFIG.roles.dev } }), /unknown role "developer"/)
+  assert.throws(() => normalizeEasyDevConfig({ ...DEFAULT_CONFIG, workflow: { ...DEFAULT_CONFIG.workflow, reviewRounds: 3 } }), /unknown field "reviewRounds"/)
   assert.throws(() => validateRoleConfig('dev', { maxSteps: 1 }), /unknown field "maxSteps"/)
   assert.throws(
     () => validateRoleConfig('dev', { provider: 'p', model: 'm', reasoningEffort: 'off' }),
@@ -150,10 +150,10 @@ test('config rejects unknown fields, unknown roles, and typo keys instead of sil
   const services = new Map()
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
   applyConfig(ctx, { roles: { dev: { provider: 'p', model: 'm', reasoningEffort: 'off' } } })
-  assert.equal(services.get('pureConfig').getRole('dev').reasoningEffort, 'high')
-  assert.equal(services.get('pureConfig').getRole('dev').model, 'm')
+  assert.equal(services.get('easydevConfig').getRole('dev').reasoningEffort, 'high')
+  assert.equal(services.get('easydevConfig').getRole('dev').model, 'm')
   assert.throws(() => validateRoleConfig('dev', { model: 'm', reasoningEffort: 'high', provider: 'p', totalTimeoutSec: 10 }), /must not specify totalTimeoutSec/)
-  assert.throws(() => normalizePureConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/)
+  assert.throws(() => normalizeEasyDevConfig({ ...DEFAULT_CONFIG, budgets: {} }), /unknown top-level field "budgets"/)
   assert.throws(() => validateRoleConfig('design', { provider: 'agy', model: 'bad model' }), /whitespace or control/)
   assert.throws(() => validateRoleConfig('design', { provider: 'agy', model: 'ok', reasoningEffort: 'off' }), /reasoningEffort must be "inherit"/)
   assert.equal(validateRoleConfig('design', { provider: 'agy', model: 'ok' }).reasoningEffort, 'inherit')
@@ -182,7 +182,7 @@ test('migrateLegacyConfig strips budgets and migrates legacy runner roles on loa
   const services = new Map()
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, logger: { warn() {} } }
   applyConfig(ctx, legacy)
-  const svc = services.get('pureConfig')
+  const svc = services.get('easydevConfig')
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
   assert.equal(svc.getRole('review').provider, 'agy')
   assert.equal(svc.getRole('review').reasoningEffort, 'inherit')
@@ -212,7 +212,7 @@ test('updateWithMeta returns per-call persisted and queues host config/update be
     on(event, fn) { if (event === 'config/update') onUpdate = fn },
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = ctx.get('pureConfig')
+  const svc = ctx.get('easydevConfig')
 
   const pending = svc.updateWithMeta(DEFAULT_CONFIG, { persist: true })
   const newer = { ...DEFAULT_CONFIG, workflow: { defaultReviewRounds: 7, defaultDesignRounds: 7 } }
@@ -507,7 +507,7 @@ test('isPlainObject accepts only plain objects and null-prototype objects, never
   assert.equal(isPlainObject(throwingProxy), false)
 })
 
-test('pureConfig reads a Cordis root-volatile config ref and reacts to loader/volatile-update', async () => {
+test('easydevConfig reads a Cordis root-volatile config ref and reacts to loader/volatile-update', async () => {
   let value = { ...DEFAULT_CONFIG }
   const configRef = { get: () => value }
   let onVolatile = null
@@ -519,7 +519,7 @@ test('pureConfig reads a Cordis root-volatile config ref and reacts to loader/vo
     logger: { warn() {} },
   }
   applyConfig(ctx, configRef)
-  const svc = ctx.get('pureConfig')
+  const svc = ctx.get('easydevConfig')
   assert.equal(svc.getRole('dev').provider, 'inherit')
 
   value = {
@@ -551,7 +551,7 @@ test('saving through a loader volatile edit notifies listeners exactly once', as
   let hostValue = { ...DEFAULT_CONFIG }
   let onVolatile = null
   let notifyCount = 0
-  const entry = { options: { id: 'pure-config' } }
+  const entry = { options: { id: 'easydev-config' } }
   const ctx = {
     services: new Map([['configEditor', {
       entries: () => [entry],
@@ -569,7 +569,7 @@ test('saving through a loader volatile edit notifies listeners exactly once', as
     logger: { warn() {} },
   }
   applyConfig(ctx, { get: () => hostValue })
-  const svc = ctx.get('pureConfig')
+  const svc = ctx.get('easydevConfig')
   svc.onChange(() => { notifyCount++ })
   const next = { ...DEFAULT_CONFIG, workflow: { defaultDesignRounds: 3, defaultReviewRounds: 4 } }
   const saved = await svc.updateWithMeta(next, { persist: true })
@@ -588,7 +588,7 @@ test('loader/volatile-update during an in-flight save is queued and wins over th
   let notifyCount = 0
   const ctx = {
     services: new Map([['configEditor', {
-      entries: () => [{ options: { id: 'pure-config' } }],
+      entries: () => [{ options: { id: 'easydev-config' } }],
       async edit(_entry, change) {
         await gate
         // This fake edit does not itself re-emit; the external host update is
@@ -602,7 +602,7 @@ test('loader/volatile-update during an in-flight save is queued and wins over th
     logger: { warn() {} },
   }
   applyConfig(ctx, { get: () => hostValue })
-  const svc = ctx.get('pureConfig')
+  const svc = ctx.get('easydevConfig')
   svc.onChange(() => { notifyCount++ })
   const pending = svc.updateWithMeta(
     { ...DEFAULT_CONFIG, workflow: { defaultDesignRounds: 3, defaultReviewRounds: 4 } },
@@ -620,8 +620,8 @@ test('loader/volatile-update during an in-flight save is queued and wins over th
   assert.equal(notifyCount, 2)
 })
 
-test('pureConfig persists through the DSH rc.5 configEditor.edit(entry, change) contract', async () => {
-  const entry = { options: { id: 'pure-config' } }
+test('easydevConfig persists through the DSH rc.5 configEditor.edit(entry, change) contract', async () => {
+  const entry = { options: { id: 'easydev-config' } }
   let receivedEntry = null
   let derived = null
   const ctx = {
@@ -637,7 +637,7 @@ test('pureConfig persists through the DSH rc.5 configEditor.edit(entry, change) 
     on() {},
   }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = ctx.get('pureConfig')
+  const svc = ctx.get('easydevConfig')
   const updated = await svc.update({
     ...DEFAULT_CONFIG,
     workflow: { defaultDesignRounds: 3, defaultReviewRounds: 4 },
@@ -650,13 +650,13 @@ test('pureConfig persists through the DSH rc.5 configEditor.edit(entry, change) 
 
 test('preset pure services are isolated from the root realm and plugin inject declarations are Cordis arrays', async () => {
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
-  for (const service of ['pureStateStore', 'pureService', 'pureRoleDelegation']) {
+  for (const service of ['easydevStateStore', 'easydevService', 'easydevRoleDelegation']) {
     assert.match(yaml, new RegExp(`${service}: true`), `preset group must isolate ${service}`)
   }
-  assert.ok(!yaml.includes('pureLivenessGovernor'), 'the retired circuit breaker service must not be isolated')
+  assert.ok(!yaml.includes('easydevLivenessGovernor'), 'the retired circuit breaker service must not be isolated')
   assert.ok(!yaml.includes('liveness-governor'), 'the retired circuit breaker plugin must not be mounted')
-  assert.match(yaml, /- id: pure-config\n\s+name: '@local\/dsh-pure\/config'/u)
-  assert.match(yaml, /- id: pure-client-host\n\s+name: '@local\/dsh-pure'/u)
+  assert.match(yaml, /- id: easydev-config\n\s+name: '@local\/easydev\/config'/u)
+  assert.match(yaml, /- id: easydev-client-host\n\s+name: '@local\/easydev'/u)
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.exports['./client'], './client/bundle.js')
   assert.equal(pkg.dsh?.client?.platform, 'web')
@@ -665,7 +665,7 @@ test('preset pure services are isolated from the root realm and plugin inject de
   const modules = [
     '../plugin/config.js',
     '../plugin/state-store.js',
-    '../plugin/pure-service.js',
+    '../plugin/easydev-service.js',
     '../plugin/commands.js',
     '../plugin/role-delegation.js',
     '../plugin/policy.js',
@@ -713,8 +713,8 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
     },
     workflow: { defaultReviewRounds: 4, defaultDesignRounds: 3, maxActiveShards: 8, retiredFlag: 1 },
   })
-  const svc = services.get('pureConfig')
-  assert.ok(svc, 'pureConfig service must still mount on load-time recovery')
+  const svc = services.get('easydevConfig')
+  assert.ok(svc, 'easydevConfig service must still mount on load-time recovery')
   assert.ok(warnings.length >= 1, 'recovery must emit a warning')
   assert.equal(Object.isFrozen(svc.get()), true)
   assert.equal(Object.isFrozen(svc.get().roles), true)
@@ -744,8 +744,8 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
       design: { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'high', totalTimeoutSec: 600 },
     },
   })
-  assert.deepEqual(servicesFieldDrop.get('pureConfig').getRole('dev'), { provider: 'magpie', model: 'm1', reasoningEffort: 'low' })
-  assert.deepEqual(servicesFieldDrop.get('pureConfig').getRole('design'), { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 600 })
+  assert.deepEqual(servicesFieldDrop.get('easydevConfig').getRole('dev'), { provider: 'magpie', model: 'm1', reasoningEffort: 'low' })
+  assert.deepEqual(servicesFieldDrop.get('easydevConfig').getRole('design'), { provider: 'agy', model: 'gemini-4-neon-high', reasoningEffort: 'inherit', totalTimeoutSec: 600 })
 
   // Null/empty provider is treated as invalid field-level input so valid model fields survive recovery.
   const servicesNullProvider = new Map()
@@ -761,9 +761,9 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
       scout: { provider: '', model: 'deepseek-chat', reasoningEffort: 'low' },
     },
   })
-  assert.equal(servicesNullProvider.get('pureConfig').getRole('dev').provider, 'inherit')
-  assert.equal(servicesNullProvider.get('pureConfig').getRole('dev').model, 'deepseek-r1')
-  assert.equal(servicesNullProvider.get('pureConfig').getRole('scout').model, 'deepseek-chat')
+  assert.equal(servicesNullProvider.get('easydevConfig').getRole('dev').provider, 'inherit')
+  assert.equal(servicesNullProvider.get('easydevConfig').getRole('dev').model, 'deepseek-r1')
+  assert.equal(servicesNullProvider.get('easydevConfig').getRole('scout').model, 'deepseek-chat')
 
   // Hot-reload paths (`loader/volatile-update` and `config/update`) also recover per-field.
   const listeners = new Map()
@@ -776,7 +776,7 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
     logger: { warn: msg => warnings.push(msg) },
   }
   applyConfig(hotCtx, { get: () => hotValue })
-  const hotSvc = hotServices.get('pureConfig')
+  const hotSvc = hotServices.get('easydevConfig')
   hotValue = {
     ...DEFAULT_CONFIG,
     roles: { ...DEFAULT_CONFIG.roles, dev: { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: 'turbo' } },
@@ -803,7 +803,7 @@ test('applyConfig recovers gracefully per-field from unknown/invalid persisted f
     logger: { warn: msg => warnings.push(msg) },
   }
   applyConfig(ctx2, { get() { throw new Error('broken host ref') } })
-  assert.deepEqual(services2.get('pureConfig').get(), DEFAULT_CONFIG)
+  assert.deepEqual(services2.get('easydevConfig').get(), DEFAULT_CONFIG)
 })
 
 test('load recovery treats throwing role getters as absent while keeping other valid fields', () => {
@@ -825,7 +825,7 @@ test('load recovery treats throwing role getters as absent while keeping other v
     logger: { warn() {} },
   }
   applyConfig(ctx, { roles: { dev: modelGetterRole, scout: providerGetterRole } })
-  const svc = services.get('pureConfig')
+  const svc = services.get('easydevConfig')
   assert.equal(svc.getRole('dev').provider, 'deepseek-official')
   assert.equal(svc.getRole('dev').reasoningEffort, 'high')
   assert.equal(svc.getRole('dev').model, DEFAULT_CONFIG.roles.dev.model)
@@ -865,11 +865,11 @@ test('loader warnings summarize invalid provider strings instead of echoing them
   assert.ok(warnings.every(w => !w.includes(secretProvider) && !w.includes('bad-provider')))
 })
 
-test('migrateLegacyConfig preserves __proto__ as an own property so normalizePureConfig rejects it', () => {
+test('migrateLegacyConfig preserves __proto__ as an own property so normalizeEasyDevConfig rejects it', () => {
   const malicious = JSON.parse('{"roles":{"__proto__":{"runner":"dsh_subagent"}}}')
   const migrated = migrateLegacyConfig(malicious)
   assert.equal(Object.hasOwn(migrated.roles, '__proto__'), true)
-  assert.throws(() => normalizePureConfig(migrated), /unknown role "__proto__"/)
+  assert.throws(() => normalizeEasyDevConfig(migrated), /unknown role "__proto__"/)
 })
 
 test('migrateLegacyRoleConfig migrates legacy runners to provider, preserves shapes, and is idempotent', () => {
@@ -914,7 +914,7 @@ test('config/update drains a null payload and only applies the latest pending ex
     logger: { warn() {} },
   }
   applyConfig(ctx, initial)
-  const svc = services.get('pureConfig')
+  const svc = services.get('easydevConfig')
   const onUpdate = listeners.get('config/update')
   assert.equal(typeof onUpdate, 'function')
 
@@ -946,7 +946,7 @@ test('applyConfig load recovery summarizes dropped invalid fields in one warning
       dev: { provider: 'deepseek-official', model: 'deepseek-r1', reasoningEffort: secret, totalTimeoutSec: 600 },
     },
   })
-  const dev = services.get('pureConfig').getRole('dev')
+  const dev = services.get('easydevConfig').getRole('dev')
   assert.equal(dev.provider, 'deepseek-official')
   assert.equal(dev.model, 'deepseek-r1')
   assert.equal(dev.reasoningEffort, DEFAULT_ROLE_EFFORT)
@@ -973,7 +973,7 @@ const ROUTED_MODELS = () => ({
 })
 
 test('models routing table enforces the frozen schema rules on write', () => {
-  const models = normalizePureConfig({ models: ROUTED_MODELS() }).models
+  const models = normalizeEasyDevConfig({ models: ROUTED_MODELS() }).models
   const model = models['deepseek-v4.1-flash']
   assert.deepEqual([...model.entries[0].days], [1, 2, 3, 4, 5])
   assert.deepEqual(model.entries[0].windows.map(window => [...window]), [['09:00', '12:00'], ['22:00', '02:00']])
@@ -993,9 +993,9 @@ test('models routing table enforces the frozen schema rules on write', () => {
   const accept = mutate => {
     const next = ROUTED_MODELS()
     mutate(next['deepseek-v4.1-flash'])
-    return normalizePureConfig({ models: next })
+    return normalizeEasyDevConfig({ models: next })
   }
-  const acceptEffort = effort => normalizePureConfig({
+  const acceptEffort = effort => normalizeEasyDevConfig({
     models: {
       r: {
         entries: [
@@ -1047,17 +1047,17 @@ test('models routing table enforces the frozen schema rules on write', () => {
   reject(m => { m.timeZone = 'Asia/Shanghai' }, /models\.deepseek-v4\.1-flash has unknown field "timeZone"/u, 'retired timeZone field')
   reject(m => { m.timeZone = 8 }, /models\.deepseek-v4\.1-flash has unknown field "timeZone"/u, 'retired non-string timeZone field')
   assert.throws(
-    () => normalizePureConfig({ models: { m: { entries: [{ provider: 'agy', model: 'g', totalTimeoutSec: 10 }, { provider: 'magpie', model: 'x' }] } } }),
+    () => normalizeEasyDevConfig({ models: { m: { entries: [{ provider: 'agy', model: 'g', totalTimeoutSec: 10 }, { provider: 'magpie', model: 'x' }] } } }),
     /entries\[0\]\.totalTimeoutSec must be an integer in 30\.\.7200/u,
     'agy entry timeout out of range',
   )
-  assert.throws(() => normalizePureConfig({ models: { inherit: ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not be "inherit"/u)
-  assert.throws(() => normalizePureConfig({ models: { 'bad name': ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not contain whitespace/u)
-  assert.throws(() => normalizePureConfig({ models: 'none' }), /models must be an object/u)
-  assert.throws(() => normalizePureConfig({ models: { m: {} } }), /models\.m\.entries must be a non-empty array/u)
+  assert.throws(() => normalizeEasyDevConfig({ models: { inherit: ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not be "inherit"/u)
+  assert.throws(() => normalizeEasyDevConfig({ models: { 'bad name': ROUTED_MODELS()['deepseek-v4.1-flash'] } }), /models key must not contain whitespace/u)
+  assert.throws(() => normalizeEasyDevConfig({ models: 'none' }), /models must be an object/u)
+  assert.throws(() => normalizeEasyDevConfig({ models: { m: {} } }), /models\.m\.entries must be a non-empty array/u)
 })
 
-test('provider "auto" roles validate syntax in validateRoleConfig and the model reference in normalizePureConfig', () => {
+test('provider "auto" roles validate syntax in validateRoleConfig and the model reference in normalizeEasyDevConfig', () => {
   // Syntax-level: provider:auto only checks model shape (the loader and
   // recoverRoleConfigOnLoad call validateRoleConfig without `models`, so a
   // cross-field check here would silently reset valid routed roles).
@@ -1073,8 +1073,8 @@ test('provider "auto" roles validate syntax in validateRoleConfig and the model 
   assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: 'm', totalTimeoutSec: 600 }), /must not specify totalTimeoutSec/u)
   assert.throws(() => validateRoleConfig('dev', { provider: 'auto', model: 'm', reasoningEffort: 'turbo' }), /reasoningEffort must be one of/u)
 
-  // Cross-field: normalizePureConfig parses models first, then rejects an unknown logical model.
-  const ok = normalizePureConfig({
+  // Cross-field: normalizeEasyDevConfig parses models first, then rejects an unknown logical model.
+  const ok = normalizeEasyDevConfig({
     models: ROUTED_MODELS(),
     roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } },
   })
@@ -1082,25 +1082,25 @@ test('provider "auto" roles validate syntax in validateRoleConfig and the model 
   assert.equal(ok.roles.dev.model, 'deepseek-v4.1-flash')
   assert.equal(ok.roles.dev.reasoningEffort, 'high')
   assert.throws(
-    () => normalizePureConfig({ models: ROUTED_MODELS(), roles: { research: { provider: 'auto', model: 'missing' } } }),
+    () => normalizeEasyDevConfig({ models: ROUTED_MODELS(), roles: { research: { provider: 'auto', model: 'missing' } } }),
     /roles\.research\.model "missing" must reference a logical model defined in models/u,
   )
   assert.throws(
-    () => normalizePureConfig({ roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash' } } }),
+    () => normalizeEasyDevConfig({ roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash' } } }),
     /must reference a logical model defined in models/u,
     'a routed role without any models block is rejected',
   )
 })
 
 test('config without a models block keeps the pre-routing behavior 1:1', () => {
-  const defaults = normalizePureConfig({})
+  const defaults = normalizeEasyDevConfig({})
   assert.deepEqual(defaults.models, {})
   assert.deepEqual({ ...defaults.roles.standaloneReview }, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
   assert.deepEqual({ ...defaults.roles.dev }, { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
   assert.deepEqual({ ...defaults.workflow }, { defaultReviewRounds: 2, defaultDesignRounds: 2, maxActiveShards: DEFAULT_MAX_ACTIVE_SHARDS })
   assert.deepEqual(DEFAULT_CONFIG.models, {})
   // Direct roles ignore `models` entirely: a model table alone changes nothing.
-  const withModels = normalizePureConfig({ models: ROUTED_MODELS() })
+  const withModels = normalizeEasyDevConfig({ models: ROUTED_MODELS() })
   assert.deepEqual({ ...withModels.roles }, { ...defaults.roles })
   assert.deepEqual({ ...withModels.workflow }, { ...defaults.workflow })
 })
@@ -1155,7 +1155,7 @@ test('apply() recovers models and auto roles in two phases and warns once withou
       scout: { provider: 'auto', model: 'never-defined' },
     },
   })
-  const config = services.get('pureConfig').get()
+  const config = services.get('easydevConfig').get()
   assert.deepEqual(Object.keys(config.models).sort(), ['entryDropped', 'good', 'partial', 'retiredZone'])
   assert.equal(Object.hasOwn(config.models.retiredZone, 'timeZone'), false, 'the retired timeZone field is stripped on load')
   assert.deepEqual(config.models.retiredZone.entries.map(entry => entry.model), ['m1'])
@@ -1230,7 +1230,7 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
     'a non-object legacy candidate is passed through untouched (no spread into 0,1,2… keys)',
   )
   assert.throws(
-    () => normalizePureConfig({ models: { r: migrateLegacyModelEntry({ routes: [{ candidates: ['nope'] }] }) } }),
+    () => normalizeEasyDevConfig({ models: { r: migrateLegacyModelEntry({ routes: [{ candidates: ['nope'] }] }) } }),
     /models\.r\.entries\[0\] must be an object/u,
     'the downstream validation reports the bad candidate as a non-object',
   )
@@ -1248,16 +1248,16 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
   assert.equal(Object.hasOwn(migrated.models['deepseek-v4.1-flash'], 'routes'), false)
   assert.deepEqual(migrateLegacyConfig(migrated).models, migrated.models, 'migration is idempotent')
   assert.deepEqual(
-    normalizePureConfig(migrated).models['deepseek-v4.1-flash'].entries.map(entry => entry.model),
+    normalizeEasyDevConfig(migrated).models['deepseek-v4.1-flash'].entries.map(entry => entry.model),
     ['opendesign/deepseek-v4.1-flash-eco-1214', 'gemini-helium-high', 'opencode-go/deepseek-v4.1-flash'],
   )
   assert.throws(
-    () => normalizePureConfig({ models: legacyModels() }),
+    () => normalizeEasyDevConfig({ models: legacyModels() }),
     /models\.deepseek-v4\.1-flash has unknown field/u,
     'the write path never accepts or migrates legacy route fields',
   )
   assert.throws(
-    () => normalizePureConfig({ models: { r: { routes: legacyModels()['deepseek-v4.1-flash'].routes } } }),
+    () => normalizeEasyDevConfig({ models: { r: { routes: legacyModels()['deepseek-v4.1-flash'].routes } } }),
     /models\.r has unknown field "routes"/u,
     'the write path rejects the legacy routes key on its own',
   )
@@ -1271,7 +1271,7 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
     models: legacyModels(),
     roles: { dev: { provider: 'auto', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' } },
   })
-  const loaded = cleanServices.get('pureConfig').get()
+  const loaded = cleanServices.get('easydevConfig').get()
   assert.equal(loaded.models['deepseek-v4.1-flash'].entries.length, 3)
   assert.equal(loaded.roles.dev.provider, 'auto')
   assert.deepEqual(cleanWarnings, [])
@@ -1305,7 +1305,7 @@ test('legacy models.<route>.routes[].candidates[] config migrates to entries on 
       research: { provider: 'auto', model: 'outOfOrder' },
     },
   })
-  const config = services.get('pureConfig').get()
+  const config = services.get('easydevConfig').get()
   assert.deepEqual(Object.keys(config.models), ['migrated'])
   assert.equal(config.models.migrated.entries.length, 3)
   assert.equal(config.roles.dev.provider, 'auto')

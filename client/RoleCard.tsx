@@ -46,13 +46,13 @@ export function RoleCard({
 }: RoleCardProps) {
   if (!rc) {
     return (
-      <article className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
-        <header className="dsh-pure-card-head">
-          <span className="dsh-pure-role-dot" aria-hidden="true" />
-          <span className="dsh-pure-role-name">{meta.label}</span>
-          <code className="dsh-pure-role-key">{meta.key}</code>
+      <article className={`easydev-card easydev-role--${meta.key}`} data-role={meta.key}>
+        <header className="easydev-card-head">
+          <span className="easydev-role-dot" aria-hidden="true" />
+          <span className="easydev-role-name">{meta.label}</span>
+          <code className="easydev-role-key">{meta.key}</code>
         </header>
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           当前配置缺少此角色的字段，请点击「重新加载」；若仍缺失，请检查 Host 插件版本。
         </div>
       </article>
@@ -100,18 +100,18 @@ export function RoleCard({
   const agyModels = agyCatalog.map(item => String(item.model))
 
   return (
-    <article className={`dsh-pure-card dsh-pure-role--${meta.key}`} data-role={meta.key}>
-      <header className="dsh-pure-card-head">
-        <span className="dsh-pure-role-dot" aria-hidden="true" />
-        <span className="dsh-pure-role-name">{meta.label}</span>
-        <code className="dsh-pure-role-key">{meta.key}</code>
+    <article className={`easydev-card easydev-role--${meta.key}`} data-role={meta.key}>
+      <header className="easydev-card-head">
+        <span className="easydev-role-dot" aria-hidden="true" />
+        <span className="easydev-role-name">{meta.label}</span>
+        <code className="easydev-role-key">{meta.key}</code>
       </header>
-      <p className="dsh-pure-role-desc">{meta.desc}</p>
+      <p className="easydev-role-desc">{meta.desc}</p>
 
-      <label className="dsh-pure-field">
-        <span className="dsh-pure-label">Provider</span>
+      <label className="easydev-field">
+        <span className="easydev-label">Provider</span>
         <select
-          className="dsh-pure-input"
+          className="easydev-input"
           value={providerValue}
           onChange={e => onUpdateRoleField(meta.key, { provider: e.target.value })}
         >
@@ -127,15 +127,15 @@ export function RoleCard({
 
       {isAgy ? (
         <>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">模型</span>
+          <label className="easydev-field">
+            <span className="easydev-label">模型</span>
             {/* A datalist filters its options by the current input value (Chromium
                 splits it into word tokens), so an already-filled slug hides the rest
                 of the catalog. A `<select>` lists every slug; without a catalog
                 fall back to the free-text input. */}
             {agyModels.length > 0 ? (
               <select
-                className="dsh-pure-input"
+                className="easydev-input"
                 value={rc.model}
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               >
@@ -151,7 +151,7 @@ export function RoleCard({
               </select>
             ) : (
               <input
-                className="dsh-pure-input"
+                className="easydev-input"
                 type="text"
                 value={rc.model}
                 placeholder="留空使用 agy 默认模型"
@@ -160,7 +160,7 @@ export function RoleCard({
             )}
             {/* Only meaningful while the free-text fallback is rendered. */}
             {agyModels.length === 0 && (
-              <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
+              <span className="easydev-inline-note easydev-inline-note--warn">
                 {agyStatus?.error || agyStatus?.available === false
                   ? '模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。'
                   : '未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。'}
@@ -168,19 +168,19 @@ export function RoleCard({
             )}
           </label>
           {agyStatus?.available === false && (
-            <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+            <div className="easydev-alert easydev-alert--warn" role="status">
               Antigravity (agy) 当前不可用{agyStatus.error ? `：${agyStatus.error}` : '（未安装或未登录）'}。
               请先在终端运行 `agy` 或 `agy acp --login` 完成登录。
             </div>
           )}
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">推理深度</span>
-            <input className="dsh-pure-input" value="随模型档位" disabled readOnly />
+          <label className="easydev-field">
+            <span className="easydev-label">推理深度</span>
+            <input className="easydev-input" value="随模型档位" disabled readOnly />
           </label>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">超时（秒）</span>
+          <label className="easydev-field">
+            <span className="easydev-label">超时（秒）</span>
             <input
-              className="dsh-pure-input"
+              className="easydev-input"
               type="number"
               min={30}
               max={7200}
@@ -196,14 +196,14 @@ export function RoleCard({
         </>
       ) : isAuto ? (
         <>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">路由</span>
+          <label className="easydev-field">
+            <span className="easydev-label">路由</span>
             {/* Same rule as the agy slug field: a catalog-backed `<select>` while
                 `config.models` defines at least one route, free text otherwise
                 (a routing config can be typed in before it exists). */}
             {logicalModels.length > 0 ? (
               <select
-                className="dsh-pure-input"
+                className="easydev-input"
                 value={rc.model}
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               >
@@ -217,21 +217,21 @@ export function RoleCard({
               </select>
             ) : (
               <input
-                className="dsh-pure-input"
+                className="easydev-input"
                 type="text"
                 value={rc.model}
                 placeholder="路由名（需在模型路由中定义）"
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               />
             )}
-            <span className="dsh-pure-inline-note">
+            <span className="easydev-inline-note">
               按模型路由：派发时按 models 中该路由的可用条目（按配置顺序 = 优先级与 failover）解析真实 Provider 与模型；本角色不设超时（超时随 agy 条目）。
             </span>
           </label>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">推理深度</span>
+          <label className="easydev-field">
+            <span className="easydev-label">推理深度</span>
             <select
-              className="dsh-pure-input"
+              className="easydev-input"
               value={dshEffortValue}
               onChange={e => onUpdateRoleField(meta.key, { reasoningEffort: e.target.value })}
             >
@@ -245,10 +245,10 @@ export function RoleCard({
         </>
       ) : (
         <>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">模型</span>
+          <label className="easydev-field">
+            <span className="easydev-label">模型</span>
             <select
-              className="dsh-pure-input"
+              className="easydev-input"
               value={dshSelectValue}
               onChange={e => {
                 const route = decodeDshRoute(e.target.value)
@@ -280,15 +280,15 @@ export function RoleCard({
               )}
             </select>
             {!isDshInherit && modelsReady && !dshCurrentRouteAuthorized && (
-              <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">
+              <span className="easydev-inline-note easydev-inline-note--warn">
                 当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。
               </span>
             )}
           </label>
-          <label className="dsh-pure-field">
-            <span className="dsh-pure-label">推理深度</span>
+          <label className="easydev-field">
+            <span className="easydev-label">推理深度</span>
             <select
-              className="dsh-pure-input"
+              className="easydev-input"
               value={dshEffortValue}
               onChange={e => onUpdateRoleField(meta.key, { reasoningEffort: e.target.value })}
             >

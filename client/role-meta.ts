@@ -1,5 +1,5 @@
 /**
- * Shared DSH-Pure role metadata (`role-meta.ts`).
+ * Shared EasyDev role metadata (`role-meta.ts`).
  *
  * Single source for the 7 config profiles' labels, descriptions and grouping.
  * All 7 roles support every provider (`inherit` / `auto` / `agy` / DSH provider ids).

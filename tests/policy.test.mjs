@@ -4,16 +4,16 @@ import { apply as applyPolicy, normalizeConfig, OWN_TOOLS } from '../plugin/poli
 
 test('policy normalizeConfig forbids generic subagent and run_code', () => {
   assert.throws(
-    () => normalizeConfig({ presetId: 'dsh-pure', allow: ['read', 'subagent'] }),
+    () => normalizeConfig({ presetId: 'easydev', allow: ['read', 'subagent'] }),
     /forbidden tool "subagent"/,
   )
   assert.throws(
-    () => normalizeConfig({ presetId: 'dsh-pure', allow: ['read', 'run_code'] }),
+    () => normalizeConfig({ presetId: 'easydev', allow: ['read', 'run_code'] }),
     /forbidden tool "run_code"/,
   )
   assert.ok(!OWN_TOOLS.includes('subagent'))
   assert.ok(OWN_TOOLS.includes('delegate_dev'))
-  assert.ok(OWN_TOOLS.includes('pure_get_config'))
+  assert.ok(OWN_TOOLS.includes('easydev_get_config'))
 })
 
 test('policy restricts main sessions and user fork roots, but skips managed subagents', () => {
@@ -45,7 +45,7 @@ test('policy restricts main sessions and user fork roots, but skips managed suba
 
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [mainAgent, childAgent, forkRoot] }
       return undefined
     },
@@ -58,7 +58,7 @@ test('policy restricts main sessions and user fork roots, but skips managed suba
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
 
   assert.ok(restricted.has('main-1'), 'main session should be restricted by policy')
   assert.ok(restricted.has('fork-1'), 'verified user fork root should be governed as main session')
@@ -91,7 +91,7 @@ test('policy deny fallback denies run_code/subagent and total restrict failure f
   const agentFailAll = makeAgent('agent-fail-all', true)
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agentDeny, agentFailAll] }
       return undefined
     },
@@ -100,7 +100,7 @@ test('policy deny fallback denies run_code/subagent and total restrict failure f
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.ok(Array.isArray(lastDenySpec) && lastDenySpec.includes('run_code'), 'deny fallback must deny run_code')
   assert.ok(lastDenySpec.includes('subagent'), 'deny fallback must deny subagent')
 
@@ -125,7 +125,7 @@ test('policy fails loudly (not silently) when restrict fails and agent.ctx.on is
   }
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agent] }
       return undefined
     },
@@ -133,7 +133,7 @@ test('policy fails loudly (not silently) when restrict fails and agent.ctx.on is
     effect() {},
     logger: { warn: msg => warnings.push(String(msg)) },
   }
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.ok(warnings.some(w => /could not restrict tools or install pre-execute fail-closed guard/.test(w)), 'failure must be surfaced')
 })
 
@@ -173,7 +173,7 @@ test('policy fails closed with deny-all lockdown when composedPreset or classify
         return {
           composedPreset: agentCtx => {
             if (throwPreset || agentCtx === presetThrowAgent.ctx) throw new Error('preset probe error')
-            return 'dsh-pure'
+            return 'easydev'
           },
         }
       }
@@ -189,7 +189,7 @@ test('policy fails closed with deny-all lockdown when composedPreset or classify
     logger: { warn: msg => warnings.push(String(msg)) },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.deepEqual(restricted.get('sync-corrupt'), { allow: [] }, 'sync must lock down agent when classifySession throws')
   assert.deepEqual(restricted.get('preset-throw'), { allow: [] }, 'sync must lock down agent when composedPreset throws')
 
@@ -233,7 +233,7 @@ test('agent/created upgrades an existing allow entry to a fail-closed lockdown',
         return {
           composedPreset: () => {
             if (presetProbeFails) throw new Error('preset probe error')
-            return 'dsh-pure'
+            return 'easydev'
           },
         }
       }
@@ -249,7 +249,7 @@ test('agent/created upgrades an existing allow entry to a fail-closed lockdown',
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.deepEqual(layers, [{ allow: [...OWN_TOOLS] }])
 
   // The entry already exists, so `agent/created` must still replace it with the
@@ -288,7 +288,7 @@ test('a failing replacement install keeps the previous restriction instead of dr
         return {
           composedPreset: () => {
             if (presetProbeFails) throw new Error('preset probe error')
-            return 'dsh-pure'
+            return 'easydev'
           },
         }
       }
@@ -304,7 +304,7 @@ test('a failing replacement install keeps the previous restriction instead of dr
     logger: { warn: msg => warnings.push(String(msg)) },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.deepEqual(restricted.get('replace-fail-1'), { allow: [...OWN_TOOLS] })
 
   // The lockdown install fails; the previous allowlist entry must survive.
@@ -357,7 +357,7 @@ test('fallback probe sees tools past the layer being replaced (lockdown -> allow
         return {
           composedPreset: () => {
             if (presetProbeFails) throw new Error('preset probe error')
-            return 'dsh-pure'
+            return 'easydev'
           },
         }
       }
@@ -375,7 +375,7 @@ test('fallback probe sees tools past the layer being replaced (lockdown -> allow
 
   // `not_a_tool` is in the allowlist config but not offered by this scope, so the
   // direct `restrict({ allow: restrictAllow })` attempt throws and the fallback runs.
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'not_a_tool', 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'not_a_tool', 'cua_run_code'] })
   assert.deepEqual(layers, [{ allow: [...OWN_TOOLS] }], 'fallback must narrow to the offered tools only')
 
   // Fail closed, then recover: coming back from `allow: []` must not leave the probe
@@ -431,7 +431,7 @@ test('replacing a pre-execute lockdown entry releases its hook instead of leakin
         return {
           composedPreset: () => {
             if (presetProbeFails) throw new Error('preset probe error')
-            return 'dsh-pure'
+            return 'easydev'
           },
         }
       }
@@ -447,7 +447,7 @@ test('replacing a pre-execute lockdown entry releases its hook instead of leakin
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'not_a_tool', 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'not_a_tool', 'cua_run_code'] })
   assert.deepEqual(layers, [{ allow: [...OWN_TOOLS] }])
 
   // Lockdown falls back to a `tools/pre-execute` deny-all hook (restrict({ allow: [] }) throws).
@@ -496,7 +496,7 @@ test('a failed layer restore drops the stale entry, warns, and retries on a late
   }
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agent] }
       return undefined
     },
@@ -512,7 +512,7 @@ test('a failed layer restore drops the stale entry, warns, and retries on a late
     for (const fn of listeners.get('tools/change') ?? []) fn()
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'missing_tool', 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'missing_tool', 'cua_run_code'] })
   assert.equal(layers.length, 1, 'initial narrowed fallback layer must be installed')
 
   // Subset refresh releases the old layer for the probe; allow probe, deny probe
@@ -562,7 +562,7 @@ test('self-caused tools/change events from restrict and dispose do not start ext
   }
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agent] }
       return undefined
     },
@@ -575,7 +575,7 @@ test('self-caused tools/change events from restrict and dispose do not start ext
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'missing_tool', 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'missing_tool', 'cua_run_code'] })
   assert.ok(restrictCalls <= 4, `initial sync must not chase self-caused tools/change (got ${restrictCalls} restrict calls)`)
   const afterInitial = restrictCalls
 
@@ -608,7 +608,7 @@ test('an external tools/change raised inside a queued non-sync task is drained w
               emitDuringPreset = false
               for (const fn of listeners.get('tools/change') ?? []) fn()
             }
-            return 'dsh-pure'
+            return 'easydev'
           },
         }
       }
@@ -631,7 +631,7 @@ test('an external tools/change raised inside a queued non-sync task is drained w
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   const afterInitial = listCalls
   emitDuringPreset = true
   for (const fn of listeners.get('agent/created') ?? []) fn({ agent })
@@ -642,7 +642,7 @@ test('deny fallback matches the configured allowlist for cua_run_code', () => {
   const denySpecs = []
   const makeCtx = agent => ({
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agent] }
       return undefined
     },
@@ -666,11 +666,11 @@ test('deny fallback matches the configured allowlist for cua_run_code', () => {
     },
   })
 
-  applyPolicy(makeCtx(makeAgent('default-allow')), { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(makeCtx(makeAgent('default-allow')), { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.equal(denySpecs.length, 1)
   assert.ok(!denySpecs[0].includes('cua_run_code'), 'default allowlist permits cua_run_code')
 
-  applyPolicy(makeCtx(makeAgent('custom-deny')), { presetId: 'dsh-pure', allow: [...OWN_TOOLS] })
+  applyPolicy(makeCtx(makeAgent('custom-deny')), { presetId: 'easydev', allow: [...OWN_TOOLS] })
   assert.equal(denySpecs.length, 2)
   assert.ok(denySpecs[1].includes('cua_run_code'), 'deny fallback must deny cua_run_code when absent from allow')
 })
@@ -709,7 +709,7 @@ test('pre-execute fallback retries restrict on tools/change without stacking hoo
   }
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agent] }
       return undefined
     },
@@ -722,7 +722,7 @@ test('pre-execute fallback retries restrict on tools/change without stacking hoo
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.equal(activeHooks().length, 1, 'initial restrict failure must install one pre-execute fallback hook')
   assert.deepEqual(layers, [])
 
@@ -766,7 +766,7 @@ test('a pre-execute fallback whose ctx.on returns no disposer is not retried on 
   }
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') return { list: () => [agent] }
       return undefined
     },
@@ -779,7 +779,7 @@ test('a pre-execute fallback whose ctx.on returns no disposer is not retried on 
     logger: { warn() {} },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   assert.equal(hookRegistrations, 1, 'initial restrict failure installs one fallback hook')
   const callsAfterInitialSync = restrictCalls
   assert.ok(callsAfterInitialSync > 0, 'initial sync probes tools.restrict()')
@@ -813,7 +813,7 @@ test('policy warns when the sync budget is exhausted with external tools/change 
   }
   const ctx = {
     get(name) {
-      if (name === 'agentPresets') return { composedPreset: () => 'dsh-pure' }
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
       if (name === 'agents') {
         return {
           list: () => {
@@ -834,7 +834,7 @@ test('policy warns when the sync budget is exhausted with external tools/change 
     logger: { warn: msg => warnings.push(String(msg)) },
   }
 
-  applyPolicy(ctx, { presetId: 'dsh-pure', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  applyPolicy(ctx, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
   const afterInitial = listCalls
   emitExternal = true
   emitToolsChange()

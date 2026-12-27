@@ -1,5 +1,5 @@
 /**
- * Pure-JS command guardrail for DSH-Pure
+ * Pure-JS command guardrail for EasyDev
  * (replaces the external Python `check_command.py` subprocess).
  *
  * Positioning (Goal):

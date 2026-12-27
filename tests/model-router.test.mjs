@@ -17,14 +17,14 @@ import {
   resolveRouting,
   ROUTING_TIME_ZONE,
 } from '../plugin/lib/model-router.js'
-import { normalizePureConfig } from '../plugin/config.js'
+import { normalizeEasyDevConfig } from '../plugin/config.js'
 
 const SHANGHAI_OFFSET_MS = 8 * 60 * 60 * 1000
 // Asia/Shanghai has no DST, so local wall-clock -> epoch ms is plain arithmetic.
 const shanghaiMs = (y, m, d, hour, minute = 0) => Date.UTC(y, m - 1, d, hour, minute) - SHANGHAI_OFFSET_MS
 
 // Ordered entries: every time-windowed entry comes before the always-available
-// one, exactly as `normalizePureConfig` requires.
+// one, exactly as `normalizeEasyDevConfig` requires.
 const entries = () => [
   {
     provider: 'magpie',
@@ -176,7 +176,7 @@ test('getZonedParts stays correct across DST transitions', () => {
 })
 
 test('resolveRouting binds the first available entry and keeps config order for failover', () => {
-  const models = normalizePureConfig({ models: { logical: { entries: entries() } } }).models
+  const models = normalizeEasyDevConfig({ models: { logical: { entries: entries() } } }).models
   const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
   const nowMs = shanghaiMs(2024, 3, 4, 10) // Monday morning -> peak entry + the always-available one
 
@@ -218,7 +218,7 @@ test('resolveRouting binds the first available entry and keeps config order for 
 
   // days-only / windows-only entries: only the matching ones enter the available set,
   // and days AND windows must both match when an entry has both.
-  const mixed = normalizePureConfig({
+  const mixed = normalizeEasyDevConfig({
     models: {
       logical: {
         entries: [
@@ -239,7 +239,7 @@ test('resolveRouting binds the first available entry and keeps config order for 
 })
 
 test('resolveRouting fails closed with NO_MODEL / NO_ROUTE and always uses Beijing time', () => {
-  const models = normalizePureConfig({ models: { logical: { entries: entries() } } }).models
+  const models = normalizeEasyDevConfig({ models: { logical: { entries: entries() } } }).models
   const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
   const nowMs = shanghaiMs(2024, 3, 4, 10)
 
@@ -249,7 +249,7 @@ test('resolveRouting fails closed with NO_MODEL / NO_ROUTE and always uses Beiji
   assert.equal(noModel.message, '角色 dev 引用的逻辑模型 "missing" 未在 models 中定义')
 
   // NO_ROUTE is only reachable from a hand-built/stale `models` object (never via
-  // `normalizePureConfig`): a validated route always has an always-available entry.
+  // `normalizeEasyDevConfig`): a validated route always has an always-available entry.
   const noRouteModels = {
     logical: { entries: [{ provider: 'magpie', model: 'peak', days: [1], windows: [['09:00', '12:00']] }] },
   }
@@ -292,7 +292,7 @@ test('an entry without reasoningEffort inherits the role effort; an explicit one
   ])
   // A role that never set an effort is normalized to `high` by the config
   // schema, and the entry inherits exactly that.
-  const config = normalizePureConfig({
+  const config = normalizeEasyDevConfig({
     models: { logical: { entries: [{ provider: 'magpie', model: 'inherits' }] } },
     roles: { dev: { provider: 'auto', model: 'logical' } },
   })
@@ -351,7 +351,7 @@ test('resolveRouting collapses entries that resolve to the same binding into one
 })
 
 test('nextSwitchAt reports the next whole-minute preferred-binding change and rounds sub-minute clocks up', () => {
-  const models = normalizePureConfig({ models: { logical: { entries: entries() } } }).models
+  const models = normalizeEasyDevConfig({ models: { logical: { entries: entries() } } }).models
 
   // Monday 08:30:37 -> the next change is Monday 09:00 local (the peak entry becomes available).
   const beforePeak = shanghaiMs(2024, 3, 4, 8, 30) + 37_000
@@ -368,7 +368,7 @@ test('nextSwitchAt reports the next whole-minute preferred-binding change and ro
   assert.equal(nextSwitchAt({ models, logicalModel: 'logical', nowMs: justBeforePeak }), shanghaiMs(2024, 3, 4, 9))
 
   // Same rounding with a single peak window: past 12:00:37 the next change is Tuesday 09:00.
-  const shortPeak = normalizePureConfig({
+  const shortPeak = normalizeEasyDevConfig({
     models: {
       logical: {
         entries: [
@@ -384,7 +384,7 @@ test('nextSwitchAt reports the next whole-minute preferred-binding change and ro
   assert.equal(nextSwitchAt({ models, logicalModel: 'logical', nowMs: shanghaiMs(2024, 3, 8, 18, 30) }), shanghaiMs(2024, 3, 8, 22))
 
   // A single always-available entry never switches, and unknown routes report null.
-  const flat = normalizePureConfig({ models: { logical: { entries: [{ provider: 'magpie', model: 'a' }] } } }).models
+  const flat = normalizeEasyDevConfig({ models: { logical: { entries: [{ provider: 'magpie', model: 'a' }] } } }).models
   assert.equal(nextSwitchAt({ models: flat, logicalModel: 'logical', nowMs: beforePeak }), null)
   assert.equal(nextSwitchAt({ models, logicalModel: 'missing', nowMs: beforePeak }), null)
 
@@ -415,7 +415,7 @@ test('nextSwitchAt reports the next whole-minute preferred-binding change and ro
 })
 
 test('buildRoutingSummary reports route/candidates/resolved/nextSwitchAt per role and null for direct roles', () => {
-  const config = normalizePureConfig({
+  const config = normalizeEasyDevConfig({
     models: { logical: { entries: entries() } },
     roles: {
       dev: { provider: 'auto', model: 'logical', reasoningEffort: 'high' },
@@ -459,7 +459,7 @@ test('isFailoverError classifies quota/unavailability failures case-insensitivel
   const envelope = (message, code) => ({
     isError: true,
     content: [{ type: 'text', text: `Error: ${message}` }],
-    error: { message, info: { name: 'DshPureDelegationError', ...(code ? { code } : {}) } },
+    error: { message, info: { name: 'EasyDevDelegationError', ...(code ? { code } : {}) } },
   })
 
   // Failover-eligible: quota/unavailability class and the two switchable agy failures.

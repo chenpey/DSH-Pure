@@ -1,7 +1,7 @@
 /**
- * Profile `cordis.patch.yml` row-removal helpers shared by `dsh-pure-uninstall.mjs`.
+ * Profile `cordis.patch.yml` row-removal helpers shared by `easydev-uninstall.mjs`.
  *
- * Drops only rows owned by `@local/dsh-pure` while preserving every other row,
+ * Drops only rows owned by `@local/easydev` while preserving every other row,
  * comment, and blank line byte for byte.
  */
 import { readFileSync } from 'node:fs'
@@ -13,11 +13,11 @@ const OWNED_MODULE_PREFIX = `${PACKAGE_NAME}/`
 
 /** Top-level rows this package's own `cordis.patch.yml` inserts into a profile. */
 export const OWNED_ROW_IDS = Object.freeze([
-  'preset-dsh-pure',
-  'pure-client-host',
-  'pure-config',
-  'pure-rules-sync',
-  'pure-settings-rpc',
+  'preset-easydev',
+  'easydev-client-host',
+  'easydev-config',
+  'easydev-rules-sync',
+  'easydev-settings-rpc',
 ])
 
 function scalarValue(raw) {
@@ -27,7 +27,7 @@ function scalarValue(raw) {
   if (single !== null) return single[1].replaceAll("''", "'")
   const double = /^"((?:[^"\\]|\\.)*)"/u.exec(value)
   if (double !== null) return double[1]
-  // `#` only starts a comment after whitespace, so `pure-config#x` stays one scalar.
+  // `#` only starts a comment after whitespace, so `easydev-config#x` stays one scalar.
   const comment = /\s#/u.exec(value)
   return (comment === null ? value : value.slice(0, comment.index)).trim()
 }

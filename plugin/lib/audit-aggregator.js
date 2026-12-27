@@ -1,14 +1,14 @@
 /**
- * Session audit aggregation (`pure-audit` / ContextAuditPanel data source).
+ * Session audit aggregation (`easydev-audit` / ContextAuditPanel data source).
  *
- * Depends only on the preset-isolated `pureStateStore` plus read-only session
+ * Depends only on the preset-isolated `easydevStateStore` plus read-only session
  * services; never returns prompts, model output or tool output.
  */
 import { getService } from '../ctx-service.js'
 import { MAX_PAYLOAD_BYTES, isRecord, readSessionEvents } from './shared.js'
 
 export const AUDIT_TARGET_BYTES = 4096
-// The `/pure-audit` command returns `{"schemaVersion":1,"ok":true,"data":…}`, and
+// The `/easydev-audit` command returns `{"schemaVersion":1,"ok":true,"data":…}`, and
 // DSH logs that whole envelope as `result.text`; reserve it so the envelope plus
 // the audit object still fits the target.
 const AUDIT_ENVELOPE_RESERVE_BYTES = 64
@@ -240,7 +240,7 @@ export function createAuditAggregator(ctx, internals = {}) {
   return {
     async getAudit(agentOrSession) {
       const tokenMeter = getService(ctx, 'tokenMeter')
-      const store = getService(ctx, 'pureStateStore')
+      const store = getService(ctx, 'easydevStateStore')
       const sessions = getService(ctx, 'sessions')
       const sessionQuery = getService(ctx, 'sessionQuery')
 
@@ -457,7 +457,7 @@ export function createAuditAggregator(ctx, internals = {}) {
           bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
         }
         if (bytes > MAX_PAYLOAD_BYTES) {
-          throw new Error(`dsh-pure audit payload exceeded ${MAX_PAYLOAD_BYTES} bytes (${bytes})`)
+          throw new Error(`easydev audit payload exceeded ${MAX_PAYLOAD_BYTES} bytes (${bytes})`)
         }
         return audit
       } finally {

@@ -639,7 +639,7 @@ test('buildAgyEnv whitelist and blacklist matrix: blacklist wins and preserves s
     AWS_SECRET_ACCESS_KEY: 'aws-sec',
     GITHUB_TOKEN: 'ghp-1',
     MY_PASSWORD: 'pw',
-    DSH_PURE_AUTH: 'dsh-auth',
+    EASYDEV_AUTH: 'dsh-auth',
     APIKEY: 'bare-apikey',
     AUTH_TOKEN: 'auth-tok',
     XDG_AUTH_TOKEN: 'xdg-auth',
@@ -658,7 +658,7 @@ test('buildAgyEnv whitelist and blacklist matrix: blacklist wins and preserves s
   ]
   assert.deepEqual(Object.keys(env).sort(), expectedKept.sort())
   for (const key of expectedKept) assert.equal(env[key], input[key])
-  for (const banned of ['OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'DEEPSEEK_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'MY_PASSWORD', 'DSH_PURE_AUTH', 'APIKEY', 'AUTH_TOKEN', 'XDG_AUTH_TOKEN', 'GEMINI_API_KEY', 'OTHER_API_KEY', 'SECRET_VALUE', 'PASSWORD']) {
+  for (const banned of ['OPENAI_API_KEY', 'DEEPSEEK_API_KEY', 'DEEPSEEK_TOKEN', 'AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'MY_PASSWORD', 'EASYDEV_AUTH', 'APIKEY', 'AUTH_TOKEN', 'XDG_AUTH_TOKEN', 'GEMINI_API_KEY', 'OTHER_API_KEY', 'SECRET_VALUE', 'PASSWORD']) {
     assert.equal(Object.hasOwn(env, banned), false, `${banned} must be stripped`)
   }
   // Default parameter uses process.env without mutating it.

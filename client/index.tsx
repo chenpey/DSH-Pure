@@ -1,5 +1,5 @@
 /**
- * DSH-Pure Web client (`client/index.tsx`).
+ * EasyDev Web client (`client/index.tsx`).
  *
  * Entry point of the Web client; `scripts/build-client.mjs` compiles this file
  * with its sibling modules (`RoleModelSettings.tsx`, `ContextAuditPanel.tsx`,
@@ -7,41 +7,41 @@
  * `styles.ts`, `types.ts`) into `client/bundle.js`.
  *
  * Surfaces:
- *  - `plugins.bundle.config` keyed by `@local/dsh-pure`: the global role/model
+ *  - `plugins.bundle.config` keyed by `@local/easydev`: the global role/model
  *    settings page inside the Plugins bundle detail. It talks to the Host over
- *    the authenticated generic Connection channel `/dsh-pure` (`plugin/settings-rpc.js`),
+ *    the authenticated generic Connection channel `/easydev` (`plugin/settings-rpc.js`),
  *    so it needs no Session and writes no `command/run` log records.
- *  - `conversation.session.panel.section` `dsh-pure`: the session-scoped Context
+ *  - `conversation.session.panel.section` `easydev`: the session-scoped Context
  *    Audit view. Audit data is inherently per-Session and keeps using the
- *    `pure-audit` command envelope (manual refresh, never polled).
- *  - `conversation.session.panel.section` `dsh-pure-agy`: the session-scoped Agy
- *    run list, read over the same `/dsh-pure` Host channel (`agy/list`) so it
+ *    `easydev-audit` command envelope (manual refresh, never polled).
+ *  - `conversation.session.panel.section` `easydev-agy`: the session-scoped Agy
+ *    run list, read over the same `/easydev` Host channel (`agy/list`) so it
  *    stays off the command log and is not blocked by a busy session.
  */
 import React, { useState, useCallback, useMemo, useEffect } from 'react'
-import type { HostSettingsRpcClient, PureRpcClient } from './types.ts'
+import type { HostSettingsRpcClient, EasyDevRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
 import { AgyRunsPanel } from './AgyRunsPanel.tsx'
-import { PURE_STYLES } from './styles.ts'
+import { EASYDEV_STYLES } from './styles.ts'
 import { getClientService } from './ctx-helper.ts'
 
 // Internal only: `plugin/commands.js` owns the envelope contract on the Host.
 const SCHEMA_VERSION = 1
-export const BUNDLE_ID = '@local/dsh-pure'
-export const SETTINGS_RPC_CHANNEL = '/dsh-pure'
+export const BUNDLE_ID = '@local/easydev'
+export const SETTINGS_RPC_CHANNEL = '/easydev'
 
 // The RPC faces live in `./types.ts` (types only) so sibling components never
 // import this entry module back; re-exported here to keep the existing surface.
-export type { HostSettingsRpcClient, PureRpcClient }
+export type { HostSettingsRpcClient, EasyDevRpcClient }
 
 function parseEnvelopeText(text: string): any {
   const parsed = JSON.parse(text)
   if (!parsed || typeof parsed !== 'object' || parsed.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error(`Invalid DSH-Pure RPC response schemaVersion (expected ${SCHEMA_VERSION})`)
+    throw new Error(`Invalid EasyDev RPC response schemaVersion (expected ${SCHEMA_VERSION})`)
   }
   if (!parsed.ok) {
-    throw new Error(parsed.error || 'DSH-Pure RPC returned an error')
+    throw new Error(parsed.error || 'EasyDev RPC returned an error')
   }
   return parsed.data
 }
@@ -56,11 +56,11 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
     const connection = getClientService(ctx, 'connection')
     const rpc = connection?.rpc
     if (!rpc || typeof rpc.call !== 'function') {
-      throw new Error('DSH-Pure 需要 Host 连接服务（connection）才能读写配置')
+      throw new Error('EasyDev 需要 Host 连接服务（connection）才能读写配置')
     }
     const result = await rpc.call(SETTINGS_RPC_CHANNEL, endpoint, payload)
     if (!result || result.ok !== true) {
-      throw new Error(result?.error?.message ?? 'DSH-Pure 配置请求失败')
+      throw new Error(result?.error?.message ?? 'EasyDev 配置请求失败')
     }
     return result.value
   }
@@ -110,7 +110,7 @@ function describeCommandError(error: any): string {
     || rawMessage.startsWith(`${SUBAGENT_BUSY_CODE}:`)
     || rawMessage.startsWith(`${SUBAGENT_BUSY_CODE} `)
   if (isBusyCode || isBusyMessage) return SUBAGENT_BUSY_HINT
-  return rawMessage || 'DSH-Pure command failed'
+  return rawMessage || 'EasyDev command failed'
 }
 
 /**
@@ -118,14 +118,14 @@ function describeCommandError(error: any): string {
  * `ctx.remote.commands.execute` resolves a RemoteResult whose value is the
  * CommandExecution carrying result.text.
  */
-export function createCommandRpcClient(ctx: any, sessionId: string | undefined): PureRpcClient {
+export function createCommandRpcClient(ctx: any, sessionId: string | undefined): EasyDevRpcClient {
   async function invoke(cmd: string, payload: Record<string, unknown>) {
-    if (!sessionId) throw new Error('DSH-Pure requires an active session')
+    if (!sessionId) throw new Error('EasyDev requires an active session')
     const line = `/${cmd} ${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}`
     const remote = getClientService(ctx, 'remote')
     const commands = remote?.commands
     if (!commands || typeof commands.execute !== 'function') {
-      throw new Error('DSH-Pure requires the commands Remote')
+      throw new Error('EasyDev requires the commands Remote')
     }
     const result = await commands.execute(sessionId, line, [])
     if (!result || result.ok !== true) {
@@ -138,20 +138,20 @@ export function createCommandRpcClient(ctx: any, sessionId: string | undefined):
     return parseEnvelopeText(text)
   }
 
-  // `/pure-config` and `/pure-models` stay available on the Host for other
+  // `/easydev-config` and `/easydev-models` stay available on the Host for other
   // clients; this view only needs the session-scoped audit snapshot.
-  return { getAudit: () => invoke('pure-audit', { op: 'audit' }) }
+  return { getAudit: () => invoke('easydev-audit', { op: 'audit' }) }
 }
 
 function createSettingsSection(rpc: HostSettingsRpcClient) {
-  return function DshPureSettingsSection(props: { view?: string }) {
+  return function EasyDevSettingsSection(props: { view?: string }) {
     // DSH host slot contract: the Plugins list card renders with
     // `view: 'summary'` and must stay empty; only the bundle detail page (no
     // `view`) mounts the settings form. Do not delete.
     if (props?.view === 'summary') return null
     return (
-      <div className="dsh-pure-root">
-        <style>{PURE_STYLES}</style>
+      <div className="easydev-root">
+        <style>{EASYDEV_STYLES}</style>
         <RoleModelSettings rpc={rpc} />
       </div>
     )
@@ -159,7 +159,7 @@ function createSettingsSection(rpc: HostSettingsRpcClient) {
 }
 
 function createAuditSection(ctx: any) {
-  return function DshPureAuditSection(props: { sessionId?: string }) {
+  return function EasyDevAuditSection(props: { sessionId?: string }) {
     const sessionId = props?.sessionId
     const [error, setError] = useState<string | null>(null)
     // Rebuild on sessionId: a reused slot must never keep an RPC client closed
@@ -171,14 +171,14 @@ function createAuditSection(ctx: any) {
     const handleError = useCallback((message: string | null) => setError(message), [])
 
     return (
-      <div className="dsh-pure-root dsh-pure-audit">
-        <style>{PURE_STYLES}</style>
-        <header className="dsh-pure-audit-head">
-          <span className="dsh-pure-audit-title">上下文审计</span>
-          <span className="dsh-pure-audit-sub">会话级 · 手动刷新</span>
+      <div className="easydev-root easydev-audit">
+        <style>{EASYDEV_STYLES}</style>
+        <header className="easydev-audit-head">
+          <span className="easydev-audit-title">上下文审计</span>
+          <span className="easydev-audit-sub">会话级 · 手动刷新</span>
         </header>
         {error && (
-          <div role="alert" className="dsh-pure-alert dsh-pure-alert--error">
+          <div role="alert" className="easydev-alert easydev-alert--error">
             {error}
           </div>
         )}
@@ -189,7 +189,7 @@ function createAuditSection(ctx: any) {
 }
 
 function createAgySection(ctx: any) {
-  return function DshPureAgySection(props: { sessionId?: string }) {
+  return function EasyDevAgySection(props: { sessionId?: string }) {
     const sessionId = props?.sessionId
     // The Host channel client is session-independent (`sessionId` travels in
     // each payload), so one memo per ctx suffices; the panel below is remounted
@@ -197,15 +197,15 @@ function createAgySection(ctx: any) {
     const rpc = useMemo(() => createHostRpcClient(ctx), [ctx])
 
     return (
-      <div className="dsh-pure-root dsh-pure-audit">
-        <style>{PURE_STYLES}</style>
+      <div className="easydev-root easydev-audit">
+        <style>{EASYDEV_STYLES}</style>
         <AgyRunsPanel key={`agy:${sessionId ?? 'none'}`} rpc={rpc} sessionId={sessionId} />
       </div>
     )
   }
 }
 
-export const name = 'dsh-pure-client'
+export const name = 'easydev-client'
 export const inject = ['slots', 'connection', 'remote', 'remote.commands']
 
 /**
@@ -219,7 +219,7 @@ export const inject = ['slots', 'connection', 'remote', 'remote.commands']
 export function apply(ctx: any) {
   const slots = getClientService(ctx, 'slots')
   if (!slots || typeof slots.inject !== 'function' || typeof slots.register !== 'function') {
-    throw new Error('dsh-pure client: slots service is unavailable')
+    throw new Error('easydev client: slots service is unavailable')
   }
   const SettingsSection = createSettingsSection(createHostRpcClient(ctx))
   slots.inject('plugins.bundle.config', () => {
@@ -232,16 +232,16 @@ export function apply(ctx: any) {
   slots.inject('conversation.session.panel.section', () => {
     return slots.register({
       name: 'conversation.session.panel.section',
-      id: 'dsh-pure',
+      id: 'easydev',
       order: 50,
-      label: () => 'DSH-Pure 审计',
+      label: () => 'EasyDev 审计',
     }, AuditSection)
   })
   const AgySection = createAgySection(ctx)
   slots.inject('conversation.session.panel.section', () => {
     return slots.register({
       name: 'conversation.session.panel.section',
-      id: 'dsh-pure-agy',
+      id: 'easydev-agy',
       order: 55,
       label: () => 'Agy 智能体',
     }, AgySection)

@@ -1,16 +1,27 @@
-# DSH-Pure（`@local/dsh-pure`）
+# EasyDev
 
-全栈单模式 DeepSeek Harness 扩展包。唯一可见模式 `dsh-pure` 提供 5 角色委派工具（侦察 / 设计 / 开发 / 审查 / 调研）、只读配置查询 `pure_get_config`、内置规则与纯 JS 护栏，并零复制挂载 `puredev`、`easyresearch` 技能（`agy` 运行改由 `agy acp` 适配器承载）。角色模型与工作流参数可在下方配置卡按「设计 / 开发 / 独立审查」三场景实时热更新。
+面向 DeepSeek Harness 的一站式 AI 工程开发套件——将探索、设计、编码、审查与调研交给专职角色协作，配合多模型分时省钱路由与全链路安全护栏，让复杂开发更稳、更快、更省。
+
+## 核心亮点
+
+- **专事专办，审改分离**：内置侦察、设计、开发、审查、调研 5 个隔离角色，各自仅获最小必要权限。小改动直接高效完成；跨模块或高风险改动自动走独立设计与审查，避免「自己写自己夸」。
+- **多模型混搭，分时省钱**：不同角色可按需搭配最合适的模型（同时支持 DSH 供应商与 Antigravity `agy`），并可配置按北京时间的分时路由与自动故障切换——低谷走便宜通道、限流自动切备选。
+- **全链路安全护栏**：内置纯 JS 运行期防护，自动拦截危险命令与 `.env`/凭据路径，工具输出实时脱敏并阻止占位符误写回代码，零外部依赖、无冷启动延迟。
+- **开箱即用，透明可控**：自动同步全局工程规范（`AGENTS.md`），内置 `easydev` 全栈开发编排与 `easyresearch` 多路并行深度调研技能；侧边栏随时查看上下文审计与 `agy` 任务进度。
+
+## 快速上手
+
+直接在下方配置卡调整**工作流并发上限**、**模型路由规则**与**各角色模型**，保存后实时生效，无需重启会话。
 
 ## 安装 / 更新 / 卸载
 
 ```sh
-dsh plugin --profile desktop add github:chenpey/DSH-Pure
-dsh plugin --profile desktop exec dsh-pure-update
-dsh plugin --profile desktop exec dsh-pure-uninstall --apply
+dsh plugin --profile desktop add github:chenpey/easydev
+dsh plugin --profile desktop exec easydev-update
+dsh plugin --profile desktop exec easydev-uninstall --apply
 ```
 
-- **自动同步与回滚**：profile 加载时自动同步托管 `$DSH_HOME/AGENTS.md`（未托管文件保持原样），`dsh-pure-update` / `dsh-pure-sync --apply` 同步移除 `~/.agents/skills/` 中的旧版遮蔽托管副本；中途失败自动撤销，回滚保护用户改动（详见 `README.md`）。
-- **完整卸载**：`dsh-pure-uninstall`（默认 `--check` 预览，`--apply` 执行）一并清理依赖、profile 配置、存储、备份、托管 `AGENTS.md` 与临时运行目录。
+- 每次启动会自动同步托管版 `$DSH_HOME/AGENTS.md`（不覆盖用户自定义文件）；更新时同步清理遮蔽内置技能的旧副本，全程自动备份、支持回滚。
+- 卸载默认 `--check` 预览、`--apply` 执行，一次性清理配置、缓存、状态与托管规则。
 
-安装、更新、卸载后重启 DSH，新会话生效。完整说明见 [README.md](./README.md) 与 [SpecDesign.md](./SpecDesign.md)。
+安装、更新或卸载后重启 DSH，在新会话生效。更多用法与省钱路由模板见 [README.md](./README.md)，完整技术规格见 [SpecDesign.md](./SpecDesign.md)。

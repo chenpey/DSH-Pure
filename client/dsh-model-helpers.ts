@@ -335,7 +335,7 @@ export interface RoutingIssue {
 
 /**
  * Local pre-save hints for `config.models`, mirroring the Host rules. The Host
- * (`normalizePureConfig`) stays the single validation boundary; these messages
+ * (`normalizeEasyDevConfig`) stays the single validation boundary; these messages
  * only stop a locally broken routing config from being submitted blind.
  */
 export function validateLogicalModels(models: any): RoutingIssue[] {

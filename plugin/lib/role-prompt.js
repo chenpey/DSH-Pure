@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { PACKAGE_ROOT, isPlainObject } from './shared.js'
 
-export const REVIEW_BAR_PATH = join(PACKAGE_ROOT, 'skills', 'puredev', 'references', 'review-bar.md')
+export const REVIEW_BAR_PATH = join(PACKAGE_ROOT, 'skills', 'easydev', 'references', 'review-bar.md')
 
 const PROMPTS_DIR = join(PACKAGE_ROOT, 'plugin', 'lib', 'prompts')
 const COMMON_PROMPT_RAW = readFileSync(join(PROMPTS_DIR, 'common-prompt.md'), 'utf8')

@@ -1,17 +1,17 @@
 /**
- * DSH-Pure global rules sync (`@local/dsh-pure/rules-sync`).
+ * EasyDev global rules sync (`@local/easydev/rules-sync`).
  *
  * Runs once per profile load so installing or updating the package leaves the
  * managed `$DSH_HOME/AGENTS.md` in step with the bundled rules without a
  * separate manual sync. Only the marked file itself is written: an unmanaged
  * `AGENTS.md`, a symlink or a shadowed skill copy is reported and left for the
- * explicit `dsh-pure-sync --apply` run.
+ * explicit `easydev-sync --apply` run.
  */
 import { homedir } from 'node:os'
 import { applySync, resolveDshHome } from './lib/rules-sync-core.js'
 import { PACKAGE_ROOT } from './lib/shared.js'
 
-export const name = 'dsh-pure-rules-sync'
+export const name = 'easydev-rules-sync'
 export const inject = []
 export { resolveDshHome }
 
@@ -40,22 +40,22 @@ export function apply(ctx, config) {
     const pick = value => (typeof value === 'string' && value.trim().length > 0 ? value : undefined)
     const result = syncGlobalRules({ home: pick(overrides.home), dshHome: pick(overrides.dshHome), repoRoot: pick(overrides.repoRoot) })
     if (result.skipped !== undefined) {
-      ctx.logger?.warn?.(`dsh-pure-rules-sync: 跳过全局规则同步（${result.skipped}）`)
+      ctx.logger?.warn?.(`easydev-rules-sync: 跳过全局规则同步（${result.skipped}）`)
     } else if (result.blocked) {
-      ctx.logger?.warn?.(`dsh-pure-rules-sync: 全局规则同步被阻断：${result.conflicts.map(item => item.target).join(', ')}`)
+      ctx.logger?.warn?.(`easydev-rules-sync: 全局规则同步被阻断：${result.conflicts.map(item => item.target).join(', ')}`)
     } else if (result.applied) {
       const created = result.actions.every(action => action.previousKind === 'missing')
       const targets = result.actions.map(action => action.target).join(', ')
       ctx.logger?.info?.(created
-        ? `dsh-pure-rules-sync: 已写入全局规则 ${targets}`
-        : `dsh-pure-rules-sync: 已同步全局规则 ${targets}（备份 ${result.backupDir}）`)
+        ? `easydev-rules-sync: 已写入全局规则 ${targets}`
+        : `easydev-rules-sync: 已同步全局规则 ${targets}（备份 ${result.backupDir}）`)
     }
   } catch (error) {
     // A rules-sync failure must never stop the preset from loading.
-    ctx.logger?.warn?.(`dsh-pure-rules-sync: 全局规则同步失败：${error instanceof Error ? error.message : String(error)}`)
+    ctx.logger?.warn?.(`easydev-rules-sync: 全局规则同步失败：${error instanceof Error ? error.message : String(error)}`)
     if (Array.isArray(error?.undoWarnings)) {
       for (const warning of error.undoWarnings) {
-        ctx.logger?.warn?.(`dsh-pure-rules-sync: 全局规则同步 undo 警告：${warning}`)
+        ctx.logger?.warn?.(`easydev-rules-sync: 全局规则同步 undo 警告：${warning}`)
       }
     }
   }

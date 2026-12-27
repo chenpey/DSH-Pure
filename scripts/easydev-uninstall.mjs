@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * DSH-Pure complete uninstaller (`scripts/dsh-pure-uninstall.mjs`).
+ * EasyDev complete uninstaller (`scripts/easydev-uninstall.mjs`).
  *
  * `dsh plugin remove` only drops the dependency and the bundle selection. Every
- * other trace DSH-Pure wrote stays behind — the rows it owns in the profile's
+ * other trace EasyDev wrote stays behind — the rows it owns in the profile's
  * own patch layer, its state domain, the sync backups, the managed global
  * `AGENTS.md` and its temp runs — and a reinstall re-applies that stale config
  * (a persisted `runner:` value from an older schema then fails validation).
@@ -13,16 +13,16 @@
  *     `pnpm.cmd`, a shell wrapper we refuse to spawn — or when pnpm fails), then
  *     the `dsh.profile.bundles` entry.
  *  2. profile `cordis.patch.yml`: rows owned by this package (module name under
- *     `@local/dsh-pure`, or one of this package's row ids with no `name`);
+ *     `@local/easydev`, or one of this package's row ids with no `name`);
  *     every other row, comment and blank line is kept byte for byte.
- *  3. `$DSH_HOME/storages/dsh_pure` (state domain), `$DSH_HOME/.dsh-pure-backups`,
- *     `$DSH_HOME/cache/dsh-pure` (model catalog cache),
+ *  3. `$DSH_HOME/storages/easydev` (state domain), `$DSH_HOME/.easydev-backups`,
+ *     `$DSH_HOME/cache/easydev` (model catalog cache),
  *     `$DSH_HOME/AGENTS.md` while it still carries the ownership marker.
  *  4. legacy pureagy temp artifacts (removed in v0.18): `dsh-pure-pureagy/`,
  *     `pureagy-*` run dirs, `pureagy-detached-*.log`.
  *
  * Usage (cwd = the profile directory, as `dsh plugin exec` provides):
- *   dsh-pure-uninstall [--check | --apply] [--profile-dir <dir>] [--dsh-home <dir>] [--tmp-dir <dir>]
+ *   easydev-uninstall [--check | --apply] [--profile-dir <dir>] [--dsh-home <dir>] [--tmp-dir <dir>]
  * `--check` (default) only prints the plan. Restart DSH afterwards.
  */
 import { spawnSync } from 'node:child_process'
@@ -46,7 +46,7 @@ import { OWNED_ROW_IDS, rewritePatch } from './lib/uninstall-patch.mjs'
 export { OWNED_ROW_IDS, rewritePatch }
 
 const PACKAGE_NAME = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')).name
-const UNINSTALL_WRITE_OPTIONS = { tempTag: 'dsh-pure-uninstall', preserveMode: true }
+const UNINSTALL_WRITE_OPTIONS = { tempTag: 'easydev-uninstall', preserveMode: true }
 // legacy pureagy temp artifacts (removed in v0.18)
 const TEMP_RUN_ROOT = 'dsh-pure-pureagy'
 const TEMP_RUN_DIR_RE = /^pureagy-[A-Za-z0-9_]+$/u
@@ -116,8 +116,8 @@ function planPaths(dshHome, tmpDir) {
     }
   }
   removableDir(join(dshHome, 'storages', STORAGE_DOMAIN), 'state domain records')
-  removableDir(join(dshHome, '.dsh-pure-backups'), 'sync backups')
-  removableDir(join(dshHome, 'cache', 'dsh-pure'), 'model catalog cache')
+  removableDir(join(dshHome, '.easydev-backups'), 'sync backups')
+  removableDir(join(dshHome, 'cache', 'easydev'), 'model catalog cache')
   const agents = join(dshHome, 'AGENTS.md')
   const agentsStat = lstatOrUndefined(agents)
   if (agentsStat?.isFile()) {
@@ -134,7 +134,7 @@ function planPaths(dshHome, tmpDir) {
         : { type: 'keep', target: agents, detail: 'unmanaged AGENTS.md left untouched' })
     }
   } else if (agentsStat?.isSymbolicLink()) {
-    actions.push({ type: 'keep', target: agents, detail: 'AGENTS.md is a symlink; remove it yourself if it points at DSH-Pure rules' })
+    actions.push({ type: 'keep', target: agents, detail: 'AGENTS.md is a symlink; remove it yourself if it points at EasyDev rules' })
   }
   const runRoot = join(tmpDir, TEMP_RUN_ROOT)
   if (lstatOrUndefined(runRoot)?.isDirectory()) {
@@ -206,16 +206,21 @@ export function planUninstall(options = {}) {
 
 // --- apply -------------------------------------------------------------------
 
+const PNPM_REMOVE_TIMEOUT_MS = 15_000
+
 function pnpmRemoveInvocation(keys) {
   const npmExecPath = process.env.npm_execpath
   if (!npmExecPath) return null
   const name = basename(npmExecPath)
-  if (PNPM_JS_ENTRY_RE.test(name)) return { command: process.execPath, args: [npmExecPath, 'remove', ...keys] }
+  // Pass `--offline --ignore-scripts` and keep `...keys` last: uninstalling must
+  // never stall waiting on network resolution for other GitHub/registry deps.
+  const removeArgs = ['remove', '--offline', '--ignore-scripts', ...keys]
+  if (PNPM_JS_ENTRY_RE.test(name)) return { command: process.execPath, args: [npmExecPath, ...removeArgs] }
   // A native pnpm executable (.exe on Windows) runs directly. Windows `pnpm.cmd` is a
   // shell wrapper: it cannot be spawned without a shell (EINVAL on Node >= 22.19) and
   // going through one would be an argument-injection surface, so it is rejected here
   // and the caller falls back to removing the manifest entry and node_modules copy.
-  if (PNPM_BINARY_RE.test(name)) return { command: npmExecPath, args: ['remove', ...keys] }
+  if (PNPM_BINARY_RE.test(name)) return { command: npmExecPath, args: removeArgs }
   return null
 }
 
@@ -233,8 +238,18 @@ function defaultRunPnpm(profileDir, keys) {
         : 'pnpm was not the launcher',
     }
   }
-  const result = spawnSync(invocation.command, invocation.args, { cwd: profileDir, encoding: 'utf8' })
-  if (result.error !== undefined) return { ok: false, output: result.error.message }
+  const result = spawnSync(invocation.command, invocation.args, {
+    cwd: profileDir,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: PNPM_REMOVE_TIMEOUT_MS,
+  })
+  if (result.error !== undefined) {
+    const output = result.error.code === 'ETIMEDOUT'
+      ? `timed out after ${PNPM_REMOVE_TIMEOUT_MS / 1000}s`
+      : result.error.message
+    return { ok: false, output }
+  }
   return { ok: result.status === 0, output: `${result.stdout ?? ''}${result.stderr ?? ''}`.trim() }
 }
 
@@ -406,33 +421,33 @@ if (isMainModule(import.meta.url)) {
     }
   }
   if (bad !== undefined) {
-    console.error(`Usage: dsh-pure-uninstall [--check | --apply] [--profile-dir <dir>] [--dsh-home <dir>] [--tmp-dir <dir>] (invalid argument: ${bad})`)
+    console.error(`Usage: easydev-uninstall [--check | --apply] [--profile-dir <dir>] [--dsh-home <dir>] [--tmp-dir <dir>] (invalid argument: ${bad})`)
     process.exit(2)
   }
   const apply = mode === 'apply'
   const plan = planUninstall(options)
   if (!plan.ok) {
-    console.error(`dsh-pure-uninstall: ${plan.error}`)
-    console.error('Run it through `dsh plugin --profile <name> exec dsh-pure-uninstall --apply` or pass --profile-dir <dir>.')
+    console.error(`easydev-uninstall: ${plan.error}`)
+    console.error('Run it through `dsh plugin --profile <name> exec easydev-uninstall --apply` or pass --profile-dir <dir>.')
     process.exit(2)
   }
   const removable = plan.actions.filter(action => action.type !== 'keep')
   console.log(`${apply ? '' : '[check] '}target  profile=${plan.profileDir} dshHome=${plan.dshHome}`)
   for (const action of plan.actions) console.log(`${apply ? '' : '[check] '}${formatAction(action)}`)
   if (removable.length === 0) {
-    console.log('dsh-pure-uninstall: nothing to remove.')
+    console.log('easydev-uninstall: nothing to remove.')
     process.exit(0)
   }
   if (!apply) {
-    console.log('dsh-pure-uninstall: dry run, nothing was changed. Re-run with --apply.')
+    console.log('easydev-uninstall: dry run, nothing was changed. Re-run with --apply.')
     process.exit(0)
   }
   const outcome = applyUninstall(options)
   if (!outcome.applied) {
-    console.error(`dsh-pure-uninstall: ${outcome.error}`)
+    console.error(`easydev-uninstall: ${outcome.error}`)
     process.exit(1)
   }
   for (const note of outcome.notes) console.log(`note: ${note}`)
-  console.log(`dsh-pure-uninstall: removed ${outcome.plan.actions.filter(action => action.type !== 'keep').length} item(s). Restart DSH.`)
+  console.log(`easydev-uninstall: removed ${outcome.plan.actions.filter(action => action.type !== 'keep').length} item(s). Restart DSH.`)
   process.exit(0)
 }

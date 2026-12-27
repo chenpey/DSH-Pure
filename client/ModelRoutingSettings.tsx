@@ -106,16 +106,16 @@ function nextSwitchText(value: any): string {
 function RoutingSummary({ routing }: { routing: Record<string, any> }) {
   const rows = Object.entries(routing).filter(([, summary]) => Boolean(summary) && typeof summary === 'object')
   return (
-    <article className="dsh-pure-workflow">
-      <div className="dsh-pure-workflow-copy">
-        <div className="dsh-pure-section-title">当前生效摘要（只读）</div>
-        <p className="dsh-pure-section-hint">由 Host 在 config/get 中按当前时间计算；仅供查看，不会随保存回传给 config/save。「本次解析」为当前可用条目中的第一条，「可用条目」为当前时段可用的条目数。</p>
+    <article className="easydev-workflow">
+      <div className="easydev-workflow-copy">
+        <div className="easydev-section-title">当前生效摘要（只读）</div>
+        <p className="easydev-section-hint">由 Host 在 config/get 中按当前时间计算；仅供查看，不会随保存回传给 config/save。「本次解析」为当前可用条目中的第一条，「可用条目」为当前时段可用的条目数。</p>
       </div>
       {rows.length === 0 ? (
-        <p className="dsh-pure-inline-note">当前没有角色使用「按模型路由」。</p>
+        <p className="easydev-inline-note">当前没有角色使用「按模型路由」。</p>
       ) : (
-        <div className="dsh-pure-table-wrap">
-          <table className="dsh-pure-table">
+        <div className="easydev-table-wrap">
+          <table className="easydev-table">
             <thead>
               <tr>
                 <th>角色</th>
@@ -318,14 +318,14 @@ function RouteCard({
         : '未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。'
 
   return (
-    <div className="dsh-pure-card" data-route={name}>
+    <div className="easydev-card" data-route={name}>
       {/* The route name is the card title: naming comes first, so there is no
           「路由 1 / 路由 2」 numbering to keep in sync with the real key. */}
-      <header className="dsh-pure-card-head dsh-pure-route-head">
-        <label className="dsh-pure-route-name">
-          <span className="dsh-pure-label">路由名</span>
+      <header className="easydev-card-head easydev-route-head">
+        <label className="easydev-route-name">
+          <span className="easydev-label">路由名</span>
           <input
-            className="dsh-pure-input"
+            className="easydev-input"
             type="text"
             value={nameDraft}
             placeholder="例如 deepseek-v4.1-flash"
@@ -348,14 +348,14 @@ function RouteCard({
             }}
           />
         </label>
-        <button type="button" className="dsh-pure-btn" aria-label={`删除路由 ${name}`} onClick={onDelete}>删除路由</button>
+        <button type="button" className="easydev-btn" aria-label={`删除路由 ${name}`} onClick={onDelete}>删除路由</button>
       </header>
-      {nameHint && <span id={nameHintId} role="status" className="dsh-pure-inline-note dsh-pure-inline-note--warn">{nameHint}</span>}
+      {nameHint && <span id={nameHintId} role="status" className="easydev-inline-note easydev-inline-note--warn">{nameHint}</span>}
 
-      <label className="dsh-pure-field">
-        <span className="dsh-pure-label">规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）</span>
+      <label className="easydev-field">
+        <span className="easydev-label">规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）</span>
         <textarea
-          className="dsh-pure-input"
+          className="easydev-input"
           rows={Math.max(3, ruleText.split(/\r?\n/u).length, entries.length)}
           spellCheck={false}
           placeholder={'1-5 09:00-12:00 prov-a/model-b high\n* * prov-a/model-a'}
@@ -364,20 +364,20 @@ function RouteCard({
         />
       </label>
       {ruleErrors.length > 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="alert">
+        <div className="easydev-alert easydev-alert--warn" role="alert">
           {ruleErrors.map(line => <span key={line}>{line}</span>)}
         </div>
       )}
 
-      <div className="dsh-pure-route-add">
-        <span className="dsh-pure-label">添加条目（选中供应商与模型，自动带入其优惠时段）</span>
+      <div className="easydev-route-add">
+        <span className="easydev-label">添加条目（选中供应商与模型，自动带入其优惠时段）</span>
         {providerOptions.length === 0 ? (
-          <span className="dsh-pure-inline-note">{presetHint}</span>
+          <span className="easydev-inline-note">{presetHint}</span>
         ) : (
           <>
-            <div className="dsh-pure-route-add-row">
+            <div className="easydev-route-add-row">
               <select
-                className="dsh-pure-input"
+                className="easydev-input"
                 aria-label="供应商"
                 value={pickedProvider?.provider ?? ''}
                 onChange={e => { setPickProvider(e.target.value); setPickModel(''); setPickStaged(true) }}
@@ -390,7 +390,7 @@ function RouteCard({
                 ))}
               </select>
               <select
-                className="dsh-pure-input"
+                className="easydev-input"
                 aria-label="模型"
                 value={pickedModel}
                 disabled={!pickedProvider}
@@ -405,7 +405,7 @@ function RouteCard({
               </select>
               <button
                 type="button"
-                className="dsh-pure-btn"
+                className="easydev-btn"
                 onClick={addEntry}
                 disabled={pickLines.length === 0 || pickInRules}
               >
@@ -413,7 +413,7 @@ function RouteCard({
               </button>
             </div>
             {pickLabel !== '' && (
-              <span className="dsh-pure-inline-note">
+              <span className="easydev-inline-note">
                 {pickInRules
                   ? `「${pickLabel}」已在规则文本中，无需重复添加。`
                   : stagedPick !== ''
@@ -422,24 +422,24 @@ function RouteCard({
               </span>
             )}
             {missingPickLines.length > 0 && (
-              <span className="dsh-pure-inline-note">{`点「+ 添加条目」将写入：${missingPickLines.join('；')}`}</span>
+              <span className="easydev-inline-note">{`点「+ 添加条目」将写入：${missingPickLines.join('；')}`}</span>
             )}
-            <span className="dsh-pure-inline-note">{presetHint}</span>
+            <span className="easydev-inline-note">{presetHint}</span>
           </>
         )}
       </div>
 
-      <details className="dsh-pure-field">
-        <summary className="dsh-pure-label">{`可写 provider/model（${writable.length} 个，来自当前模型目录）`}</summary>
-        <div className="dsh-pure-actions">
+      <details className="easydev-field">
+        <summary className="easydev-label">{`可写 provider/model（${writable.length} 个，来自当前模型目录）`}</summary>
+        <div className="easydev-actions">
           {writable.length === 0
-            ? <span className="dsh-pure-inline-note">未读取到模型目录，可手动填写 provider/model。</span>
-            : writable.map(item => <code key={item} className="dsh-pure-static-tag">{item}</code>)}
+            ? <span className="easydev-inline-note">未读取到模型目录，可手动填写 provider/model。</span>
+            : writable.map(item => <code key={item} className="easydev-static-tag">{item}</code>)}
         </div>
       </details>
 
       {issues.length > 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--warn" role="status">
+        <div className="easydev-alert easydev-alert--warn" role="status">
           {issues.map(issue => <span key={issue.message}>{issue.message}</span>)}
         </div>
       )}
@@ -495,9 +495,9 @@ export function ModelRoutingSettings({
 
   return (
     <>
-      <div className="dsh-pure-section-head">
-        <span className="dsh-pure-section-title">模型路由（路由 → 模型 + 可用时间）</span>
-        <span className="dsh-pure-section-hint">
+      <div className="easydev-section-head">
+        <span className="easydev-section-title">模型路由（路由 → 模型 + 可用时间）</span>
+        <span className="easydev-section-hint">
           角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，失败顺次尝试后续可用条目；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。
         </span>
       </div>
@@ -505,17 +505,17 @@ export function ModelRoutingSettings({
       {routing && typeof routing === 'object' && <RoutingSummary routing={routing} />}
 
       {blockIssues.length > 0 && (
-        <div className="dsh-pure-alert dsh-pure-alert--error" role="alert">
+        <div className="easydev-alert easydev-alert--error" role="alert">
           {blockIssues.map(issue => <span key={issue.message}>{issue.message}</span>)}
         </div>
       )}
 
-      <div className="dsh-pure-actions">
-        <button type="button" className="dsh-pure-btn" onClick={addRoute}>+ 添加路由</button>
+      <div className="easydev-actions">
+        <button type="button" className="easydev-btn" onClick={addRoute}>+ 添加路由</button>
       </div>
 
       {entries.length === 0 ? (
-        <p className="dsh-pure-inline-note">
+        <p className="easydev-inline-note">
           当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。
         </p>
       ) : (
