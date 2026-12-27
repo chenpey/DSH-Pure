@@ -1,7 +1,7 @@
 # PureDev（DSH-Pure 内置全栈工作流编排）
 
 - **版本**：`2.52.0`（与 [SKILL.md](SKILL.md) 一致）
-- **许可**：沿用仓库根 [MIT + NO CLAUDE License (MITNC-1.0)](../../LICENSE)
+- **许可**：沿用仓库根 [MIT + No Capture License (MITNC-1.1)](../../LICENSE)
 
 面向跨模块/公共契约变更、高风险边界、独立设计与审查、复杂排障的按需开发编排，通过 `dsh-skill-filesystem` 的 `bundledSkillDir: ./skills` 随 `@local/dsh-pure` 零复制挂载。
 
@@ -17,7 +17,7 @@
 ## 核心机制
 
 - **渐进式披露**：[SKILL.md](SKILL.md) 负责入口分流与 `quick` 闭环；细则按路径与角色从 `references/` 按需加载。
-- **审改分离与预算**：主代理控制分流与账本（`scripts/ledger.py`），通过 5 角色工具委派子代理，开工与建账前调用 `pure_get_config` 读取当前生效的 `{ roles, workflow }`（默认设计/施工审查软预算各 2 轮，并发分片上限默认 6）。
+- **审改分离与预算**：主代理控制分流与账本（`scripts/ledger.py`），通过 5 角色工具委派子代理，开工与建账前调用 `pure_get_config` 读取当前生效的 `{ roles, workflow, models, routing }`（默认设计/施工审查软预算各 2 轮，并发分片上限默认 6）。
 - **三场景模型配置**：在 **DSH 插件页 → DSH-Pure 详情 → 模型与运行配置** 实时热更新 7 个角色档（`design`、`designReview`、`dev`、`review`、`standaloneReview`、`scout`、`research`）。`delegate_review` 按 `stage` 路由：`stage: "design"` → `designReview`、`stage: "dev"` → `review`、省略或 `"standalone"` → `standaloneReview`。
 
 ## 文档索引

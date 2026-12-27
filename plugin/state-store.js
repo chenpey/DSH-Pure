@@ -298,6 +298,26 @@ export function createStateStore(ctx, options = {}) {
         if (existing) {
           throw new Error(`dsh-pure state-store: subagent record already exists for ${record.childId} (status=${String(existing.status)}); refusing to overwrite`)
         }
+        let normalizedWriteSet = null
+        if (record.writeSet !== undefined && record.writeSet !== null) {
+          if (!Array.isArray(record.writeSet) || record.writeSet.length === 0) {
+            throw new TypeError('reserveSubagent writeSet must be a non-empty array of paths or null')
+          }
+          normalizedWriteSet = []
+          for (const item of record.writeSet) {
+            if (typeof item !== 'string' || item.trim().length === 0) {
+              throw new TypeError('reserveSubagent writeSet entries must be non-empty strings')
+            }
+            normalizedWriteSet.push(item.trim())
+          }
+        }
+        let normalizedWriteSetCwd = null
+        if (record.writeSetCwd !== undefined && record.writeSetCwd !== null) {
+          if (typeof record.writeSetCwd !== 'string' || record.writeSetCwd.trim().length === 0) {
+            throw new TypeError('reserveSubagent writeSetCwd must be a non-empty string or null')
+          }
+          normalizedWriteSetCwd = record.writeSetCwd.trim()
+        }
         const ts = now()
         const payload = {
           childId: record.childId,
@@ -307,6 +327,8 @@ export function createStateStore(ctx, options = {}) {
           model: record.model ?? null,
           status: 'active',
           allowedTools: [...(record.allowedTools ?? [])],
+          writeSet: normalizedWriteSet,
+          writeSetCwd: normalizedWriteSetCwd,
           createdAt: ts,
           updatedAt: ts,
         }

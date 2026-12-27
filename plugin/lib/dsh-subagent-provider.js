@@ -15,10 +15,13 @@
  * belong to the router in `plugin/role-delegation.js`, not here.
  */
 import { randomUUID } from 'node:crypto'
+import { relative, resolve, sep } from 'node:path'
 import { CONFIG_ROLES } from '../config.js'
 import { getService } from '../ctx-service.js'
+import { cwdOf } from '../guard/path-guard.js'
 import { classifySession } from './session-classifier.js'
 import { specRefBriefHeader } from './role-prompt.js'
+import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -31,10 +34,36 @@ import {
   roleToolLabel,
 } from './delegation-boundary.js'
 
+const WRITE_TOOLS = new Set(['write', 'edit'])
+
+function normalizeStoredWriteSet(raw) {
+  if (raw === undefined || raw === null) return { ok: true, paths: null }
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { ok: false, reason: 'invalid stored writeSet shape (expected non-empty array or null)' }
+  }
+  const paths = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim().length === 0) {
+      return { ok: false, reason: 'invalid stored writeSet entry' }
+    }
+    paths.push(item.trim())
+  }
+  return { ok: true, paths }
+}
+
+function formatWriteSetDenyReason(attempted, writeSet) {
+  return `writeSet 硬拦截：禁止写入白名单外路径（${attempted}）。`
+    + `允许写入的路径：${writeSet.join(', ')}。`
+    + '严禁使用 bash（如 sed -i、重定向或脚本）绕过写入；若确需越界改动，请立即停写并在终态汇报给主代理。'
+}
+
 export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureService, presetId }) {
   // Child session id -> parent session id, filled at dispatch time. Untracked
   // handles are reconciled against the store record on demand.
   const handleParents = new Map()
+  // Per-agent disposer for the writeSet pre-execute guard so re-entrant
+  // `agent/created` calls replace rather than stack duplicate hooks.
+  const writeSetDisposers = new WeakMap()
 
   /**
    * Fail-closed lockdown for an unverified or aborted subagent.
@@ -178,6 +207,93 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
       }
     }
 
+    const writeSetCheck = normalizeStoredWriteSet(record.writeSet)
+    if (!writeSetCheck.ok) {
+      const reason = `subagent ${childId} has ${writeSetCheck.reason}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    if (
+      record.writeSetCwd !== undefined
+      && record.writeSetCwd !== null
+      && (typeof record.writeSetCwd !== 'string' || record.writeSetCwd.trim().length === 0)
+    ) {
+      const reason = `subagent ${childId} has invalid stored writeSetCwd`
+      lockDownSubagent(agent, reason)
+      throw new Error(`dsh-pure fail-closed: ${reason}`)
+    }
+    if (record.role === 'dev' && writeSetCheck.paths !== null) {
+      const writeSet = writeSetCheck.paths
+      const storedWriteSetCwd = typeof record.writeSetCwd === 'string' && record.writeSetCwd.trim().length > 0
+        ? record.writeSetCwd.trim()
+        : null
+      if (typeof agent.ctx?.on !== 'function') {
+        const reason = `cannot enforce writeSet for dev subagent ${childId}: ctx.on is not available`
+        lockDownSubagent(agent, reason)
+        throw new Error(`dsh-pure fail-closed: ${reason}`)
+      }
+      const prevDisposer = writeSetDisposers.get(agent)
+      if (typeof prevDisposer === 'function') {
+        writeSetDisposers.delete(agent)
+        try { prevDisposer() } catch {}
+      }
+      const warnedEscapedEntries = new Set()
+      let disposer
+      try {
+        disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {
+          if (!WRITE_TOOLS.has(exec?.name)) return next()
+          const args = isRecord(exec?.arguments) ? exec.arguments : {}
+          const rawPath = args.file_path
+          if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+            return {
+              kind: 'deny',
+              reason: formatWriteSetDenyReason('<missing file_path>', writeSet),
+            }
+          }
+          try {
+            const execCwd = exec?.agent?.session?.header?.cwd
+            const runtimeCwd = typeof execCwd === 'string' && execCwd.length > 0 ? execCwd : cwdOf({ agent })
+            const execCwdReal = resolveRealWithTail(runtimeCwd)
+            const baseCwdReal = storedWriteSetCwd ? resolveRealWithTail(storedWriteSetCwd) : execCwdReal
+            const allowedReal = new Set()
+            for (const entry of writeSet) {
+              const entryReal = resolveRealWithTail(resolve(baseCwdReal, entry))
+              if (isStrictlyInside(baseCwdReal, entryReal, { allowSame: false })) {
+                allowedReal.add(entryReal)
+              } else if (!warnedEscapedEntries.has(entry)) {
+                warnedEscapedEntries.add(entry)
+                ctx.logger?.warn?.(`dsh-pure role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
+              }
+            }
+            const targetReal = resolveRealWithTail(resolve(execCwdReal, rawPath.trim()))
+            if (!isStrictlyInside(baseCwdReal, targetReal, { allowSame: false })) {
+              return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
+            }
+            if (!allowedReal.has(targetReal)) {
+              const relPosix = relative(baseCwdReal, targetReal).split(sep).join('/')
+              return { kind: 'deny', reason: formatWriteSetDenyReason(relPosix, writeSet) }
+            }
+            return next()
+          } catch {
+            return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
+          }
+        })
+      } catch (error) {
+        const reason = `failed to register writeSet pre-execute guard for dev subagent ${childId}: ${error instanceof Error ? error.message : String(error)}`
+        lockDownSubagent(agent, reason)
+        throw new Error(`dsh-pure fail-closed: ${reason}`)
+      }
+      if (typeof disposer === 'function') {
+        writeSetDisposers.set(agent, disposer)
+        agent.ctx?.effect?.(() => () => {
+          if (writeSetDisposers.get(agent) === disposer) {
+            writeSetDisposers.delete(agent)
+            try { disposer() } catch {}
+          }
+        })
+      }
+    }
+
     return { action: 'restricted', childId, role: record.role, allow }
   }
 
@@ -227,6 +343,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
       : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : '')
     const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
 
+    const writeSetCwd = scope.writeSet ? resolveRealWithTail(scope.cwd) : null
+
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
     try {
       await store.reserveSubagent({
@@ -236,6 +354,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
         runner: 'dsh_subagent',
         model,
         allowedTools,
+        writeSet: scope.writeSet,
+        writeSetCwd,
       })
     } catch (error) {
       return makeToolError(
@@ -280,6 +400,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getPureSe
           runner: 'dsh_subagent',
           model,
           allowedTools,
+          writeSet: scope.writeSet,
+          writeSetCwd,
         })
         await store.updateSubagentStatus(childId, 'aborted')
       } catch (error) {

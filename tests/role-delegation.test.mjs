@@ -2553,3 +2553,282 @@ test('a routed first-round start failure that mentions the session still fails o
   assert.equal(clients.length, 2, 'the first agy entry failed over to the second instead of failing the dispatch')
   assert.equal(clients[1].calls.setModel[0], 'gemini-second-high')
 })
+
+test('DSH dev writeSet is persisted across normal and reconciled reserves and enforced on write/edit tools', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dsh-writeset-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'dsh-pure-dsh-outside-'))
+  try {
+    mkdirSync(join(wsDir, 'src'), { recursive: true })
+    mkdirSync(join(wsDir, 'tests'), { recursive: true })
+    mkdirSync(join(wsDir, 'packages', 'app', 'src'), { recursive: true })
+    symlinkSync(outsideDir, join(wsDir, 'escape-link'))
+
+    let nextChildOverride = null
+    const subagents = {
+      listAuthorizedModels: async () => [],
+      startActivation: async opts => ({
+        childId: nextChildOverride ?? opts.childId,
+        result: new Promise(() => {}),
+        dispose: async () => {},
+      }),
+    }
+    const { ctx, delegation, store, storage } = makeHarness({ subagents })
+    const warnings = []
+    ctx.logger = { warn: msg => warnings.push(String(msg)) }
+    const parent = { id: 'parent-ws', session: { id: 'parent-ws', header: { cwd: wsDir }, events: [] } }
+
+    // 1. Normal dispatch persists writeSet + writeSetCwd and attaches a tools/pre-execute guard in onAgentCreated.
+    const res = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Edit allowed files only',
+      writeSet: ['./src/allowed.js', 'tests/allowed.test.js'],
+    })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    const rec = await store.getSubagent(res.value.childId)
+    assert.deepEqual(rec.writeSet, ['src/allowed.js', 'tests/allowed.test.js'])
+    assert.equal(typeof rec.writeSetCwd, 'string')
+    assert.ok(rec.writeSetCwd.length > 0)
+
+    const hooks = []
+    let disposedCount = 0
+    const childAgent = {
+      id: res.value.childId,
+      session: {
+        id: res.value.childId,
+        header: { cwd: wsDir },
+        events: [{ type: 'subagent/descriptor', descriptor: { childId: res.value.childId } }],
+      },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) {
+          if (ev === 'tools/pre-execute') {
+            hooks.push(fn)
+            return () => { disposedCount++ }
+          }
+        },
+        effect() {},
+      },
+    }
+    const created = await delegation.onAgentCreated({ agent: childAgent })
+    assert.equal(created.action, 'restricted')
+    assert.equal(hooks.length, 1, 'dev subagent with writeSet must register exactly one tools/pre-execute hook')
+    // Re-entrant onAgentCreated disposes the prior writeSet hook instead of leaking duplicates.
+    await delegation.onAgentCreated({ agent: childAgent })
+    assert.equal(disposedCount, 1, 're-entrant onAgentCreated must dispose prior writeSet hook')
+    const guard = hooks[hooks.length - 1]
+    const pass = async () => ({ kind: 'allow' })
+
+    // Allowed write/edit paths (relative, normalized, absolute, and cwdOf fallback) and non-write tools pass through.
+    assert.deepEqual(await guard({ name: 'write', arguments: { file_path: 'src/allowed.js' }, agent: childAgent }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'edit', arguments: { file_path: './tests/allowed.test.js' }, agent: childAgent }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'write', arguments: { file_path: './src/../src/allowed.js' }, agent: childAgent }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'write', arguments: { file_path: join(wsDir, 'src/allowed.js') }, agent: childAgent }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'write', arguments: { file_path: 'src/allowed.js' } }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'edit', arguments: { file_path: 'src/allowed.js' }, agent: { session: { header: {} } } }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'read', arguments: { file_path: 'src/other.js' }, agent: childAgent }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'bash', arguments: { command: 'echo ok' }, agent: childAgent }, pass), { kind: 'allow' })
+
+    // Disallowed path is denied with allowed list, no-bash-bypass rule, and stop-and-report guidance.
+    const deniedOther = await guard({ name: 'edit', arguments: { file_path: 'src/other.js' }, agent: childAgent }, pass)
+    assert.equal(deniedOther.kind, 'deny')
+    assert.match(deniedOther.reason, /src\/allowed\.js, tests\/allowed\.test\.js/u)
+    assert.match(deniedOther.reason, /bash/u)
+    assert.match(deniedOther.reason, /终态汇报/u)
+
+    // Disallowed absolute path, cwdOf fallback outside writeSet, escaping/symlink paths, missing file_path, and non-object arguments are denied.
+    assert.equal((await guard({ name: 'write', arguments: { file_path: join(wsDir, 'src/other.js') }, agent: childAgent }, pass)).kind, 'deny')
+    assert.equal((await guard({ name: 'write', arguments: { file_path: 'src/other.js' } }, pass)).kind, 'deny')
+    for (const badArgs of [
+      { file_path: '../outside.js' },
+      { file_path: 'escape-link/pwn.js' },
+      {},
+      { file_path: '   ' },
+      null,
+      'src/allowed.js',
+      [],
+    ]) {
+      const denied = await guard({ name: 'write', arguments: badArgs, agent: childAgent }, pass)
+      assert.equal(denied.kind, 'deny', `expected deny for ${JSON.stringify(badArgs)}`)
+    }
+
+    // 1b. cwd override + writeSet anchors allowed paths to persisted writeSetCwd even when child header.cwd differs.
+    const scopedRes = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Edit inside packages/app only',
+      cwd: 'packages/app',
+      writeSet: ['src/allowed.js'],
+    })
+    assert.equal(scopedRes.isError, false, JSON.stringify(scopedRes.error ?? {}))
+    const scopedRec = await store.getSubagent(scopedRes.value.childId)
+    assert.deepEqual(scopedRec.writeSet, ['src/allowed.js'])
+    assert.ok(scopedRec.writeSetCwd.endsWith(join('packages', 'app')))
+    const scopedHooks = []
+    // Simulate a child session whose header.cwd stayed at wsDir instead of packages/app.
+    const driftedChild = {
+      id: scopedRes.value.childId,
+      session: {
+        id: scopedRes.value.childId,
+        header: { cwd: wsDir },
+        events: [{ type: 'subagent/descriptor', descriptor: { childId: scopedRes.value.childId } }],
+      },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) { if (ev === 'tools/pre-execute') scopedHooks.push(fn) },
+      },
+    }
+    await delegation.onAgentCreated({ agent: driftedChild })
+    assert.equal(scopedHooks.length, 1)
+    const scopedGuard = scopedHooks[0]
+    // Same relative name in wsDir/src/allowed.js was NOT authorized -> denied.
+    assert.equal((await scopedGuard({ name: 'write', arguments: { file_path: 'src/allowed.js' }, agent: driftedChild }, pass)).kind, 'deny')
+    // Actual authorized target under packages/app/src/allowed.js -> allowed (via relative from wsDir or absolute).
+    assert.deepEqual(await scopedGuard({ name: 'write', arguments: { file_path: 'packages/app/src/allowed.js' }, agent: driftedChild }, pass), { kind: 'allow' })
+    assert.deepEqual(await scopedGuard({ name: 'write', arguments: { file_path: join(wsDir, 'packages', 'app', 'src', 'allowed.js') }, agent: driftedChild }, pass), { kind: 'allow' })
+    // And when child header.cwd matches packages/app, relative src/allowed.js is allowed while src/other.js is denied.
+    const alignedExecAgent = { session: { header: { cwd: join(wsDir, 'packages', 'app') } } }
+    assert.deepEqual(await scopedGuard({ name: 'edit', arguments: { file_path: 'src/allowed.js' }, agent: alignedExecAgent }, pass), { kind: 'allow' })
+    assert.equal((await scopedGuard({ name: 'edit', arguments: { file_path: 'src/other.js' }, agent: alignedExecAgent }, pass)).kind, 'deny')
+
+    // 2. Reconciled effectiveChildId branch also preserves writeSet and writeSetCwd.
+    nextChildOverride = 'pure-dev-reconciled-1'
+    const reconciled = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Reconciled writeSet',
+      writeSet: ['src/allowed.js'],
+    })
+    assert.equal(reconciled.isError, false, JSON.stringify(reconciled.error ?? {}))
+    assert.equal(reconciled.value.childId, 'pure-dev-reconciled-1')
+    const reconciledRec = await store.getSubagent('pure-dev-reconciled-1')
+    assert.deepEqual(reconciledRec.writeSet, ['src/allowed.js'])
+    assert.equal(reconciledRec.writeSetCwd, rec.writeSetCwd)
+    nextChildOverride = null
+
+    // 3. Unrestricted dev (no writeSet) stores null for writeSet/writeSetCwd and registers no pre-execute hook.
+    const unrestricted = await delegation.dispatchRole(parent, 'dev', { prompt: 'Unrestricted dev' })
+    assert.equal(unrestricted.isError, false)
+    const unrestrictedRec = await store.getSubagent(unrestricted.value.childId)
+    assert.equal(unrestrictedRec.writeSet, null)
+    assert.equal(unrestrictedRec.writeSetCwd, null)
+    const unrestrictedHooks = []
+    const unrestrictedChild = {
+      id: unrestricted.value.childId,
+      session: {
+        id: unrestricted.value.childId,
+        header: { cwd: wsDir },
+        events: [{ type: 'subagent/descriptor', descriptor: { childId: unrestricted.value.childId } }],
+      },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) { if (ev === 'tools/pre-execute') unrestrictedHooks.push(fn) },
+      },
+    }
+    await delegation.onAgentCreated({ agent: unrestrictedChild })
+    assert.equal(unrestrictedHooks.length, 0, 'unrestricted dev must not attach a writeSet hook')
+
+    // 4. Stored writeSet entry escaping cwd is ignored with a warning so writes are denied.
+    await store.reserveSubagent({ childId: 'escape-ws-1', parentSessionId: 'p1', role: 'dev', allowedTools: ROLE_TOOL_ALLOWLISTS.dev, writeSet: ['../outside.js'], writeSetCwd: wsDir })
+    const escapeHooks = []
+    const escapeChild = {
+      id: 'escape-ws-1',
+      session: { id: 'escape-ws-1', header: { cwd: wsDir }, events: [{ type: 'subagent/descriptor', descriptor: { childId: 'escape-ws-1' } }] },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) { if (ev === 'tools/pre-execute') escapeHooks.push(fn) },
+      },
+    }
+    await delegation.onAgentCreated({ agent: escapeChild })
+    assert.equal(escapeHooks.length, 1)
+    assert.equal((await escapeHooks[0]({ name: 'write', arguments: { file_path: '../outside.js' }, agent: escapeChild }, pass)).kind, 'deny')
+    assert.equal((await escapeHooks[0]({ name: 'write', arguments: { file_path: 'src/allowed.js' }, agent: escapeChild }, pass)).kind, 'deny')
+    assert.equal(
+      warnings.filter(w => w.includes('ignoring stored writeSet entry "../outside.js"')).length,
+      1,
+      'escaped stored writeSet entry must log a deduplicated warning',
+    )
+
+    // 5. reserveSubagent rejects invalid writeSet / writeSetCwd at the storage boundary.
+    for (const badFields of [
+      { writeSet: [] },
+      { writeSet: ['   '] },
+      { writeSet: [123] },
+      { writeSet: ['src/allowed.js'], writeSetCwd: '' },
+      { writeSet: ['src/allowed.js'], writeSetCwd: '   ' },
+      { writeSet: ['src/allowed.js'], writeSetCwd: 123 },
+    ]) {
+      await assert.rejects(
+        () => store.reserveSubagent({ childId: `bad-reserve-${Math.random()}`, parentSessionId: 'p1', role: 'dev', allowedTools: ROLE_TOOL_ALLOWLISTS.dev, ...badFields }),
+        TypeError,
+      )
+    }
+
+    // 6. Corrupt stored records (bypassing reserveSubagent), missing ctx.on, and throwing ctx.on all fail closed via lockDownSubagent.
+    for (const { childId, writeSet, writeSetCwd, pattern } of [
+      { childId: 'corrupt-ws-1', writeSet: [], writeSetCwd: null, pattern: /invalid stored writeSet shape/u },
+      { childId: 'blank-ws-1', writeSet: ['   '], writeSetCwd: null, pattern: /invalid stored writeSet entry/u },
+      { childId: 'bad-wscwd-1', writeSet: ['src/allowed.js'], writeSetCwd: '   ', pattern: /invalid stored writeSetCwd/u },
+    ]) {
+      storage.map.set(`subagent-${childId}`, {
+        childId,
+        parentSessionId: 'p1',
+        role: 'dev',
+        runner: 'dsh_subagent',
+        model: null,
+        status: 'active',
+        allowedTools: ROLE_TOOL_ALLOWLISTS.dev,
+        writeSet,
+        writeSetCwd,
+        createdAt: 1,
+        updatedAt: 1,
+      })
+      const restricts = []
+      const lockHooks = []
+      const badChild = {
+        id: childId,
+        session: { id: childId, header: { cwd: wsDir }, events: [{ type: 'subagent/descriptor', descriptor: { childId } }] },
+        ctx: {
+          tools: { restrict: spec => restricts.push(spec), getAll: () => [] },
+          on(ev, fn) { if (ev === 'tools/pre-execute') lockHooks.push(fn) },
+        },
+      }
+      await assert.rejects(() => delegation.onAgentCreated({ agent: badChild }), pattern)
+      assert.ok(
+        restricts.some(s => Array.isArray(s?.allow) && s.allow.length === 0),
+        `${childId} must trigger lockDownSubagent restrict({ allow: [] })`,
+      )
+      assert.equal(lockHooks.length, 1, `${childId} must register lockdown pre-execute deny hook`)
+      assert.equal((await lockHooks[0]({}, pass)).kind, 'deny')
+    }
+
+    const missingOnRestricts = []
+    const missingOnChild = {
+      id: res.value.childId,
+      session: { id: res.value.childId, header: { cwd: wsDir }, events: [{ type: 'subagent/descriptor', descriptor: { childId: res.value.childId } }] },
+      ctx: { tools: { restrict: spec => missingOnRestricts.push(spec), getAll: () => [] } },
+    }
+    await assert.rejects(() => delegation.onAgentCreated({ agent: missingOnChild }), /ctx\.on is not available/u)
+    assert.ok(
+      missingOnRestricts.some(s => Array.isArray(s?.allow) && s.allow.length === 0),
+      'missing ctx.on must trigger lockDownSubagent restrict({ allow: [] })',
+    )
+
+    const throwingOnRestricts = []
+    let onCalls = 0
+    const throwingOnChild = {
+      id: res.value.childId,
+      session: { id: res.value.childId, header: { cwd: wsDir }, events: [{ type: 'subagent/descriptor', descriptor: { childId: res.value.childId } }] },
+      ctx: {
+        tools: { restrict: spec => throwingOnRestricts.push(spec), getAll: () => [] },
+        on() {
+          onCalls++
+          throw new Error('host rejected event')
+        },
+      },
+    }
+    await assert.rejects(() => delegation.onAgentCreated({ agent: throwingOnChild }), /failed to register writeSet pre-execute guard.*host rejected event/u)
+    assert.ok(
+      throwingOnRestricts.some(s => Array.isArray(s?.allow) && s.allow.length === 0),
+      'throwing ctx.on must trigger lockDownSubagent restrict({ allow: [] })',
+    )
+    assert.ok(onCalls >= 1)
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
+})

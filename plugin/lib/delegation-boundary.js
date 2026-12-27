@@ -13,7 +13,7 @@ import { REVIEW_STAGE_ROLES, ROLES } from '../config.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { normalizeSpecRef } from './role-prompt.js'
 
-const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill'])
+const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep'])
 export const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
@@ -25,7 +25,7 @@ export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   // `delegate_review` stage="design" / omitted-or-"standalone".
   designReview: REVIEW_ALLOWLIST,
   standaloneReview: REVIEW_ALLOWLIST,
-  research: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill', 'web_search', 'web_fetch']),
+  research: Object.freeze(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch']),
 })
 
 // Single role metadata table: childId slug and model-facing label per profile.
@@ -260,7 +260,7 @@ export function buildDelegationTools(delegation) {
         minItems: 1,
         maxItems: WRITE_SET_MAX_ITEMS,
         items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-        description: 'Optional list of 1..64 authorized workspace-relative writable paths injected into the prompt header as a soft constraint (not enforced by the sandbox; host verifies git diff after completion).',
+        description: 'Optional list of 1..64 authorized workspace-relative writable paths: enforced on write/edit tools (both DSH and agy) and injected into the prompt header; bash/shell writes remain a soft constraint verified via git diff after completion.',
       }
     }
     if (role === 'review') {
@@ -279,7 +279,7 @@ export function buildDelegationTools(delegation) {
       description: role === 'review'
         ? `Delegate a task to the DSH-Pure "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). stage:"design" for design/architecture review, stage:"dev" for implementation/code review, omit for a standalone review; optional specRef enables out-of-spec counting.`
         : role === 'dev'
-          ? `Delegate a task to the DSH-Pure "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec and soft writable-file scope prompt headers.`
+          ? `Delegate a task to the DSH-Pure "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file scope (bash writes remain soft-constrained).`
           : `Delegate a task to the DSH-Pure "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
       parameters: {
         type: 'object',
@@ -295,7 +295,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'pure_get_config',
-    description: 'Read the active sanitized DSH-Pure configuration ({ roles, workflow, models, routing }): role providers/models/reasoningEffort, defaultDesignRounds, defaultReviewRounds, maxActiveShards, the models routing table (route name -> ordered entries: a provider/model binding plus optional days/windows availability, where entry order is both priority and failover order), and a read-only per-role routing summary (route, candidates, resolved, nextSwitchAt; null for direct roles).',
+    description: 'Read active sanitized DSH-Pure config ({ roles, workflow, models, routing }): role routes/effort, round/shard limits, model routing table, and per-role routing summary.',
     parameters: {
       type: 'object',
       properties: {},
@@ -339,7 +339,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'agy_continue',
-    description: 'Send a follow-up round to a SETTLED agy ACP run in the SAME conversation (session/resume, or session/load on builds without resume). Returns a new runId to collect with agy_wait; the follow-up keeps the original role, mode, cwd and permission scope. Fails with AGY_RUN_NOT_TERMINAL while the source run is still in flight and AGY_RUN_NOT_FOUND once its handle is reclaimed (10 min / 32 runs) — re-dispatch instead.',
+    description: 'Send a follow-up round to a settled agy run in the same conversation, keeping role, mode, cwd, and permissions. Returns a new runId for agy_wait; re-dispatch if AGY_RUN_NOT_FOUND or AGY_SESSION_NOT_FOUND.',
     parameters: {
       type: 'object',
       required: ['runId', 'prompt'],

@@ -748,8 +748,15 @@ test('persona, rules, puredev references and allowlists enforce research-before-
     if (role === 'research') {
       assert.ok(tools.includes('web_search') && tools.includes('web_fetch'), 'research role must retain web_search and web_fetch')
       assert.ok(!tools.includes('write') && !tools.includes('edit') && !tools.includes('bash'), 'research role must stay read-only')
+      assert.equal(tools.includes('skill'), false, 'research role must not expose skill')
     } else {
       assert.equal(hasWeb, false, `role ${role} must not expose web tools`)
+    }
+    if (role === 'review' || role === 'designReview' || role === 'standaloneReview') {
+      assert.equal(tools.includes('skill'), false, `${role} must not expose skill`)
+    }
+    if (role === 'dev' || role === 'design') {
+      assert.equal(tools.includes('skill'), true, `${role} retains skill`)
     }
   }
 
