@@ -11,6 +11,9 @@
 3. **一手核验与核查**：按「一手优先 → 时效更新 → 口径可比」裁决冲突；高风险或数据密集主题另派独立核查子代理。
 4. **综合交付**：输出含 2 句话摘要、内联引用与「未决与局限」的报告。
 
-## 开源协议
+## 来源与开源协议
 
-改写自 Google Gemini demolab 的 `skills/deep-research/SKILL.md`（上游 Apache-2.0，版权归原作者）；本仓库分发版本沿用根目录 [MIT + No Capture License (MITNC-1.1)](../../LICENSE)。
+- **上游来源**：Google Gemini demolab 的 `skills/deep-research/SKILL.md` — <https://github.com/google-gemini/demolab/blob/main/skills/deep-research/SKILL.md>
+- **上游许可**：Apache License 2.0，版权归原作者（许可证全文见 [LICENSE](LICENSE)）。
+- **本地改写**：EasyDev 角色委派版（作者 `chenpey`），改写为通过只读联网角色 `delegate_research` 并发调研；本仓库分发版本沿用根目录 [MIT + No Capture License (MITNC-1.1)](../../LICENSE)。
+- **版本**：技能不单独维护版本号，随 `@local/easydev` 包发布（见仓库根 [README](../../README.md) 的「当前版本」与 `package.json`）。

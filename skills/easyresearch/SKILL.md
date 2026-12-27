@@ -3,10 +3,6 @@ name: easyresearch
 description: >-
   面向复杂主题的多代理并行深度调研技能：拆解互不重叠的子问题，并发派发 delegate_research 检索并核验一手来源，综合输出带内联引用的结构化报告（deep research, survey, comparison, multi-angle investigation）。日常编码、简单事实查询与单点查证不要使用。
 license: LicenseRef-MITNC-1.1
-metadata:
-  version: "1.6.0-easydev"
-  author: "chenpey (adapted from Google Gemini)"
-  origin: "https://github.com/google-gemini/demolab/blob/main/skills/deep-research/SKILL.md"
 ---
 
 # easyresearch（EasyDev 角色委派版）
