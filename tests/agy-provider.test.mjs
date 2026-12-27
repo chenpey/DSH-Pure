@@ -19,6 +19,14 @@ import { PassThrough } from 'node:stream'
 import { validateAgyStructuredShape } from '../plugin/lib/role-prompt.js'
 import { createAgyAcpClient } from '../plugin/lib/agy-acp-client.js'
 
+// The provider's wait/deadline/cancel timers are intentionally `unref()`'ed so
+// they never keep the DSH host process alive. Under `node --test` on Node 22
+// that lets the event loop drain while a test still awaits such a timer,
+// cancelling the rest of the file (`cancelledByParent`). Hold one ref'ed
+// interval for the lifetime of this file and release it after the last test.
+const keepAlive = setInterval(() => {}, 60_000)
+test.after(() => clearInterval(keepAlive))
+
 function makeToolError(message, code = 'DELEGATION_ERROR') {
   return {
     isError: true,

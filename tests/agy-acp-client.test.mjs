@@ -15,6 +15,14 @@ import {
   mapStopReasonToStatus,
 } from '../plugin/lib/agy-acp-client.js'
 
+// The client's RPC/deadline timers are intentionally `unref()`'ed so they never
+// keep the DSH host process alive. Under `node --test` on Node 22 that lets the
+// event loop drain while a test still awaits such a timer, cancelling the rest
+// of the file (`cancelledByParent`). Hold one ref'ed interval for the lifetime
+// of this file and release it after the last test.
+const keepAlive = setInterval(() => {}, 60_000)
+test.after(() => clearInterval(keepAlive))
+
 const AUTH_HINT = '请先在终端运行 `agy` 或 `agy acp --login` 完成登录。'
 const BASE_CONFIG_OPTIONS = () => [
   { id: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }, { value: 'gemini-4-hydrogen' }] },
