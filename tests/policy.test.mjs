@@ -860,4 +860,17 @@ test('cordis.patch.yml tool-policy allowlist stays aligned with OWN_TOOLS + cua_
     .split('\n')
     .map(line => line.replace(/^\s*-\s+/u, '').trim())
   assert.deepEqual(patchAllow, [...OWN_TOOLS, 'cua_run_code'])
+
+  // Every preset-scoped service provided via ctx.provide() must be declared in easydev-runtime.isolate.
+  const isoMatch = yml.match(/id:\s*easydev-runtime[\s\S]*?isolate:\n((?:\s+[A-Za-z0-9_]+:\s*true\n)+)/u)
+  assert.ok(isoMatch, 'easydev-runtime isolate block must exist in cordis.patch.yml')
+  const isolated = new Set(
+    isoMatch[1]
+      .trim()
+      .split('\n')
+      .map(line => line.trim().split(':')[0]),
+  )
+  for (const svc of ['easydevStateStore', 'easydevService', 'easydevRoleDelegation', 'easydevAuditLog']) {
+    assert.ok(isolated.has(svc), `preset service "${svc}" must be isolated in cordis.patch.yml`)
+  }
 })

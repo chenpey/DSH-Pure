@@ -114,6 +114,7 @@
               easydevStateStore: true
               easydevService: true
               easydevRoleDelegation: true
+              easydevAuditLog: true
             config:
               - id: easydev-state-store
                 name: '@local/easydev/state-store'
@@ -124,10 +125,10 @@
               # Dispatches roles by provider ('agy' via agy acp, otherwise DSH subagents).
               - id: easydev-role-delegation
                 name: '@local/easydev/role-delegation'
-          - id: guard
-            name: '@local/easydev/guard'
-            config:
-              enableChecker: true
+              - id: guard
+                name: '@local/easydev/guard'
+                config:
+                  enableChecker: true
           - id: tool-policy
             name: '@local/easydev/policy'
             config:

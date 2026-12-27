@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.30.2 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.30.1→0.30.2。修复 DSH 宿主加载 `easydev` preset 时因 `easydevAuditLog` 未声明隔离域导致新建会话失败的问题，无配置 schema、工具或 RPC 契约变更。
+
+- **修复 preset 隔离域声明与 guard 挂载位置**（`cordis.patch.yml`）：在 `easydev-runtime.isolate` 中补充 `easydevAuditLog: true`，并将 `@local/easydev/guard` 移入 `easydev-runtime.config` 与 `easydev-role-delegation` 共享同一隔离域中的 `easydevAuditLog` 服务，解决 `agent-preset/invalid: Preset services require isolate realms: easydevAuditLog`。
+- **回归测试**（`tests/policy.test.mjs`）：补充断言校验 `cordis.patch.yml` 中 `easydev-runtime.isolate` 完整覆盖全部 4 个 preset 服务（`easydevStateStore`、`easydevService`、`easydevRoleDelegation`、`easydevAuditLog`）。
+- **版本**：`package.json`（0.30.1→0.30.2）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.30.1 更新说明（2026-12-27）
 
 按小版本（修订）升级：`@local/easydev` 0.30.0→0.30.1。仅新增「搭配推荐」文档与版本号同步，无代码、配置 schema、工具或 RPC 契约变更。
