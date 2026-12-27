@@ -2,6 +2,23 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.27.1 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.27.0→0.27.1。仅补写本更新日志并把 `SpecDesign.md` 的版本号同步到 `0.27.1`，无代码、配置 schema、工具或 RPC 契约变更。
+
+## 0.27.0 更新说明（2026-12-27）
+
+按中版本升级：`@local/easydev` 0.26.0→0.27.0（**含破坏性变更**，见下）。移除全部旧版本配置兼容层，加固卸载脚本，并为只读 `agy` 角色加上 macOS 只读沙箱与有界 shell 纠偏。
+
+- **破坏性：删除旧配置兼容层**（`plugin/config.js`）：删除 `runner`→`provider`、旧路由 `routes[].candidates[]`→`entries[]`、旧 `budgets` / `timeZone` / `off` 的迁移与逐字段恢复（`migrateLegacy*`、`recover*OnLoad`、`LEGACY_EFFORTS`、`stripUnknownRoleFields`、`defaultLoaderWarn` 及旧 `config/update` 热重载监听）。Cordis Loader `Schema.transform` 与所有写入路径统一走 `normalizeEasyDevConfig` 严格校验，遇未知/非法键直接抛 `TypeError` 拒绝；仅当损坏配置绕过 Schema 进入 `apply()` / `loader/volatile-update`（或宿主 `config.get()` 抛错）时才告警并整体回退 `DEFAULT_CONFIG`。
+- **破坏性：规则同步与备份严格化**（`plugin/lib/rules-sync-core.js`）：`SHADOWED_SKILLS` 收窄为 `['easydev', 'easyresearch']`；删除旧软链接管（`KNOWN_LEGACY_LINK_RE` 与 `.config/agent-rules` / `easy_ai` / 旧名路径识别），符号链接一律判非托管；托管 `AGENTS.md` 必须带 `<!-- easydev:managed` 标记（删除无标记 `# 全局工作规则` 启发式）；`rollbackSync` 强制要求 64 位 hex `managedSha256`，不再为无该字段的旧备份降级为仅验标记。
+- **破坏性：agy 模型磁盘缓存严格格式**（`plugin/lib/model-catalog.js`）：缓存固定为 `{ savedAt, models, entries }`，缺 `entries` 或 `entries` 未覆盖有效 `models` 的旧格式文件一律视为 cache miss 并重新探测 `agy models`，不再回退裸 slug 标签；写入侧始终写全 `entries`。
+- **清理遗留与文档校准**：卸载器删除 v0.18 前 `pureagy` 临时目录/日志清理逻辑；删除 `AGY_ACP_MIGRATION_DESIGN.md` 与 `AGY_ACP_MIGRATION_PLAN.md`；移除 `.gitattributes` / `.gitignore` 中指向已删路径的条目及 `model-router.js` / `session-classifier.js` 旧注释；`SpecDesign.md`、`README.md`、`skills/easydev/references/environment.md` 同步严格校验、缓存契约与沙箱说明；测试夹具同步为严格格式。
+- **卸载脚本加固**（`scripts/easydev-uninstall.mjs`）：① 托管 `AGENTS.md` 与 `composeRulesText()` 逐字节比对——仅完全一致才删除，带标记但被用户修改则保留并提示；② `pnpm remove --offline --ignore-scripts`：超时 15s→60s、`maxBuffer` 10 MiB、拒绝以 `-` 开头的 key，超时/失败回退直删时若存在 `pnpm-lock.yaml` 在 notes 提示手动 `pnpm install`；③ 清理当前用户 `<tmpdir>/easydev-agy-overflow[-<uid>]`（校验非软链接、目录、位于 tmpDir 内且 POSIX 下属主为当前 uid）；④ `applyUninstall` 逐 action（含逐个 bin shim）错误隔离并返回 `failures`，CLI 有失败项时 stderr 汇总并以退出码 1 退出。
+- **agy 只读角色 macOS Seatbelt 沙箱**（`plugin/lib/agy-acp-client.js`、`agy-provider.js`、`agy-subagent-provider.js`、`agy-permission.js`）：macOS 下只读角色（无 `write` / `edit` / `bash` 权限）改由 `/usr/bin/sandbox-exec -p <profile> agy …` 启动（去掉内层 `--sandbox` 避免嵌套），Seatbelt 规则锁死 `cwd` 与 `$HOME` 写权限、仅放行 `~/.gemini`、`~/Library/Caches`、`~/Library/Application Support/antigravity-cli` 与临时目录；只读沙箱生效时 `execute` 跳过只读命令白名单、仅由 `commandCheck` 审核（写权限由 OS 沙箱保证）；非 macOS 或可写角色仍用 `agy acp --sandbox --process-per-session`。
+- **有界只读 shell 纠偏与白名单**：只读角色因 shell 白名单被拒且空输出时，同会话纠偏续轮由 1 次改为最多 2 次（`MAX_READONLY_SHELL_RECOVERIES`），末次明确要求不再调 shell、直接输出结论（`plugin/lib/role-prompt.js` 的 `finalAttempt` 模板）；`plugin/guard/readonly-shell.js` 扩充只读 git/grep 子命令 flag 白名单（`--others`、`--exclude-standard`、`--porcelain`、`--untracked-files` 等，仍禁 `-c` / `-C` / `-o` / `--output`）。
+- **测试**：`node --test tests/*.test.mjs` 474 项全部通过；`node scripts/build-client.mjs --check` 通过。
+
 ## 0.22.0 更新说明（2026-12-27）
 
 按次版本（Minor）升级：`@local/dsh-pure` 0.21.1→0.22.0（**无破坏性变更**：配置 schema、既有工具与 RPC 契约全部保持兼容，本次只新增能力与一处 UI 展示）。
