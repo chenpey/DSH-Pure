@@ -24,7 +24,7 @@
 import { homedir } from 'node:os'
 import { basename, relative, resolve } from 'node:path'
 import { findFixedSecret, loadRulePack, testRegex } from './rules.js'
-import { isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
+import { expandHomePath, isSensitivePath, isStrictSubpath, normalizePath, resolvedPathWithSuffix } from './path-guard.js'
 
 const MAX_CMD_DEPTH = 4
 
@@ -61,6 +61,11 @@ const ENV_FILTER_ANCHORED_RE = /^\^([A-Za-z_][A-Za-z0-9_]*)=$/u
 const INLINE_ENV_LITERAL_RE = /(?<![\w.])\.env(?!\.(?:example|sample|template|dist)\b)(?![A-Za-z0-9_])/iu
 const STDIN_DEVNULL_RE = /(?<![<>&0-9])0?<\s*\/dev\/null(?=$|[\s;|&)<>])/u
 const ENV_REDIRECT_RE = /(?<![<>&0-9])\d*<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
+// Standalone redirect operators (own token) skip the following target token; `>|` is Bash's
+// noclobber-override redirect and must swallow its target like `>` does. Attached forms
+// (`>.env`, `>|out.txt`) carry the target in the same token and are skipped on their own.
+const STANDALONE_REDIRECT_RE = /^(?:\d*|&)(?:[<>]+|>\|)$/u
+const ATTACHED_REDIRECT_RE = /^(?:\d*|&)[<>]/u
 const TIMEOUT_DURATION_RE = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)[smhdSMHD]?$/u
 // `ssh -i` names an identity key, and ssh keeps those directly under `.ssh`; a credential
 // container such as `~/.aws/credentials` is never an identity key.
@@ -77,11 +82,12 @@ const ARG_FRAGMENT_SPLIT_RE = /[\s"';|&()<>=]+/u
  * another credential directory.
  */
 function isIdentityKeyPath(value, cwd) {
+  const expanded = expandHomePath(value)
   const norm = normalizePath(value, cwd)
-  if (!norm) return false
+  if (!expanded || !norm) return false
   const underSsh = p => IDENTITY_KEY_PATH_RE.test(String(p).replaceAll('\\', '/'))
   if (!underSsh(norm)) return false
-  const resolved = resolvedPathWithSuffix(norm)
+  const resolved = resolvedPathWithSuffix(expanded, { baseDir: cwd })
   return resolved !== undefined && underSsh(resolved)
 }
 
@@ -127,7 +133,9 @@ function splitOutsideQuotes(text, seps) {
       continue
     }
     const two = text.slice(i, i + 2)
-    if (two === '<&' || two === '>&' || two === '&>' || (two === '|&' && !seps.includes('|&'))) {
+    // `>|` is Bash's noclobber-override redirect operator, not a pipe: keep the pair in
+    // one statement so the redirect target is still visible to the output-redirect scan.
+    if (two === '<&' || two === '>&' || two === '&>' || two === '>|' || (two === '|&' && !seps.includes('|&'))) {
       buf += two
       i++
       atWordStart = true
@@ -259,14 +267,77 @@ function stripRedirects(args) {
   const out = []
   for (let i = 0; i < args.length; i++) {
     const a = args[i]
-    if (/^(?:\d*|&)[<>]+$/u.test(a)) {
+    if (STANDALONE_REDIRECT_RE.test(a)) {
       i++
       continue
     }
-    if (/^(?:\d*|&)[<>]/u.test(a)) continue
+    if (ATTACHED_REDIRECT_RE.test(a)) continue
     out.push(a)
   }
   return out
+}
+
+/**
+ * Extract output redirect target paths (`>`, `>>`, `>|`, `2>`, `&>`, `&>>`, `>&word`, `<>`) from
+ * a single shell segment outside quotes, ignoring fd duplications (`2>&1`, `>&2`, `>&-`).
+ */
+function extractOutputRedirectTargets(segment) {
+  const targets = []
+  let quote = null
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]
+    if (quote === "'") { if (ch === "'") quote = null; continue }
+    if (quote === '"') {
+      if (ch === '\\') { i++; continue }
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === '\\') { i++; continue }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    let opEnd = -1
+    let isFdDupForm = false
+    if (ch === '&' && segment[i + 1] === '>') {
+      opEnd = segment[i + 2] === '>' ? i + 3 : i + 2
+    } else if (ch === '>') {
+      if (segment[i + 1] === '&') {
+        opEnd = i + 2
+        isFdDupForm = true
+      } else {
+        opEnd = (segment[i + 1] === '>' || segment[i + 1] === '|') ? i + 2 : i + 1
+      }
+    }
+    if (opEnd < 0) continue
+    let j = opEnd
+    while (j < segment.length && /\s/u.test(segment[j])) j++
+    let target = ''
+    let tq = null
+    while (j < segment.length) {
+      const c = segment[j]
+      if (tq === "'") {
+        if (c === "'") tq = null
+        else target += c
+        j++
+        continue
+      }
+      if (tq === '"') {
+        if (c === '\\' && j + 1 < segment.length) { target += segment[j + 1]; j += 2; continue }
+        if (c === '"') tq = null
+        else target += c
+        j++
+        continue
+      }
+      if (/\s/u.test(c) || ';|&()<>'.includes(c)) break
+      if (c === '\\' && j + 1 < segment.length) { target += segment[j + 1]; j += 2; continue }
+      if (c === "'" || c === '"') { tq = c; j++; continue }
+      target += c
+      j++
+    }
+    if (target.length > 0 && !(isFdDupForm && /^(?:\d+|-)$/u.test(target))) {
+      targets.push(target)
+    }
+    i = j - 1
+  }
+  return targets
 }
 
 function unwrapCommand(tokens) {
@@ -275,11 +346,11 @@ function unwrapCommand(tokens) {
   let envIndex = -1
   while (i < tokens.length) {
     let tok = tokens[i]
-    if (/^(?:\d*|&)[<>]+$/u.test(tok)) {
+    if (STANDALONE_REDIRECT_RE.test(tok)) {
       i += 2
       continue
     }
-    if (/^(?:\d*|&)[<>]/u.test(tok)) {
+    if (ATTACHED_REDIRECT_RE.test(tok)) {
       i++
       continue
     }
@@ -412,9 +483,10 @@ function isCriticalTarget(raw, cwd) {
     return true
   }
   if (RM_EXPANSION_RE.test(stripped)) return false
+  const expanded = expandHomePath(stripped)
   const resolved = normalizePath(stripped, cwd)
-  if (!resolved) return false
-  const real = resolvedPathWithSuffix(resolved) ?? resolved
+  if (!expanded || !resolved) return false
+  const real = resolvedPathWithSuffix(expanded, { baseDir: cwd }) ?? resolved
   if (real === '/') return true
   const home = resolve(homedir())
   if (real === home || isStrictSubpath(home, real)) return true
@@ -425,11 +497,12 @@ function isCriticalTarget(raw, cwd) {
 
 function isDisposableRmTarget(raw, cwd, pack) {
   if (!raw || RM_EXPANSION_RE.test(raw)) return false
-  const resolved = normalizePath(raw, cwd)
-  if (!resolved) return false
-  const real = resolvedPathWithSuffix(resolved) ?? resolved
+  const expanded = expandHomePath(raw)
+  if (!expanded) return false
+  const real = resolvedPathWithSuffix(expanded, { baseDir: cwd })
+  if (!real) return false
   if (real.split('/').includes('.git')) return false
-  if (pack && isSensitivePath(real, cwd, pack, { allowSafeCredentialPaths: false })) return false
+  if (pack && isSensitivePath(raw, cwd, pack, { allowSafeCredentialPaths: false })) return false
   if (RM_MACOS_TMP_RE.test(real) || RM_TEMP_ROOTS.some(r => isStrictSubpath(real, r))) return true
   const cwdReal = resolvedPathWithSuffix(resolve(cwd)) ?? resolve(cwd)
   if (!isStrictSubpath(real, cwdReal)) return false
@@ -522,6 +595,10 @@ function checkGit(args) {
 }
 
 function isSafeEnvPipe(stages, segIdx) {
+  // An output redirect on the dumping stage replaces fd 1 before the pipe, e.g.
+  // `printenv > out.txt | grep "^PATH="` writes the whole environment to out.txt and
+  // leaves grep reading EOF — unsafe unless every redirect only targets a safe sink.
+  if (extractOutputRedirectTargets(stages[segIdx]).some(t => !SAFE_DEV_SINKS.has(t))) return false
   if (segIdx + 1 >= stages.length) return false
   const nextTokens = stripRedirects(tokenize(stages[segIdx + 1]))
   if (nextTokens.length === 0) return false
@@ -536,9 +613,17 @@ function isSafeEnvPipe(stages, segIdx) {
 export function checkCommand(command, { cwd = process.cwd(), pack = undefined, platform = process.platform, depth = 0 } = {}) {
   if (typeof command !== 'string' || command.trim().length === 0) return undefined
   if (depth > MAX_CMD_DEPTH) return '命令嵌套过深，已阻断。'
-  const activePack = pack === undefined
-    ? (() => { try { return loadRulePack() } catch { return null } })()
-    : pack
+  let activePack = pack
+  if (activePack === undefined) {
+    try {
+      activePack = loadRulePack()
+    } catch (error) {
+      return `安全规则包加载失败，命令护栏已按 fail-closed 拒绝执行：${error instanceof Error ? error.message : String(error)}`
+    }
+  }
+  if (!activePack) {
+    return '安全规则包不可用，命令护栏已按 fail-closed 拒绝执行。'
+  }
 
   const secretHit = findFixedSecret(command, activePack)
   if (secretHit) return `命令行包含疑似敏感凭据（${secretHit}），已阻断。`
@@ -574,11 +659,22 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
       ENV_REDIRECT_RE.lastIndex = 0
       let redir
       while ((redir = ENV_REDIRECT_RE.exec(seg)) !== null) {
-        if (activePack && testRegex(activePack.envFile.regex, redir[1])) {
+        if (testRegex(activePack.envFile.regex, redir[1].replaceAll('\\', '/'))) {
           return `拒绝重定向读取环境变量文件 \`${redir[1]}\`。`
         }
-        if (activePack && isSensitivePath(redir[1], cwd, activePack)) {
+        if (isSensitivePath(redir[1], cwd, activePack)) {
           return `拒绝重定向读取敏感凭据路径 \`${redir[1]}\`。`
+        }
+      }
+
+      // Check `>`, `>>`, `>|`, `2>`, `&>`, `&>>` output redirect targets
+      for (const outTarget of extractOutputRedirectTargets(seg)) {
+        if (SAFE_DEV_SINKS.has(outTarget)) continue
+        if (testRegex(activePack.envFile.regex, outTarget.replaceAll('\\', '/'))) {
+          return `拒绝重定向写入环境变量文件 \`${outTarget}\`。`
+        }
+        if (isSensitivePath(outTarget, cwd, activePack, { allowSafeCredentialPaths: false })) {
+          return `拒绝重定向写入敏感路径 \`${outTarget}\`。`
         }
       }
 

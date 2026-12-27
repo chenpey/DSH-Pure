@@ -11,19 +11,28 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
-import fcntl
 import json
 import os
 import re
 import stat
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 from typing import Dict
+
+if os.name == "nt":
+    import msvcrt
+    fcntl = None
+else:
+    import fcntl
+    msvcrt = None
 
 CAPS: Dict[str, int] = {"d": 2, "r": 2, "attempt": 3}
 MAX_EXTEND_CAP = 100
 LEDGER = "ledger.json"
+LOCK_TIMEOUT_SEC = 30.0
+LOCK_POLL_SEC = 0.05
 
 
 def now() -> str:
@@ -51,14 +60,45 @@ def _reject_duplicate_keys(pairs: list) -> dict:
     return result
 
 
+def _acquire_lock(lock_file, lock_path: str) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        return
+    deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+    while True:
+        try:
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                sys.exit(f"Error: 无法锁定 {lock_path}：{exc}")
+            if time.monotonic() >= deadline:
+                sys.exit(f"Error: 等待锁文件 {lock_path} 超时（{LOCK_TIMEOUT_SEC:.0f}s）")
+            time.sleep(LOCK_POLL_SEC)
+
+
+def _release_lock(lock_file) -> None:
+    if fcntl is not None:
+        fcntl.flock(lock_file, fcntl.LOCK_UN)
+        return
+    try:
+        lock_file.seek(0)
+        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
 @contextlib.contextmanager
 def _locked(directory: str):
     lock_path = os.path.join(directory, ".ledger.lock")
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    if not hasattr(os, "O_NOFOLLOW") and os.path.islink(lock_path):
+        sys.exit(f"Error: {lock_path} 不能是符号链接")
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     try:
         fd = os.open(lock_path, flags, 0o600)
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno == getattr(errno, "ELOOP", -1):
             sys.exit(f"Error: {lock_path} 不能是符号链接")
         sys.exit(f"Error: 无法打开锁文件 {lock_path}：{exc}")
     try:
@@ -68,23 +108,25 @@ def _locked(directory: str):
     except Exception:
         os.close(fd)
         raise
-    with os.fdopen(fd, "r+", encoding="utf-8") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with os.fdopen(fd, "r+b") as lock:
+        _acquire_lock(lock, lock_path)
         try:
             yield
         finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            _release_lock(lock)
 
 
 def load(directory: str) -> dict:
     path = os.path.join(directory, LEDGER)
+    if not hasattr(os, "O_NOFOLLOW") and os.path.islink(path):
+        sys.exit(f"Error: {path} 不能是符号链接")
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
         sys.exit(f"Error: {path} 不存在，先运行 ledger.py init --dir {directory}")
     except OSError as exc:
-        if exc.errno == errno.ELOOP:
+        if exc.errno == getattr(errno, "ELOOP", -1):
             sys.exit(f"Error: {path} 不能是符号链接")
         sys.exit(f"Error: 无法读取 {path}：{exc}")
     try:
@@ -159,12 +201,19 @@ def save(directory: str, data: dict) -> None:
     path = os.path.join(directory, LEDGER)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".ledger.", suffix=".tmp")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(data, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.03 * (attempt + 1))
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -222,6 +271,12 @@ def bump(directory: str, kind: str, issue: str, note: str, verbose: bool) -> int
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(description="EasyDev 任务账本（ledger.json）")
     sub = parser.add_subparsers(dest="cmd", required=True)
     common = argparse.ArgumentParser(add_help=False)

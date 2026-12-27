@@ -624,8 +624,8 @@ test('expanded readonly git flags and readOnlySandbox OS-sandbox policy mode', (
     assert.equal(cmd(command), false, `expected deny: ${command}`)
   }
 
-  // When OS-level read-only sandbox is active, non-allowlisted shell commands bypass the
-  // readonly allowlist while commandCheck, BypassSandbox, write/read/fetch guards remain active.
+  // P1-6: OS-level read-only sandbox is defense-in-depth only; non-allowlisted shell commands
+  // must still be denied by isReadOnlyShellCommand while commandCheck, BypassSandbox, write/read/fetch guards remain active.
   let checkedCount = 0
   const sandboxed = buildAgyPermissionPolicy({
     cwd: ws,
@@ -634,15 +634,18 @@ test('expanded readonly git flags and readOnlySandbox OS-sandbox policy mode', (
     readOnlySandbox: true,
     commandCheck: (c) => { checkedCount++; return c.includes('DANGEROUS') ? 'blocked by guard' : undefined },
   })
-  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'find . -name "*.js"' } }).action, 'allow')
-  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'node --version' } }).action, 'allow')
-  assert.equal(checkedCount, 2, 'commandCheck must still run under readOnlySandbox')
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'find . -name "*.js"' } }).category, 'readonly_shell_allowlist')
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'node --version' } }).category, 'readonly_shell_allowlist')
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'curl -m 10 https://example.com' } }).category, 'readonly_shell_allowlist')
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'rg -n "a" src' } }).action, 'allow')
+  assert.equal(sandboxed({ kind: 'execute', rawInput: { CommandLine: 'git status' } }).action, 'allow')
+  assert.equal(checkedCount, 2, 'commandCheck must still run for allowlisted commands under readOnlySandbox')
   assert.equal(
-    sandboxed({ kind: 'execute', rawInput: { CommandLine: 'echo DANGEROUS' } }).category,
+    sandboxed({ kind: 'execute', rawInput: { CommandLine: 'rg -n "DANGEROUS" src' } }).category,
     'command_guard_rejected',
   )
   assert.equal(
-    sandboxed({ kind: 'execute', rawInput: { CommandLine: 'find .', BypassSandbox: true } }).category,
+    sandboxed({ kind: 'execute', rawInput: { CommandLine: 'rg -n "a" src', BypassSandbox: true } }).category,
     'bypass_sandbox',
   )
   assert.equal(
@@ -657,4 +660,41 @@ test('expanded readonly git flags and readOnlySandbox OS-sandbox policy mode', (
     sandboxed({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category,
     'fetch_denied',
   )
+})
+
+test('S-A: extraReadRoots allows read/search inside whitelisted external roots while denying write kinds', (t) => {
+  const { root, ws, outside } = makeSandbox(t)
+  const extraDocs = join(root, 'bundled-skills')
+  mkdirSync(join(extraDocs, 'references'), { recursive: true })
+  writeFileSync(join(extraDocs, 'references', 'review-bar.md'), '# bar\n')
+
+  const policy = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    extraReadRoots: [extraDocs],
+    commandCheck: () => undefined,
+  })
+  assert.equal(policy({ kind: 'read', rawInput: { Path: join(extraDocs, 'references', 'review-bar.md') } }).action, 'allow')
+  assert.equal(policy({ kind: 'search', rawInput: { Path: extraDocs } }).action, 'allow')
+  assert.equal(policy({ kind: 'read', rawInput: { Path: join(outside, 'secret.txt') } }).action, 'deny')
+  // Writes must never be allowed in extraReadRoots even when canWrite is true.
+  for (const kind of ['edit', 'delete', 'move']) {
+    assert.equal(policy({ kind, rawInput: { Path: join(extraDocs, 'references', 'review-bar.md') } }).action, 'deny')
+  }
+})
+
+test('P1-3: symlink followed by .. cannot escape workspace containment in readonly-shell or permission policy', (t) => {
+  const { ws, outside } = makeSandbox(t)
+  const deepOutside = join(outside, 'nested')
+  mkdirSync(deepOutside, { recursive: true })
+  mkdirSync(join(ws, 'sub'), { recursive: true })
+  symlinkSync(deepOutside, join(ws, 'sub', 'escape-link'))
+
+  // Lexically `sub/escape-link/../secret.txt` collapses to `sub/secret.txt` inside ws,
+  // but the kernel resolves `sub/escape-link` -> `outside/nested`, then `..` -> `outside/secret.txt`.
+  assert.equal(isReadOnlyShellCommand('cat sub/escape-link/../secret.txt', { cwd: ws }), false)
+  const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, commandCheck: () => undefined })
+  assert.equal(policy({ kind: 'read', rawInput: { Path: 'sub/escape-link/../secret.txt' } }).action, 'deny')
+  assert.equal(policy({ kind: 'edit', rawInput: { Path: 'sub/escape-link/../secret.txt' } }).action, 'deny')
 })

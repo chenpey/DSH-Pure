@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.30.3`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.30.4`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件——把**多角色分工协作**、**多模型分时省钱路由**、**运行期安全护栏**与**开箱即用的工程技能**融为一体，让日常开发更省心，复杂项目更可控。
 
@@ -44,7 +44,7 @@
 - **凭据与密钥防泄露**：禁止直接读写 `.env`、`.git/hooks`、`.git/config`、常见凭据目录及用户主目录下的 `~/.claude` / `~/.codex` / `~/.gemini`，对工具输出中的密钥自动脱敏为 `[REDACTED:<Rule>]`。
 - **防写回污染（不可豁免）**：硬拦截把脱敏标记或网关占位符误写入源码文件的行为。
 - **误报豁免（opt-in）**：
-  - **行内标记**：在测试夹具等单行添加 `easydev-guard:allow`，仅豁免该行的写入凭据扫描与读取上下文脱敏。
+  - **行内标记**：在测试夹具等单行添加 `easydev-guard:allow`，仅豁免该行的写入固定前缀凭据扫描（`findFixedSecret`）与读取上下文密钥规则（`contextualSecret`，不对 `env-secret-assignment` 或固定前缀读取脱敏生效）。
   - **用户级忽略文件**：手工创建 `$DSH_HOME/easydev-guard-ignore`（可通过环境变量 `EASYDEV_GUARD_IGNORE_PATH` 覆盖），每行一条相对路径 glob（如 `fixtures/**`，支持 `#` 注释）。忽略文件放在仓库外部且禁止代理写入，防止仓库自授权绕过。
   - **硬不变量永不豁免**：`[REDACTED:<Rule>]` 写回拦截、网关占位符写回拦截、敏感路径拦截与固定前缀读取脱敏均不受上述豁免影响；每次豁免都会记入审计日志（`action: "waive"`）。
 - **JSONL 决策审计日志**：默认写入 `$DSH_HOME/cache/easydev/audit-events.jsonl`（可通过 `EASYDEV_AUDIT_LOG_PATH` 覆盖），单文件满 2 MiB 自动轮转保留最近 3 代（`.1`–`.3`）。记录 `guard`（`deny` / `withhold` / `redact` / `waive`）与 `routing`（候选尝试、切换次数与耗时）事件，绝不落盘原始提示词、文件内容或密钥原文。

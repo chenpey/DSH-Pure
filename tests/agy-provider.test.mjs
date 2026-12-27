@@ -230,7 +230,7 @@ test('2. startup failures return AGY_START_FAILED with info.runId, clean store a
   assert.equal(c2.length, 0)
 })
 
-test('3. deadline timeout marks timed_out, defers forceKill by 2x cancelGraceMs, and releases slot (F9)', async t => {
+test('3. deadline timeout marks timed_out, defers forceKill and dispose by cancelGraceMs, and releases slot (F9 / P2-1)', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const { provider, clients, agent } = setup(t, { clientBehavior: { cancelSettles: false } })
   const res = await provider.dispatchAgy({
@@ -246,9 +246,11 @@ test('3. deadline timeout marks timed_out, defers forceKill by 2x cancelGraceMs,
   assert.equal(waited.value.terminal, true)
   assert.equal(client.calls.cancel, 1)
   assert.equal(client.calls.forceKill, 0, 'deadline must not forceKill immediately; give cancel grace time')
+  assert.equal(client.calls.dispose, 0, 'deadline must defer dispose until cancelGraceMs elapses')
   assert.equal(provider.listActiveHandles().length, 0)
-  t.mock.timers.tick(10_000)
-  assert.equal(client.calls.forceKill, 1, 'forceKill fires after cancelGraceMs * 2 if still running')
+  t.mock.timers.tick(5_000)
+  assert.equal(client.calls.forceKill, 1, 'forceKill fires after cancelGraceMs if still running')
+  assert.equal(client.calls.dispose, 1, 'dispose fires with forceKill after cancelGraceMs')
 })
 
 test('4. wait dedup within 15s, dedup never masks terminal, and 16 KiB budget holds', async t => {
@@ -438,9 +440,13 @@ test('10. setModel matched=false produces warning and exposes effectModel/effect
   assert.ok(w.value.warnings.some(warning => warning.includes('模型档位未完全匹配')))
 })
 
-test('F3: hung setMode RPC during startup times out at deadline with AGY_START_FAILED and frees slot', async t => {
+test('F3: hung setMode RPC during startup times out at deadline with AGY_TIMEOUT, single settlement, and frees slot (P1-5)', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  const { provider, clients, store, agent } = setup(t, { clientBehavior: { setModeNeverResolves: true } })
+  const settledEvents = []
+  const { provider, clients, store, agent } = setup(t, {
+    clientBehavior: { setModeNeverResolves: true },
+    providerOptions: { onRunSettled: ev => settledEvents.push(ev) },
+  })
   const pendingDispatch = provider.dispatchAgy({
     agent, role: 'dev', mode: 'dev', roleCfg: { totalTimeoutSec: 60 }, args: {}, promptText: 'hang in setMode',
   })
@@ -450,10 +456,14 @@ test('F3: hung setMode RPC during startup times out at deadline with AGY_START_F
   t.mock.timers.tick(60_000)
   const res = await pendingDispatch
   assert.equal(res.isError, true)
-  assert.equal(res.error.info.code, 'AGY_START_FAILED')
+  assert.equal(res.error.info.code, 'AGY_TIMEOUT')
   assert.equal(provider.listActiveHandles().length, 0)
+  assert.equal(settledEvents.length, 0, 'startup timeout must not fire onRunSettled twice or alongside catch return')
+  assert.equal(store.records.get(res.runId).status, 'timed_out')
+  assert.equal(store.records.get(res.runId).errorCode, 'AGY_TIMEOUT')
+  assert.equal(clients[0].calls.dispose, 0, 'startup timeout defers dispose until cancelGraceMs')
+  t.mock.timers.tick(5_000)
   assert.ok(clients[0].calls.dispose >= 1)
-  assert.equal(store.records.get(res.runId).status, 'failed')
 })
 
 test('F7: setMode default pin verification fails non-default and warns on missing currentModeId', async t => {
@@ -1943,4 +1953,60 @@ test('O5: the real agy facade redacts denied command text before returning or pe
   const plain = await runOnce(harmlessCommand)
   assert.equal(plain.waited.value.lastDenied.target, harmlessCommand)
   assert.equal(plain.record.lastDeniedTarget, harmlessCommand)
+})
+
+test('P1-5 / P2-2 / S-B: startup cancel preserves AGY_CANCELED, research runId resolves, and empty-output runs refuse continue with errorMessage persisted', async t => {
+  // (a) P1-5: canceling during startup settles as canceled / AGY_CANCELED without firing onRunSettled.
+  const settledEvents = []
+  const { provider, clients, store, agent } = setup(t, {
+    clientBehavior: { setModeNeverResolves: true },
+    providerOptions: { onRunSettled: ev => settledEvents.push(ev) },
+  })
+  const pending = provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { totalTimeoutSec: 60 }, args: {}, promptText: 'cancel in setMode',
+  })
+  await nextTick()
+  const active = provider.listActiveHandles()
+  assert.equal(active.length, 1)
+  const cancelRes = await provider.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId: active[0].runId } })
+  assert.equal(cancelRes.value.status, 'canceled')
+  const dispatchRes = await pending
+  assert.equal(dispatchRes.isError, true)
+  assert.equal(dispatchRes.error.info.code, 'AGY_CANCELED')
+  assert.equal(store.records.get(dispatchRes.runId).status, 'canceled')
+  assert.equal(settledEvents.length, 0)
+  assert.ok(clients[0].calls.dispose >= 1)
+
+  // (b) P2-2: evicted agy-research-<uuid> runIds still resolve to the agy control plane.
+  const researchId = 'agy-research-00000000-0000-0000-0000-000000000000'
+  assert.deepEqual(provider.resolveTarget('parent-1', researchId), { matched: true, runId: researchId })
+
+  // (c) S-B: handleAgyContinue refuses runs failed with AGY_TOOL_DENIED or AGY_EMPTY_OUTPUT.
+  const sB = setup(t)
+  const deniedRun = await sB.provider.dispatchAgy({ agent: sB.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'rev' })
+  await nextTick()
+  sB.clients[0].finish('', { deniedPermissionCount: 1 })
+  const dw = await sB.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: deniedRun.value.runId } })
+  assert.equal(dw.value.errorCode, 'AGY_TOOL_DENIED')
+  const contDenied = await sB.provider.handleAgyContinue({ agent: sB.agent, args: { runId: deniedRun.value.runId, prompt: 'retry' } })
+  assert.equal(contDenied.isError, true)
+  assert.equal(contDenied.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+
+  const emptyRun = await sB.provider.dispatchAgy({ agent: sB.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'rev2' })
+  await nextTick()
+  sB.clients[1].finish('   ', { deniedPermissionCount: 0 })
+  const ew = await sB.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: emptyRun.value.runId } })
+  assert.equal(ew.value.errorCode, 'AGY_EMPTY_OUTPUT')
+  const contEmpty = await sB.provider.handleAgyContinue({ agent: sB.agent, args: { runId: emptyRun.value.runId, prompt: 'retry' } })
+  assert.equal(contEmpty.isError, true)
+  assert.equal(contEmpty.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+
+  // (d) S-B: startup failure persists errorMessage on store row and listRuns exposes it.
+  const startFail = setup(t, { clientBehavior: { startError: new Error('ACP handshake timed out') } })
+  const failedStart = await startFail.provider.dispatchAgy({ agent: startFail.agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'rev3' })
+  assert.equal(failedStart.isError, true)
+  assert.equal(startFail.store.records.get(failedStart.runId).errorMessage, 'ACP handshake timed out')
+  const snap = await startFail.provider.listRuns('parent-1')
+  const row = snap.history.find(item => item.runId === failedStart.runId)
+  assert.equal(row.errorMessage, 'ACP handshake timed out')
 })

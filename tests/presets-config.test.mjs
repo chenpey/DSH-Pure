@@ -164,7 +164,25 @@ test('buildCordisConfigSchema strictly validates every provider shape and never 
     natural() { return node({}) },
     union(list) { return node({ _union: list }) },
     intersect(list) { return node({ _intersect: list }) },
-    transform(inner, callback, preserve) { return node({ _inner: inner, _transform: callback, _preserve: preserve }) },
+    transform(inner, callback, preserve) {
+      const applyInnerDefaults = (val) => {
+        if (val && typeof val === 'object' && !Array.isArray(val) && inner?._fields) {
+          const filled = { ...val }
+          for (const [k, field] of Object.entries(inner._fields)) {
+            if (filled[k] === undefined && field && field._default !== undefined) {
+              filled[k] = field._default
+            }
+          }
+          return filled
+        }
+        return val
+      }
+      return node({
+        _inner: inner,
+        _transform: (val) => callback(applyInnerDefaults(val)),
+        _preserve: preserve,
+      })
+    },
   }
   const schema = buildCordisConfigSchema(Schema)
   assert.ok(schema)
@@ -180,9 +198,18 @@ test('buildCordisConfigSchema strictly validates every provider shape and never 
     assert.equal(roleNode._preserve, true, `role ${role} transform must not double-invoke its callback`)
     assert.ok(roleNode._default && typeof roleNode._default.provider === 'string', `role ${role} needs a default object`)
     assert.equal(Object.hasOwn(roleNode._default, 'runner'), false)
+    // P2-4: inner fields must not attach field-level `.default()` when Schema.transform is present,
+    // otherwise Schemastery injects e.g. model/totalTimeoutSec before validateRoleConfig runs and breaks provider switches.
+    assert.equal(roleNode._inner._fields.provider._default, undefined)
+    assert.equal(roleNode._inner._fields.model._default, undefined)
+    assert.equal(roleNode._inner._fields.totalTimeoutSec._default, undefined)
+    assert.equal(roleNode._inner._fields.reasoningEffort._default, undefined)
     assert.deepEqual(roleNode._inner._fields.reasoningEffort._union, EFFORTS)
     assert.equal(roleNode._transform({ provider: 'agy', model: '' }).provider, 'agy')
   }
+  assert.deepEqual(roleNodes.dev._transform({ provider: 'agy' }), {
+    provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200,
+  })
   const designNode = roleNodes.design
   assert.equal(typeof designNode._transform, 'function')
   assert.deepEqual(designNode._transform({ provider: 'agy', model: 'x' }), {

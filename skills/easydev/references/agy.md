@@ -16,9 +16,9 @@
 ## 权限与执行边界
 
 - **权限策略**：Host 强制钉死 ACP `mode: 'default'`，由 `session/request_permission` 回调裁决：
-  - 只读角色：拒绝 `edit`/`delete`/`move`；`execute` 仅放行 `plugin/guard/readonly-shell.js` 可证明只读（含 `rg --files`、常用 `git` 只读查看参数及尾部字面 `2>/dev/null`）且通过 `commandCheck` 的命令；
+  - 只读角色：拒绝 `edit`/`delete`/`move`；`execute` 始终仅放行 `plugin/guard/readonly-shell.js` 可证明只读（含 `rg --files`、常用 `git` 只读查看参数及尾部字面 `2>/dev/null`）且通过 `commandCheck` 的命令（macOS 下另叠加 `sandbox-exec` OS 只读沙箱作为写操作纵深防御）；
   - `dev`（`workspace-write`）：编辑须落在 `cwd` 内且（给定时）命中 `writeSet`，命令经 `commandCheck` 审核；`writeSet` 对 shell 写入仍为软约束；
-  - 工作区外路径、`fetch`、`BypassSandbox` 与未知工具一律拒绝。
+  - `read`/`search` 允许工作区及内置技能只读目录（`PACKAGE_ROOT/skills/`），其余工作区外路径、`fetch`、`BypassSandbox` 与未知工具一律拒绝。
 - **简报与降级**：派发 `review`/`design` 时在 brief 直接附变更文件列表与 `git diff --stat`（或精简 diff），减少只读角色用 shell 探路。`agy` CLI 不可用时按 [能力降级](workspace.md#能力降级与审查包) 处置或改配 DSH provider / `'inherit'`。**涉密或禁外发仓禁配 `agy`**。
 - **规格与并发**：`delegate_dev` / `delegate_review` 可传 `specRef`（`delegate_dev` 另支持 `writeSet`），Host 在 brief 头部注入约束；`agy` 与 DSH 子代理共享 `workflow.maxActiveShards` 在途硬上限，退避遵 [parallel.md](parallel.md#并行执行)。
 

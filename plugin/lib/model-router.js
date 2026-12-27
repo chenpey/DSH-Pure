@@ -209,19 +209,19 @@ export function resolveRouting({ roleConfig, models, nowMs, role }) {
  * off-peak `1-5 12:00-14:00,18:00-09:00` + `6-7 *`) from reporting a fake switch
  * at midnight when the same provider/model simply continues.
  */
-export function nextSwitchAt({ models, logicalModel, nowMs }) {
+export function nextSwitchAt({ models, logicalModel, nowMs, roleConfig = null }) {
   const modelDef = models && typeof models === 'object' && Object.hasOwn(models, logicalModel)
     ? models[logicalModel]
     : undefined
   if (!modelDef || !Number.isFinite(nowMs)) return null
   const entries = Array.isArray(modelDef.entries) ? modelDef.entries : []
   if (entries.length === 0) return null
-  // The resolved target is signed by the first available entry's binding.
-  // The Beijing wall clock is computed once per minute, not once per entry.
+  // The resolved target is signed by the first available entry's normalized binding
+  // so explicit defaults and omitted inherited fields produce the same signature.
   const signatureAt = ms => {
     const zoned = getZonedParts(ms)
     const first = entries.find(entry => matchEntry(entry, zoned))
-    return first ? bindingKeyOf(first) : ''
+    return first ? bindingKeyOf(bindingOf(first, roleConfig)) : ''
   }
   const start = Math.ceil(nowMs / MINUTE_MS) * MINUTE_MS
   // Baseline is the set available *now*: with the rounded-up minute as the
@@ -325,7 +325,7 @@ export function buildRoutingSummary(config, nowMs) {
         route: plan.trace.logicalModel,
         candidates: plan.trace.ordered.map(binding => ({ provider: binding.provider, model: binding.model })),
         resolved: plan.binding,
-        nextSwitchAt: nextSwitchAt({ models, logicalModel: plan.trace.logicalModel, nowMs }),
+        nextSwitchAt: nextSwitchAt({ models, logicalModel: plan.trace.logicalModel, nowMs, roleConfig: roleCfg }),
       }
     } catch (error) {
       routing[role] = { error: error instanceof Error ? error.message : String(error) }

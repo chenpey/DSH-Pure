@@ -260,16 +260,16 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             const baseCwdReal = storedWriteSetCwd ? resolveRealWithTail(storedWriteSetCwd) : execCwdReal
             const allowedReal = new Set()
             for (const entry of writeSet) {
-              const entryReal = resolveRealWithTail(resolve(baseCwdReal, entry))
-              if (isStrictlyInside(baseCwdReal, entryReal, { allowSame: false })) {
+              const entryReal = resolveRealWithTail(entry, { baseDir: baseCwdReal })
+              if (entryReal && isStrictlyInside(baseCwdReal, entryReal, { allowSame: false })) {
                 allowedReal.add(entryReal)
               } else if (!warnedEscapedEntries.has(entry)) {
                 warnedEscapedEntries.add(entry)
                 ctx.logger?.warn?.(`easydev role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
               }
             }
-            const targetReal = resolveRealWithTail(resolve(execCwdReal, rawPath.trim()))
-            if (!isStrictlyInside(baseCwdReal, targetReal, { allowSame: false })) {
+            const targetReal = resolveRealWithTail(rawPath.trim(), { baseDir: execCwdReal })
+            if (!targetReal || !isStrictlyInside(baseCwdReal, targetReal, { allowSame: false })) {
               return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
             }
             if (!allowedReal.has(targetReal)) {

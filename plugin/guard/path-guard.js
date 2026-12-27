@@ -20,16 +20,26 @@ export function cwdOf(exec) {
   return typeof cwd === 'string' && cwd.length > 0 ? cwd : process.cwd()
 }
 
-export function normalizePath(rawPath, cwd = process.cwd()) {
+export function expandHomePath(rawPath) {
   if (typeof rawPath !== 'string' || rawPath.length === 0) return undefined
-  let candidate = rawPath
-  if (candidate === '~' || candidate.startsWith('~/') || candidate.startsWith('~\\')) {
-    candidate = join(homedir(), candidate.slice(1))
-  } else if (candidate === '$HOME' || candidate.startsWith('$HOME/') || candidate.startsWith('$HOME\\')) {
-    candidate = join(homedir(), candidate.slice('$HOME'.length))
-  } else if (candidate === '${HOME}' || candidate.startsWith('${HOME}/') || candidate.startsWith('${HOME}\\')) {
-    candidate = join(homedir(), candidate.slice('${HOME}'.length))
+  if (rawPath === '~' || rawPath.startsWith('~/') || rawPath.startsWith('~\\')) {
+    return join(homedir(), rawPath.slice(1))
   }
+  if (rawPath === '$HOME' || rawPath.startsWith('$HOME/') || rawPath.startsWith('$HOME\\')) {
+    return join(homedir(), rawPath.slice('$HOME'.length))
+  }
+  if (rawPath === '${HOME}' || rawPath.startsWith('${HOME}/') || rawPath.startsWith('${HOME}\\')) {
+    return join(homedir(), rawPath.slice('${HOME}'.length))
+  }
+  if (/^%USERPROFILE%(?:$|[/\\])/iu.test(rawPath)) {
+    return join(homedir(), rawPath.slice('%USERPROFILE%'.length))
+  }
+  return rawPath
+}
+
+export function normalizePath(rawPath, cwd = process.cwd()) {
+  const candidate = expandHomePath(rawPath)
+  if (candidate === undefined) return undefined
   return isAbsolute(candidate) ? resolve(candidate) : resolve(cwd, candidate)
 }
 
@@ -156,42 +166,35 @@ function hitsResolvedGitDir(candidate, gitDir, allowSafeCredentialPaths) {
  * when the walk reaches the filesystem root), a failed `realpath` falls back to
  * a single raw `readlink` hop, capped at 16 hops.
  */
-export function resolvedPathWithSuffix(pathStr) {
-  return resolveRealWithTail(pathStr, { ignoreStatErrors: true, readlinkFallback: true, maxDepth: 16 })
-}
-
-function hasUnresolvableSymlink(pathStr) {
-  let current = pathStr
-  for (let depth = 0; depth < 32; depth++) {
-    try {
-      const st = lstatSync(current)
-      return st.isSymbolicLink()
-    } catch (err) {
-      if (err && (err.code === 'ELOOP' || err.code === 'EACCES' || err.code === 'EPERM')) return true
-    }
-    const parent = dirname(current)
-    if (parent === current) break
-    current = parent
-  }
-  return false
+export function resolvedPathWithSuffix(pathStr, options = {}) {
+  return resolveRealWithTail(pathStr, {
+    ...options,
+    ignoreStatErrors: true,
+    readlinkFallback: true,
+    maxDepth: 16,
+  })
 }
 
 export function isSensitivePath(rawPath, cwd = process.cwd(), pack = loadRulePack(), options = {}) {
   const allowSafeCredentialPaths = options.allowSafeCredentialPaths !== false
+  const expanded = expandHomePath(rawPath)
+  if (expanded === undefined) return false
   const normalized = normalizePath(rawPath, cwd)
   if (normalized === undefined) return false
   if (pathIsSensitive(normalized, pack, allowSafeCredentialPaths)) return true
-  const resolved = resolvedPathWithSuffix(normalized)
+  // Resolve left-to-right from the un-collapsed path so `link/..` expands `link` before `..`.
+  const resolved = resolvedPathWithSuffix(expanded, { baseDir: cwd })
   if (resolved === undefined) {
-    // Fail-closed when a symlink chain cannot be resolved (ELOOP / >16 hops).
-    if (hasUnresolvableSymlink(normalized)) return true
-  } else if (pathIsSensitive(resolved, pack, allowSafeCredentialPaths)) {
+    // Fail-closed when a symlink chain cannot be resolved (ELOOP / >16 hops / readlink error).
+    return true
+  }
+  if (pathIsSensitive(resolved, pack, allowSafeCredentialPaths)) {
     return true
   }
   const gitDir = resolveGitPointerDir(cwd)
   if (gitDir !== undefined) {
     if (hitsResolvedGitDir(normalized, gitDir, allowSafeCredentialPaths)) return true
-    if (resolved !== undefined && hitsResolvedGitDir(resolved, gitDir, allowSafeCredentialPaths)) return true
+    if (hitsResolvedGitDir(resolved, gitDir, allowSafeCredentialPaths)) return true
   }
   return false
 }

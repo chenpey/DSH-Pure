@@ -59,15 +59,27 @@ export function findBypassRequest(toolCall) {
   return null
 }
 
-export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, commandCheck, readOnlySandbox = false }) {
+export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [] }) {
   const cwdReal = resolveRealWithTail(cwd)
+  const extraReadRootReals = []
+  if (Array.isArray(extraReadRoots)) {
+    for (const root of extraReadRoots) {
+      if (typeof root !== 'string' || root.trim() === '') continue
+      try {
+        const real = resolveRealWithTail(root)
+        if (typeof real === 'string' && real !== '') extraReadRootReals.push(real)
+      } catch { /* ignore unresolvable extra read root */ }
+    }
+  }
   const hasWriteSet = Array.isArray(writeSet) && writeSet.length > 0
   const writeSetRel = new Set()
   if (hasWriteSet) {
     for (const entry of writeSet) {
       if (typeof entry !== 'string' || entry.trim() === '') continue
-      const targetReal = resolveRealWithTail(resolve(cwdReal, entry))
-      writeSetRel.add(relative(cwdReal, targetReal).split(sep).join('/'))
+      const targetReal = resolveRealWithTail(entry, { baseDir: cwdReal })
+      if (typeof targetReal === 'string' && targetReal !== '') {
+        writeSetRel.add(relative(cwdReal, targetReal).split(sep).join('/'))
+      }
     }
   }
 
@@ -76,10 +88,22 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
   // a strict descendant so the root (or its parent) can never be modified.
   const insideCwd = (rawPath, { allowSame = false } = {}) => {
     try {
-      const targetReal = resolveRealWithTail(resolve(cwdReal, rawPath))
+      const targetReal = resolveRealWithTail(rawPath, { baseDir: cwdReal })
+      if (typeof targetReal !== 'string' || targetReal === '') return { ok: false, targetReal: null }
       return { ok: isStrictlyInside(cwdReal, targetReal, { allowSame }), targetReal }
     } catch {
       return { ok: false, targetReal: null }
+    }
+  }
+
+  const insideExtraReadRoots = rawPath => {
+    if (extraReadRootReals.length === 0) return false
+    try {
+      const targetReal = resolveRealWithTail(rawPath, { baseDir: cwdReal })
+      if (typeof targetReal !== 'string' || targetReal === '') return false
+      return extraReadRootReals.some(root => isStrictlyInside(root, targetReal, { allowSame: true }))
+    } catch {
+      return false
     }
   }
 
@@ -102,9 +126,9 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
       if (rawPath === null) {
         return deny(`${kind} 缺少目标路径，拒绝${kind === 'read' ? '读取' : '搜索'}`, 'path_missing')
       }
-      return insideCwd(rawPath, { allowSame: true }).ok
-        ? allow('工作区内读取/搜索放行')
-        : deny(`禁止读取/搜索工作区外路径：${rawPath}`, 'path_outside_workspace')
+      if (insideCwd(rawPath, { allowSame: true }).ok) return allow('工作区内读取/搜索放行')
+      if (insideExtraReadRoots(rawPath)) return allow('内置技能只读目录读取/搜索放行')
+      return deny(`禁止读取/搜索工作区外路径：${rawPath}`, 'path_outside_workspace')
     }
 
     if (WRITE_KINDS.has(kind)) {
@@ -124,7 +148,10 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
       const cmd = toolCall?.rawInput?.CommandLine ?? toolCall?.args?.CommandLine
       if (typeof cmd !== 'string' || cmd.trim() === '') return deny('execute 缺少 CommandLine，拒绝执行', 'execute_missing_command')
       if (typeof commandCheck !== 'function') return deny('命令审核器不可用，fail-closed 拒绝执行', 'command_guard_unavailable')
-      if (canShell !== true && readOnlySandbox !== true) {
+      // Always enforce the strict read-only shell allowlist whenever `canShell !== true`:
+      // macOS `readOnlySandbox` (Seatbelt) blocks writes as OS-level defense-in-depth
+      // but does not restrict workspace reads or outbound network.
+      if (canShell !== true) {
         if (!isReadOnlyShellCommand(cmd, { cwd })) {
           return deny(
             canShell === false
@@ -134,11 +161,12 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
           )
         }
         const readonlyRejection = commandCheck(cmd, { cwd })
-        return readonlyRejection ? deny(String(readonlyRejection), 'command_guard_rejected') : allow('只读命令放行（通过命令安全检查）')
+        if (readonlyRejection) return deny(String(readonlyRejection), 'command_guard_rejected')
+        return allow(readOnlySandbox === true ? '只读命令放行（通过只读白名单、命令安全检查与 OS 只读沙箱）' : '只读命令放行（通过命令安全检查）')
       }
       const rejection = commandCheck(cmd, { cwd })
       if (rejection) return deny(String(rejection), 'command_guard_rejected')
-      return allow(readOnlySandbox === true && canShell !== true ? 'OS 只读沙箱生效，命令通过安全检查' : '命令通过安全检查')
+      return allow('命令通过安全检查')
     }
 
     if (kind === 'fetch') return deny('禁止 agy 发起网络 fetch 请求', 'fetch_denied')

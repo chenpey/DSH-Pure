@@ -580,3 +580,29 @@ test('route-breaker: tiered cooldowns, half-open recovery, fail-open, and canAtt
   breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' })
   assert.equal(breaker.snapshot()[breakerKeyOf(c)].cooldownUntil, beforeShorten)
 })
+
+test('P2-3: nextSwitchAt compares resolved bindings so explicit role effort and omitted inherited effort do not report a false switch', () => {
+  const models = {
+    logical: {
+      entries: [
+        { provider: 'magpie', model: 'same-model', reasoningEffort: 'high', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00']] },
+        { provider: 'magpie', model: 'same-model' },
+      ],
+    },
+  }
+  const roleConfig = { provider: 'auto', model: 'logical', reasoningEffort: 'high' }
+  assert.equal(
+    nextSwitchAt({ models, logicalModel: 'logical', nowMs: shanghaiMs(2024, 3, 4, 10), roleConfig }),
+    null,
+  )
+  // When the role's effort differs ('low'), the switch IS real at 12:00.
+  assert.equal(
+    nextSwitchAt({
+      models,
+      logicalModel: 'logical',
+      nowMs: shanghaiMs(2024, 3, 4, 10),
+      roleConfig: { provider: 'auto', model: 'logical', reasoningEffort: 'low' },
+    }),
+    shanghaiMs(2024, 3, 4, 12),
+  )
+})

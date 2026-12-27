@@ -24,6 +24,7 @@
  * instead, installed by `createUnifiedControlContentMiddleware`.
  */
 import { makeToolError } from './delegation-boundary.js'
+import { loadRulePack, sanitizeJson } from '../guard/rules.js'
 import { isRecord } from './shared.js'
 
 const CONTROL_TOOLS = new Set(['wait_agent', 'send_message', 'interrupt_agent', 'list_agents'])
@@ -69,13 +70,28 @@ function buildAgyWaitResult(exec, { aborted, timedOut, results, remaining, runni
  * already validated `value` untouched.
  */
 export function createUnifiedControlContentMiddleware() {
+  let cachedPack = null
+  const redactControlPayload = payload => {
+    if (!cachedPack) cachedPack = loadRulePack()
+    return sanitizeJson(payload, cachedPack.local).value
+  }
   return async (exec, result, next) => {
     const decision = await next()
     const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
     if (payload === undefined) return decision
     richPayloads.delete(exec)
     if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
-    const content = [{ type: 'text', text: JSON.stringify(payload) }]
+    let text
+    try {
+      text = JSON.stringify(redactControlPayload(payload))
+    } catch (error) {
+      cachedPack = null
+      text = JSON.stringify({
+        error: 'REDACTION_UNAVAILABLE',
+        message: `本地脱敏规则加载失败，已按 fail-closed 拦截控制面结果：${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
+    const content = [{ type: 'text', text }]
     return decision.additionalContexts === undefined
       ? { kind: 'accept', content }
       : { kind: 'accept', content, additionalContexts: decision.additionalContexts }

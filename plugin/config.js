@@ -388,12 +388,22 @@ export function buildCordisConfigSchema(Schema) {
   const hasTransform = typeof Schema.transform === 'function'
 
   const roleSchema = role => {
-    const base = Schema.object({
-      provider: def(Schema.string(), DEFAULT_CONFIG.roles[role].provider),
-      model: def(Schema.string(), DEFAULT_CONFIG.roles[role].model),
-      reasoningEffort: def(Schema.union(EFFORTS), DEFAULT_CONFIG.roles[role].reasoningEffort),
-      totalTimeoutSec: Schema.natural().min(30).max(7200),
-    })
+    // When Schema.transform is available, avoid field-level defaults on `base`:
+    // they would inject the role's original provider defaults (e.g. `model: 'inherit'`)
+    // before `validateRoleConfig` runs when a user edits YAML to switch providers.
+    const base = hasTransform
+      ? Schema.object({
+          provider: Schema.string(),
+          model: Schema.string(),
+          reasoningEffort: Schema.union(EFFORTS),
+          totalTimeoutSec: Schema.natural().min(30).max(7200),
+        })
+      : Schema.object({
+          provider: def(Schema.string(), DEFAULT_CONFIG.roles[role].provider),
+          model: def(Schema.string(), DEFAULT_CONFIG.roles[role].model),
+          reasoningEffort: def(Schema.union(EFFORTS), DEFAULT_CONFIG.roles[role].reasoningEffort),
+          totalTimeoutSec: Schema.natural().min(30).max(7200),
+        })
     const validated = hasTransform
       ? Schema.transform(base, value => validateRoleConfig(role, value), true)
       : base

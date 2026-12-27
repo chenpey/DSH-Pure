@@ -2,6 +2,30 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.30.4 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.30.3→0.30.4。无工具面、RPC 契约或配置键变更；集中修复命令/路径护栏绕过与 fail-open、只读 agy 权限边界、agy 启停生命周期与统一控制面脱敏，并校准配置 schema、路由摘要与文档口径。
+
+- **命令护栏**（`plugin/guard/command-guard.js`）：
+  - 规则包缺失/损坏/哈希不符时 `checkCommand` 改为 fail-closed 拒绝（此前静默跳过 `.env`、凭据路径与固定前缀密钥检查）。
+  - 全量环境变量导出的管道白名单（`isSafeEnvPipe`）拒绝导出段自身带非安全汇输出重定向，修复 `printenv > out.txt | grep "^PATH="`、`env >| out.txt | grep "^PATH="` 等把全部环境变量明文写入普通文件却因下游 `grep` 形状被放行的绕过（`2>/dev/null` 等安全汇仍放行）。
+  - 输出重定向目标（`>`/`>>`/`>|`/`N>`/`&>`/`&>>`/`>&word`/`<>`/`<>word`/`N<>word`）逐一校验 `envFile` 与 `isSensitivePath`（不做凭证路径放行），仅 `>&N`/`>&-` 与安全汇（`/dev/null` 等）放行；`splitOutsideQuotes` 不再把 `>|`（noclobber 覆盖重定向）当作管道切开，且 `stripRedirects`/`unwrapCommand` 统一以 `STANDALONE_REDIRECT_RE`/`ATTACHED_REDIRECT_RE` 把 `>|`（含 `1>|`/`2>|`/`>|word`）与其目标 token 一并剥离（避免 `printenv/env >| out.txt` 绕过全量环境变量导出护栏或 `rm -rf dist >| out.txt` 误拦）；修复 `echo x > .env`、`> .git/hooks/pre-commit`、`>&~/.dsh/easydev-guard-ignore`、`<> .env` 等绕过。
+- **符号链接与 `..` 路径解析**（`plugin/lib/shared.js`、`plugin/guard/path-guard.js`、`plugin/guard/readonly-shell.js`、`plugin/guard/waiver.js`、`plugin/lib/agy-permission.js`、`plugin/lib/delegation-boundary.js`、`plugin/lib/dsh-subagent-provider.js`）：`resolveRealWithTail` 改为自左向右逐段解析符号链接后再处理 `..`（含 Windows `\\?\`/UNC 前缀），文件工具敏感路径拦截、`rm -rf` 可重建目录判定、身份密钥 `-i` 位置校验、只读 shell 白名单 cwd 归属与 `easydev-guard-ignore` 豁免均改用真实路径并在解析失败/越界时 fail-closed；修复 `symlink/../target` 绕过。
+- **只读 agy 权限边界**（`plugin/lib/agy-permission.js`、`plugin/lib/agy-subagent-provider.js`、`plugin/lib/agy-acp-client.js`、`SpecDesign.md` §3.3、`skills/easydev/references/{agy,roles}.md`）：去掉 macOS `readOnlySandbox` 跳过 `readonly-shell.js` 白名单的例外，只读角色在所有平台先过只读白名单再经 `commandCheck`（macOS Seatbelt 仅作写操作纵深防御）；新增 `extraReadRoots` 允许只读角色 `read`/`search` 访问随包发布的 `skills/`，写操作仍限 cwd 与 writeSet。
+- **agy 运行生命周期**（`plugin/lib/agy-provider.js`）：
+  - 启动期超时/取消单路径收口（`handle.starting`），避免 `timed_out`/取消被 catch 覆写为 `AGY_START_FAILED`、丢句柄与对路由熔断器双重计数；用户取消返回 `AGY_CANCELED`，不触发 failover。
+  - `deadline` 超时保留 `cancelGraceMs` 宽限期后再 `forceKill`/`dispose`，晚到结算清理宽限定时器；`disposeAll` 清理宽限定时器。
+  - `AGY_RUN_ID_RE` 补齐 `research` 前缀（7 档一致），已回收/未知 `agy-research-*` 返回 `AGY_RUN_NOT_FOUND`。
+  - 启动期失败/超时持久化 `errorMessage` 并在历史记录透出；最新运行因 `AGY_TOOL_DENIED` / `AGY_EMPTY_OUTPUT` 失败的会话拒绝续聊。
+- **统一控制面脱敏**（`plugin/lib/unified-control.js`）：`wait_agent` / `send_message` / `interrupt_agent` 的 agy 富载荷在写入模型可见 `content` 前按规则包 `sanitizeJson`（覆盖嵌套字段），规则包不可用时 fail-closed 返回 `REDACTION_UNAVAILABLE`；修复此前绕过 `guard.js` 本地脱敏的问题。
+- **配置 schema 与路由摘要**（`plugin/config.js`、`plugin/lib/model-router.js`）：`roleSchema` 移除 `provider`/`model`/`reasoningEffort` 字段级默认，避免 Schemastery `Schema.transform` 在 `validateRoleConfig` 前注入跨 provider 默认（手改 profile YAML 切 provider 报错；省略 `provider` 的部分对象统一按 `validateRoleConfig` 的 `inherit` 处理）；`nextSwitchAt` 改用解析后的 binding 签名并接收 `roleConfig`，不再误报互补时段切换。
+- **技能账本**（`skills/easydev/scripts/ledger.py`）：按 `os.name == 'nt'` 切换 `msvcrt`/`fcntl` 文件锁（30s 超时、50ms 轮询），补 `O_BINARY`、无 `O_NOFOLLOW` 平台的 `islink` 回退、`os.replace` 的 Windows `PermissionError` 重试与 stdout/stderr UTF-8 配置。
+- **文档校准**：`README.md`（`easydev-guard:allow` 仅豁免写入固定前缀扫描与读取 `contextual-secret`，不豁免 `env-secret-assignment` 与固定前缀读取脱敏）、`skills/easydev/references/{triage,design}.md`（DSH 默认角色 `reasoningEffort: 'inherit'`，`high` 仅在省略字段时兜底）、`skills/easydev/references/{agy,roles}.md` 与 `SpecDesign.md` §3.3 只读 shell 边界口径。
+- **回归测试**：`tests/guard.test.mjs`、`tests/agy-permission.test.mjs`、`tests/agy-provider.test.mjs`、`tests/role-delegation.test.mjs`、`tests/model-router.test.mjs`、`tests/presets-config.test.mjs` 补对应断言（含 mock 模拟 Schemastery inner default 执行顺序、`>|` 的 `printenv/env >| out.txt` 拦截与 `rm -rf dist >| out.txt` 放行；`rm -rf` 逃逸用例改用非临时、非敏感系统目录 `/usr/share` 作为解析目标，避免 `tmpdir()` 被按设计视为可重建临时目录）。
+- **独立审查**：6 分片只读全仓审查 → 5 分片复审 → 1 次单次合并终审，共 3 轮；P1/P2 全部关闭，终审通过。
+- **版本**：`package.json`（0.30.3→0.30.4）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`node --test tests/*.test.mjs` 499 项全部通过；`node scripts/build-client.mjs --check` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 7 项通过（本机未安装 pytest，按 stdlib 直接调用）。
+
 ## 0.30.3 更新说明（2026-12-27）
 
 按小版本（修订）升级：`@local/easydev` 0.30.2→0.30.3。修复统一控制面 4 个工具的输出违反 DSH 严格输出 schema 导致 `INVALID_TOOL_OUTPUT`（`wait_agent` / `list_agents` / `send_message` / `interrupt_agent` 在 agy 路径上返回结果被宿主拒收、结果对主代理不可达），并修复 GitHub Actions 在本仓库 SHA-256 对象格式下 checkout 失败。

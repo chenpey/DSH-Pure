@@ -9,11 +9,15 @@
  *  - composes the agy prompt through `role-prompt.js`;
  *  - exposes the same per-parent-session `countActive` query as the DSH provider.
  */
+import { join } from 'node:path'
 import { createAgyProvider } from './agy-provider.js'
 import { canUseMacOsReadOnlySandbox } from './agy-acp-client.js'
 import { buildAgyPermissionPolicy } from './agy-permission.js'
+import { PACKAGE_ROOT } from './shared.js'
 import { checkCommand } from '../guard/command-guard.js'
 import { loadRulePack, redactText } from '../guard/rules.js'
+
+const BUNDLED_SKILLS_ROOT = join(PACKAGE_ROOT, 'skills')
 import { composeAgyFollowUp, composeAgyPrompt, composeAgyRecoveryPrompt, validateAgyStructuredShape } from './role-prompt.js'
 import {
   REVIEW_ROLES,
@@ -62,6 +66,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
         writeSet,
         commandCheck: checkCommand,
         readOnlySandbox,
+        extraReadRoots: [BUNDLED_SKILLS_ROOT],
       })
     },
     makeToolError,

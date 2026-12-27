@@ -7,7 +7,7 @@
 import { randomBytes } from 'node:crypto'
 import { chmodSync, lstatSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 /** Package root (the directory holding package.json). */
@@ -56,57 +56,112 @@ export function isStrictlyInside(parent, child, { allowSame = false } = {}) {
 }
 
 /**
- * Resolve the nearest existing ancestor of `targetPath` with `realpathSync`
- * and re-append the missing tail, so a not-yet-created path still compares
- * canonically (e.g. macOS `/var` vs `/private/var`).
+ * Resolve `targetPath` left-to-right one path segment at a time so any symlink
+ * is expanded BEFORE a following `..` is applied (preventing lexical
+ * `path.resolve` from collapsing `link/..` away). Non-existent tails are
+ * preserved canonically on top of the resolved existing prefix (e.g. macOS
+ * `/var` vs `/private/var`).
  *
  * Options:
- *  - `ignoreStatErrors`: treat every `lstat` failure as "missing" and return
- *    `undefined` when the walk reaches the filesystem root (guard semantics).
- *    Default: only `ENOENT` climbs, other errors throw, root returns the path.
- *  - `readlinkFallback`: when `realpathSync` fails, follow the raw `readlink`
- *    target once per recursion step (guard semantics).
- *  - `maxDepth`: cap the `readlink` recursion depth; past it the result is `undefined`
- *    (fail-closed, never the unverified raw target).
+ *  - `baseDir`: base directory when `targetPath` is relative (default `process.cwd()`).
+ *  - `ignoreStatErrors`: treat non-ENOENT `lstat` failures (except `ELOOP`) as
+ *    missing rather than throwing (guard semantics).
+ *  - `readlinkFallback`: retained for caller compatibility; symlink expansion
+ *    always uses `readlinkSync` left-to-right and returns `undefined` past
+ *    `maxDepth` instead of throwing.
+ *  - `maxDepth`: cap symlink expansions; past it returns `undefined` (when
+ *    `ignoreStatErrors` or `readlinkFallback` or finite `maxDepth`) or throws
+ *    `ELOOP` (fail-closed, never the unverified raw target).
  */
 export function resolveRealWithTail(targetPath, options = {}) {
-  const { ignoreStatErrors = false, readlinkFallback = false, maxDepth = Infinity } = options
-  return resolveRealAt(resolve(targetPath), 0)
+  const {
+    baseDir = undefined,
+    ignoreStatErrors = false,
+    readlinkFallback = false,
+    maxDepth = Infinity,
+  } = options
+  const maxLinks = Number.isFinite(maxDepth) ? maxDepth : 40
+  const failClosedUndefined = ignoreStatErrors || readlinkFallback || Number.isFinite(maxDepth)
 
-  function resolveRealAt(startPath, depth) {
-    if (depth > maxDepth) return undefined
-    let probe = startPath
-    const tail = []
-    for (;;) {
+  const splitRawSegments = raw => String(raw).split(/[/\\]+/u).filter(s => s.length > 0 && s !== '.')
+
+  const walk = (rawPath, startBase, state) => {
+    let current
+    let queue
+    if (isAbsolute(rawPath)) {
+      const root = parse(rawPath).root
+      current = root
+      queue = splitRawSegments(rawPath.slice(root.length))
+    } else {
+      const baseResolved = walk(startBase, process.cwd(), state)
+      if (baseResolved === undefined) return undefined
+      current = baseResolved
+      queue = splitRawSegments(rawPath)
+    }
+
+    while (queue.length > 0) {
+      const seg = queue.shift()
+      if (seg === '' || seg === '.') continue
+      if (seg === '..') {
+        current = dirname(current)
+        continue
+      }
+      const next = join(current, seg)
+      let st
       try {
-        lstatSync(probe)
-        break
+        st = lstatSync(next)
       } catch (error) {
-        if (!ignoreStatErrors && error?.code !== 'ENOENT') throw error
-        const parent = dirname(probe)
-        if (parent === probe) return ignoreStatErrors ? undefined : probe
-        tail.unshift(basename(probe))
-        probe = parent
+        if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') {
+          current = next
+          continue
+        }
+        if (error?.code === 'ELOOP') {
+          if (failClosedUndefined) return undefined
+          throw error
+        }
+        if (ignoreStatErrors) {
+          current = next
+          continue
+        }
+        throw error
       }
-    }
-    let resolved
-    try {
-      resolved = realpathSync(probe)
-    } catch (error) {
-      if (!readlinkFallback) throw error
-      try {
-        const targetPathRaw = readlinkSync(probe)
-        const nextPath = resolve(dirname(probe), targetPathRaw)
-        // Fail closed: a chain past `maxDepth` (or a walk that hits the filesystem root)
-        // yields `undefined` rather than the unverified raw target.
-        resolved = resolveRealAt(nextPath, depth + 1)
-        if (resolved === undefined) return undefined
-      } catch {
-        return undefined
+      if (st.isSymbolicLink()) {
+        state.links += 1
+        if (state.links > maxLinks) {
+          if (failClosedUndefined) return undefined
+          const loopErr = new Error(`Too many levels of symbolic links: ${next}`)
+          loopErr.code = 'ELOOP'
+          throw loopErr
+        }
+        let linkTarget
+        try {
+          linkTarget = readlinkSync(next)
+        } catch (error) {
+          if (failClosedUndefined) return undefined
+          throw error
+        }
+        // Windows junctions / symlinks often return verbatim `\\?\C:\...` or `\\?\UNC\...` targets.
+        if (linkTarget.startsWith('\\\\?\\UNC\\')) {
+          linkTarget = `\\\\${linkTarget.slice('\\\\?\\UNC\\'.length)}`
+        } else if (/^\\\\\?\\[A-Za-z]:\\/u.test(linkTarget)) {
+          linkTarget = linkTarget.slice(4)
+        }
+        if (isAbsolute(linkTarget)) {
+          const root = parse(linkTarget).root
+          current = root
+          queue = [...splitRawSegments(linkTarget.slice(root.length)), ...queue]
+        } else {
+          // Relative symlink target is resolved against the symlink's parent (`current`).
+          queue = [...splitRawSegments(linkTarget), ...queue]
+        }
+        continue
       }
+      current = next
     }
-    return tail.length > 0 ? join(resolved, ...tail) : resolved
+    return current
   }
+
+  return walk(String(targetPath), baseDir ?? process.cwd(), { links: 0 })
 }
 
 function syncSessionEvents(session) {

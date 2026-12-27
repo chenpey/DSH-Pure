@@ -19,7 +19,7 @@
  */
 import { readFileSync, statSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
-import { resolveDshHome } from '../lib/shared.js'
+import { isStrictlyInside, resolveDshHome, resolveRealWithTail } from '../lib/shared.js'
 
 export const INLINE_ALLOW_MARKER = 'easydev-guard:allow'
 export const GUARD_IGNORE_FILENAME = 'easydev-guard-ignore'
@@ -122,12 +122,18 @@ export function isPathGuardIgnored(filePath, cwd, options = {}) {
     : defaultGuardIgnorePath(options.env)
   const patterns = loadIgnorePatterns(ignorePath)
   if (patterns.length === 0) return false
-  const absCwd = resolve(cwd)
-  const absTarget = resolve(absCwd, filePath)
-  const rel = relative(absCwd, absTarget)
-  if (rel.length === 0 || rel === '..' || rel.startsWith(`..${sep}`) || rel.startsWith('../')) {
+  let realCwd
+  let realTarget
+  try {
+    realCwd = resolveRealWithTail(cwd)
+    realTarget = resolveRealWithTail(filePath, { baseDir: realCwd })
+  } catch {
     return false
   }
+  if (!realCwd || !realTarget || !isStrictlyInside(realCwd, realTarget, { allowSame: false })) {
+    return false
+  }
+  const rel = relative(realCwd, realTarget)
   const relPosix = rel.split(sep).join('/')
   return patterns.some(re => re.test(relPosix))
 }

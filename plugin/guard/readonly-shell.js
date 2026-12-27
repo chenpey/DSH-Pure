@@ -413,9 +413,10 @@ export function isReadOnlyShellCommand(command, { cwd } = {}) {
         // the path that runs (`cat -- -{a,/../..}/etc/passwd`).
         if (!token.quoted && /[*?[\]{}]/.test(value)) return false
         // A quoted, numeric, or plain path can still be a symlink pointing out of
-        // cwd (`cat escape-link/secret.txt`, `cat 1`), so realpath ownership is
-        // always checked.
-        const targetReal = resolveRealWithTail(resolve(cwd, value))
+        // cwd (`cat escape-link/secret.txt`, `cat sub/escape-link/../secret.txt`,
+        // `cat 1`), so realpath ownership is always checked left-to-right before
+        // collapsing `..`.
+        const targetReal = resolveRealWithTail(value, { baseDir: cwdReal })
         if (typeof targetReal !== 'string' || targetReal === '') return false
         if (!isStrictlyInside(cwdReal, targetReal, { allowSame: true })) return false
       }

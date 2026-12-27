@@ -1575,14 +1575,9 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   assert.equal(typeof policy, 'function')
   assert.equal(policy({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls' } }).action, 'allow', 'F6: provably read-only shell allowed for agy readonly roles')
-  if (factoryOpts[0].readOnlySandbox) {
-    // Under macOS Seatbelt OS read-only sandbox, non-destructive commands pass policy (kernel blocks cwd writes),
-    // while BypassSandbox and commandCheck-rejected commands remain denied.
-    assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'allow')
-    assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls', BypassSandbox: true } }).action, 'deny')
-  } else {
-    assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'deny')
-  }
+  // P1-6: readonly shell allowlist is always enforced regardless of OS readOnlySandbox.
+  assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'deny')
+  assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls', BypassSandbox: true } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'rm -rf src' } }).action, 'deny')
 
   const rec = await store.getAgyRun(res.value.runId)
@@ -3319,4 +3314,32 @@ test('audit regressions: idempotent interrupt preserves uncollected agy result (
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
   }
+})
+
+test('P1-7: createUnifiedControlContentMiddleware redacts secrets in wait_agent agy payloads before returning content', async t => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware()
+  const parent = { id: 'sess-p1-7', session: { id: 'sess-p1-7', header: { cwd: process.cwd() }, events: [] } }
+
+  const started = await delegation.dispatchRole(parent, 'design', { prompt: 'Design with secret output' })
+  assert.equal(started.isError, false)
+  const fakeGhToken = 'ghp_' + 'a'.repeat(36)
+  clients[0].finish(`summary with ${fakeGhToken}`)
+  await new Promise(r => setTimeout(r, 15))
+
+  const exec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const res = await middleware(exec, async () => ({ isError: false, value: { timedOut: true } }))
+  const decision = await contentMiddleware(exec, res, async () => ({ kind: 'accept' }))
+  assert.equal(decision.kind, 'accept')
+  assert.equal(decision.content[0].text.includes(fakeGhToken), false, 'raw secret must be redacted from wait_agent agy content')
+  assert.match(decision.content[0].text, /\[REDACTED:GitHub Token\]/u)
 })

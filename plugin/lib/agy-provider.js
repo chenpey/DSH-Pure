@@ -428,10 +428,14 @@ export function createAgyProvider(options = {}) {
     try { Promise.resolve(client?.dispose?.()).catch(() => {}) } catch { /* best-effort */ }
   }
 
-  const settle = (handle, forcedStatus = null, extraWarning = null) => {
+  const settle = (handle, forcedStatus = null, extraWarning = null, { deferDispose = false } = {}) => {
     if (isSettled(handle)) return
     clearTimeout(handle.deadlineTimer)
     handle.deadlineTimer = null
+    if (!deferDispose && handle.forceKillTimer !== null) {
+      clearTimeout(handle.forceKillTimer)
+      handle.forceKillTimer = null
+    }
     handle.status = forcedStatus ?? handle.overrideStatus ?? 'completed'
     handle.settledAt = now()
     const lastDenied = lastDeniedEventOf(handle)
@@ -463,8 +467,9 @@ export function createAgyProvider(options = {}) {
     if (handle.mode === 'design' && handle.status === 'completed') handle.result.nextRequiredStep = 'delegate_review(stage:"design")'
     else if (handle.mode === 'dev') handle.result.nextRequiredStep = 'delegate_review(stage:"dev")'
 
-    // Release the child process once all payload fields are computed.
-    disposeClient(handle.client)
+    // Release the child process once all payload fields are computed, unless
+    // deferred to allow a graceful `session/cancel` window before forceKill.
+    if (!deferDispose) disposeClient(handle.client)
     releaseSession(handle.sessionKey, handle.sessionClaim)
 
     // Release the shard slot immediately at terminal settlement, while keeping
@@ -581,6 +586,7 @@ export function createAgyProvider(options = {}) {
       effectModel: null, effectThoughtLevel: null,
       warnings: [], overrideStatus: null, cancelRequested: false, failureCode: null,
       hasSpecRef: effectiveHasSpecRef, deadlineTimer: null, forceKillTimer: null,
+      starting: true,
       rejectStartupDeadline,
       // Continuation state: `acpSessionId` is what follow-up rounds resume, and
       // `round` / `continuedFrom` record which follow-up round this run is.
@@ -614,16 +620,22 @@ export function createAgyProvider(options = {}) {
       if (isSettled(handle)) return
       handle.overrideStatus = 'timed_out'
       try { handle.client.cancel() } catch { /* best-effort */ }
-      // Let the client's own cancelGraceMs escalation run; only forceKill if the
-      // child still has not exited after 2x cancelGraceMs.
+      const timeoutError = new Error(`agy 启动/运行超过 deadline（${timeoutSec}s）`)
+      timeoutError.code = 'AGY_TIMEOUT'
+      if (handle.starting) {
+        // Startup timeout is finalized on a single path in the catch block
+        // below so status, store, and circuit-breaker accounting never double-fire.
+        handle.rejectStartupDeadline?.(timeoutError)
+        return
+      }
+      // Defer disposeClient until cancelGraceMs elapses so `session/cancel`
+      // gets a real grace window before forceKill + dispose.
       handle.forceKillTimer = unrefTimer(setTimeout(() => {
         handle.forceKillTimer = null
         try { handle.client.forceKill() } catch { /* best-effort */ }
-      }, cancelGraceMs * 2))
-      settle(handle, 'timed_out')
-      const timeoutError = new Error(`agy 启动/运行超过 deadline（${timeoutSec}s）`)
-      timeoutError.code = 'AGY_TIMEOUT'
-      handle.rejectStartupDeadline?.(timeoutError)
+        disposeClient(handle.client)
+      }, cancelGraceMs))
+      settle(handle, 'timed_out', null, { deferDispose: true })
     }, deadlineMs))
 
     try {
@@ -656,8 +668,10 @@ export function createAgyProvider(options = {}) {
         })(),
         startupDeadlinePromise,
       ])
+      handle.starting = false
       handle.rejectStartupDeadline = null
     } catch (error) {
+      handle.starting = false
       handle.rejectStartupDeadline = null
       clearTimeout(handle.deadlineTimer)
       handle.deadlineTimer = null
@@ -665,11 +679,68 @@ export function createAgyProvider(options = {}) {
         clearTimeout(handle.forceKillTimer)
         handle.forceKillTimer = null
       }
+      const msg = error instanceof Error ? error.message : String(error)
+      const code = error?.code ? ` (${error.code})` : ''
+      const safeMsg = safeText(msg)
+      const attachRunId = (errResult) => {
+        if (errResult && typeof errResult === 'object') {
+          if (errResult.error && typeof errResult.error === 'object') {
+            errResult.error.info = { ...(errResult.error.info ?? {}), runId }
+          } else {
+            errResult.info = { runId }
+          }
+          errResult.runId = runId
+        }
+        return errResult
+      }
+      // User-requested cancel during startup must stay `canceled` / `AGY_CANCELED`
+      // so auto-routing does not treat it as a provider failure or trip the breaker.
+      if (handle.cancelRequested || handle.overrideStatus === 'canceled' || error?.code === 'AGY_CANCELED') {
+        if (!isSettled(handle)) {
+          handle.status = 'canceled'
+          handle.settledAt = now()
+          handle.result = buildPayload(handle)
+          disposeClient(client)
+          releaseSession(handle.sessionKey, handle.sessionClaim)
+          try {
+            await store.updateAgyRun(runId, { status: 'canceled', endedAt: handle.settledAt })
+          } catch { /* best-effort cleanup */ }
+          handle.resolveSettled(handle.result)
+        }
+        handles.delete(runId)
+        return attachRunId(makeToolError('agy 启动已被取消', 'AGY_CANCELED'))
+      }
+      // Startup timeout: single settlement path (no onRunSettled double-count).
+      if (error?.code === 'AGY_TIMEOUT' || handle.overrideStatus === 'timed_out') {
+        if (!isSettled(handle)) {
+          handle.status = 'timed_out'
+          handle.failureCode = 'AGY_TIMEOUT'
+          handle.settledAt = now()
+          handle.result = buildPayload(handle)
+          releaseSession(handle.sessionKey, handle.sessionClaim)
+          handle.forceKillTimer = unrefTimer(setTimeout(() => {
+            handle.forceKillTimer = null
+            try { client.forceKill() } catch { /* best-effort */ }
+            disposeClient(client)
+          }, cancelGraceMs))
+          try {
+            await store.updateAgyRun(runId, {
+              status: 'timed_out',
+              endedAt: handle.settledAt,
+              errorCode: 'AGY_TIMEOUT',
+              ...(safeMsg ? { errorMessage: safeMsg } : {}),
+            })
+          } catch { /* best-effort cleanup */ }
+          handle.resolveSettled(handle.result)
+        }
+        handles.delete(runId)
+        const failurePrefix = continueFrom ? 'agy 续聊超时' : 'agy 启动超时'
+        return attachRunId(makeToolError(`${failurePrefix}：${msg}${code}`, 'AGY_TIMEOUT'))
+      }
       handle.status = 'failed'
       handles.delete(runId)
       disposeClient(client)
-      const msg = error instanceof Error ? error.message : String(error)
-      const code = error?.code ? ` (${error.code})` : ''
+      releaseSession(handle.sessionKey, handle.sessionClaim)
       // A resumed session that agy no longer knows is a distinct, actionable
       // failure (re-dispatch instead of retrying the follow-up). A fresh
       // dispatch keeps AGY_START_FAILED so routed failover still applies.
@@ -677,19 +748,15 @@ export function createAgyProvider(options = {}) {
         ? 'AGY_SESSION_NOT_FOUND'
         : 'AGY_START_FAILED'
       try {
-        await store.updateAgyRun(runId, { status: 'failed', endedAt: now(), errorCode: failureCode })
+        await store.updateAgyRun(runId, {
+          status: 'failed',
+          endedAt: now(),
+          errorCode: failureCode,
+          ...(safeMsg ? { errorMessage: safeMsg } : {}),
+        })
       } catch { /* best-effort cleanup */ }
       const failurePrefix = continueFrom ? 'agy 续聊失败' : 'agy 启动失败'
-      const errResult = makeToolError(`${failurePrefix}：${msg}${code}`, failureCode)
-      if (errResult && typeof errResult === 'object') {
-        if (errResult.error && typeof errResult.error === 'object') {
-          errResult.error.info = { ...(errResult.error.info ?? {}), runId }
-        } else {
-          errResult.info = { runId }
-        }
-        errResult.runId = runId
-      }
-      return errResult
+      return attachRunId(makeToolError(`${failurePrefix}：${msg}${code}`, failureCode))
     }
 
     const canAttemptReadOnlyShellRecovery = (stopStatus, lastDenied) => stopStatus === 'completed'
@@ -800,7 +867,14 @@ export function createAgyProvider(options = {}) {
       .then(() => client.prompt(promptText))
       .then(
         result => {
-          if (isSettled(handle)) return
+          if (isSettled(handle)) {
+            if (handle.forceKillTimer !== null) {
+              clearTimeout(handle.forceKillTimer)
+              handle.forceKillTimer = null
+              disposeClient(client)
+            }
+            return
+          }
           // Keep only this round's text (a resumed session's replay lands in the
           // client accumulator, never in this delta).
           handle.roundText = typeof result?.text === 'string' ? result.text : null
@@ -815,7 +889,14 @@ export function createAgyProvider(options = {}) {
           settle(handle, handle.overrideStatus ?? stopStatus, extra)
         },
         error => {
-          if (isSettled(handle)) return
+          if (isSettled(handle)) {
+            if (handle.forceKillTimer !== null) {
+              clearTimeout(handle.forceKillTimer)
+              handle.forceKillTimer = null
+              disposeClient(client)
+            }
+            return
+          }
           if (!handle.cancelRequested && !handle.overrideStatus && typeof error?.code === 'string' && error.code.trim() !== '') {
             handle.failureCode = error.code.trim()
           }
@@ -933,6 +1014,11 @@ export function createAgyProvider(options = {}) {
     handle.cancelRequested = true
     handle.overrideStatus = 'canceled'
     try { handle.client.cancel() } catch { /* best-effort */ }
+    if (handle.starting && typeof handle.rejectStartupDeadline === 'function') {
+      const cancelError = new Error('agy 启动已被取消')
+      cancelError.code = 'AGY_CANCELED'
+      handle.rejectStartupDeadline(cancelError)
+    }
     const graceTimer = cancellableSleep(cancelGraceMs)
     try {
       await Promise.race([handle.settled, graceTimer.promise])
@@ -1042,6 +1128,7 @@ export function createAgyProvider(options = {}) {
           : {}),
         ...(Number.isFinite(record.toolCallCount) ? { toolCallCount: record.toolCallCount } : {}),
         ...(Number.isFinite(record.deniedPermissionCount) ? { deniedPermissionCount: record.deniedPermissionCount } : {}),
+        ...(typeof record.errorMessage === 'string' && record.errorMessage !== '' ? { errorMessage: record.errorMessage } : {}),
         ...(typeof record.lastDeniedTarget === 'string' && record.lastDeniedTarget !== '' ? { lastDeniedTarget: record.lastDeniedTarget } : {}),
         ...(typeof record.lastDeniedReason === 'string' && record.lastDeniedReason !== '' ? { lastDeniedReason: record.lastDeniedReason } : {}),
         ...(record.autoRecovered === true ? { autoRecovered: true } : {}),
@@ -1127,6 +1214,12 @@ export function createAgyProvider(options = {}) {
       if (handle.acpSessionId !== acpSessionId) continue
       if ((handle.round ?? 1) > (latest.round ?? 1)) latest = handle
     }
+    if (latest.status === 'failed' && (latest.failureCode === 'AGY_TOOL_DENIED' || latest.failureCode === 'AGY_EMPTY_OUTPUT')) {
+      return makeToolError(
+        `该 agy 运行因 ${latest.failureCode} 空输出失败，ACP 会话状态不可可靠续聊，请重新派发对应角色工具`,
+        'AGY_CONTINUE_UNAVAILABLE',
+      )
+    }
     let roleCfg
     try {
       roleCfg = typeof roleConfigFor === 'function' ? (roleConfigFor(latest.role, { model: latest.model }) ?? {}) : {}
@@ -1191,7 +1284,7 @@ export function createAgyProvider(options = {}) {
    * so evicted/unknown agy ids report AGY_RUN_NOT_FOUND instead of falling
    * through to DSH.
    */
-  const AGY_RUN_ID_RE = /^agy-(?:design|dev|review|scout|design-review|standalone-review)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
+  const AGY_RUN_ID_RE = /^agy-(?:design|dev|review|scout|research|design-review|standalone-review)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu
 
   const resolveTarget = (parentSessionId, agentRef) => {
     if (typeof agentRef !== 'string') return { matched: false }
@@ -1393,6 +1486,10 @@ export function createAgyProvider(options = {}) {
 
   const disposeAll = () => {
     for (const handle of handles.values()) {
+      if (handle.forceKillTimer !== null) {
+        clearTimeout(handle.forceKillTimer)
+        handle.forceKillTimer = null
+      }
       if (isSettled(handle)) {
         disposeClient(handle.client)
         continue

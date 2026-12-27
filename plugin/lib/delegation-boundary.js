@@ -102,8 +102,8 @@ export function resolveWorkspaceCwd(agent, rawCwd) {
   }
   try {
     const sessionReal = resolveRealWithTail(sessionCwd)
-    const requestedReal = resolveRealWithTail(resolve(sessionCwd, rawCwd.trim()))
-    if (!isStrictlyInside(sessionReal, requestedReal, { allowSame: true })) {
+    const requestedReal = resolveRealWithTail(rawCwd.trim(), { baseDir: sessionReal })
+    if (!requestedReal || !isStrictlyInside(sessionReal, requestedReal, { allowSame: true })) {
       return { ok: false, reason: 'Requested cwd escapes active session workspace' }
     }
     return { ok: true, cwd: requestedReal }
@@ -146,7 +146,7 @@ export function resolveWriteSet(workspaceCwd, rawWriteSet) {
     }
     let targetReal
     try {
-      targetReal = resolveRealWithTail(resolve(workspaceReal, trimmed))
+      targetReal = resolveRealWithTail(trimmed, { baseDir: workspaceReal })
     } catch (error) {
       return { ok: false, reason: `Invalid writeSet path: ${error instanceof Error ? error.message : String(error)}` }
     }
@@ -187,7 +187,7 @@ export function findWriteSetConflicts(incomingPaths, incomingCwd, activeEntries)
     try {
       incomingCanonical.push({
         raw,
-        real: norm(resolveRealWithTail(resolve(incomingBase, raw))),
+        real: norm(resolveRealWithTail(raw, { baseDir: incomingBase })),
       })
     } catch {
       // Unresolvable incoming path is rejected by resolveWriteSet; skip defensively here.
@@ -206,7 +206,7 @@ export function findWriteSetConflicts(incomingPaths, incomingCwd, activeEntries)
     for (const activeRaw of active.writeSet) {
       let activeReal
       try {
-        activeReal = norm(resolveRealWithTail(resolve(activeBase, activeRaw)))
+        activeReal = norm(resolveRealWithTail(activeRaw, { baseDir: activeBase }))
       } catch {
         continue
       }

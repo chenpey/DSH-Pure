@@ -2380,3 +2380,116 @@ test('createAuditLog rotates multiple backup generations, recovers from deleted 
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('P1-1: checkCommand fails closed when rule pack is missing or null', () => {
+  const reason = checkCommand('echo hi', { cwd: ROOT, pack: null })
+  assert.equal(typeof reason, 'string')
+  assert.match(reason, /fail-closed/u)
+})
+
+test('P1-2: checkCommand blocks output redirection into .env, .git/hooks, and guard-ignore while allowing /dev/null and fd dupes', () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-redir-guard-'))
+  const ignoreFile = join(dir, 'user-dsh', 'easydev-guard-ignore')
+  const prevIgnore = process.env.EASYDEV_GUARD_IGNORE_PATH
+  try {
+    mkdirSync(join(dir, '.git', 'hooks'), { recursive: true })
+    mkdirSync(dirname(ignoreFile), { recursive: true })
+    writeFileSync(ignoreFile, '')
+    process.env.EASYDEV_GUARD_IGNORE_PATH = ignoreFile
+    const opts = { cwd: dir, pack }
+
+    for (const blocked of [
+      'echo x > .env',
+      'echo x >> .env.local',
+      'echo x >| .git/hooks/pre-commit',
+      'echo x 2> .git/config',
+      `echo '**' > ${ignoreFile}`,
+      'echo x &> ~/.ssh/id_rsa',
+      'echo x >&.env',
+      'echo x >& .env',
+      'echo x >&.git/hooks/pre-commit',
+      `echo '**' >&${ignoreFile}`,
+      'echo x <> .env',
+      'echo x <>.env',
+      'exec 3<>.env',
+      // `>|` (noclobber override) must swallow its target token just like `>`
+      'printenv >| out.txt',
+      'env >| out.txt',
+      // an output redirect on the dumping stage steals stdout before the pipe, so a
+      // `grep "^PATH="` tail must not whitelist a full environment dump
+      'printenv >| out.txt | grep "^PATH="',
+      'env >| out.txt | grep "^PATH="',
+      'env > out.txt | grep "^PATH="',
+    ]) {
+      const reason = checkCommand(blocked, opts)
+      assert.equal(typeof reason, 'string', `expected block for: ${blocked}`)
+      assert.ok(reason.length > 0)
+    }
+
+    for (const allowed of [
+      'echo ok > /dev/null',
+      'echo ok 2>/dev/null',
+      'echo ok 2>&1',
+      'echo ok >&2',
+      'echo ok >&-',
+      'echo ok > out.txt',
+      'rm -rf dist >| out.txt',
+      'env 2>/dev/null | grep "^PATH="',
+    ]) {
+      assert.equal(checkCommand(allowed, opts), undefined, `expected allow for: ${allowed}`)
+    }
+  } finally {
+    if (prevIgnore === undefined) delete process.env.EASYDEV_GUARD_IGNORE_PATH
+    else process.env.EASYDEV_GUARD_IGNORE_PATH = prevIgnore
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P1-4 & P2-5: symlink + .. escapes cannot bypass isSensitivePath, rm disposable-dir check, or isPathGuardIgnored', () => {
+  const pack = loadRulePack()
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-symlink-dotdot-'))
+  const ignoreFile = join(dir, 'user-dsh', 'easydev-guard-ignore')
+  const prevIgnore = process.env.EASYDEV_GUARD_IGNORE_PATH
+  try {
+    const ws = join(dir, 'ws')
+    const sshSub = join(dir, '.ssh', 'sub')
+    const outside = join(dir, 'outside')
+    mkdirSync(join(ws, 'dist'), { recursive: true })
+    mkdirSync(join(ws, 'fixtures'), { recursive: true })
+    mkdirSync(join(ws, 'important'), { recursive: true })
+    mkdirSync(sshSub, { recursive: true })
+    mkdirSync(outside, { recursive: true })
+    mkdirSync(dirname(ignoreFile), { recursive: true })
+    writeFileSync(join(dir, '.ssh', 'id_rsa'), 'key\n')
+    writeFileSync(join(outside, 'secret.txt'), 'secret\n')
+    writeFileSync(ignoreFile, 'fixtures/**\n')
+    process.env.EASYDEV_GUARD_IGNORE_PATH = ignoreFile
+
+    // Link inside ws -> dir/.ssh/sub; lexically `ws/link/../id_rsa` looks like `ws/id_rsa`,
+    // but kernel resolves to `dir/.ssh/id_rsa`.
+    symlinkSync(sshSub, join(ws, 'link'))
+    assert.equal(isSensitivePath('link/../id_rsa', ws, pack), true)
+
+    // Link inside disposable `dist` escaping to a non-temp system dir: `rm -rf dist/link/../share`
+    // lexically looks like `dist/share` (disposable), but resolves to `/usr/share`, which is not
+    // a temp/rebuildable target and must be blocked. (A target under `tmpdir()` would be treated
+    // as disposable by design on both macOS `/var/folders/.../T` and Linux `/tmp`.)
+    symlinkSync('/usr/share', join(ws, 'dist', 'link'))
+    const rmReason = checkCommand('rm -rf dist/link/../share', { cwd: ws, pack })
+    assert.equal(typeof rmReason, 'string')
+    assert.match(rmReason, /拒绝递归删除非临时/u)
+
+    // Symlink inside ignored `fixtures/` pointing outside workspace must not be waived.
+    symlinkSync(outside, join(ws, 'fixtures', 'escape'))
+    assert.equal(isPathGuardIgnored(join(ws, 'fixtures', 'escape', 'secret.txt'), ws), false)
+    assert.equal(isPathGuardIgnored(join(ws, 'fixtures', 'local.js'), ws), true)
+
+    // Windows %USERPROFILE% expansion hits sensitive home credential directories.
+    assert.equal(isSensitivePath('%USERPROFILE%\\.ssh\\id_rsa', ws, pack), true)
+  } finally {
+    if (prevIgnore === undefined) delete process.env.EASYDEV_GUARD_IGNORE_PATH
+    else process.env.EASYDEV_GUARD_IGNORE_PATH = prevIgnore
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
