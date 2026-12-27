@@ -13,12 +13,18 @@
  * (`dshCatalog` + `agyCatalog`) — no provider id is hardcoded here. The
  * 「添加条目」row picks one of those `provider/model` pairs and pre-fills the
  * provider's off-peak window from `client/provider-discounts.ts`, then writes
- * the generated line(s) into the rule text (still freely editable there). The
- * pick is card-local state: only 「+ 添加条目」 puts it into the rule text and
- * therefore into the saved config, so the row says whether the current pick is
- * already in the rule text instead of no-op'ing silently. Cards are keyed by a
+ * the generated line(s) into the rule text (still freely editable there).
+ * 「+ 添加条目」 writes the pick into the rule text right away; a pick the user
+ * chose but never added is reported up (`onPickChange`) so Save folds it in
+ * instead of storing the previous rules unchanged, and the row says whether the
+ * current pick is already in the rule text. A pick is consumed as soon as its
+ * line is in the rule text (`pickStaged`), so a line deleted from the text
+ * afterwards is never written back by the next save; `pickEpoch` resets the row
+ * when the parent drops its staged picks (「重新加载」). Cards are keyed by a
  * stable internal id, so renaming a route never remounts it (which would reset
- * that pick and drop the input focus mid-interaction).
+ * that pick and drop the input focus mid-interaction). Every rule-draft write
+ * resolves a pending route-name edit first (`commitName`), so a click that
+ * triggers the name blur can never write the draft under the pre-rename name.
  *
  * The rule textarea text is owned by `RoleModelSettings` (`drafts`), so a
  * half-typed line still counts as an unsaved change and gates Save.
@@ -46,7 +52,14 @@ export interface ModelRoutingSettingsProps {
   agyCatalog: any[]
   /** Rule textarea drafts keyed by route name (`RoleModelSettings` owns them). */
   drafts: Record<string, string>
+  /** Bumped when the parent drops its staged picks (「重新加载」). */
+  pickEpoch: number
   onDraftChange: (name: string, text: string) => void
+  /**
+   * The card's current 「添加条目」 pick as generated rule lines (`''` = nothing
+   * staged). Save folds it into the rule text, so a pick can never be dropped.
+   */
+  onPickChange: (name: string, staged: string) => void
   /** Rename a route and carry its rule draft along; `false` when the name is taken. */
   onRenameRoute: (from: string, to: string) => boolean
   onChange: (nextModels: LogicalModelsConfig) => void
@@ -139,7 +152,10 @@ interface RouteCardProps {
   issues: RoutingIssue[]
   providerOptions: RoutingProviderOption[]
   drafts: Record<string, string>
+  /** Bumped by 「重新加载」: reset the row's pick instead of leaving it stale. */
+  pickEpoch: number
   onDraftChange: (name: string, text: string) => void
+  onPickChange: (name: string, staged: string) => void
   onRename: (nextName: string) => boolean
   onDelete: () => void
 }
@@ -150,7 +166,9 @@ function RouteCard({
   issues,
   providerOptions,
   drafts,
+  pickEpoch,
   onDraftChange,
+  onPickChange,
   onRename,
   onDelete,
 }: RouteCardProps) {
@@ -160,11 +178,20 @@ function RouteCard({
   // 「添加条目」的选择：空串 = 还没手动选过，回退到当前目录的第一项。
   const [pickProvider, setPickProvider] = useState('')
   const [pickModel, setPickModel] = useState('')
+  // `true` once the user changed either select, until that pick reaches the rule
+  // text (see `stagedPick` below).
+  const [pickStaged, setPickStaged] = useState(false)
+  // Last name this card already asked the parent to commit: the blur handler
+  // and a click that triggers that blur can both run before the rename renders.
+  const acceptedRenameRef = useRef<string | null>(null)
   // The card keeps one React key across a rename (see `routeKey` in
   // `ModelRoutingSettings`), so the committed name can change under it — keep
   // the draft in sync (e.g. it was trimmed on commit). Typing never changes
   // `name`, so this cannot fight the input.
-  useEffect(() => { setNameDraft(name); setNameHint(null) }, [name])
+  useEffect(() => { setNameDraft(name); setNameHint(null); acceptedRenameRef.current = null }, [name])
+  // 「重新加载」 drops the parent's staged picks: reset the row so the card and
+  // the staged state can never disagree about what a save would write.
+  useEffect(() => { setPickProvider(''); setPickModel(''); setPickStaged(false) }, [pickEpoch])
   const current = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}
   const entries: RouteEntryConfig[] = Array.isArray(current.entries) ? current.entries : []
   const ruleText = drafts[name] ?? formatRoutingEntries(entries)
@@ -176,41 +203,71 @@ function RouteCard({
   const pickedPreset = pickedProvider && pickedModel !== ''
     ? discountPresetFor(pickedProvider.provider, pickedModel)
     : null
-  // Lines 「+ 添加条目」 would write for the current pick. The pick itself is card
-  // state only: nothing reaches the rule text (or the saved config) until the
-  // button is pressed, so the row states that explicitly instead of silently
-  // doing nothing when the line is already there (e.g. the default first entry).
+  // Lines 「+ 添加条目」 writes for the current pick.
   const pickLines = pickedProvider && pickedModel !== ''
     ? formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel)).split('\n').filter(line => line !== '')
     : []
+  const pickKey = pickLines.join('\n')
   const pickLabel = pickedProvider && pickedModel !== '' ? `${pickedProvider.provider}/${pickedModel}` : ''
   const pickInRules = pickLines.length > 0 && insertRoutingLines(ruleText, pickLines) === ruleText
+  // A pick is staged for Save only while the user's own selection is still
+  // missing from the rule text: the fallback pick (first catalog entry) is not a
+  // choice, and once the line landed in the rule text (「+ 添加条目」 or a save
+  // that folded it in) the pick is consumed — deleting that line from the text
+  // afterwards must not make the next save write it back.
+  const stagedPick = pickStaged && !pickInRules ? pickKey : ''
 
-  const commitName = () => {
+  useEffect(() => {
+    onPickChange(name, stagedPick)
+    // A rename changes `name`: drop the old key and report under the new one.
+    return () => onPickChange(name, '')
+  }, [name, stagedPick, onPickChange])
+  useEffect(() => {
+    // The pick reached the rule text (or was chosen while already there): it is
+    // no longer staged, even if the line is deleted from the text later.
+    if (pickInRules) setPickStaged(false)
+  }, [pickInRules, pickKey])
+
+  /**
+   * Commit the pending route-name edit and return the name this card's rule
+   * draft must be written under. The name input commits on blur, but the click
+   * on 「+ 添加条目」 is what triggers that blur, and its handler can run before
+   * the rename has re-rendered the card; writing the draft under the pre-rename
+   * name made `handleRoutingDraft` drop it silently (the config has no such
+   * route). Deleting a route deliberately keeps `name`: the parent's `onDelete`
+   * builds from the same render's `models`, so both sides stay consistent.
+   */
+  const commitName = (): string => {
     const next = nameDraft.trim()
     if (next === name) {
       setNameDraft(name)
       setNameHint(null)
-      return
+      return name
     }
     if (next === '') {
       setNameDraft(name)
       setNameHint('路由名不能为空')
-      return
+      return name
     }
-    if (!onRename(next)) {
-      setNameDraft(name)
-      setNameHint(`路由「${next}」已存在`)
-      return
+    if (acceptedRenameRef.current !== next) {
+      if (!onRename(next)) {
+        setNameDraft(name)
+        setNameHint(`路由「${next}」已存在`)
+        return name
+      }
+      acceptedRenameRef.current = next
     }
     setNameHint(null)
+    return next
   }
 
   const addEntry = () => {
     if (pickLines.length === 0 || pickInRules) return
     // Written through the rule draft, so the new lines are visible, editable,
-    // and gated by the same parse/Save rules as hand-typed ones.
-    onDraftChange(name, insertRoutingLines(ruleText, pickLines))
+    // and gated by the same parse/Save rules as hand-typed ones. The pick is
+    // consumed here, so it is no longer staged for Save.
+    setPickStaged(false)
+    onDraftChange(commitName(), insertRoutingLines(ruleText, pickLines))
   }
 
   const presetHint = !pickedProvider
@@ -282,7 +339,7 @@ function RouteCard({
                 className="dsh-pure-input"
                 aria-label="供应商"
                 value={pickedProvider?.provider ?? ''}
-                onChange={e => { setPickProvider(e.target.value); setPickModel('') }}
+                onChange={e => { setPickProvider(e.target.value); setPickModel(''); setPickStaged(true) }}
               >
                 {providerOptions.map(option => (
                   <option key={option.provider} value={option.provider}>{option.providerName}</option>
@@ -292,7 +349,7 @@ function RouteCard({
                 className="dsh-pure-input"
                 aria-label="模型"
                 value={pickedModel}
-                onChange={e => setPickModel(e.target.value)}
+                onChange={e => { setPickModel(e.target.value); setPickStaged(true) }}
               >
                 {pickedModels.map(item => (
                   <option key={item.model} value={item.model}>{item.modelName}</option>
@@ -311,7 +368,9 @@ function RouteCard({
               <span className="dsh-pure-inline-note">
                 {pickInRules
                   ? `「${pickLabel}」已在规则文本中，无需重复添加。`
-                  : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`}
+                  : stagedPick !== ''
+                    ? `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」立即写入，直接保存也会一并写入。`
+                    : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`}
               </span>
             )}
             <span className="dsh-pure-inline-note">{presetHint}</span>
@@ -343,7 +402,9 @@ export function ModelRoutingSettings({
   dshCatalog,
   agyCatalog,
   drafts,
+  pickEpoch,
   onDraftChange,
+  onPickChange,
   onRenameRoute,
   onChange,
 }: ModelRoutingSettingsProps) {
@@ -413,7 +474,9 @@ export function ModelRoutingSettings({
             issues={issues.filter(issue => issue.model === name)}
             providerOptions={providerOptions}
             drafts={drafts}
+            pickEpoch={pickEpoch}
             onDraftChange={onDraftChange}
+            onPickChange={onPickChange}
             onRename={nextName => {
               const accepted = onRenameRoute(name, nextName)
               // A rename keeps the card mounted: carry its stable key over so the

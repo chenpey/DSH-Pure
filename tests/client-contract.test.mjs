@@ -1220,19 +1220,21 @@ test('client model routing: auto provider switch, models save payload and routin
   const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
   const routingPanel = readFileSync(join(ROOT, 'client', 'ModelRoutingSettings.tsx'), 'utf8')
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
-  assert.match(settings, /saveConfig\(\{\s*roles: config\.roles,\s*workflow: config\.workflow,\s*models: config\.models \?\? \{\},?\s*\}\)/u)
+  assert.match(settings, /saveConfig\(\{\s*roles: submitted\.roles,\s*workflow: submitted\.workflow,\s*models: submitted\.models \?\? \{\},?\s*\}\)/u)
   assert.ok(!/saveConfig\(\{[\s\S]{0,200}routing/u.test(settings), 'config/save must never send the read-only routing summary')
   assert.match(settings, /saved\.roles && saved\.workflow && saved\.models/u)
-  assert.match(settings, /validateLogicalModels\(config\.models\)/u)
-  assert.match(settings, /autoRoleModelErrors\(config\.roles, config\.models\)/u)
+  assert.match(settings, /validateLogicalModels\(submitted\.models\)/u)
+  assert.match(settings, /autoRoleModelErrors\(submitted\.roles, submitted\.models\)/u)
   assert.match(settings, /<ModelRoutingSettings[\s\S]*?onChange=\{updateModels\}/u)
   assert.match(settings, /<RoleCard[\s\S]*?logicalModels=\{logicalModels\}/u)
-  // A rule draft that does not parse is an unsaved change and blocks Save.
-  assert.match(settings, /parseRoutingText\(text\)\.errors\.map\(line => `路由「\$\{name\}」\$\{line\}`\)/u)
+  // A rule draft that does not parse is an unsaved change and blocks Save; the
+  // per-route error list comes from `routing-text.ts` so the render gate and the
+  // pre-save check of the pick-merged drafts can never disagree.
+  assert.match(settings, /const routingDraftErrors = collectRoutingDraftErrors\(routingDrafts, configModels\)/u)
+  assert.match(settings, /\.\.\.collectRoutingDraftErrors\(staged\.drafts, submitted\.models\)/u)
   assert.match(settings, /const saveDisabled = [^\n]*routingDraftErrors\.length > 0/u)
-  assert.match(settings, /\(dirty \|\| routingDraftDirty\)/u)
-  assert.match(settings, /!dirty && !routingDraftDirty && notice === null/u)
-  assert.match(settings, /\.\.\.routingDraftErrors,/u)
+  assert.match(settings, /\(dirty \|\| routingDraftDirty \|\| stagedPickDirty\)/u)
+  assert.match(settings, /!dirty && !routingDraftDirty && !stagedPickDirty && notice === null/u)
   // Renaming a route carries its unparsed rule draft along (never silently drops it).
   assert.match(settings, /onRenameRoute=\{renameRoute\}/u)
   assert.match(routingPanel, /onRename=\{nextName => \{\s*const accepted = onRenameRoute\(name, nextName\)/u)
@@ -1278,6 +1280,44 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.match(routingPanel, /disabled=\{pickLines\.length === 0 \|\| pickInRules\}/u)
   assert.match(routingPanel, /还没写入规则文本/u, 'an un-added pick must be called out in the row')
   assert.match(routingPanel, /已在规则文本中，无需重复添加/u)
+  // Picking a model and pressing Save must store it: the card reports its pick
+  // up (only once the user actually changed the selects) and Save folds it into
+  // the rule text, so the staged selection can never be dropped silently.
+  assert.match(routingPanel, /const stagedPick = pickStaged && !pickInRules \? pickKey : ''/u)
+  assert.match(routingPanel, /onPickChange\(name, stagedPick\)/u)
+  assert.match(routingPanel, /return \(\) => onPickChange\(name, ''\)/u)
+  assert.match(routingPanel, /onPickChange=\{onPickChange\}/u)
+  // Both selects mark the pick as staged; the fallback pick (what the selects
+  // show before any interaction) is never staged on its own.
+  assert.match(routingPanel, /onChange=\{e => \{ setPickProvider\(e\.target\.value\); setPickModel\(''\); setPickStaged\(true\) \}\}/u)
+  assert.match(routingPanel, /onChange=\{e => \{ setPickModel\(e\.target\.value\); setPickStaged\(true\) \}\}/u)
+  // The pick is consumed once its line is in the rule text, so a line deleted
+  // from the text afterwards is never written back by the next save; 「+ 添加条目」
+  // consumes it directly too.
+  assert.match(routingPanel, /if \(pickInRules\) setPickStaged\(false\)/u)
+  assert.match(routingPanel, /setPickStaged\(false\)\n\s+onDraftChange\(commitName\(\), insertRoutingLines\(ruleText, pickLines\)\)/u)
+  // The row's hint never promises a write that would not happen.
+  assert.match(routingPanel, /stagedPick !== ''\n\s+\? `当前选择「\$\{pickLabel\}」还没写入规则文本：点「\+ 添加条目」立即写入，直接保存也会一并写入。`\n\s+: `当前选择「\$\{pickLabel\}」还没写入规则文本：点「\+ 添加条目」才会加进上面的规则。`/u)
+  assert.match(settings, /onPickChange=\{handleRoutePick\}/u)
+  assert.match(settings, /const staged = applyStagedPicks\(config\.models, routingDrafts, routePicks\)/u)
+  assert.match(settings, /models: submitted\.models \?\? \{\}/u, 'Save must submit the pick-merged models')
+  assert.match(settings, /const saveDisabled = [^\n]*!\(dirty \|\| stagedPickDirty\)/u, 'a staged pick alone must enable Save')
+  assert.match(settings, /\(dirty \|\| routingDraftDirty \|\| stagedPickDirty\)/u)
+  // A blocked save writes nothing: the fold-in is applied only after the local
+  // validation gate, and only to what is actually submitted.
+  assert.ok(
+    settings.indexOf('const routingIssues = [') < settings.indexOf('if (staged.applied.length > 0) {'),
+    'the staged fold-in must be applied to state only after the local validation gate',
+  )
+  // 「重新加载」 drops the staged picks and resets every card's picker row.
+  assert.match(settings, /setRoutePicks\(\{\}\)\n\s+setPickEpoch\(prev => prev \+ 1\)/u)
+  assert.match(settings, /pickEpoch=\{pickEpoch\}/u)
+  assert.match(routingPanel, /pickEpoch=\{pickEpoch\}/u)
+  assert.match(routingPanel, /useEffect\(\(\) => \{ setPickProvider\(''\); setPickModel\(''\); setPickStaged\(false\) \}, \[pickEpoch\]\)/u)
+  // A pending 路由名 edit is committed before the rule draft is written, so the
+  // draft can never land under the pre-rename name and be dropped as unknown.
+  assert.match(routingPanel, /onDraftChange\(commitName\(\), insertRoutingLines\(ruleText, pickLines\)\)/u)
+  assert.match(routingPanel, /const commitName = \(\): string =>/u)
   // Route name input guards IME composition Enter, links validation hints via
   // ARIA, and differentiates delete buttons by route name.
   assert.match(routingPanel, /!e\.nativeEvent\.isComposing/u, 'Enter during IME composition must not commit rename')
@@ -1588,4 +1628,81 @@ test('client provider-discounts: exact provider/prefix matching, boundary truth 
       '* * magpie/fallback',
     ].join('\n'),
   )
+})
+
+test('client routing-text: a staged 「添加条目」 pick reaches the saved rule text instead of being dropped', async () => {
+  const { applyStagedPicks, formatRoutingEntries, routingDraftErrors } =
+    await import('../client/routing-text.ts')
+  const { normalizePureConfig } = await import('../plugin/config.js')
+
+  // The reported defect: the card showed a freshly picked model
+  // (`magpie/opendesign/kimi-k3.2-flash`) while its rule text still held the
+  // route's previous line (`* * deepseek-account/deepseek-flash`); pressing Save
+  // stored the old line and the pick vanished with no warning.
+  const models = {
+    'deepseek-v4.1-flash': {
+      entries: [
+        { provider: 'deepseek-account', model: 'deepseek-flash' },
+        { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214' },
+      ],
+    },
+    'kimi-k3.2-flash': { entries: [{ provider: 'deepseek-account', model: 'deepseek-flash' }] },
+  }
+  const stagedLine = '* * magpie/opendesign/kimi-k3.2-flash'
+  const merged = applyStagedPicks(models, {}, { 'kimi-k3.2-flash': stagedLine })
+  assert.deepEqual(merged.applied, ['kimi-k3.2-flash'])
+  assert.equal(
+    merged.drafts['kimi-k3.2-flash'],
+    ['* * deepseek-account/deepseek-flash', stagedLine].join('\n'),
+    'the staged line lands in the rule text and leaves the existing line in place',
+  )
+  assert.deepEqual(merged.models['kimi-k3.2-flash'].entries, [
+    { provider: 'deepseek-account', model: 'deepseek-flash' },
+    { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash' },
+  ])
+  // The other route is untouched, and the merged entries are Host-valid.
+  assert.deepEqual(merged.models['deepseek-v4.1-flash'], models['deepseek-v4.1-flash'])
+  assert.doesNotThrow(() => normalizePureConfig({ models: merged.models }))
+  assert.deepEqual(Object.keys(merged.drafts), ['kimi-k3.2-flash'])
+
+  // A pick the rule text already contains is a no-op, so re-saving is stable.
+  const again = applyStagedPicks(merged.models, merged.drafts, { 'kimi-k3.2-flash': stagedLine })
+  assert.deepEqual(again.applied, [])
+  assert.equal(again.drafts['kimi-k3.2-flash'], merged.drafts['kimi-k3.2-flash'])
+  assert.deepEqual(again.models, merged.models)
+
+  // A timed prefill line keeps the config order rule: it goes before the route's
+  // always-available entry, never after it.
+  const timed = '1-5 09:00-12:00 magpie/opendesign/kimi-k3.2-flash'
+  const timedMerge = applyStagedPicks(models, {}, { 'kimi-k3.2-flash': timed })
+  assert.equal(
+    timedMerge.drafts['kimi-k3.2-flash'],
+    [timed, '* * deepseek-account/deepseek-flash'].join('\n'),
+  )
+  assert.doesNotThrow(() => normalizePureConfig({ models: timedMerge.models }))
+
+  // Nothing staged / unknown route / blank pick: nothing is written.
+  assert.deepEqual(applyStagedPicks(models, {}, {}).applied, [])
+  assert.deepEqual(applyStagedPicks(models, {}, { 'no-such-route': stagedLine }).applied, [])
+  assert.deepEqual(applyStagedPicks(models, {}, { 'kimi-k3.2-flash': '  \n ' }).applied, [])
+  // A draft that already carries the line survives the merge untouched.
+  const withDraft = applyStagedPicks(models, { 'kimi-k3.2-flash': `# 备注\n${stagedLine}\n* * deepseek-account/deepseek-flash` }, { 'kimi-k3.2-flash': stagedLine })
+  assert.deepEqual(withDraft.applied, [])
+  assert.equal(withDraft.drafts['kimi-k3.2-flash'], `# 备注\n${stagedLine}\n* * deepseek-account/deepseek-flash`)
+
+  // A draft that still fails to parse is left for the draft gate (the save is
+  // blocked with its own per-line error) instead of being half-merged.
+  const broken = { 'kimi-k3.2-flash': '1 *' }
+  const brokenMerge = applyStagedPicks(models, broken, { 'kimi-k3.2-flash': stagedLine })
+  assert.deepEqual(brokenMerge.applied, [])
+  assert.equal(brokenMerge.drafts['kimi-k3.2-flash'], '1 *')
+  assert.deepEqual(brokenMerge.models, models)
+  assert.deepEqual(routingDraftErrors(broken, models), [
+    '路由「kimi-k3.2-flash」第 1 行：至少需要 3 段：<星期> <时间段> <provider>/<模型>',
+  ])
+  // Draft errors are reported only for routes the config still has, and a clean
+  // draft yields none.
+  assert.deepEqual(routingDraftErrors({ gone: '1 *', 'kimi-k3.2-flash': formatRoutingEntries(models['kimi-k3.2-flash'].entries) }, models), [])
+  assert.deepEqual(routingDraftErrors({}, models), [])
+  assert.deepEqual(routingDraftErrors({ x: '1 *' }, null), [])
 })

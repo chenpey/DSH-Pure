@@ -539,6 +539,38 @@ window.__ModuleLoader__.load({
         return parts.join(" ");
       }).join("\n");
     }
+    function routingDraftErrors(drafts, models) {
+      const safeModels = models && typeof models === "object" && !Array.isArray(models) ? models : {};
+      const out = [];
+      for (const [name2, text] of Object.entries(drafts ?? {})) {
+        if (!Object.hasOwn(safeModels, name2)) continue;
+        for (const line of parseRoutingText(String(text ?? "")).errors) out.push(`路由「${name2}」${line}`);
+      }
+      return out;
+    }
+    function setOwn(target, key, value) {
+      Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+    }
+    function applyStagedPicks(models, drafts, picks) {
+      const safeModels = models && typeof models === "object" && !Array.isArray(models) ? models : {};
+      const nextDrafts = { ...drafts ?? {} };
+      const nextModels = { ...safeModels };
+      const applied = [];
+      for (const [name2, staged] of Object.entries(picks ?? {})) {
+        if (!Object.hasOwn(safeModels, name2)) continue;
+        const lines = String(staged ?? "").split(/\r?\n/u).map((line) => line.trim()).filter((line) => line !== "");
+        if (lines.length === 0) continue;
+        const current = Object.hasOwn(nextDrafts, name2) ? nextDrafts[name2] : formatRoutingEntries(safeModels[name2]?.entries ?? []);
+        const merged = insertRoutingLines(current, lines);
+        if (merged === current) continue;
+        const parsed = parseRoutingText(merged);
+        if (parsed.errors.length > 0) continue;
+        setOwn(nextDrafts, name2, merged);
+        setOwn(nextModels, name2, { ...safeModels[name2], entries: parsed.entries });
+        applied.push(name2);
+      }
+      return { drafts: nextDrafts, models: nextModels, applied };
+    }
     function isAlwaysAvailableLine(line) {
       const lineTokens = line.trim().split(/\s+/u);
       return lineTokens.length >= 2 && lineTokens[0] === "*" && lineTokens[1] === "*";
@@ -918,7 +950,9 @@ window.__ModuleLoader__.load({
       issues,
       providerOptions,
       drafts,
+      pickEpoch,
       onDraftChange,
+      onPickChange,
       onRename,
       onDelete
     }) {
@@ -927,10 +961,18 @@ window.__ModuleLoader__.load({
       const nameHintId = (0, import_react2.useId)();
       const [pickProvider, setPickProvider] = (0, import_react2.useState)("");
       const [pickModel, setPickModel] = (0, import_react2.useState)("");
+      const [pickStaged, setPickStaged] = (0, import_react2.useState)(false);
+      const acceptedRenameRef = (0, import_react2.useRef)(null);
       (0, import_react2.useEffect)(() => {
         setNameDraft(name2);
         setNameHint(null);
+        acceptedRenameRef.current = null;
       }, [name2]);
+      (0, import_react2.useEffect)(() => {
+        setPickProvider("");
+        setPickModel("");
+        setPickStaged(false);
+      }, [pickEpoch]);
       const current = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
       const entries = Array.isArray(current.entries) ? current.entries : [];
       const ruleText = drafts[name2] ?? formatRoutingEntries(entries);
@@ -941,30 +983,44 @@ window.__ModuleLoader__.load({
       const pickedModel = pickedModels.some((item) => item.model === pickModel) ? pickModel : pickedModels[0]?.model ?? "";
       const pickedPreset = pickedProvider && pickedModel !== "" ? discountPresetFor(pickedProvider.provider, pickedModel) : null;
       const pickLines = pickedProvider && pickedModel !== "" ? formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel)).split("\n").filter((line) => line !== "") : [];
+      const pickKey = pickLines.join("\n");
       const pickLabel = pickedProvider && pickedModel !== "" ? `${pickedProvider.provider}/${pickedModel}` : "";
       const pickInRules = pickLines.length > 0 && insertRoutingLines(ruleText, pickLines) === ruleText;
+      const stagedPick = pickStaged && !pickInRules ? pickKey : "";
+      (0, import_react2.useEffect)(() => {
+        onPickChange(name2, stagedPick);
+        return () => onPickChange(name2, "");
+      }, [name2, stagedPick, onPickChange]);
+      (0, import_react2.useEffect)(() => {
+        if (pickInRules) setPickStaged(false);
+      }, [pickInRules, pickKey]);
       const commitName = () => {
         const next = nameDraft.trim();
         if (next === name2) {
           setNameDraft(name2);
           setNameHint(null);
-          return;
+          return name2;
         }
         if (next === "") {
           setNameDraft(name2);
           setNameHint("路由名不能为空");
-          return;
+          return name2;
         }
-        if (!onRename(next)) {
-          setNameDraft(name2);
-          setNameHint(`路由「${next}」已存在`);
-          return;
+        if (acceptedRenameRef.current !== next) {
+          if (!onRename(next)) {
+            setNameDraft(name2);
+            setNameHint(`路由「${next}」已存在`);
+            return name2;
+          }
+          acceptedRenameRef.current = next;
         }
         setNameHint(null);
+        return next;
       };
       const addEntry = () => {
         if (pickLines.length === 0 || pickInRules) return;
-        onDraftChange(name2, insertRoutingLines(ruleText, pickLines));
+        setPickStaged(false);
+        onDraftChange(commitName(), insertRoutingLines(ruleText, pickLines));
       };
       const presetHint = !pickedProvider ? "未读取到模型目录：请手动在规则文本里填写 provider/model。" : pickedPreset ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? "（已按此预填，可在规则文本里改）" : ""}` : "未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。";
       return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-card", "data-route": name2 }, /* @__PURE__ */ import_react2.default.createElement("header", { className: "dsh-pure-card-head dsh-pure-route-head" }, /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-route-name" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "路由名"), /* @__PURE__ */ import_react2.default.createElement(
@@ -1011,6 +1067,7 @@ window.__ModuleLoader__.load({
           onChange: (e) => {
             setPickProvider(e.target.value);
             setPickModel("");
+            setPickStaged(true);
           }
         },
         providerOptions.map((option) => /* @__PURE__ */ import_react2.default.createElement("option", { key: option.provider, value: option.provider }, option.providerName))
@@ -1020,7 +1077,10 @@ window.__ModuleLoader__.load({
           className: "dsh-pure-input",
           "aria-label": "模型",
           value: pickedModel,
-          onChange: (e) => setPickModel(e.target.value)
+          onChange: (e) => {
+            setPickModel(e.target.value);
+            setPickStaged(true);
+          }
         },
         pickedModels.map((item) => /* @__PURE__ */ import_react2.default.createElement("option", { key: item.model, value: item.model }, item.modelName))
       ), /* @__PURE__ */ import_react2.default.createElement(
@@ -1032,7 +1092,7 @@ window.__ModuleLoader__.load({
           disabled: pickLines.length === 0 || pickInRules
         },
         "+ 添加条目"
-      )), pickLabel !== "" && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, pickInRules ? `「${pickLabel}」已在规则文本中，无需重复添加。` : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, presetHint))), /* @__PURE__ */ import_react2.default.createElement("details", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "dsh-pure-label" }, `可写 provider/model（${writable.length} 个，来自当前模型目录）`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, writable.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, "未读取到模型目录，可手动填写 provider/model。") : writable.map((item) => /* @__PURE__ */ import_react2.default.createElement("code", { key: item, className: "dsh-pure-static-tag" }, item)))), issues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, issues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))));
+      )), pickLabel !== "" && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, pickInRules ? `「${pickLabel}」已在规则文本中，无需重复添加。` : stagedPick !== "" ? `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」立即写入，直接保存也会一并写入。` : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, presetHint))), /* @__PURE__ */ import_react2.default.createElement("details", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "dsh-pure-label" }, `可写 provider/model（${writable.length} 个，来自当前模型目录）`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, writable.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note" }, "未读取到模型目录，可手动填写 provider/model。") : writable.map((item) => /* @__PURE__ */ import_react2.default.createElement("code", { key: item, className: "dsh-pure-static-tag" }, item)))), issues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--warn", role: "status" }, issues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))));
     }
     function ModelRoutingSettings({
       models,
@@ -1040,7 +1100,9 @@ window.__ModuleLoader__.load({
       dshCatalog,
       agyCatalog,
       drafts,
+      pickEpoch,
       onDraftChange,
+      onPickChange,
       onRenameRoute,
       onChange
     }) {
@@ -1077,7 +1139,9 @@ window.__ModuleLoader__.load({
           issues: issues.filter((issue) => issue.model === name2),
           providerOptions,
           drafts,
+          pickEpoch,
           onDraftChange,
+          onPickChange,
           onRename: (nextName) => {
             const accepted = onRenameRoute(name2, nextName);
             if (accepted) {
@@ -1146,6 +1210,17 @@ window.__ModuleLoader__.load({
       { key: "dev", title: "开发", hint: "开发模型 + 对应的开发审查模型", roles: [roleMeta("dev"), roleMeta("review")] },
       { key: "standaloneReview", title: "独立审查", hint: "单独发起的审查任务（delegate_review 不带 stage）", roles: [roleMeta("standaloneReview")] }
     ];
+    function clearAppliedPicks(picks, applied) {
+      let changed = false;
+      const next = { ...picks };
+      for (const [name2, value] of Object.entries(applied)) {
+        if (Object.hasOwn(picks, name2) && picks[name2] === value) {
+          delete next[name2];
+          changed = true;
+        }
+      }
+      return changed ? next : picks;
+    }
     function RoleModelSettings({ rpc }) {
       const [config, setConfig] = (0, import_react4.useState)(null);
       const [models, setModels] = (0, import_react4.useState)(null);
@@ -1159,6 +1234,8 @@ window.__ModuleLoader__.load({
       const [baseline, setBaseline] = (0, import_react4.useState)("");
       const [numericDrafts, setNumericDrafts] = (0, import_react4.useState)({});
       const [routingDrafts, setRoutingDrafts] = (0, import_react4.useState)({});
+      const [routePicks, setRoutePicks] = (0, import_react4.useState)({});
+      const [pickEpoch, setPickEpoch] = (0, import_react4.useState)(0);
       const latestConfigRef = (0, import_react4.useRef)(null);
       latestConfigRef.current = config;
       const latestDraftsRef = (0, import_react4.useRef)({});
@@ -1166,7 +1243,8 @@ window.__ModuleLoader__.load({
       const latestRoutingDraftsRef = (0, import_react4.useRef)({});
       latestRoutingDraftsRef.current = routingDrafts;
       const configModels = config?.models && typeof config.models === "object" && !Array.isArray(config.models) ? config.models : {};
-      const routingDraftErrors = Object.entries(routingDrafts).flatMap(([name2, text]) => Object.hasOwn(configModels, name2) ? parseRoutingText(text).errors.map((line) => `路由「${name2}」${line}`) : []);
+      const routingDraftErrors2 = routingDraftErrors(routingDrafts, configModels);
+      const stagedPickDirty = config !== null && applyStagedPicks(configModels, routingDrafts, routePicks).applied.length > 0;
       const loadConfig = (0, import_react4.useCallback)(async () => {
         setLoading(true);
         setError(null);
@@ -1177,6 +1255,8 @@ window.__ModuleLoader__.load({
           setBaseline(snapshotConfig(cfg));
           setNumericDrafts({});
           setRoutingDrafts({});
+          setRoutePicks({});
+          setPickEpoch((prev) => prev + 1);
         } catch (err) {
           setError(err?.message ?? String(err));
         } finally {
@@ -1316,6 +1396,19 @@ window.__ModuleLoader__.load({
           return { ...prev, models: { ...models2, [name2]: { ...models2[name2], entries: parsed.entries } } };
         });
       };
+      const handleRoutePick = (0, import_react4.useCallback)((name2, staged) => {
+        setRoutePicks((prev) => {
+          const has = Object.hasOwn(prev, name2);
+          if (staged === "") {
+            if (!has) return prev;
+            const next = { ...prev };
+            delete next[name2];
+            return next;
+          }
+          if (has && prev[name2] === staged) return prev;
+          return { ...prev, [name2]: staged };
+        });
+      }, []);
       const handleSave = async () => {
         if (!config || saving) return;
         const invalidKeys = listInvalidNumericDrafts(numericDrafts, config);
@@ -1323,25 +1416,36 @@ window.__ModuleLoader__.load({
           setError(`存在未完成或非法的数字输入（${invalidKeys.join("、")}），请修正后再保存。`);
           return;
         }
+        const staged = applyStagedPicks(config.models, routingDrafts, routePicks);
+        const submitted = staged.applied.length > 0 ? { ...config, models: staged.models } : config;
+        const appliedPicks = Object.fromEntries(
+          staged.applied.map((name2) => [name2, routePicks[name2]])
+        );
         const routingIssues = [
-          ...validateLogicalModels(config.models).map((issue) => issue.message),
-          ...autoRoleModelErrors(config.roles, config.models).map((issue) => issue.message),
-          ...routingDraftErrors
+          ...validateLogicalModels(submitted.models).map((issue) => issue.message),
+          ...autoRoleModelErrors(submitted.roles, submitted.models).map((issue) => issue.message),
+          ...routingDraftErrors(staged.drafts, submitted.models)
         ];
         if (routingIssues.length > 0) {
           setError(`模型路由配置有误，请修正后再保存：${routingIssues.join("；")}。`);
           return;
         }
+        if (staged.applied.length > 0) {
+          setConfig(submitted);
+          setRoutingDrafts(staged.drafts);
+          latestConfigRef.current = submitted;
+          latestRoutingDraftsRef.current = staged.drafts;
+        }
         setSaving(true);
         setError(null);
         setNotice(null);
-        const submittedSnapshot = snapshotConfig(config);
-        const routingDraftsSnapshot = JSON.stringify(latestRoutingDraftsRef.current);
+        const submittedSnapshot = snapshotConfig(submitted);
+        const routingDraftsSnapshot = JSON.stringify(staged.drafts);
         try {
           const saved = await rpc.saveConfig({
-            roles: config.roles,
-            workflow: config.workflow,
-            models: config.models ?? {}
+            roles: submitted.roles,
+            workflow: submitted.workflow,
+            models: submitted.models ?? {}
           });
           const persisted = saved?.persisted === true;
           let nextConfig = null;
@@ -1355,12 +1459,14 @@ window.__ModuleLoader__.load({
           const editedDuringSave = snapshotConfig(currentConfig) !== submittedSnapshot || Object.keys(remainingDrafts).length > 0 || JSON.stringify(latestRoutingDraftsRef.current) !== routingDraftsSnapshot;
           const savedBaseline = nextConfig ?? config;
           if (savedBaseline) setBaseline(snapshotConfig(savedBaseline));
+          setRoutePicks((prev) => clearAppliedPicks(prev, appliedPicks));
           if (!editedDuringSave) {
             if (nextConfig) setConfig(nextConfig);
             setNumericDrafts({});
             setRoutingDrafts({});
+            const appliedNote = staged.applied.length > 0 ? "已把「添加条目」的选择写入路由规则。" : "";
             setNotice(
-              persisted ? { kind: "success", text: "配置已保存并热更新，无需重启或重新加载。" } : { kind: "warn", text: "配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。", persistent: true }
+              persisted ? { kind: "success", text: `配置已保存并热更新，无需重启或重新加载。${appliedNote}` } : { kind: "warn", text: "配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。", persistent: true }
             );
           } else {
             setNumericDrafts(remainingDrafts);
@@ -1401,7 +1507,7 @@ window.__ModuleLoader__.load({
         return parsed.errors.length > 0 || JSON.stringify(parsed.entries) !== JSON.stringify(configModels[name2]?.entries ?? []);
       });
       const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : [];
-      const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0 || routingDraftErrors.length > 0;
+      const saveDisabled = loading || saving || !config || !(dirty || stagedPickDirty) || invalidNumericKeys.length > 0 || routingDraftErrors2.length > 0;
       const numericInvalid = (key) => isInvalidNumericDraft(numericDrafts, key, config);
       const renderRoleCard = (meta) => /* @__PURE__ */ import_react4.default.createElement(
         RoleCard,
@@ -1422,7 +1528,7 @@ window.__ModuleLoader__.load({
           onUpdateNumericDraft: updateNumericDraft
         }
       );
-      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-page" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "dsh-pure-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "dsh-pure-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-actions" }, loading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && (dirty || routingDraftDirty) && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && !routingDraftDirty && notice === null && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react4.default.createElement(
+      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-page" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "dsh-pure-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "dsh-pure-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "dsh-pure-actions" }, loading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && /* @__PURE__ */ import_react4.default.createElement("span", { className: "dsh-pure-chip dsh-pure-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react4.default.createElement(
         "button",
         {
           type: "button",
@@ -1492,7 +1598,9 @@ window.__ModuleLoader__.load({
           dshCatalog,
           agyCatalog,
           drafts: routingDrafts,
+          pickEpoch,
           onDraftChange: handleRoutingDraft,
+          onPickChange: handleRoutePick,
           onRenameRoute: renameRoute,
           onChange: updateModels
         }

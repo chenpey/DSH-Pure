@@ -188,6 +188,75 @@ export function formatRoutingEntries(entries: RouteEntryConfig[]): string {
   }).join('\n')
 }
 
+/**
+ * Rule-text draft errors for the routes still present in `models`, each prefixed
+ * with its route name. Shared by the render-time hint list and the pre-save
+ * validation of the (staged-pick merged) drafts so both always agree.
+ */
+export function routingDraftErrors(drafts: Record<string, string>, models: any): string[] {
+  const safeModels = models && typeof models === 'object' && !Array.isArray(models) ? models : {}
+  const out: string[] = []
+  for (const [name, text] of Object.entries(drafts ?? {})) {
+    if (!Object.hasOwn(safeModels, name)) continue
+    for (const line of parseRoutingText(String(text ?? '')).errors) out.push(`路由「${name}」${line}`)
+  }
+  return out
+}
+
+/** Own-property write: a route may legally be named `__proto__`. */
+function setOwn(target: Record<string, any>, key: string, value: any): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
+}
+
+export interface StagedPickMerge {
+  /** Rule drafts with every applied pick merged in (other drafts untouched). */
+  drafts: Record<string, string>
+  /** `models` with the merged drafts parsed back into `entries[]`. */
+  models: Record<string, any>
+  /** Route names whose rule text gained a staged line. */
+  applied: string[]
+}
+
+/**
+ * Fold 「添加条目」 picks that are still only card state into the rule drafts a
+ * save submits. The pick row's selection stays invisible in the rule text until
+ * 「+ 添加条目」 is pressed, so pressing Save instead used to store the previous
+ * rule text unchanged while the card showed the newly picked model; every
+ * returned `applied` route now carries the staged line(s).
+ *
+ * Only routes that exist in `models` are touched; a route whose draft does not
+ * parse is left alone (the draft gate blocks that save with its own errors).
+ */
+export function applyStagedPicks(
+  models: any,
+  drafts: Record<string, string>,
+  picks: Record<string, string>,
+): StagedPickMerge {
+  const safeModels = models && typeof models === 'object' && !Array.isArray(models) ? models : {}
+  const nextDrafts: Record<string, string> = { ...(drafts ?? {}) }
+  const nextModels: Record<string, any> = { ...safeModels }
+  const applied: string[] = []
+  for (const [name, staged] of Object.entries(picks ?? {})) {
+    if (!Object.hasOwn(safeModels, name)) continue
+    const lines = String(staged ?? '')
+      .split(/\r?\n/u)
+      .map(line => line.trim())
+      .filter(line => line !== '')
+    if (lines.length === 0) continue
+    const current = Object.hasOwn(nextDrafts, name)
+      ? nextDrafts[name]
+      : formatRoutingEntries(safeModels[name]?.entries ?? [])
+    const merged = insertRoutingLines(current, lines)
+    if (merged === current) continue
+    const parsed = parseRoutingText(merged)
+    if (parsed.errors.length > 0) continue
+    setOwn(nextDrafts, name, merged)
+    setOwn(nextModels, name, { ...safeModels[name], entries: parsed.entries })
+    applied.push(name)
+  }
+  return { drafts: nextDrafts, models: nextModels, applied }
+}
+
 /** `* *` in the first two tokens = no `days` and no `windows` (always available). */
 function isAlwaysAvailableLine(line: string): boolean {
   const lineTokens = line.trim().split(/\s+/u)

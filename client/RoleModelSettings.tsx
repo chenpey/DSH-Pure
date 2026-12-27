@@ -43,7 +43,11 @@ import {
   renameLogicalModel,
   renameRoutingDraft,
 } from './dsh-model-helpers.ts'
-import { parseRoutingText } from './routing-text.ts'
+import {
+  applyStagedPicks,
+  parseRoutingText,
+  routingDraftErrors as collectRoutingDraftErrors,
+} from './routing-text.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
@@ -69,6 +73,26 @@ const SCENARIOS: readonly ScenarioMeta[] = [
   { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查任务（delegate_review 不带 stage）', roles: [roleMeta('standaloneReview')] },
 ]
 
+/**
+ * Drop the staged 「添加条目」 picks a save just folded into the rule text. A
+ * pick whose staged value changed while the save was in flight is kept, so it
+ * still counts as an unsaved change.
+ */
+function clearAppliedPicks(
+  picks: Record<string, string>,
+  applied: Record<string, string>,
+): Record<string, string> {
+  let changed = false
+  const next: Record<string, string> = { ...picks }
+  for (const [name, value] of Object.entries(applied)) {
+    if (Object.hasOwn(picks, name) && picks[name] === value) {
+      delete next[name]
+      changed = true
+    }
+  }
+  return changed ? next : picks
+}
+
 export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const [config, setConfig] = useState<any>(null)
   const [models, setModels] = useState<any>(null)
@@ -89,6 +113,13 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // half-typed line is visible as an unsaved change instead of silently editing
   // the route's entries.
   const [routingDrafts, setRoutingDrafts] = useState<Record<string, string>>({})
+  // 「添加条目」 picks that are still card state (route name → generated rule
+  // lines). They are part of the form the user sees, so Save folds them into the
+  // rule text instead of storing the previous text unchanged.
+  const [routePicks, setRoutePicks] = useState<Record<string, string>>({})
+  // Bumped whenever the staged picks are dropped from the parent side
+  // (「重新加载」), so every route card resets its 「添加条目」 row in step.
+  const [pickEpoch, setPickEpoch] = useState(0)
   const latestConfigRef = useRef<any>(null)
   latestConfigRef.current = config
   const latestDraftsRef = useRef<Record<string, string>>({})
@@ -99,11 +130,11 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const configModels = config?.models && typeof config.models === 'object' && !Array.isArray(config.models) ? config.models : {}
   // Local mirror of the Host rule-text grammar: every draft line that still
   // fails to parse blocks Save, for the routes still present in `models`.
-  const routingDraftErrors = Object.entries(routingDrafts).flatMap(([name, text]) => (
-    Object.hasOwn(configModels, name)
-      ? parseRoutingText(text).errors.map(line => `路由「${name}」${line}`)
-      : []
-  ))
+  const routingDraftErrors = collectRoutingDraftErrors(routingDrafts, configModels)
+  // A staged pick that would change a route's rule text is an unsaved change of
+  // its own (nothing else in the form has to be touched for it).
+  const stagedPickDirty = config !== null
+    && applyStagedPicks(configModels, routingDrafts, routePicks).applied.length > 0
 
   const loadConfig = useCallback(async () => {
     setLoading(true)
@@ -115,6 +146,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       setBaseline(snapshotConfig(cfg))
       setNumericDrafts({})
       setRoutingDrafts({})
+      setRoutePicks({})
+      setPickEpoch(prev => prev + 1)
     } catch (err: any) {
       setError(err?.message ?? String(err))
     } finally {
@@ -285,6 +318,20 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     })
   }
 
+  const handleRoutePick = useCallback((name: string, staged: string) => {
+    setRoutePicks(prev => {
+      const has = Object.hasOwn(prev, name)
+      if (staged === '') {
+        if (!has) return prev
+        const next = { ...prev }
+        delete next[name]
+        return next
+      }
+      if (has && prev[name] === staged) return prev
+      return { ...prev, [name]: staged }
+    })
+  }, [])
+
   const handleSave = async () => {
     if (!config || saving) return
     const invalidKeys = listInvalidNumericDrafts(numericDrafts, config)
@@ -292,31 +339,49 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       setError(`存在未完成或非法的数字输入（${invalidKeys.join('、')}），请修正后再保存。`)
       return
     }
+    // A 「添加条目」 pick that was never written into the rule text is still part
+    // of the form the card shows: fold it in before validating and submitting so
+    // Save can never store the previous rules while the card shows a new model.
+    const staged = applyStagedPicks(config.models, routingDrafts, routePicks)
+    const submitted = staged.applied.length > 0 ? { ...config, models: staged.models } : config
+    const appliedPicks: Record<string, string> = Object.fromEntries(
+      staged.applied.map(name => [name, routePicks[name]]),
+    )
     // Same rules as the Host (`normalizePureConfig`) plus every unparsed rule
     // draft line, surfaced locally so a broken routing config never reaches
     // `config/save` as a raw English error.
     const routingIssues = [
-      ...validateLogicalModels(config.models).map(issue => issue.message),
-      ...autoRoleModelErrors(config.roles, config.models).map(issue => issue.message),
-      ...routingDraftErrors,
+      ...validateLogicalModels(submitted.models).map(issue => issue.message),
+      ...autoRoleModelErrors(submitted.roles, submitted.models).map(issue => issue.message),
+      ...collectRoutingDraftErrors(staged.drafts, submitted.models),
     ]
     if (routingIssues.length > 0) {
+      // A blocked save writes nothing — not even the fold-in above, which stays
+      // staged so the next Save (or 「+ 添加条目」) applies it for real.
       setError(`模型路由配置有误，请修正后再保存：${routingIssues.join('；')}。`)
       return
+    }
+    if (staged.applied.length > 0) {
+      setConfig(submitted)
+      setRoutingDrafts(staged.drafts)
+      // Keep the "latest" refs in step with the state Save is about to submit,
+      // so the in-flight edit check below compares against what was sent.
+      latestConfigRef.current = submitted
+      latestRoutingDraftsRef.current = staged.drafts
     }
     setSaving(true)
     setError(null)
     setNotice(null)
-    const submittedSnapshot = snapshotConfig(config)
-    const routingDraftsSnapshot = JSON.stringify(latestRoutingDraftsRef.current)
+    const submittedSnapshot = snapshotConfig(submitted)
+    const routingDraftsSnapshot = JSON.stringify(staged.drafts)
     try {
       // `models` must ride along: `config/save` replaces the whole config, so
       // omitting it would wipe the routing block. `routing` is a read-only Host
       // summary and is rejected by `config/save`, so it is never sent back.
       const saved = await rpc.saveConfig({
-        roles: config.roles,
-        workflow: config.workflow,
-        models: config.models ?? {},
+        roles: submitted.roles,
+        workflow: submitted.workflow,
+        models: submitted.models ?? {},
       })
       const persisted = saved?.persisted === true
       let nextConfig: any = null
@@ -337,13 +402,17 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       const savedBaseline = nextConfig ?? config
       if (savedBaseline) setBaseline(snapshotConfig(savedBaseline))
 
+      // The staged picks this save folded into the rule text are no longer
+      // pending; a pick the user changed while the save was in flight stays.
+      setRoutePicks(prev => clearAppliedPicks(prev, appliedPicks))
       if (!editedDuringSave) {
         if (nextConfig) setConfig(nextConfig)
         setNumericDrafts({})
         setRoutingDrafts({})
+        const appliedNote = staged.applied.length > 0 ? '已把「添加条目」的选择写入路由规则。' : ''
         setNotice(
           persisted
-            ? { kind: 'success', text: '配置已保存并热更新，无需重启或重新加载。' }
+            ? { kind: 'success', text: `配置已保存并热更新，无需重启或重新加载。${appliedNote}` }
             : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。', persistent: true },
         )
       } else {
@@ -396,7 +465,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       || JSON.stringify(parsed.entries) !== JSON.stringify(configModels[name]?.entries ?? [])
   })
   const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : []
-  const saveDisabled = loading || saving || !config || !dirty || invalidNumericKeys.length > 0 || routingDraftErrors.length > 0
+  const saveDisabled = loading || saving || !config || !(dirty || stagedPickDirty) || invalidNumericKeys.length > 0 || routingDraftErrors.length > 0
   // Same predicate as the Save gate, so `aria-invalid` and the blocked Save
   // button can never disagree.
   const numericInvalid = (key: string): boolean => isInvalidNumericDraft(numericDrafts, key, config)
@@ -432,8 +501,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         <div className="dsh-pure-actions">
           {loading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载配置…</span>}
           {!loading && modelsLoading && <span className="dsh-pure-chip"><span className="dsh-pure-spinner" aria-hidden="true" />正在加载模型目录…</span>}
-          {config && !loading && (dirty || routingDraftDirty) && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
-          {config && !loading && !dirty && !routingDraftDirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
+          {config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && <span className="dsh-pure-chip dsh-pure-chip--dirty">● 有未保存的更改</span>}
+          {config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && <span className="dsh-pure-chip dsh-pure-chip--ok">✓ 已与 Host 同步</span>}
           <button
             type="button"
             className="dsh-pure-btn"
@@ -545,7 +614,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
               dshCatalog={dshCatalog}
               agyCatalog={agyCatalog}
               drafts={routingDrafts}
+              pickEpoch={pickEpoch}
               onDraftChange={handleRoutingDraft}
+              onPickChange={handleRoutePick}
               onRenameRoute={renameRoute}
               onChange={updateModels}
             />
