@@ -1286,7 +1286,9 @@ window.__ModuleLoader__.load({
         endedAt: null,
         elapsedText: elapsedText(row.elapsedSec),
         outputSummary: "",
-        outputTruncated: false
+        outputTruncated: false,
+        round: row.round ?? null,
+        continuedFrom: row.continuedFrom ?? null
       };
     }
     function historyRowView(row) {
@@ -1305,7 +1307,9 @@ window.__ModuleLoader__.load({
         endedAt: row.endedAt,
         elapsedText: elapsedText(row.durationMs === null ? null : Math.round(row.durationMs / 1e3)),
         outputSummary: row.outputSummary ?? "",
-        outputTruncated: row.outputTruncated === true
+        outputTruncated: row.outputTruncated === true,
+        round: row.round ?? null,
+        continuedFrom: row.continuedFrom ?? null
       };
     }
     function effectModelText(row) {
@@ -1314,6 +1318,10 @@ window.__ModuleLoader__.load({
     }
     function timeText(at) {
       return at === null ? "—" : new Date(at).toLocaleString();
+    }
+    function roundText(row) {
+      if (row.round === null || row.round <= 1) return "首轮";
+      return row.continuedFrom ? `第 ${row.round} 轮（续自 ${row.continuedFrom}）` : `第 ${row.round} 轮`;
     }
     function AgyRunsPanel({
       rpc,
@@ -1384,7 +1392,7 @@ window.__ModuleLoader__.load({
           "aria-label": statusText(row.status),
           title: statusText(row.status)
         }
-      ), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-role" }, roleLabel(row.role)), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-model" }, row.model || "—"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-meta" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-elapsed" }, row.elapsedText), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-tools" }, "工具 ", row.toolCallCount)), row.status === "running" && /* @__PURE__ */ import_react6.default.createElement(
+      ), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-role" }, roleLabel(row.role)), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-model" }, row.model || "—"), row.round !== null && row.round > 1 && /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-round" }, "第 ", row.round, " 轮"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-meta" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-elapsed" }, row.elapsedText), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-tools" }, "工具 ", row.toolCallCount)), row.status === "running" && /* @__PURE__ */ import_react6.default.createElement(
         "button",
         {
           type: "button",
@@ -1397,7 +1405,7 @@ window.__ModuleLoader__.load({
           }
         },
         cancelingId === row.runId ? "取消中..." : "取消"
-      )), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-details" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "生效模型"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, effectModelText(row))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "拒绝授权"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, row.deniedPermissionCount)), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "错误码"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, row.errorCode || "—")), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "runId"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, row.runId)), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "状态"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, statusText(row.status), "（", row.status, "）")), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "开始 / 结束"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, timeText(row.startedAt), " → ", timeText(row.endedAt))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "输出摘要"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-value" }, row.outputSummary ? /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("pre", { className: "dsh-pure-agy-output" }, row.outputSummary), row.outputTruncated && /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-audit-sub" }, "（摘要已截断）")) : "—"))))));
+      )), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-details" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "生效模型"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, effectModelText(row))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "拒绝授权"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, row.deniedPermissionCount)), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "错误码"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, row.errorCode || "—")), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "runId"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, row.runId)), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "轮次"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, roundText(row))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "状态"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, statusText(row.status), "（", row.status, "）")), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "开始 / 结束"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-value" }, timeText(row.startedAt), " → ", timeText(row.endedAt))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-agy-detail-label" }, "输出摘要"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "dsh-pure-agy-detail-value" }, row.outputSummary ? /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("pre", { className: "dsh-pure-agy-output" }, row.outputSummary), row.outputTruncated && /* @__PURE__ */ import_react6.default.createElement("span", { className: "dsh-pure-audit-sub" }, "（摘要已截断）")) : "—"))))));
     }
 
     // client/styles.ts
@@ -1876,6 +1884,15 @@ window.__ModuleLoader__.load({
       text-overflow: ellipsis;
       white-space: nowrap;
       color: var(--dsw-alias-label-tertiary, #6b7280);
+    }
+    .dsh-pure-agy-round {
+      flex: none;
+      padding: 0 6px;
+      border-radius: 999px;
+      font-size: 10px;
+      line-height: 16px;
+      color: var(--dsw-alias-label-secondary, #4b5563);
+      background: var(--dsw-alias-bg-secondary, rgba(107, 114, 128, 0.14));
     }
     .dsh-pure-agy-meta {
       flex: none;

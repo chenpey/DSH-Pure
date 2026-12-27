@@ -1087,3 +1087,516 @@ test('S8: compactTerminalForWait uses 2-stage degradation and on-demand overflow
   assert.ok(w5.value.text.length > 0)
   assert.ok(w5.value.warnings.some(w => w.includes('溢出落盘失败')))
 })
+
+test('C1: handleAgyContinue resumes the settled run as round 2 on the same ACP session', async t => {
+  const composeCalls = []
+  const { store, clients, provider, agent } = setup(t, {
+    providerOptions: {
+      composeFollowUpPrompt: info => {
+        composeCalls.push(info)
+        return `[followup round ${info.round} for ${info.role}] ${info.promptText}`
+      },
+    },
+  })
+  const first = await provider.dispatchAgy({
+    agent, role: 'design', mode: 'design',
+    roleCfg: { model: 'gemini-test-high', totalTimeoutSec: 60 },
+    args: {}, promptText: 'round 1 brief', writeSet: ['src/a.js'],
+  })
+  assert.equal(first.isError, false)
+  assert.equal(Object.hasOwn(first.value, 'round'), false, 'a fresh dispatch carries no round number')
+  assert.equal(clients[0].factoryOpts.resumeSessionId, undefined, 'a fresh dispatch never resumes')
+  await nextTick()
+  clients[0].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: first.value.runId } })
+  assert.equal(w1.value.status, 'completed')
+  assert.equal(clients[0].calls.dispose, 1, 'the round-1 child process is disposed at settlement')
+
+  const continued = await provider.handleAgyContinue({
+    agent,
+    args: { runId: first.value.runId, prompt: 'now shrink the plan' },
+    roleConfigFor: role => {
+      assert.equal(role, 'design')
+      return { model: 'gemini-next-high', totalTimeoutSec: 120 }
+    },
+  })
+  assert.equal(continued.isError, false, JSON.stringify(continued.error ?? {}))
+  assert.notEqual(continued.value.runId, first.value.runId, 'a follow-up round gets its own runId')
+  assert.equal(continued.value.round, 2)
+  assert.equal(continued.value.continuedFrom, first.value.runId)
+  assert.equal(continued.value.role, 'design')
+  assert.equal(continued.value.mode, 'design')
+  assert.equal(continued.value.timeoutSec, 120, 'the round re-reads the role timeout from config')
+
+  assert.equal(clients.length, 2, 'the follow-up spawns a fresh client')
+  const second = clients[1]
+  assert.equal(second.factoryOpts.resumeSessionId, 'sess-1', 'the new client resumes the captured ACP session id')
+  assert.equal(second.factoryOpts.cwd, clients[0].factoryOpts.cwd, 'the follow-up keeps the source cwd')
+  assert.equal(second.factoryOpts.permissionPolicy().reason, 'design', 'the permission policy follows the source role')
+  assert.deepEqual(second.calls.setMode, ['default'], 'mode is re-pinned on resume')
+  assert.deepEqual(second.calls.setModel, ['gemini-next-high'], 'the current role model is re-applied on resume')
+
+  await nextTick()
+  assert.deepEqual(composeCalls, [{ role: 'design', round: 2, promptText: 'now shrink the plan' }])
+  assert.equal(second.calls.prompt[0], '[followup round 2 for design] now shrink the plan')
+  assert.equal(store.records.get(continued.value.runId).status, 'running')
+  assert.equal(provider.listActiveHandles().length, 1)
+  assert.equal(provider.listActiveHandles()[0].runId, continued.value.runId)
+
+  const waitPromise = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: continued.value.runId } })
+  second.finish('```json\n{"summary":"s2","recommendation":"r2"}\n```')
+  const w2 = await waitPromise
+  assert.equal(w2.value.status, 'completed')
+  assert.equal(w2.value.round, 2)
+  assert.equal(w2.value.continuedFrom, first.value.runId)
+  assert.equal(w2.value.role, 'design')
+  assert.equal(w2.value.text, '```json\n{"summary":"s2","recommendation":"r2"}\n```')
+  assert.equal(w2.value.structured.ok, true)
+  assert.equal(store.records.get(continued.value.runId).status, 'completed')
+  assert.equal(provider.listActiveHandles().length, 0, 'the follow-up slot is released at settlement')
+})
+
+test('C2: handleAgyContinue validates args, ownership, terminal state and unknown run ids', async t => {
+  const { provider, agent, clients } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  const runId = res.value.runId
+
+  const invalidRunId = await provider.handleAgyContinue({ agent, args: { runId: '', prompt: 'q' } })
+  assert.equal(invalidRunId.error.info.code, 'INVALID_ARGS')
+  const invalidPrompt = await provider.handleAgyContinue({ agent, args: { runId, prompt: '   ' } })
+  assert.equal(invalidPrompt.error.info.code, 'INVALID_ARGS')
+  const missing = await provider.handleAgyContinue({ agent, args: { runId: 'agy-nope', prompt: 'q' } })
+  assert.equal(missing.error.info.code, 'AGY_RUN_NOT_FOUND')
+  const denied = await provider.handleAgyContinue({
+    agent: { session: { id: 'other-parent', header: { cwd: '/tmp' } } },
+    args: { runId, prompt: 'q' },
+  })
+  assert.equal(denied.error.info.code, 'AGY_OWNERSHIP_DENIED')
+  const inFlight = await provider.handleAgyContinue({ agent, args: { runId, prompt: 'q' } })
+  assert.equal(inFlight.error.info.code, 'AGY_RUN_NOT_TERMINAL')
+  assert.equal(clients.length, 1, 'no follow-up process is spawned before the source run settles')
+
+  // Settle the source run: now the very same call starts round 2.
+  await nextTick()
+  clients[0].finish('done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId } })
+  const ok = await provider.handleAgyContinue({ agent, args: { runId, prompt: 'q' } })
+  assert.equal(ok.isError, false)
+  assert.equal(clients.length, 2)
+  provider.abortAll()
+})
+
+test('C3: a resumed round reports only its own text even when the client state carries replayed history', async t => {
+  const { provider, clients, agent } = setup(t, {
+    clientBehavior: {
+      autoFinish: client => {
+        // state.text mimics an accumulator that still holds replayed round-1 text,
+        // while prompt() reports the delta for this round.
+        client.state.text = 'ROUND-1-REPLAYEDROUND-2-JSON'
+        return Promise.resolve({
+          stopReason: 'end_turn',
+          text: '```json\n{"summary":"round two","recommendation":"ship"}\n```',
+        })
+      },
+    },
+  })
+  const first = await provider.dispatchAgy({ agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'r1' })
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: first.value.runId } })
+  assert.equal(w1.value.status, 'completed')
+  assert.equal(w1.value.structured.ok, true)
+
+  const second = await provider.handleAgyContinue({ agent, args: { runId: first.value.runId, prompt: 'r2' } })
+  assert.equal(second.isError, false)
+  assert.equal(clients.length, 2)
+  const w2 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: second.value.runId } })
+  assert.equal(w2.value.status, 'completed')
+  assert.equal(w2.value.text, '```json\n{"summary":"round two","recommendation":"ship"}\n```')
+  assert.equal(w2.value.text.includes('ROUND-1-REPLAYED'), false)
+  assert.deepEqual(w2.value.structured.value, { summary: 'round two', recommendation: 'ship' })
+})
+
+test('C4: a run that never learned its ACP session id cannot be continued', async t => {
+  const ws = mkdtempSync(join(tmpdir(), 'dsh-agy-nosession-'))
+  t.after(() => rmSync(ws, { recursive: true, force: true }))
+  const store = createFakeStore()
+  const clients = []
+  const provider = createAgyProvider({
+    getStore: () => store,
+    agyBin: 'agy-test',
+    clientFactory: () => {
+      const client = createFakeClient()
+      client.state.sessionId = null
+      clients.push(client)
+      return client
+    },
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: ws }),
+    roleModelOf: () => 'm',
+  })
+  const agent = { session: { id: 'parent-1', header: { cwd: ws } } }
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  clients[0].finish('partial')
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+  assert.ok(waited.value.warnings.some(w => w.includes('无法续聊')), 'the settled payload warns that the run is not resumable')
+
+  const refused = await provider.handleAgyContinue({ agent, args: { runId: res.value.runId, prompt: 'q' } })
+  assert.equal(refused.isError, true)
+  assert.equal(refused.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+  assert.equal(clients.length, 1)
+})
+
+test('C5: an unknown agy session on resume surfaces AGY_SESSION_NOT_FOUND instead of a generic start failure', async t => {
+  const gone = Object.assign(new Error('agy 会话已不存在或不可用（Session not found: sess-1）'), { code: 'AGY_SESSION_NOT_FOUND' })
+  const okClient = createFakeClient()
+  const resumed = []
+  const provider = createAgyProvider({
+    getStore: () => createFakeStore(),
+    agyBin: 'agy-test',
+    clientFactory: (opts) => {
+      if (opts.resumeSessionId !== undefined) {
+        const client = createFakeClient({ startError: gone })
+        resumed.push(client)
+        return client
+      }
+      return okClient
+    },
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: '/workspace/project' }),
+    roleModelOf: () => 'm',
+  })
+  const agent = { session: { id: 'parent-1', header: { cwd: '/workspace/project' } } }
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  okClient.finish('done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+
+  const failed = await provider.handleAgyContinue({ agent, args: { runId: res.value.runId, prompt: 'q' } })
+  assert.equal(resumed.length, 1)
+  assert.equal(failed.isError, true)
+  assert.equal(failed.error.info.code, 'AGY_SESSION_NOT_FOUND')
+  assert.match(failed.error.message, /agy 续聊失败：.*Session not found/u)
+  assert.equal(provider.listActiveHandles().length, 0, 'a failed resume releases its shard slot')
+})
+
+test('C6: continuing a run whose role was re-pointed away from agy fails closed instead of sending a non-agy model slug', async t => {
+  const { provider, clients, agent } = setup(t)
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: { provider: 'agy', model: 'gemini-ok' }, args: {}, promptText: 'x' })
+  await nextTick()
+  clients[0].finish('done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+
+  const switched = await provider.handleAgyContinue({
+    agent,
+    args: { runId: res.value.runId, prompt: 'q' },
+    roleConfigFor: () => ({ provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' }),
+  })
+  assert.equal(switched.isError, true)
+  assert.equal(switched.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+  assert.match(switched.error.message, /provider=inherit/u)
+  assert.equal(clients.length, 1, 'no agy process is spawned with an invalid model slug')
+
+  const dshProvider = await provider.handleAgyContinue({
+    agent,
+    args: { runId: res.value.runId, prompt: 'q' },
+    roleConfigFor: () => ({ provider: 'deepseek-account', model: 'deepseek-flash' }),
+  })
+  assert.equal(dshProvider.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+  assert.equal(clients.length, 1)
+})
+
+test('C7: concurrent agy_continue calls on one settled run are serialized per ACP session', async t => {
+  const { provider, clients, agent } = setup(t)
+  const first = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'r1' })
+  await nextTick()
+  clients[0].finish('r1 done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: first.value.runId } })
+
+  const [a, b] = await Promise.all([
+    provider.handleAgyContinue({ agent, args: { runId: first.value.runId, prompt: 'q1' } }),
+    provider.handleAgyContinue({ agent, args: { runId: first.value.runId, prompt: 'q2' } }),
+  ])
+  const errors = [a, b].filter(r => r.isError)
+  const ok = [a, b].filter(r => !r.isError)
+  assert.equal(ok.length, 1, 'exactly one follow-up may resume the conversation')
+  assert.equal(errors.length, 1)
+  assert.equal(errors[0].error.info.code, 'AGY_RUN_NOT_TERMINAL')
+  assert.match(errors[0].error.message, /已有在途追问/u)
+  assert.equal(clients.length, 2, 'only one round-2 process is spawned')
+  assert.equal(provider.listActiveHandles().length, 1)
+  assert.equal(ok[0].value.round, 2)
+
+  // The claim is released at settlement, so the conversation can continue again.
+  await nextTick()
+  clients[1].finish('r2 done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: ok[0].value.runId } })
+  const third = await provider.handleAgyContinue({ agent, args: { runId: ok[0].value.runId, prompt: 'q3' } })
+  assert.equal(third.isError, false, JSON.stringify(third.error ?? {}))
+  assert.equal(third.value.round, 3)
+  assert.equal(clients.length, 3)
+  provider.abortAll()
+})
+
+test('C8: a failed follow-up dispatch releases its ACP session claim so the next attempt is not stuck', async t => {
+  const gone = Object.assign(new Error('Session not found: sess-1'), { code: 'AGY_SESSION_NOT_FOUND' })
+  let failResume = true
+  const okClient = createFakeClient()
+  const provider = createAgyProvider({
+    getStore: () => createFakeStore(),
+    agyBin: 'agy-test',
+    clientFactory: (opts) => {
+      if (opts.resumeSessionId !== undefined && failResume) {
+        failResume = false
+        return createFakeClient({ startError: gone })
+      }
+      return opts.resumeSessionId !== undefined ? createFakeClient() : okClient
+    },
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: '/workspace/project' }),
+    roleModelOf: () => 'm',
+  })
+  const agent = { session: { id: 'parent-1', header: { cwd: '/workspace/project' } } }
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'r1' })
+  await nextTick()
+  okClient.finish('done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } })
+
+  const failed = await provider.handleAgyContinue({ agent, args: { runId: res.value.runId, prompt: 'q1' } })
+  assert.equal(failed.error.info.code, 'AGY_SESSION_NOT_FOUND')
+  const retried = await provider.handleAgyContinue({ agent, args: { runId: res.value.runId, prompt: 'q2' } })
+  assert.equal(retried.isError, false, JSON.stringify(retried.error ?? {}))
+  assert.equal(retried.value.round, 2)
+  provider.abortAll()
+})
+
+test('C9: a late start failure of a cancelled follow-up never drops a newer claim on the same ACP session', async t => {
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0))
+  const store = createFakeStore()
+  let blockedRunId = null
+  let releaseStore
+  const storeGate = new Promise(resolve => { releaseStore = resolve })
+  const rawUpdate = store.updateAgyRun.bind(store)
+  store.updateAgyRun = async (runId, patch) => {
+    // Hold the startup-failure bookkeeping of the first follow-up open, creating
+    // the async window in which a retry can claim the same ACP session.
+    if (blockedRunId !== null && runId === blockedRunId) {
+      blockedRunId = null
+      await storeGate
+    }
+    return rawUpdate(runId, patch)
+  }
+
+  const roundOneClient = createFakeClient()
+  const resumeClients = []
+  const makeResumeClient = () => {
+    let rejectStart
+    const startPromise = new Promise((_resolve, reject) => { rejectStart = reject })
+    startPromise.catch(() => {})
+    const client = {
+      state: { sessionId: 'sess-1', text: '', toolCallCount: 0, deniedPermissionCount: 0, warnings: [], toolCalls: [], lastActivityAt: Date.now() },
+      calls: { cancel: 0, forceKill: 0, dispose: 0 },
+      start: () => startPromise,
+      setMode: async () => ({}),
+      setModel: async () => ({ model: 'm', thoughtLevel: 'high', matched: true }),
+      prompt: () => new Promise(() => {}),
+      cancel: () => {
+        client.calls.cancel++
+        rejectStart(Object.assign(new Error('cancelled while starting'), { code: 'AGY_PROCESS_EXITED' }))
+      },
+      forceKill: () => { client.calls.forceKill++ },
+      dispose: () => { client.calls.dispose++ },
+    }
+    resumeClients.push(client)
+    return client
+  }
+
+  const provider = createAgyProvider({
+    getStore: () => store,
+    agyBin: 'agy-test',
+    cancelGraceMs: 5,
+    clientFactory: opts => (opts.resumeSessionId !== undefined ? makeResumeClient() : roundOneClient),
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: '/workspace/project' }),
+    roleModelOf: () => 'm',
+  })
+  const agent = { session: { id: 'parent-1', header: { cwd: '/workspace/project' } } }
+
+  const r1 = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'r1' })
+  await nextTick()
+  roundOneClient.finish('round 1 done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId } })
+
+  // Follow-up #1 hangs in start(); cancel it so its start rejects and its
+  // failure bookkeeping blocks on the store gate.
+  const first = provider.handleAgyContinue({ agent, args: { runId: r1.value.runId, prompt: 'q1' } })
+  await flush()
+  const firstRun = provider.listActiveHandles().find(h => h.role === 'dev')
+  assert.ok(firstRun, 'the follow-up handle is registered before start resolves')
+  blockedRunId = firstRun.runId
+  const canceled = await provider.handleAgyCancel({ parentSessionId: 'parent-1', args: { runId: firstRun.runId } })
+  assert.equal(canceled.value.canceled, true)
+  await flush()
+
+  // Follow-up #2 claims the (now released) session while #1 is still unwinding.
+  const second = provider.handleAgyContinue({ agent, args: { runId: r1.value.runId, prompt: 'q2' } })
+  await flush()
+  assert.equal(resumeClients.length, 2, 'the retry spawns its own resumed process')
+
+  // Let #1 finish unwinding: its late isError must not have released #2's claim.
+  releaseStore()
+  const firstResult = await first
+  assert.equal(firstResult.isError, true, 'the cancelled follow-up reports a startup failure')
+  await flush()
+  // Bounded wait: a leaked claim lets #3 start (and hang in start()), which must
+  // fail this assertion instead of stalling the test.
+  const third = await Promise.race([
+    provider.handleAgyContinue({ agent, args: { runId: r1.value.runId, prompt: 'q3' } }),
+    new Promise(resolve => setTimeout(() => resolve({ startedAnyway: true }), 200)),
+  ])
+  assert.equal(third.startedAnyway, undefined, 'the third follow-up must be refused, never started')
+  assert.equal(third.isError, true)
+  assert.equal(third.error.info.code, 'AGY_RUN_NOT_TERMINAL')
+  assert.equal(resumeClients.length, 2, 'no parallel follow-up process is spawned for the claimed session')
+  void second
+  provider.abortAll()
+})
+
+test('C10: continuing an older round anchors the new round to the latest round of the conversation', async t => {
+  const composeCalls = []
+  const { provider, clients, agent } = setup(t, {
+    providerOptions: {
+      composeFollowUpPrompt: info => {
+        composeCalls.push(info)
+        return `[followup r${info.round}] ${info.promptText}`
+      },
+    },
+  })
+  const r1 = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'round 1' })
+  await nextTick()
+  clients[0].finish('one')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId } })
+
+  const r2 = await provider.handleAgyContinue({ agent, args: { runId: r1.value.runId, prompt: 'second' } })
+  await nextTick()
+  clients[1].finish('two')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+
+  // The caller passes round 1 again, but agy appends after round 2: the receipt
+  // must say round 3 continuedFrom <round 2>, not a second "round 2".
+  const r3 = await provider.handleAgyContinue({ agent, args: { runId: r1.value.runId, prompt: 'third' } })
+  assert.equal(r3.isError, false, JSON.stringify(r3.error ?? {}))
+  assert.equal(r3.value.round, 3)
+  assert.equal(r3.value.continuedFrom, r2.value.runId)
+  await nextTick()
+  assert.deepEqual(composeCalls.at(-1), { role: 'dev', round: 3, promptText: 'third' })
+  assert.equal(clients[2].calls.prompt[0], '[followup r3] third')
+  clients[2].finish('three')
+  const w3 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r3.value.runId } })
+  assert.equal(w3.value.round, 3)
+  assert.equal(w3.value.continuedFrom, r2.value.runId)
+  provider.abortAll()
+})
+
+test('C11: a failed start records its errorCode on the store row (sidebar history)', async t => {
+  const startError = Object.assign(new Error('spawn agy ENOENT'), { code: 'AGY_SPAWN_FAILED' })
+  const { provider, store, agent } = setup(t, { clientBehavior: { startError } })
+  const failed = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  assert.equal(failed.isError, true)
+  assert.equal(failed.error.info.code, 'AGY_START_FAILED')
+  const record = store.records.get(failed.runId)
+  assert.equal(record.status, 'failed')
+  assert.equal(record.errorCode, 'AGY_START_FAILED', 'the sidebar row must not show errorCode: null for a failed start')
+})
+
+test('C12: a failed resume records AGY_SESSION_NOT_FOUND on the follow-up store row', async t => {
+  const gone = Object.assign(new Error('Session not found: sess-1'), { code: 'AGY_SESSION_NOT_FOUND' })
+  const okClient = createFakeClient()
+  const store = createFakeStore()
+  const provider = createAgyProvider({
+    getStore: () => store,
+    agyBin: 'agy-test',
+    clientFactory: opts => (opts.resumeSessionId !== undefined ? createFakeClient({ startError: gone }) : okClient),
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: '/workspace/project' }),
+    roleModelOf: () => 'm',
+  })
+  const agent = { session: { id: 'parent-1', header: { cwd: '/workspace/project' } } }
+  const first = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  okClient.finish('done')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: first.value.runId } })
+
+  const failed = await provider.handleAgyContinue({ agent, args: { runId: first.value.runId, prompt: 'q' } })
+  assert.equal(failed.error.info.code, 'AGY_SESSION_NOT_FOUND')
+  const rows = [...store.records.values()].filter(row => row.runId !== first.value.runId)
+  assert.equal(rows.length, 1, 'the follow-up reserved exactly one row')
+  assert.equal(rows[0].status, 'failed')
+  assert.equal(rows[0].errorCode, 'AGY_SESSION_NOT_FOUND')
+})
+
+test('C13: round lineage is persisted on the store row and exposed on running + history rows', async t => {
+  const { provider, store, clients, agent } = setup(t)
+  const r1 = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'round 1' })
+  await nextTick()
+  clients[0].finish('one')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId } })
+  assert.equal(Object.hasOwn(store.records.get(r1.value.runId), 'round'), false, 'round 1 rows stay untouched')
+
+  const r2 = await provider.handleAgyContinue({ agent, args: { runId: r1.value.runId, prompt: 'second' } })
+  const storedRow = store.records.get(r2.value.runId)
+  assert.equal(storedRow.round, 2)
+  assert.equal(storedRow.continuedFrom, r1.value.runId)
+
+  const running = provider.listActiveHandles()
+  assert.equal(running.length, 1)
+  assert.equal(running[0].round, 2)
+  assert.equal(running[0].continuedFrom, r1.value.runId)
+  const liveSnapshot = await provider.listRuns('parent-1')
+  assert.equal(liveSnapshot.running[0].round, 2)
+  assert.equal(liveSnapshot.running[0].continuedFrom, r1.value.runId)
+
+  await nextTick()
+  clients[1].finish('two')
+  await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+  const settled = await provider.listRuns('parent-1')
+  const row = settled.history.find(item => item.runId === r2.value.runId)
+  assert.equal(row.round, 2)
+  assert.equal(row.continuedFrom, r1.value.runId)
+  const firstRow = settled.history.find(item => item.runId === r1.value.runId)
+  assert.equal(Object.hasOwn(firstRow, 'round'), false, 'round 1 rows carry no round field')
+
+  // A store-only row (handle gone) keeps its lineage through listRuns as well.
+  const storeOnly = createAgyProvider({
+    getStore: () => store,
+    agyBin: 'agy-test',
+    clientFactory: () => createFakeClient(),
+    permissionPolicyFor: () => () => ({ action: 'allow' }),
+    makeToolError,
+    makeJsonToolResult,
+    resolveWorkspaceCwd: () => ({ ok: true, cwd: '/workspace/project' }),
+    roleModelOf: () => 'm',
+  })
+  const cold = await storeOnly.listRuns('parent-1')
+  const coldRow = cold.history.find(item => item.runId === r2.value.runId)
+  assert.equal(coldRow.round, 2)
+  assert.equal(coldRow.continuedFrom, r1.value.runId)
+})
+
+test('C14: a first-round start failure stays AGY_START_FAILED even when the cause looks session-scoped', async t => {
+  const sessionish = Object.assign(new Error('Session not found: sess-x'), { code: 'AGY_SESSION_NOT_FOUND' })
+  const { provider, store, agent } = setup(t, { clientBehavior: { startError: sessionish } })
+  const res = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  assert.equal(res.isError, true)
+  assert.equal(res.error.info.code, 'AGY_START_FAILED', 'only a follow-up round may report AGY_SESSION_NOT_FOUND')
+  assert.equal(store.records.get(res.runId).errorCode, 'AGY_START_FAILED')
+})

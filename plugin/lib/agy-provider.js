@@ -263,10 +263,20 @@ export function createAgyProvider(options = {}) {
     roleModelOf,
     reviewRoles = new Set(),
     validateAgyStructuredShape = null,
+    composeFollowUpPrompt = null,
     overflowDir = defaultOverflowDir(),
   } = options
 
   const handles = new Map()
+  // acpSessionId -> claim token of the follow-up round currently resuming or
+  // prompting that session: two concurrent `agy_continue` calls on the same
+  // conversation would otherwise fork two round:N branches against one agy
+  // session. The token makes release ownership-checked, so a late failure of an
+  // already-cancelled follow-up can never drop a newer round's claim.
+  const activeSessions = new Map()
+  const releaseSession = (key, claim) => {
+    if (key !== null && claim !== null && activeSessions.get(key) === claim) activeSessions.delete(key)
+  }
   const waitDedup = new Map()
   const inFlightWaits = new Set()
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS
@@ -311,8 +321,17 @@ export function createAgyProvider(options = {}) {
     }
   }
 
+  // Text produced by THIS round only: `client.prompt()` reports the delta it
+  // appended, so a resumed session's replayed history can never leak into the
+  // terminal payload (falls back to the client accumulator when the prompt never
+  // returned, e.g. timeout/cancel).
+  const roundTextOf = handle => (typeof handle.roundText === 'string'
+    ? handle.roundText
+    : (typeof handle.client?.state?.text === 'string' ? handle.client.state.text : ''))
+
   const buildPayload = (handle) => {
-    const structured = extractAgyStructuredOutput(handle.client?.state?.text ?? '')
+    const text = roundTextOf(handle)
+    const structured = extractAgyStructuredOutput(text)
     if (typeof validateAgyStructuredShape === 'function' && STRUCTURED_SHAPE_ROLES.has(handle.role)) {
       structured.shape = structured.ok
         ? validateAgyStructuredShape(handle.role, structured.value)
@@ -334,8 +353,9 @@ export function createAgyProvider(options = {}) {
       model: handle.model,
       effectModel: handle.effectModel,
       effectThoughtLevel: handle.effectThoughtLevel,
+      ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
       ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
-      text: typeof handle.client?.state?.text === 'string' ? handle.client.state.text : '',
+      text,
       durationMs: Math.max(0, (handle.settledAt ?? now()) - handle.startedAt),
       toolCallCount: handle.client?.state?.toolCallCount ?? 0,
       deniedPermissionCount: handle.client?.state?.deniedPermissionCount ?? 0,
@@ -356,7 +376,7 @@ export function createAgyProvider(options = {}) {
     handle.settledAt = now()
     // agy 在 session/request_permission 被拒后直接结束本轮（end_turn、无任何
     // agent_message_chunk），模型没有重试机会；空文本无论原因都不是成功结果。
-    if (handle.status === 'completed' && String(handle.client?.state?.text ?? '').trim() === '') {
+    if (handle.status === 'completed' && roundTextOf(handle).trim() === '') {
       handle.status = 'failed'
       handle.failureCode = (handle.client?.state?.deniedPermissionCount ?? 0) > 0 ? 'AGY_TOOL_DENIED' : 'AGY_EMPTY_OUTPUT'
     }
@@ -383,6 +403,7 @@ export function createAgyProvider(options = {}) {
 
     // Release the child process once all payload fields are computed.
     disposeClient(handle.client)
+    releaseSession(handle.sessionKey, handle.sessionClaim)
 
     // Release the shard slot immediately at terminal settlement, while keeping
     // the settled handle reachable for terminal wait / idempotent cancel.
@@ -404,8 +425,18 @@ export function createAgyProvider(options = {}) {
     pruneSettledHandles()
   }
 
-  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, onHandleRegistered = null }) => {
-    const cwdRes = resolveWorkspaceCwd(agent, args?.cwd)
+  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null }) => {
+    // A follow-up round (`agy_continue`) resumes the same agy conversation: its
+    // role, mode, cwd, writeSet scope and slug must come from the settled source
+    // handle, never from the caller.
+    if (continueFrom) {
+      role = continueFrom.role
+      mode = continueFrom.mode
+      writeSet = continueFrom.writeSet
+      roleSlug = continueFrom.roleSlug
+      hasSpecRef = continueFrom.hasSpecRef === true
+    }
+    const cwdRes = resolveWorkspaceCwd(agent, continueFrom ? continueFrom.cwd : args?.cwd)
     if (!cwdRes?.ok) return makeToolError(cwdRes?.reason ?? 'Invalid cwd', 'INVALID_CWD')
     const cwd = cwdRes.cwd
     const runMode = mode ?? role
@@ -417,8 +448,13 @@ export function createAgyProvider(options = {}) {
     const store = typeof getStore === 'function' ? getStore() : null
     const model = typeof roleModelOf === 'function' ? roleModelOf(roleCfg) : (roleCfg?.model ?? '')
     const startedAt = now()
+    const round = continueFrom ? (continueFrom.round ?? 1) + 1 : 1
+    const continuedFrom = continueFrom ? continueFrom.runId : null
     try {
-      await store.reserveAgyRun({ runId, parentSessionId, role, provider: 'agy', model, status: 'running', createdAt: startedAt })
+      await store.reserveAgyRun({
+        runId, parentSessionId, role, provider: 'agy', model, status: 'running', createdAt: startedAt,
+        ...(round > 1 ? { round, continuedFrom } : {}),
+      })
     } catch (error) {
       return makeToolError(`预登记 agy 运行记录失败：${error instanceof Error ? error.message : String(error)}`, 'STORAGE_ERROR')
     }
@@ -426,7 +462,12 @@ export function createAgyProvider(options = {}) {
     const permissionPolicy = typeof permissionPolicyFor === 'function'
       ? permissionPolicyFor({ role, cwd, writeSet })
       : undefined
-    const client = clientFactory({ cwd, agyBin, permissionPolicy })
+    const client = clientFactory({
+      cwd,
+      agyBin,
+      permissionPolicy,
+      ...(continueFrom ? { resumeSessionId: continueFrom.acpSessionId } : {}),
+    })
     const timeoutSec = clampTimeoutSec(roleCfg?.totalTimeoutSec)
     const effectiveHasSpecRef = hasSpecRef !== undefined ? hasSpecRef === true : Boolean(specRef ?? args?.specRef)
 
@@ -437,13 +478,24 @@ export function createAgyProvider(options = {}) {
     startupDeadlinePromise.catch(() => {})
 
     const handle = {
-      runId, role, mode: runMode, model, cwd, parentSessionId,
+      runId, role, roleSlug: slug, mode: runMode, model, cwd, parentSessionId,
       status: 'running', client, startedAt, settledAt: null, deadlineAt: null,
       result: null, settled: settledPromise, resolveSettled,
       effectModel: null, effectThoughtLevel: null,
       warnings: [], overrideStatus: null, cancelRequested: false, failureCode: null,
       hasSpecRef: effectiveHasSpecRef, deadlineTimer: null, forceKillTimer: null,
       rejectStartupDeadline,
+      // Continuation state: `acpSessionId` is what `agy_continue` resumes, and
+      // `round` / `continuedFrom` record which follow-up round this run is.
+      writeSet: writeSet ?? null,
+      acpSessionId: null,
+      round,
+      continuedFrom,
+      roundText: null,
+      // Non-null only for follow-up rounds: released at settlement (or by the
+      // caller when the dispatch itself fails).
+      sessionKey,
+      sessionClaim,
     }
     handles.set(runId, handle)
     // Release the caller's pending-dispatch placeholder synchronously now that
@@ -474,6 +526,12 @@ export function createAgyProvider(options = {}) {
       await Promise.race([
         (async () => {
           await client.start()
+          // Capture the ACP session id that a later `agy_continue` will resume.
+          const startedSessionId = client.state?.sessionId
+          handle.acpSessionId = typeof startedSessionId === 'string' && startedSessionId !== '' ? startedSessionId : null
+          if (handle.acpSessionId === null) {
+            handle.warnings.push('agy 未回报 ACP sessionId，本次运行无法续聊（agy_continue 不可用）')
+          }
           await client.setMode('default')
           const currentModeId = client.state?.currentModeId
           if (currentModeId !== null && currentModeId !== undefined && currentModeId !== 'default') {
@@ -506,12 +564,19 @@ export function createAgyProvider(options = {}) {
       handle.status = 'failed'
       handles.delete(runId)
       disposeClient(client)
-      try {
-        await store.updateAgyRun(runId, { status: 'failed', endedAt: now() })
-      } catch { /* best-effort cleanup */ }
       const msg = error instanceof Error ? error.message : String(error)
       const code = error?.code ? ` (${error.code})` : ''
-      const errResult = makeToolError(`agy 启动失败：${msg}${code}`, 'AGY_START_FAILED')
+      // A resumed session that agy no longer knows is a distinct, actionable
+      // failure (re-dispatch instead of retrying the follow-up). A fresh
+      // dispatch keeps AGY_START_FAILED so routed failover still applies.
+      const failureCode = continueFrom !== null && error?.code === 'AGY_SESSION_NOT_FOUND'
+        ? 'AGY_SESSION_NOT_FOUND'
+        : 'AGY_START_FAILED'
+      try {
+        await store.updateAgyRun(runId, { status: 'failed', endedAt: now(), errorCode: failureCode })
+      } catch { /* best-effort cleanup */ }
+      const failurePrefix = continueFrom ? 'agy 续聊失败' : 'agy 启动失败'
+      const errResult = makeToolError(`${failurePrefix}：${msg}${code}`, failureCode)
       if (errResult && typeof errResult === 'object') {
         if (errResult.error && typeof errResult.error === 'object') {
           errResult.error.info = { ...(errResult.error.info ?? {}), runId }
@@ -528,6 +593,9 @@ export function createAgyProvider(options = {}) {
       .then(
         result => {
           if (isSettled(handle)) return
+          // Keep only this round's text (a resumed session's replay lands in the
+          // client accumulator, never in this delta).
+          handle.roundText = typeof result?.text === 'string' ? result.text : null
           const stopStatus = mapStopReasonToStatus(result?.stopReason)
           const extra = stopStatus === 'failed' && result?.stopReason !== undefined
             ? `agy 结束原因异常：${String(result.stopReason)}`
@@ -551,6 +619,7 @@ export function createAgyProvider(options = {}) {
       effectThoughtLevel: handle.effectThoughtLevel,
       timeoutSec,
       hardDeadlineSec: timeoutSec,
+      ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
     })
   }
 
@@ -668,6 +737,7 @@ export function createAgyProvider(options = {}) {
         effectThoughtLevel: handle.effectThoughtLevel,
         startedAt: handle.startedAt,
         elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
+        ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
         toolCallCount: handle.client?.state?.toolCallCount ?? 0,
         lastToolLabel: lastToolLabelOf(handle.client),
         deniedPermissionCount: handle.client?.state?.deniedPermissionCount ?? 0,
@@ -706,6 +776,7 @@ export function createAgyProvider(options = {}) {
         createdAt: handle.startedAt,
         endedAt: handle.settledAt ?? null,
         durationMs: handle.result?.durationMs ?? null,
+        ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
         toolCallCount: handle.result?.toolCallCount ?? 0,
         deniedPermissionCount: handle.result?.deniedPermissionCount ?? 0,
         outputSummary: text.slice(0, AGY_UI_OUTPUT_SUMMARY_CHARS),
@@ -725,12 +796,16 @@ export function createAgyProvider(options = {}) {
         model: record.model ?? '',
         status: record.status,
         errorCode: record.errorCode ?? null,
-        // store 行只落 status/endedAt/errorCode，效果模型与正文摘要只在内存句柄上。
+        // store 行只落 status/endedAt/errorCode（+ 追问轮次的 round/continuedFrom），
+        // 效果模型与正文摘要只在内存句柄上。
         effectModel: null,
         effectThoughtLevel: null,
         createdAt,
         endedAt,
         durationMs: createdAt !== null && endedAt !== null ? Math.max(0, endedAt - createdAt) : null,
+        ...(Number.isInteger(record.round) && record.round > 1
+          ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
+          : {}),
       })
     }
     history.sort((a, b) => (b.endedAt ?? b.createdAt ?? 0) - (a.endedAt ?? a.createdAt ?? 0))
@@ -759,6 +834,117 @@ export function createAgyProvider(options = {}) {
     return result.value
   }
 
+  /**
+   * Follow up on a settled agy run as the next round of the SAME ACP
+   * conversation. The source process was disposed at settle time, so the new
+   * round spawns a fresh client that rehydrates the conversation through
+   * `session/resume` (or `session/load`), re-pins `mode=default` and the
+   * configured model, and returns a NEW runId for `agy_wait`.
+   */
+  const validateAgyContinueArgs = (args) => {
+    if (typeof args?.runId !== 'string' || args.runId.trim().length === 0) {
+      return makeToolError('runId 必须是非空字符串', 'INVALID_ARGS')
+    }
+    if (typeof args?.prompt !== 'string' || args.prompt.trim().length === 0) {
+      return makeToolError('prompt 必须是非空字符串（本轮追问内容）', 'INVALID_ARGS')
+    }
+    return null
+  }
+
+  const handleAgyContinue = async ({ agent, args, roleConfigFor, onHandleRegistered = null } = {}) => {
+    const argsError = validateAgyContinueArgs(args)
+    if (argsError !== null) return argsError
+    const sourceRunId = args.runId
+    const followUp = args.prompt
+    const parentSessionId = agent?.session?.id ?? agent?.id
+    if (!parentSessionId) return makeToolError('缺少父会话 ID，无法续聊 agy 运行', 'MISSING_PARENT_SESSION')
+    pruneSettledHandles()
+    const prev = handles.get(sourceRunId)
+    if (!prev) {
+      return makeToolError(
+        `未找到 agy 运行句柄：${sourceRunId}（句柄已回收或不属于本进程，无法续聊；请重新派发对应角色工具）`,
+        'AGY_RUN_NOT_FOUND',
+      )
+    }
+    if (prev.parentSessionId !== parentSessionId) {
+      return makeToolError('该 agy 运行不属于当前会话，拒绝续聊', 'AGY_OWNERSHIP_DENIED')
+    }
+    if (!isSettled(prev)) {
+      return makeToolError(`agy 运行仍在途（${sourceRunId}），请先 agy_wait 至终态再续聊`, 'AGY_RUN_NOT_TERMINAL')
+    }
+    const acpSessionId = typeof prev.acpSessionId === 'string' && prev.acpSessionId !== '' ? prev.acpSessionId : null
+    if (acpSessionId === null) {
+      return makeToolError(
+        '该 agy 运行没有可复用的 ACP 会话（启动阶段即失败），无法续聊；请重新派发对应角色工具',
+        'AGY_CONTINUE_UNAVAILABLE',
+      )
+    }
+    // agy appends to the conversation regardless of which round's runId the
+    // caller passed, so always anchor the new round to the LATEST retained round
+    // of this ACP session — otherwise `round` / `continuedFrom` would misreport
+    // the chain and the role hint below would use a stale model.
+    let latest = prev
+    for (const handle of handles.values()) {
+      if (handle.acpSessionId !== acpSessionId) continue
+      if ((handle.round ?? 1) > (latest.round ?? 1)) latest = handle
+    }
+    let roleCfg
+    try {
+      roleCfg = typeof roleConfigFor === 'function' ? (roleConfigFor(latest.role, { model: latest.model }) ?? {}) : {}
+    } catch (error) {
+      return makeToolError(
+        `读取角色 ${latest.role} 配置失败，无法续聊：${error instanceof Error ? error.message : String(error)}`,
+        'CONFIG_UNAVAILABLE',
+      )
+    }
+    // A role re-pointed away from agy carries a non-agy model slug (`inherit`,
+    // `<provider>/<model>`); sending that to agy would fail the resume start.
+    if (roleCfg.provider !== undefined && roleCfg.provider !== 'agy') {
+      return makeToolError(
+        `角色 ${latest.role} 当前 provider 已不是 agy（provider=${String(roleCfg.provider)}），无法续聊该 agy 会话；请重新派发对应角色工具`,
+        'AGY_CONTINUE_UNAVAILABLE',
+      )
+    }
+    // Claim the conversation BEFORE any await: a second concurrent follow-up on
+    // the same agy session must fail fast instead of forking a parallel round.
+    if (activeSessions.has(acpSessionId)) {
+      return makeToolError(
+        `该 agy 会话已有在途追问（${acpSessionId}），请先 agy_wait 至其终态后再续聊`,
+        'AGY_RUN_NOT_TERMINAL',
+      )
+    }
+    const round = (latest.round ?? 1) + 1
+    const promptText = typeof composeFollowUpPrompt === 'function'
+      ? composeFollowUpPrompt({ role: latest.role, round, promptText: followUp })
+      : followUp
+    const sessionClaim = Symbol(acpSessionId)
+    activeSessions.set(acpSessionId, sessionClaim)
+    try {
+      const result = await dispatchAgy({
+        agent,
+        role: latest.role,
+        roleCfg,
+        args: { cwd: latest.cwd },
+        promptText,
+        mode: latest.mode,
+        writeSet: latest.writeSet,
+        roleSlug: latest.roleSlug,
+        hasSpecRef: latest.hasSpecRef,
+        onHandleRegistered,
+        continueFrom: latest,
+        sessionKey: acpSessionId,
+        sessionClaim,
+      })
+      // A dispatch that never registered a handle (cwd/storage/startup failure)
+      // releases the claim here; a registered handle releases it at settlement.
+      if (result?.isError) releaseSession(acpSessionId, sessionClaim)
+      return result
+    } catch (error) {
+      releaseSession(acpSessionId, sessionClaim)
+      throw error
+    }
+  }
+
   const disposeAll = () => {
     for (const handle of handles.values()) {
       if (isSettled(handle)) {
@@ -776,6 +962,8 @@ export function createAgyProvider(options = {}) {
     dispatchAgy,
     handleAgyWait,
     handleAgyCancel,
+    handleAgyContinue,
+    validateAgyContinueArgs,
     listActiveHandles,
     listRuns,
     cancelRun,

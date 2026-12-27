@@ -4,7 +4,7 @@
  *
  * Three layers, deliberately separated:
  *  - `plugin/lib/delegation-boundary.js` — stateless boundary: role tables,
- *    argument validation, tool result envelopes and the 8 tool definitions;
+ *    argument validation, tool result envelopes and the 9 tool definitions;
  *  - `plugin/lib/dsh-subagent-provider.js` — DSH native subagent provider
  *    (`agent/created` truth table, `subagents.startActivation` dispatch);
  *  - `plugin/lib/agy-subagent-provider.js` — agy provider facade over the
@@ -90,11 +90,39 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getPureService, presetId })
+  /**
+   * Current concrete binding of a role for a follow-up round: hot-reloaded
+   * model / `totalTimeoutSec` take effect on the next round, and a
+   * `provider: 'auto'` role re-resolves its route for the current time window.
+   * The continuation must stay on agy, so the agy entry matching the source
+   * run's model wins (round 1 may have failed over past `ordered[0]`), else the
+   * first agy entry available now; only a route with no agy entry at all falls
+   * back to `ordered[0]` so the provider reports the real provider switch.
+   * Throws with the routing message when no entry is available right now.
+   */
+  const roleConfigFor = (role, hint = {}) => {
+    const cfg = getConfig()
+    const roleCfg = cfg.getRole(role)
+    if (roleCfg?.provider !== 'auto') return roleCfg
+    const plan = resolveRouting({
+      roleConfig: roleCfg,
+      models: cfg.get()?.models ?? {},
+      nowMs: now(),
+      role,
+    })
+    if (!plan.ok) throw new Error(plan.message)
+    const ordered = plan.trace?.ordered ?? [plan.binding]
+    const agyBindings = ordered.filter(binding => binding.provider === 'agy')
+    if (agyBindings.length === 0) return plan.binding
+    return agyBindings.find(binding => binding.model === hint.model) ?? agyBindings[0]
+  }
+
   const agy = createAgySubagentProvider({
     getStore,
     now,
     agyBin: internals.agyBin,
     clientFactory: internals.agyClientFactory,
+    roleConfigFor,
   })
 
   const countActiveShards = async parentSessionId => {
@@ -261,6 +289,36 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
   }
 
+  /**
+   * Follow-up round on a settled agy run. A continuation is a real in-flight
+   * shard (fresh process, fresh deadline), so it takes one slot from the same
+   * `workflow.maxActiveShards` cap as a dispatch and releases it as soon as the
+   * new handle is registered (`onHandleRegistered`), or on any early failure.
+   */
+  const handleAgyContinue = async (agent, args) => {
+    let maxActiveShards
+    try {
+      maxActiveShards = resolveMaxActiveShards()
+    } catch (error) {
+      return makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_CONFIG')
+    }
+    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
+    if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
+      return makeToolError('Cannot continue an agy run without a valid parentSessionId', 'MISSING_PARENT_SESSION')
+    }
+    // Reject malformed args before taking a slot: at the concurrency cap an
+    // empty prompt must report INVALID_ARGS, not CONCURRENCY_LIMIT_REACHED.
+    const argsError = agy.validateContinueArgs(args)
+    if (argsError !== null) return argsError
+    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards)
+    if (slotError) return slotError
+    try {
+      return await agy.continue(agent, args, releasePending)
+    } finally {
+      releasePending?.()
+    }
+  }
+
   const handleGetConfig = () => {
     try {
       const config = getPureService().getConfig()
@@ -285,6 +343,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     handleGetConfig,
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
+    handleAgyContinue,
     listAgyRuns: parentSessionId => agy.listRuns(parentSessionId),
     cancelAgyRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     abortAgyRuns: () => agy.abortAll(),
@@ -310,7 +369,7 @@ export function apply(ctx) {
   // Register `agent/created` listener (serial awaited before step 1)
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
 
-  // Register the 8 tools: 5 role delegation tools + pure_get_config + agy_wait / agy_cancel
+  // Register the 9 tools: 5 role delegation tools + pure_get_config + agy_wait / agy_cancel / agy_continue
   if (tools && typeof tools.register === 'function') {
     for (const definition of buildDelegationTools(delegation)) {
       disposers.push(tools.register(definition))

@@ -30,7 +30,7 @@
                   - `delegate_research`: read-only web research (web_search, web_fetch, no write/bash).
                 - Use `send_message`, `list_agents`, `interrupt_agent`, `wait_agent` to supervise DSH subagents.
                 - Use `pure_get_config` to inspect active `{ roles, workflow }` settings (role provider/model/reasoningEffort, `defaultDesignRounds`, `defaultReviewRounds`, `maxActiveShards`) before delegating or initializing a `puredev` ledger.
-                - Use `agy_wait` and `agy_cancel` to collect or cancel in-flight `agy` delegations; never spawn the `agy` CLI directly via bash.
+                - Use `agy_wait` and `agy_cancel` to collect or cancel in-flight `agy` delegations; use `agy_continue` (runId + prompt) to send a follow-up round to a SETTLED agy run in the same conversation (it returns a new runId to collect with `agy_wait`); never spawn the `agy` CLI directly via bash.
                 - Parallel sharding (shared across dev, review, and all delegated roles) has a hard per-session ceiling of active in-flight shards (default 6, configurable via DSH-Pure settings `workflow.maxActiveShards`; `CONCURRENCY_LIMIT_REACHED` if exceeded; completed shards free slots immediately). Treat the cap as an upper bound, not a default target—autonomously choose between 1 shard and the configured cap based on task size and module independence, and avoid fanning out small or tightly coupled work.
                 - Follow puredev triage (quick/normal/full). For cross-module, shared-contract or high-risk changes, `delegate_review` with stage: "dev" is REQUIRED before reporting completion (after `delegate_dev` or direct main-agent edits); design work is reviewed with stage: "design". Reviews or audits pasted by the user or an external source are reference only and never replace `delegate_review`.
                 - When `delegate_dev` or `delegate_design` returns `nextRequiredStep`, do it before finishing. An `agy` delegation returns a `runId` and settles asynchronously: poll the same `runId` with `agy_wait` until `terminal:true` instead of dispatching a second run; `AGY_RUN_NOT_FOUND` means that `runId` is unknown, so check the audit view before re-dispatching.
@@ -145,6 +145,7 @@
                 - pure_get_config
                 - agy_wait
                 - agy_cancel
+                - agy_continue
                 - send_message
                 - list_agents
                 - interrupt_agent

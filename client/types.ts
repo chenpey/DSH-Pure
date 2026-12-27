@@ -20,6 +20,9 @@ export interface HostSettingsRpcClient {
 export interface AgyRunningRow {
   runId: string
   role: string
+  /** Follow-up rounds only: 1-based round number and the round it continues. */
+  round?: number
+  continuedFrom?: string | null
   model: string
   effectModel: string | null
   effectThoughtLevel: string | null
@@ -35,6 +38,9 @@ export interface AgyHistoryRow {
   runId: string
   role: string
   model: string
+  /** Follow-up rounds only: 1-based round number and the round it continues. */
+  round?: number
+  continuedFrom?: string | null
   /** completed | failed | canceled | timed_out | aborted ... */
   status: string
   errorCode: string | null

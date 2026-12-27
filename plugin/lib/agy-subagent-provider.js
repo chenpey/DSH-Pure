@@ -12,7 +12,7 @@
 import { createAgyProvider } from './agy-provider.js'
 import { buildAgyPermissionPolicy } from './agy-permission.js'
 import { checkCommand } from '../guard/command-guard.js'
-import { composeAgyPrompt, validateAgyStructuredShape } from './role-prompt.js'
+import { composeAgyFollowUp, composeAgyPrompt, validateAgyStructuredShape } from './role-prompt.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -25,7 +25,7 @@ import {
   roleToolLabel,
 } from './delegation-boundary.js'
 
-export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory }) {
+export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor }) {
   const agy = createAgyProvider({
     getStore,
     now,
@@ -44,6 +44,8 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     roleModelOf,
     reviewRoles: REVIEW_ROLES,
     validateAgyStructuredShape,
+    // Follow-up rounds reuse the conversation's template instead of re-sending it.
+    composeFollowUpPrompt: composeAgyFollowUp,
   })
 
   const parentSessionIdOf = agent => agent?.session?.id ?? agent?.id
@@ -78,6 +80,8 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     dispatch,
     wait: (agent, args) => agy.handleAgyWait({ parentSessionId: parentSessionIdOf(agent), args }),
     cancel: (agent, args) => agy.handleAgyCancel({ parentSessionId: parentSessionIdOf(agent), args }),
+    continue: (agent, args, onHandleRegistered = null) => agy.handleAgyContinue({ agent, args, roleConfigFor, onHandleRegistered }),
+    validateContinueArgs: args => agy.validateAgyContinueArgs(args),
     listRuns: parentSessionId => agy.listRuns(parentSessionId),
     cancelRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     countActive: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId).length,

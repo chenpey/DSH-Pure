@@ -15,5 +15,5 @@
 ## 分派与监督
 
 - 监督 DSH 子代理：`list_agents`、`wait_agent`、`send_message`、`interrupt_agent`。
-- 监督 `agy` 运行：`agy_wait(runId, timeoutSec=120)`、`agy_cancel(runId)`。
+- 监督 `agy` 运行：`agy_wait(runId, timeoutSec=120)`、`agy_cancel(runId)`；已终态后追问：`agy_continue(runId, prompt)`（同会话下一轮，回执为新 `runId`，再用 `agy_wait` 收取）。
 - **fail-closed 兜底**：模型不在 Host 白名单、storage 不可用、子代理记录缺失或 `aborted` 均停派报受阻，禁止静默降级或绕过。

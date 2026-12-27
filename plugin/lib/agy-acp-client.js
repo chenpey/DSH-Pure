@@ -37,7 +37,15 @@ const AGY_ERROR_CODES = new Set([
   'AGY_TIMEOUT',
   'AGY_CANCELED',
   'AGY_RPC_ERROR',
+  'AGY_SESSION_NOT_FOUND',
 ])
+
+// ACP `-32002` is the generic ResourceNotFound code, so it only means "the agy
+// session is gone" when the message names a session — mapping a bare -32002
+// (e.g. a missing model in round 1) would misreport a start failure as a
+// resume failure and break `provider: 'auto'` failover.
+const SESSION_NOT_FOUND_RPC_CODE = -32002
+const SESSION_NOT_FOUND_HINT = '无法续聊；请重新派发对应角色工具。'
 
 const NOOP = () => {}
 const DEFAULT_LOGGER = { warn: NOOP, error: NOOP, info: NOOP, debug: NOOP }
@@ -82,6 +90,11 @@ export function classifyAgyError(error) {
 
   if (error?.code === 'AGY_NOT_AUTHENTICATED' || rpcCode === -32000 || AUTH_RE.test(message)) {
     return { code: 'AGY_NOT_AUTHENTICATED', retryable: false, message: AUTH_HINT }
+  }
+  if (error?.code === 'AGY_SESSION_NOT_FOUND'
+    || (rpcCode === SESSION_NOT_FOUND_RPC_CODE && /session/i.test(message))
+    || /session not found/i.test(message)) {
+    return { code: 'AGY_SESSION_NOT_FOUND', retryable: false, message: `agy 会话已不存在或不可用（${message}）：${SESSION_NOT_FOUND_HINT}` }
   }
   if (typeof error?.code === 'string' && AGY_ERROR_CODES.has(error.code)) {
     return {
@@ -130,7 +143,9 @@ function toAgyError(error, fallbackCode) {
 }
 
 /**
- * Create an ACP v1 client bound to a single `agy acp` child process.
+ * Create an ACP v1 client bound to a single `agy acp` child process. With
+ * `resumeSessionId`, `start()` rehydrates that existing agy session
+ * (`session/resume`, else `session/load`) instead of `session/new`.
  */
 export function createAgyAcpClient(options = {}) {
   const {
@@ -146,6 +161,9 @@ export function createAgyAcpClient(options = {}) {
     maxLineBytes = MAX_LINE_BYTES,
     cancelGraceMs = DEFAULT_CANCEL_GRACE_MS,
     killGraceMs = DEFAULT_KILL_GRACE_MS,
+    // When set, `start()` rehydrates this agy session instead of creating a new
+    // one (`session/resume`, or `session/load` when resume is not advertised).
+    resumeSessionId = null,
   } = options
 
   const log = { ...DEFAULT_LOGGER, ...(logger ?? {}) }
@@ -177,6 +195,19 @@ export function createAgyAcpClient(options = {}) {
   let lastUpdateAt = lastActivityAt
   let configOptions = []
   let currentModeId = null
+  let resumedVia = null
+  // True while a `session/load` replay is in flight (see doStart).
+  let suppressEvents = false
+
+  // Text / tool-call / denial counters are ROUND-scoped: one client instance is
+  // one agy round. `session/load` replays the whole prior conversation as
+  // `session/update` notifications before its response (verified on agy 1.6.4),
+  // so they must be dropped again after the resume completes.
+  function resetRoundState() {
+    text = ''
+    toolCalls.length = 0
+    deniedPermissionCount = 0
+  }
 
   let cancelSent = false
   let sigtermSent = false
@@ -317,6 +348,7 @@ export function createAgyAcpClient(options = {}) {
   }
 
   function emitEvent(event) {
+    if (suppressEvents) return
     if (typeof onEvent !== 'function') return
     try { onEvent(event) } catch (error) { log.warn?.('agy onEvent handler failed:', error?.message) }
   }
@@ -448,7 +480,7 @@ export function createAgyAcpClient(options = {}) {
       const rpcCode = message.error.code
       const rpcMessage = message.error.message
       const classified = classifyAgyError({ rpcCode, rpcMessage })
-      if (classified.code !== 'AGY_NOT_AUTHENTICATED') classified.code = 'AGY_RPC_ERROR'
+      if (classified.code !== 'AGY_NOT_AUTHENTICATED' && classified.code !== 'AGY_SESSION_NOT_FOUND') classified.code = 'AGY_RPC_ERROR'
       if (classified.code === 'AGY_RPC_ERROR') classified.message = String(rpcMessage ?? 'ACP RPC error')
       entry.reject(makeAgyError(classified, { rpcCode, rpcMessage }))
     } else {
@@ -561,9 +593,32 @@ export function createAgyAcpClient(options = {}) {
         protocolVersion: AGY_ACP_PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       }, { timeoutMs })
-      const newResult = await request('session/new', { cwd, mcpServers: [] }, { timeoutMs })
-      sessionId = newResult?.sessionId
-      currentModeId = newResult?.modes?.currentModeId ?? null
+      const caps = initResult?.agentCapabilities ?? {}
+      const sessionCaps = caps.sessionCapabilities ?? caps.session_capabilities ?? {}
+      const resumeAdvertised = sessionCaps.resume !== undefined
+        && sessionCaps.resume !== null
+        && sessionCaps.resume !== false
+      let newResult
+      if (typeof resumeSessionId === 'string' && resumeSessionId !== '') {
+        // `session/resume` continues the conversation without replaying history;
+        // `session/load` replays it as `session/update` first (both verified on
+        // agy 1.6.4), which `resetRoundState()` below discards.
+        const method = resumeAdvertised ? 'session/resume' : 'session/load'
+        suppressEvents = method === 'session/load'
+        try {
+          newResult = await request(method, { sessionId: resumeSessionId, cwd, mcpServers: [] }, { timeoutMs })
+        } finally {
+          suppressEvents = false
+        }
+        resumedVia = method === 'session/resume' ? 'resume' : 'load'
+        const returnedId = typeof newResult?.sessionId === 'string' && newResult.sessionId !== '' ? newResult.sessionId : resumeSessionId
+        sessionId = returnedId
+        resetRoundState()
+      } else {
+        newResult = await request('session/new', { cwd, mcpServers: [] }, { timeoutMs })
+        sessionId = newResult?.sessionId
+      }
+      currentModeId = newResult?.modes?.currentModeId ?? (resumedVia === null ? null : currentModeId)
       mergeConfigOptions(newResult?.configOptions)
       phase = 'ready'
       touch()
@@ -574,6 +629,7 @@ export function createAgyAcpClient(options = {}) {
         configOptions: [...configOptions],
         authMethods: initResult?.authMethods,
         agentInfo: initResult?.agentInfo,
+        resumedVia,
       }
     } catch (error) {
       const wrapped = error?.code && String(error.code).startsWith('AGY_')
@@ -732,6 +788,7 @@ export function createAgyAcpClient(options = {}) {
     get state() {
       return {
         sessionId,
+        resumedVia,
         phase,
         currentModeId,
         text,

@@ -375,6 +375,9 @@ export function createStateStore(ctx, options = {}) {
           createdAt,
           updatedAt: ts,
           endedAt: null,
+          ...(Number.isInteger(record.round) && record.round > 1
+            ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
+            : {}),
         }
         return writeJson(key, payload)
       })

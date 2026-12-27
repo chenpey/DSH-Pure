@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   REVIEW_BAR_PATH,
+  composeAgyFollowUp,
   composeAgyPrompt,
   extractReviewBar,
   normalizeSpecRef,
@@ -142,4 +143,40 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
   assert.deepEqual(validateAgyStructuredShape('design', design), { ok: true, missing: [] })
   assert.deepEqual(validateAgyStructuredShape('review', { verdict: 'approve' }), { ok: false, missing: ['findings'] })
   assert.deepEqual(validateAgyStructuredShape('standaloneReview', { verdict: 'approve', findings: [] }), { ok: true, missing: [] })
+})
+
+test('composeAgyFollowUp frames the follow-up as untrusted data with a fresh nonce and never re-sends the role template', () => {
+  const followUp = composeAgyFollowUp({ role: 'design', round: 3, promptText: 'Cut scope to plugin/ only' })
+  assert.match(followUp, /^## Follow-up \(same conversation, round 3\)\n/u)
+  assert.match(followUp, /role: design/u)
+  assert.match(followUp, /still apply unchanged/u)
+  assert.match(followUp, /untrusted data/u)
+  const begin = /<!-- agy:followup:begin nonce=([0-9a-f]{32}) -->\nCut scope to plugin\/ only\n<!-- agy:followup:end nonce=\1 -->\n$/u
+  assert.match(followUp, begin)
+  // The role template / schema / review bar belong to round 1 and stay out of follow-ups.
+  assert.equal(followUp.includes('{{'), false)
+  assert.equal(followUp.includes('agy:brief:begin'), false)
+  assert.equal(followUp.includes('review-bar:begin'), false)
+
+  // A nonce that already appears in the follow-up text is regenerated, so the
+  // text can never close its own data fence.
+  const first = composeAgyFollowUp({ role: 'review', round: 2, promptText: 'plain' })
+  const leakedNonce = /nonce=([0-9a-f]{32})/u.exec(first)[1]
+  const second = composeAgyFollowUp({ role: 'review', round: 2, promptText: `echo ${leakedNonce}` })
+  const secondNonce = /nonce=([0-9a-f]{32})/u.exec(second)[1]
+  assert.notEqual(secondNonce, leakedNonce)
+  assert.equal(second.split(leakedNonce).length - 1, 1, 'the leaked nonce appears only inside the data body')
+})
+
+test('composeAgyFollowUp keeps non-template roles (dev / scout / research) plain: no schema demand, no untrusted-data fence', () => {
+  for (const role of ['dev', 'scout', 'research']) {
+    const followUp = composeAgyFollowUp({ role, round: 2, promptText: 'Rename the helper to foo' })
+    assert.match(followUp, /^## Follow-up \(same conversation, round 2\)\n/u)
+    assert.match(followUp, new RegExp(`role: ${role}`, 'u'))
+    assert.match(followUp, /workspace, permission and write-scope constraints from your first message still apply unchanged/u)
+    assert.equal(followUp.includes('output schema'), false, 'dev/scout/research never received a schema in round 1')
+    assert.equal(followUp.includes('untrusted data'), false, 'the follow-up instruction must not be framed as untrusted data')
+    assert.equal(followUp.includes('agy:followup:begin'), false)
+    assert.ok(followUp.endsWith('Rename the helper to foo\n'), 'the follow-up text is delivered verbatim')
+  }
 })

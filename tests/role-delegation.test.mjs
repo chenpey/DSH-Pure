@@ -787,8 +787,9 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   services.set('pureService', createPureService(ctx))
   applyRoleDelegation(ctx)
 
-  assert.equal(registered.size, 8)
+  assert.equal(registered.size, 9)
   assert.ok(registered.has('pure_get_config'), 'pure_get_config must be registered alongside delegation tools')
+  assert.ok(registered.has('agy_continue'), 'agy_continue must be registered alongside agy_wait/agy_cancel')
   for (const [name, def] of registered) {
     assert.ok(def.output && typeof def.output.render === 'function', `${name} must declare DSH output render`)
     assert.equal(typeof def.output.schema, 'object', `${name} must declare DSH output schema`)
@@ -1636,7 +1637,10 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
   assert.ok(!registered.get('agy_wait').description.includes('pureagy'))
   assert.ok(!registered.get('agy_cancel').description.includes('pureagy'))
 
-  for (const name of ['agy_wait', 'agy_cancel']) {
+  assert.ok(registered.has('agy_continue'), 'agy_continue must be registered')
+  assert.equal(registered.has('pureagy_continue'), false)
+  assert.ok(!registered.get('agy_continue').description.includes('pureagy'))
+  for (const name of ['agy_wait', 'agy_cancel', 'agy_continue']) {
     assert.equal(registered.get(name).output.schema.type, 'object')
     assert.equal(typeof registered.get(name).output.render, 'function')
   }
@@ -1650,6 +1654,14 @@ test('agy_wait and agy_cancel tools are registered, return canonical values, ide
   await assert.rejects(
     () => registered.get('agy_cancel').execute({ runId: 'missing-run' }, { agent: parent }),
     /\[AGY_RUN_NOT_FOUND\]/u,
+  )
+  await assert.rejects(
+    () => registered.get('agy_continue').execute({ runId: 'missing-run', prompt: 'q' }, { agent: parent }),
+    /\[AGY_RUN_NOT_FOUND\]/u,
+  )
+  await assert.rejects(
+    () => registered.get('agy_continue').execute({ runId: 'missing-run' }, { agent: parent }),
+    /\[INVALID_ARGS\]/u,
   )
 
   // Exercise the exact handlers invoked by agy_wait / agy_cancel against an injected fake ACP client.
@@ -2232,4 +2244,313 @@ test('handleGetConfig reports a read-only routing summary per role and degrades 
   const degraded = broken.delegation.handleGetConfig()
   assert.equal(degraded.isError, false)
   assert.match(degraded.value.routing.dev.error, /未在 models 中定义/u)
+})
+
+test('agy_continue resumes a settled agy run through delegation with a composed follow-up prompt', async t => {
+  const { agyClientFactory, clients, factoryOpts } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    config: normalizePureConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-continue', session: { id: 'sess-continue', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'Design round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  const runId1 = r1.value.runId
+  assert.equal(factoryOpts[0].resumeSessionId, undefined)
+
+  // A follow-up is refused while round 1 is still in flight (never queued).
+  const tooEarly = await delegation.handleAgyContinue(agent, { runId: runId1, prompt: 'follow up' })
+  assert.equal(tooEarly.isError, true)
+  assert.equal(tooEarly.error.info.code, 'AGY_RUN_NOT_TERMINAL')
+  assert.equal(clients.length, 1)
+
+  clients[0].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  const w1 = await delegation.handleAgyWait(agent, { runId: runId1 })
+  assert.equal(w1.value.terminal, true)
+  assert.equal(w1.value.status, 'completed')
+
+  const r2 = await delegation.handleAgyContinue(agent, { runId: runId1, prompt: 'Now cut scope to plugin/ only' })
+  assert.equal(r2.isError, false, JSON.stringify(r2.error ?? {}))
+  assert.notEqual(r2.value.runId, runId1, 'each follow-up round is its own run')
+  assert.equal(r2.value.round, 2)
+  assert.equal(r2.value.continuedFrom, runId1)
+  assert.equal(r2.value.role, 'design')
+  assert.equal(r2.value.mode, 'design')
+  assert.equal(factoryOpts[1].resumeSessionId, 'fake-acp-session', 'the follow-up resumes the captured ACP session')
+  assert.deepEqual(clients[1].calls.setMode, ['default'])
+  assert.deepEqual(clients[1].calls.setModel, ['des-high'])
+
+  await new Promise(resolve => setTimeout(resolve, 0))
+  const followUpPrompt = clients[1].calls.prompt[0]
+  assert.match(followUpPrompt, /Follow-up \(same conversation, round 2\)/u)
+  assert.match(followUpPrompt, /role: design/u)
+  assert.match(followUpPrompt, /Now cut scope to plugin\/ only/u)
+  assert.match(followUpPrompt, /<!-- agy:followup:begin nonce=[0-9a-f]{32} -->/u)
+  assert.equal(followUpPrompt.includes('{{COMMON_RULES}}'), false, 'the role template is not re-sent on a follow-up')
+
+  clients[1].finish('```json\n{"summary":"s2","recommendation":"r2"}\n```')
+  const w2 = await delegation.handleAgyWait(agent, { runId: r2.value.runId })
+  assert.equal(w2.value.terminal, true)
+  assert.equal(w2.value.round, 2)
+  assert.equal(w2.value.continuedFrom, runId1)
+  assert.deepEqual(w2.value.structured.value, { summary: 's2', recommendation: 'r2' })
+})
+
+test('agy_continue counts against workflow.maxActiveShards and releases its slot at settlement', async t => {
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    maxActiveShards: 1,
+    config: normalizePureConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-cap', session: { id: 'sess-cap', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  const capped = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: 'follow up' })
+  assert.equal(capped.isError, true)
+  assert.equal(capped.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+
+  clients[0].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  await delegation.handleAgyWait(agent, { runId: r1.value.runId })
+
+  const r2 = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: 'round 2' })
+  assert.equal(r2.isError, false, JSON.stringify(r2.error ?? {}))
+  const blockedDispatch = await delegation.dispatchRole(agent, 'design', { prompt: 'round 3' })
+  assert.equal(blockedDispatch.isError, true)
+  assert.equal(blockedDispatch.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+
+  clients[1].finish('```json\n{"summary":"s2","recommendation":"r2"}\n```')
+  await delegation.handleAgyWait(agent, { runId: r2.value.runId })
+  const afterRelease = await delegation.handleAgyContinue(agent, { runId: r2.value.runId, prompt: 'round 3' })
+  assert.equal(afterRelease.isError, false, JSON.stringify(afterRelease.error ?? {}))
+  assert.equal(afterRelease.value.round, 3, 'round counters chain across follow-ups')
+  assert.equal(afterRelease.value.continuedFrom, r2.value.runId)
+})
+
+test('agy_continue resolves a provider:auto role through the router instead of rejecting it as non-agy', async t => {
+  const { agyClientFactory, clients, factoryOpts } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    now: () => shanghaiMs(2024, 3, 4, 20), // outside every peak window -> agy entry only
+    config: ROUTED_CONFIG(
+      { design: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+      [
+        { provider: 'magpie', model: 'peak-model', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00']] },
+        { provider: 'agy', model: 'gemini-routed-high', totalTimeoutSec: 900 },
+      ],
+    ),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-auto-continue', session: { id: 'sess-auto-continue', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  assert.equal(clients.length, 1, 'off-peak the route resolves to the agy entry')
+  assert.equal(clients[0].calls.setModel[0], 'gemini-routed-high')
+  const runId1 = r1.value.runId
+
+  clients[0].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  await delegation.handleAgyWait(agent, { runId: runId1 })
+
+  const r2 = await delegation.handleAgyContinue(agent, { runId: runId1, prompt: 'follow up off-peak' })
+  assert.equal(r2.isError, false, JSON.stringify(r2.error ?? {}))
+  assert.equal(r2.value.round, 2)
+  assert.equal(r2.value.timeoutSec, 900, 'the routed entry timeout is applied to the follow-up round')
+  assert.equal(factoryOpts[1].resumeSessionId, 'fake-acp-session')
+  assert.deepEqual(clients[1].calls.setModel, ['gemini-routed-high'])
+})
+
+test('agy_continue reports a truthful provider when a provider:auto route no longer has any agy entry', async t => {
+  let clock = shanghaiMs(2024, 3, 4, 9, 59) // Monday 09:59 -> the agy entry is inside its window
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    now: () => clock,
+    config: ROUTED_CONFIG(
+      { design: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+      [
+        { provider: 'agy', model: 'gemini-routed-high', totalTimeoutSec: 900, days: [1, 2, 3, 4, 5], windows: [['09:00', '10:00']] },
+        { provider: 'magpie', model: 'peak-model' },
+      ],
+    ),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-auto-switch', session: { id: 'sess-auto-switch', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  assert.equal(clients.length, 1, 'inside its window the agy entry wins the route')
+  clients[0].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  await delegation.handleAgyWait(agent, { runId: r1.value.runId })
+
+  // Two minutes later the window is closed (the handle is still retained, so the
+  // routing change — not handle eviction — is what blocks the follow-up).
+  clock = shanghaiMs(2024, 3, 4, 10, 1)
+  const switched = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: 'follow up after the window' })
+  assert.equal(switched.isError, true)
+  assert.equal(switched.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+  assert.match(switched.error.message, /provider=magpie/u)
+  assert.equal(clients.length, 1, 'no agy process is spawned once the route has no agy entry')
+})
+
+test('agy_continue keeps a provider:auto role continuable after round 1 failed over onto an agy entry', async t => {
+  const dshStarts = []
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'peak-model' }],
+    startActivation: async opts => {
+      dshStarts.push(opts.agentOptions.model)
+      throw new Error('HTTP 429 Too Many Requests')
+    },
+  }
+  const { agyClientFactory, clients, factoryOpts } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    subagents,
+    agyClientFactory,
+    now: () => shanghaiMs(2024, 3, 4, 10), // Monday 10:00 -> ordered = [magpie, agy]
+    config: ROUTED_CONFIG(
+      { design: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+      [
+        { provider: 'magpie', model: 'peak-model', days: [1, 2, 3, 4, 5], windows: [['09:00', '12:00']] },
+        { provider: 'agy', model: 'gemini-routed-high', totalTimeoutSec: 900 },
+      ],
+    ),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-auto-failover', session: { id: 'sess-auto-failover', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  assert.equal(dshStarts.length, 1, 'the DSH entry was tried first and failed over')
+  assert.equal(clients.length, 1, 'the agy entry ran round 1')
+  assert.equal(clients[0].calls.setModel[0], 'gemini-routed-high')
+  clients[0].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  await delegation.handleAgyWait(agent, { runId: r1.value.runId })
+
+  // ordered[0] is still the DSH entry, but the follow-up must stay on the agy
+  // entry the run actually used instead of reporting a provider switch.
+  const r2 = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: 'follow up' })
+  assert.equal(r2.isError, false, JSON.stringify(r2.error ?? {}))
+  assert.equal(r2.value.round, 2)
+  assert.equal(r2.value.timeoutSec, 900)
+  assert.equal(factoryOpts[1].resumeSessionId, 'fake-acp-session')
+  assert.deepEqual(clients[1].calls.setModel, ['gemini-routed-high'])
+})
+
+test('agy_continue reuses the agy entry that round 1 failed over to within one route', async t => {
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  let failFirstStart = true
+  const { delegation } = makeHarness({
+    agyClientFactory: opts => {
+      const client = agyClientFactory(opts)
+      if (failFirstStart && opts.resumeSessionId === undefined) {
+        failFirstStart = false
+        client.start = async () => { throw new Error('spawn agy ENOENT') }
+      }
+      return client
+    },
+    config: ROUTED_CONFIG(
+      { design: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+      [
+        { provider: 'agy', model: 'gemini-first-high', totalTimeoutSec: 900 },
+        { provider: 'agy', model: 'gemini-second-high', totalTimeoutSec: 600 },
+      ],
+    ),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-auto-two-agy', session: { id: 'sess-auto-two-agy', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  assert.equal(clients.length, 2, 'the first agy entry failed to start and failed over to the second')
+  assert.equal(clients[1].calls.setModel[0], 'gemini-second-high')
+  clients[1].finish('```json\n{"summary":"s","recommendation":"r"}\n```')
+  await delegation.handleAgyWait(agent, { runId: r1.value.runId })
+
+  const r2 = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: 'follow up' })
+  assert.equal(r2.isError, false, JSON.stringify(r2.error ?? {}))
+  assert.equal(r2.value.timeoutSec, 600, 'the follow-up reuses the entry round 1 actually ran on')
+  assert.deepEqual(clients[2].calls.setModel, ['gemini-second-high'], 'ordered[0] (the failing entry) is not retried blindly')
+})
+
+test('agy_continue rejects malformed args before taking a shard slot (INVALID_ARGS beats CONCURRENCY_LIMIT_REACHED)', async t => {
+  const { agyClientFactory } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    maxActiveShards: 1,
+    config: normalizePureConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-args-first', session: { id: 'sess-args-first', header: { cwd: process.cwd() }, events: [] } }
+
+  const r1 = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  // Slot pool is full (1/1) AND the args are malformed: the arg error must win.
+  const emptyPrompt = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: '  ' })
+  assert.equal(emptyPrompt.isError, true)
+  assert.equal(emptyPrompt.error.info.code, 'INVALID_ARGS')
+  const emptyRunId = await delegation.handleAgyContinue(agent, { runId: '', prompt: 'q' })
+  assert.equal(emptyRunId.error.info.code, 'INVALID_ARGS')
+  // Valid args at the cap still report the cap.
+  const capped = await delegation.handleAgyContinue(agent, { runId: r1.value.runId, prompt: 'valid' })
+  assert.equal(capped.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+})
+
+test('agy store records persist follow-up round lineage only for round > 1', async () => {
+  const storage = createMemoryStorage()
+  const services = new Map([['storage', storage]])
+  const ctx = { get: k => services.get(k), logger: { warn() {} } }
+  const store = createStateStore(ctx, { now: () => 1_000_000, activeHandles: new Map() })
+
+  await store.reserveAgyRun({ runId: 'run-r1', parentSessionId: 'p1', role: 'design', model: 'm1', createdAt: 1_000_000 })
+  const first = await store.getAgyRun('run-r1')
+  assert.equal(Object.hasOwn(first, 'round'), false)
+  assert.equal(Object.hasOwn(first, 'continuedFrom'), false)
+
+  await store.reserveAgyRun({
+    runId: 'run-r2', parentSessionId: 'p1', role: 'design', model: 'm1', createdAt: 1_000_100,
+    round: 2, continuedFrom: 'run-r1',
+  })
+  const second = await store.getAgyRun('run-r2')
+  assert.equal(second.round, 2)
+  assert.equal(second.continuedFrom, 'run-r1')
+  assert.equal(second.status, 'running')
+})
+
+test('a routed first-round start failure that mentions the session still fails over (AGY_START_FAILED semantics preserved)', async t => {
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory: opts => {
+      const client = agyClientFactory(opts)
+      if (opts.resumeSessionId === undefined && clients.length === 1) {
+        client.start = async () => {
+          throw Object.assign(new Error('Session not found: sess-1'), { code: 'AGY_SESSION_NOT_FOUND' })
+        }
+      }
+      return client
+    },
+    config: ROUTED_CONFIG(
+      { design: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+      [
+        { provider: 'agy', model: 'gemini-first-high', totalTimeoutSec: 900 },
+        { provider: 'agy', model: 'gemini-second-high', totalTimeoutSec: 600 },
+      ],
+    ),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = { id: 'sess-failover-sessionish', session: { id: 'sess-failover-sessionish', header: { cwd: process.cwd() }, events: [] } }
+
+  const res = await delegation.dispatchRole(agent, 'design', { prompt: 'round 1' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  assert.equal(clients.length, 2, 'the first agy entry failed over to the second instead of failing the dispatch')
+  assert.equal(clients[1].calls.setModel[0], 'gemini-second-high')
 })

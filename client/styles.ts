@@ -481,6 +481,15 @@ select.dsh-pure-input { appearance: auto; cursor: pointer; }
   white-space: nowrap;
   color: var(--dsw-alias-label-tertiary, #6b7280);
 }
+.dsh-pure-agy-round {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-secondary, #4b5563);
+  background: var(--dsw-alias-bg-secondary, rgba(107, 114, 128, 0.14));
+}
 .dsh-pure-agy-meta {
   flex: none;
   margin-left: auto;

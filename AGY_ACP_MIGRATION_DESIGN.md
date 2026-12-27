@@ -19,7 +19,9 @@
 | 模型 tier 语义 | `set_config_option(model, "gemini-4-hydrogen-high")` 被自动拆解为 `model=gemini-4-hydrogen` + `thought_level=high`（**复合 slug 可直接下发**） |
 | tier 可用性随模型变化 | `claude-opus-5-5` 的 `thought_level` 选项收缩为 `[low,medium,high]`（无 `xhigh`） |
 | `session/set_model` / `session/set_mode` | 均可用（`set_model` 返回 `{}`，`set_config_option` 返回完整 `configOptions`） |
-| `session/load` | 可用，返回完整 session 元信息（支持多轮复用） |
+| `session/load` | 可用，返回完整 session 元信息（支持多轮复用）；**先把整段历史以 `session/update` 在响应之前回放**（`user_message_chunk` / `agent_message_chunk` / `tool_call`） |
+| `session/resume` | 可用（`agentCapabilities.sessionCapabilities.resume`），入参同 load `{sessionId, cwd, mcpServers:[]}`，返回同 load；**不回放历史**，跨进程记忆保留（实测第 2 轮正确复述第 1 轮令牌） |
+| `session/load` 未知会话 | JSON-RPC 错误 `-32002 "Session not found: <id>"`；`-32002` 是通用 ResourceNotFound，仅当报文含 `session` 且处于续聊上下文才映射为 `AGY_SESSION_NOT_FOUND`（首轮仍为 `AGY_START_FAILED`） |
 | `session/cancel` | 以**通知**（无 id）形式发送，被接受 |
 | `session/prompt` 结果 | `{stopReason:"end_turn", usage:{inputTokens,outputTokens,cachedReadTokens,cachedWriteTokens,thoughtTokens,totalTokens}}` |
 | `session/update` 通知类型 | `agent_message_chunk`、`agent_thought_chunk`、`tool_call`、`tool_call_update`、`usage_update`、`config_option_update`、`current_mode_update`、`session_info_update`、`available_commands_update` |
@@ -184,12 +186,14 @@ get state() // { sessionId, phase, text, toolCalls[], toolCallCount, deniedPermi
 export const AGY_RUN_DEFAULTS = Object.freeze({ timeoutSec: 1200, minTimeoutSec: 30, maxTimeoutSec: 7200, waitMaxSec: 300, waitDedupMs: 15000, resultMaxBytes: 16384 })
 export function extractAgyStructuredOutput(text)   // → { ok, value, error }  (容错 JSON 围栏提取)
 export function mapStopReasonToStatus(stopReason)  // → 'completed'|'failed'|'canceled'|'timed_out'
-export function createAgyProvider(options)         // → { dispatchAgy, handleAgyWait, handleAgyCancel, listActiveHandles, abortAll }
+export function createAgyProvider(options)         // → { dispatchAgy, handleAgyWait, handleAgyCancel, handleAgyContinue, validateAgyContinueArgs, listActiveHandles, listRuns, cancelRun, disposeAll, abortAll }
 ```
 
 **句柄保留策略（落地决定，经两轮审查后定稿）**：运行**结算时立即**从 `listActiveHandles()` 移除（`listActiveHandles()` 只返回非终态句柄），并发槽位立刻释放；已结算句柄**有界保留**在 provider 实例的 Map 中，以支持「终态后再 `agy_wait` 取回结果」与「`agy_cancel` 幂等返回 `idempotent:true`」：
 `SETTLED_RETENTION_MS = 10 分钟`、`SETTLED_MAX_HANDLES = 32`（超期或超量按 `settledAt` 从旧到新淘汰，并同步清 `waitDedup`；活跃句柄不参与淘汰）。被淘汰后 `agy_wait` 返回 `AGY_RUN_NOT_FOUND`（文案提示改从审计视图取结果）。启动失败则**物理删除** Map 记录并落库 `failed`。
 `shortcut: 32 条 / 10 分钟上限, 若单会话长时间驻留并频繁调度再调参`。
+
+**多轮追问（`agy_continue`，后续增补）**：句柄在 `client.start()` 成功后记下 ACP `sessionId`（`handle.acpSessionId`）；`handleAgyContinue` 校验归属 / 终态 / 会话可达后，复用 `dispatchAgy` 起一个**新 runId + 新子进程**，把 `resumeSessionId` 交给 `createAgyAcpClient`，由 `doStart` 依 `initialize` 通告的 `sessionCapabilities.resume` 决定用 `session/resume` 还是 `session/load`；恢复完成后客户端清空轮次累积器（`session/load` 的回放发生在响应之前，实测 agy 1.6.4），终态 `text` 取 `session/prompt` 的本轮增量。`role` / `mode` / `cwd` / `writeSet` / `roleSlug` / `hasSpecRef` 继承源句柄，`round` 从 1 起逐轮 +1 并在派发回执与终态载荷带 `round` / `continuedFrom`。
 
 #### `createAgyProvider` 注入项
 ```js

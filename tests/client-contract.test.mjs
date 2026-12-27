@@ -468,6 +468,16 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   // Role names come from the shared metadata module, not a local ladder.
   assert.match(panel, /import \{ roleLabel \} from '\.\/role-meta\.ts'/u)
   assert.match(panel, /\{roleLabel\(row\.role\)\}/u)
+  // Follow-up round lineage: summary pill for round > 1, detail line for all rounds.
+  for (const [name, text] of [['AgyRunsPanel.tsx', panel], ['bundle.js', bundle]]) {
+    assert.ok(text.includes('dsh-pure-agy-round'), `${name} must carry the round pill style`)
+    assert.ok(text.includes('续自'), `${name} must render which round a follow-up continues from`)
+  }
+  assert.match(panel, /\{row\.round !== null && row\.round > 1 && \(/u)
+  assert.match(panel, /<span className="dsh-pure-agy-detail-label">轮次<\/span>/u)
+  const agyTypes = readFileSync(join(ROOT, 'client', 'types.ts'), 'utf8')
+  assert.match(agyTypes, /round\?: number/u)
+  assert.match(agyTypes, /continuedFrom\?: string \| null/u)
   // Status dot modifier and Chinese status text.
   assert.match(panel, /dsh-pure-agy-status dsh-pure-agy-status--\$\{statusKind\(row\.status\)\}/u)
   assert.match(panel, /running: '运行中'/u)

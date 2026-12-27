@@ -933,3 +933,226 @@ test('R5: setMode keeps server-observed mode and warns when reply omits mode inf
     silent.client.dispose()
   }
 })
+
+test('resumeSessionId prefers session/resume (no replay) when agy advertises sessionCapabilities.resume', async () => {
+  const { server, client } = createHarness({ resumeSessionId: 'sess-old-1' }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: true,
+            sessionCapabilities: { resume: {}, load: {} },
+          },
+        })
+        return 'handled'
+      }
+      if (message.method === 'session/resume') {
+        api.reply(message.id, {
+          sessionId: 'sess-old-1',
+          models: { currentModelId: 'gemini-4-neon' },
+          modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] },
+          configOptions: BASE_CONFIG_OPTIONS().map(option => ({ ...option })),
+        })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    const started = await client.start({ timeoutMs: 2000 })
+    const methods = server.clientMessages.map(m => m.method)
+    assert.deepEqual(methods, ['initialize', 'session/resume'], 'session/new must not be called on a resume')
+    assert.deepEqual(server.clientMessages[1].params, { sessionId: 'sess-old-1', cwd: '/workspace/project', mcpServers: [] })
+    assert.equal(started.sessionId, 'sess-old-1')
+    assert.equal(started.resumedVia, 'resume')
+    assert.equal(client.state.sessionId, 'sess-old-1')
+    assert.equal(client.state.resumedVia, 'resume')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('resume falls back to session/load, discards replayed history, and keeps only the follow-up round text', async () => {
+  const { server, client } = createHarness({ resumeSessionId: 'sess-old-2' }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        // Advertises loadSession but NOT sessionCapabilities.resume.
+        api.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
+        return 'handled'
+      }
+      if (message.method === 'session/load') {
+        // agy 1.6.4 replays the prior conversation as session/update BEFORE replying.
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'sess-old-2', update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'ROUND-1-BRIEF' } } },
+        })
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'sess-old-2', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ROUND-1-ANSWER' } } },
+        })
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'sess-old-2', update: { sessionUpdate: 'tool_call', toolCallId: 't1', name: 'read_file', status: 'completed' } },
+        })
+        api.reply(message.id, {
+          sessionId: 'sess-old-2',
+          modes: { currentModeId: 'default' },
+          configOptions: BASE_CONFIG_OPTIONS().map(option => ({ ...option })),
+        })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    const started = await client.start({ timeoutMs: 2000 })
+    assert.deepEqual(server.clientMessages.map(m => m.method), ['initialize', 'session/load'])
+    assert.equal(started.resumedVia, 'load')
+    assert.equal(client.state.sessionId, 'sess-old-2')
+    assert.equal(client.state.text, '', 'replayed round-1 text must not leak into the resumed round')
+    assert.equal(client.state.toolCallCount, 0, 'replayed tool calls are dropped with the replay')
+    assert.equal(client.state.phase, 'ready')
+
+    const prompting = client.prompt('follow-up question')
+    server.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ROUND-2-ANSWER' } })
+    server.reply(server.clientMessages.at(-1).id, { stopReason: 'end_turn' })
+    const result = await prompting
+    assert.equal(result.text, 'ROUND-2-ANSWER')
+    assert.equal(client.state.text, 'ROUND-2-ANSWER')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('resuming an unknown agy session maps -32002 to AGY_SESSION_NOT_FOUND with a re-dispatch hint', async () => {
+  const { client } = createHarness({ resumeSessionId: 'sess-gone' }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } })
+        return 'handled'
+      }
+      if (message.method === 'session/resume') {
+        api.replyError(message.id, { code: -32002, message: 'Session not found: sess-gone' })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await assert.rejects(
+      () => client.start({ timeoutMs: 2000 }),
+      error => {
+        assert.equal(error.code, 'AGY_SESSION_NOT_FOUND')
+        assert.match(error.message, /Session not found: sess-gone/u)
+        assert.match(error.message, /无法续聊/u)
+        return true
+      },
+    )
+    assert.equal(client.state.phase, 'failed')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('session/load replay does not reach onEvent subscribers; live updates after the resume still do', async () => {
+  const events = []
+  const { server, client } = createHarness({
+    resumeSessionId: 'sess-old-3',
+    onEvent: event => events.push(event),
+  }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
+        return 'handled'
+      }
+      if (message.method === 'session/load') {
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'sess-old-3', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REPLAYED' } } },
+        })
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'sess-old-3', update: { sessionUpdate: 'tool_call', toolCallId: 'r1', name: 'read_file', status: 'completed' } },
+        })
+        api.reply(message.id, { sessionId: 'sess-old-3', modes: { currentModeId: 'default' } })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await client.start({ timeoutMs: 2000 })
+    assert.deepEqual(events, [], 'replayed history must not fire agent_message_chunk / tool_call events')
+    assert.equal(client.state.text, '')
+
+    const prompting = client.prompt('follow-up')
+    server.notify({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LIVE' } })
+    server.reply(server.clientMessages.at(-1).id, { stopReason: 'end_turn' })
+    const result = await prompting
+    assert.equal(result.text, 'LIVE')
+    assert.deepEqual(events.map(e => e.type), ['agent_message_chunk'])
+    assert.equal(events[0].text, 'LIVE')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('a bare -32002 (generic ACP ResourceNotFound) is only a session miss when the message names a session', async () => {
+  const { client } = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
+        return 'handled'
+      }
+      if (message.method === 'session/new') {
+        api.replyError(message.id, { code: -32002, message: 'Resource not found: model gemini-missing' })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await assert.rejects(
+      () => client.start({ timeoutMs: 2000 }),
+      error => {
+        assert.equal(error.code, 'AGY_RPC_ERROR', 'a non-session -32002 must not be reported as a resume failure')
+        assert.equal(String(error.message).includes('无法续聊'), false)
+        return true
+      },
+    )
+  } finally {
+    client.dispose()
+  }
+})
+
+test('an explicitly advertised sessionCapabilities.resume === false falls back to session/load', async () => {
+  const { server, client } = createHarness({ resumeSessionId: 'sess-no-resume' }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true, sessionCapabilities: { resume: false, load: {} } },
+        })
+        return 'handled'
+      }
+      if (message.method === 'session/load') {
+        api.reply(message.id, { sessionId: 'sess-no-resume', modes: { currentModeId: 'default' } })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    const started = await client.start({ timeoutMs: 2000 })
+    assert.deepEqual(server.clientMessages.map(m => m.method), ['initialize', 'session/load'])
+    assert.equal(started.resumedVia, 'load')
+  } finally {
+    client.dispose()
+  }
+})

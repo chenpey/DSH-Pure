@@ -59,6 +59,8 @@ interface AgyRowView {
   elapsedText: string
   outputSummary: string
   outputTruncated: boolean
+  round: number | null
+  continuedFrom: string | null
 }
 
 function runningRowView(row: AgyRunningRow): AgyRowView {
@@ -78,6 +80,8 @@ function runningRowView(row: AgyRunningRow): AgyRowView {
     elapsedText: elapsedText(row.elapsedSec),
     outputSummary: '',
     outputTruncated: false,
+    round: row.round ?? null,
+    continuedFrom: row.continuedFrom ?? null,
   }
 }
 
@@ -98,6 +102,8 @@ function historyRowView(row: AgyHistoryRow): AgyRowView {
     elapsedText: elapsedText(row.durationMs === null ? null : Math.round(row.durationMs / 1000)),
     outputSummary: row.outputSummary ?? '',
     outputTruncated: row.outputTruncated === true,
+    round: row.round ?? null,
+    continuedFrom: row.continuedFrom ?? null,
   }
 }
 
@@ -108,6 +114,12 @@ function effectModelText(row: AgyRowView): string {
 
 function timeText(at: number | null): string {
   return at === null ? '—' : new Date(at).toLocaleString()
+}
+
+/** Follow-up rounds are labelled with their 1-based round number; round 1 stays unlabelled. */
+function roundText(row: AgyRowView): string {
+  if (row.round === null || row.round <= 1) return '首轮'
+  return row.continuedFrom ? `第 ${row.round} 轮（续自 ${row.continuedFrom}）` : `第 ${row.round} 轮`
 }
 
 export function AgyRunsPanel({
@@ -218,6 +230,9 @@ export function AgyRunsPanel({
             />
             <span className="dsh-pure-agy-role">{roleLabel(row.role)}</span>
             <span className="dsh-pure-agy-model">{row.model || '—'}</span>
+            {row.round !== null && row.round > 1 && (
+              <span className="dsh-pure-agy-round">第 {row.round} 轮</span>
+            )}
             <span className="dsh-pure-agy-meta">
               <span className="dsh-pure-agy-elapsed">{row.elapsedText}</span>
               <span className="dsh-pure-agy-tools">工具 {row.toolCallCount}</span>
@@ -254,6 +269,10 @@ export function AgyRunsPanel({
             <div className="dsh-pure-agy-detail-line">
               <span className="dsh-pure-agy-detail-label">runId</span>
               <span className="dsh-pure-agy-detail-value">{row.runId}</span>
+            </div>
+            <div className="dsh-pure-agy-detail-line">
+              <span className="dsh-pure-agy-detail-label">轮次</span>
+              <span className="dsh-pure-agy-detail-value">{roundText(row)}</span>
             </div>
             <div className="dsh-pure-agy-detail-line">
               <span className="dsh-pure-agy-detail-label">状态</span>

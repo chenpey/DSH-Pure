@@ -3,7 +3,7 @@
  *
  * Everything here is pure: role tables, argument validation (workspace `cwd`,
  * `writeSet`, `specRef`), the discriminated role-config → DSH/Host option
- * mapping, tool result envelopes, and the 8 tool definitions. No service
+ * mapping, tool result envelopes, and the 9 tool definitions. No service
  * access, no locks, no handles — so both providers
  * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
@@ -226,9 +226,10 @@ export function canonicalToolValue(result) {
 }
 
 /**
- * Build the 8 `tools.register()` definitions (5 role tools + pure_get_config +
- * agy_wait / agy_cancel). Pure envelope construction: every `execute` forwards
- * to the injected delegation router and canonicalizes its envelope.
+ * Build the 9 `tools.register()` definitions (5 role tools + pure_get_config +
+ * agy_wait / agy_cancel / agy_continue). Pure envelope construction: every
+ * `execute` forwards to the injected delegation router and canonicalizes its
+ * envelope.
  */
 export function buildDelegationTools(delegation) {
   const definitions = []
@@ -333,6 +334,23 @@ export function buildDelegationTools(delegation) {
     output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
     execute: async (args, execCtx) => canonicalToolValue(
       await delegation.handleAgyCancel(execCtx?.agent, args),
+    ),
+  })
+
+  definitions.push({
+    name: 'agy_continue',
+    description: 'Send a follow-up round to a SETTLED agy ACP run in the SAME conversation (session/resume, or session/load on builds without resume). Returns a new runId to collect with agy_wait; the follow-up keeps the original role, mode, cwd and permission scope. Fails with AGY_RUN_NOT_TERMINAL while the source run is still in flight and AGY_RUN_NOT_FOUND once its handle is reclaimed (10 min / 32 runs) — re-dispatch instead.',
+    parameters: {
+      type: 'object',
+      required: ['runId', 'prompt'],
+      properties: {
+        runId: { type: 'string', description: 'Run ID of the settled agy run to continue (the one you collected with agy_wait).' },
+        prompt: { type: 'string', description: 'Follow-up message for the same agy conversation.' },
+      },
+    },
+    output: { schema: PURE_TOOL_OUTPUT_SCHEMA, render: renderPureToolOutput },
+    execute: async (args, execCtx) => canonicalToolValue(
+      await delegation.handleAgyContinue(execCtx?.agent, args),
     ),
   })
 

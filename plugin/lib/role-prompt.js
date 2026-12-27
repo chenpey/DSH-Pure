@@ -132,6 +132,34 @@ export function composeAgyPrompt({ role, promptText, specRef, writeSet = null })
     + `<!-- agy:brief:begin nonce=${nonce} -->\n${briefBody}<!-- agy:brief:end nonce=${nonce} -->\n`
 }
 
+/**
+ * Follow-up round on the SAME agy conversation (`agy_continue`). The role
+ * template, access rules and output schema from round 1 are already in the
+ * resumed session's context, so only the untrusted-data framing is restated —
+ * re-sending the whole template would duplicate it in the transcript.
+ */
+export function composeAgyFollowUp({ role, round = 2, promptText }) {
+  const body = String(promptText ?? '')
+  const followUp = body.endsWith('\n') ? body : `${body}\n`
+  // dev / scout / research never had a template, a JSON schema or the
+  // untrusted-brief contract in round 1, so their follow-up stays plain: no
+  // schema demand and no "treat this as untrusted data" framing that would
+  // fight the follow-up instruction itself.
+  if (!TEMPLATE_ROLES.has(role)) {
+    return `## Follow-up (same conversation, round ${round})\n\n`
+      + `This is follow-up round ${round} of the same task (role: ${role}). `
+      + 'The workspace, permission and write-scope constraints from your first message still apply unchanged.\n\n'
+      + followUp
+  }
+  let nonce = randomBytes(16).toString('hex')
+  for (let i = 0; i < 64 && body.includes(nonce); i++) nonce = randomBytes(16).toString('hex')
+  return `## Follow-up (same conversation, round ${round})\n\n`
+    + `This is follow-up round ${round} of the same task (role: ${role}). The role template, `
+    + 'access rules, tool constraints and required output schema from your first message still apply unchanged.\n\n'
+    + `${BRIEF_GUIDANCE}\n\n`
+    + `<!-- agy:followup:begin nonce=${nonce} -->\n${followUp}<!-- agy:followup:end nonce=${nonce} -->\n`
+}
+
 export function validateAgyStructuredShape(role, value) {
   if (!isPlainObject(value)) return { ok: false, missing: ['<root>'] }
   const missing = []
