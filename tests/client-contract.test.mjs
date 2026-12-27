@@ -1220,7 +1220,7 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.match(settings, /\.\.\.routingDraftErrors,/u)
   // Renaming a route carries its unparsed rule draft along (never silently drops it).
   assert.match(settings, /onRenameRoute=\{renameRoute\}/u)
-  assert.match(routingPanel, /onRename=\{nextName => onRenameRoute\(name, nextName\)\}/u)
+  assert.match(routingPanel, /onRename=\{nextName => \{\s*const accepted = onRenameRoute\(name, nextName\)/u)
   const renamedDraft = helpers.renameRoutingDraft({ 'new-route-1': 'broken line', other: '* * prov-a/m1' }, 'new-route-1', 'renamed')
   assert.deepEqual(renamedDraft, { renamed: 'broken line', other: '* * prov-a/m1' })
   assert.equal(helpers.renameRoutingDraft(renamedDraft, 'missing', 'x'), renamedDraft, 'unknown source is a no-op')
@@ -1251,6 +1251,18 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.match(routingPanel, /discountPresetFor/u)
   assert.match(routingPanel, /routingEntriesForModel/u)
   assert.match(routingPanel, /insertRoutingLines/u)
+  // A route card keeps one instance across a rename: keying it by the route name
+  // remounted it, which reset the 「添加条目」 pick back to the first catalog
+  // provider (and lost the name focus), so a Kimi pick silently saved DeepSeek.
+  assert.ok(!/key=\{name\}/u.test(routingPanel), 'route cards must not be keyed by the route name')
+  assert.match(routingPanel, /key=\{routeKey\(name\)\}/u)
+  assert.match(routingPanel, /routeKeysRef\.current\.set\(nextName, key\)/u, 'the stable key must follow a rename')
+  // The pick is card state only: pressing 「+ 添加条目」 is what writes it into the
+  // rule text, so the row must say so and skip the button when the line is
+  // already there instead of no-op'ing silently.
+  assert.match(routingPanel, /disabled=\{pickLines\.length === 0 \|\| pickInRules\}/u)
+  assert.match(routingPanel, /还没写入规则文本/u, 'an un-added pick must be called out in the row')
+  assert.match(routingPanel, /已在规则文本中，无需重复添加/u)
   assert.ok(bundle.includes('按模型路由'), 'the built bundle must carry the auto provider option')
   assert.ok(bundle.includes('模型路由配置有误'), 'the built bundle must carry the local routing validation hint')
   assert.ok(bundle.includes('路由名'), 'the built bundle must carry the routing panel')

@@ -13,7 +13,12 @@
  * (`dshCatalog` + `agyCatalog`) — no provider id is hardcoded here. The
  * 「添加条目」row picks one of those `provider/model` pairs and pre-fills the
  * provider's off-peak window from `client/provider-discounts.ts`, then writes
- * the generated line(s) into the rule text (still freely editable there).
+ * the generated line(s) into the rule text (still freely editable there). The
+ * pick is card-local state: only 「+ 添加条目」 puts it into the rule text and
+ * therefore into the saved config, so the row says whether the current pick is
+ * already in the rule text instead of no-op'ing silently. Cards are keyed by a
+ * stable internal id, so renaming a route never remounts it (which would reset
+ * that pick and drop the input focus mid-interaction).
  *
  * The rule textarea text is owned by `RoleModelSettings` (`drafts`), so a
  * half-typed line still counts as an unsaved change and gates Save.
@@ -21,7 +26,7 @@
  * The read-only `config.routing` summary (only when the Host RPC provides it)
  * is rendered for reference and is never written back to `config/save`.
  */
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildRoutingProviderOptions,
   validateLogicalModels,
@@ -154,6 +159,11 @@ function RouteCard({
   // 「添加条目」的选择：空串 = 还没手动选过，回退到当前目录的第一项。
   const [pickProvider, setPickProvider] = useState('')
   const [pickModel, setPickModel] = useState('')
+  // The card keeps one React key across a rename (see `routeKey` in
+  // `ModelRoutingSettings`), so the committed name can change under it — keep
+  // the draft in sync (e.g. it was trimmed on commit). Typing never changes
+  // `name`, so this cannot fight the input.
+  useEffect(() => { setNameDraft(name) }, [name])
   const current = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}
   const entries: RouteEntryConfig[] = Array.isArray(current.entries) ? current.entries : []
   const ruleText = drafts[name] ?? formatRoutingEntries(entries)
@@ -165,6 +175,15 @@ function RouteCard({
   const pickedPreset = pickedProvider && pickedModel !== ''
     ? discountPresetFor(pickedProvider.provider, pickedModel)
     : null
+  // Lines 「+ 添加条目」 would write for the current pick. The pick itself is card
+  // state only: nothing reaches the rule text (or the saved config) until the
+  // button is pressed, so the row states that explicitly instead of silently
+  // doing nothing when the line is already there (e.g. the default first entry).
+  const pickLines = pickedProvider && pickedModel !== ''
+    ? formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel)).split('\n').filter(line => line !== '')
+    : []
+  const pickLabel = pickedProvider && pickedModel !== '' ? `${pickedProvider.provider}/${pickedModel}` : ''
+  const pickInRules = pickLines.length > 0 && insertRoutingLines(ruleText, pickLines) === ruleText
 
   const commitName = () => {
     const next = nameDraft.trim()
@@ -187,12 +206,10 @@ function RouteCard({
   }
 
   const addEntry = () => {
-    if (!pickedProvider || pickedModel === '') return
-    const generated = formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel))
-    if (generated === '') return
+    if (pickLines.length === 0 || pickInRules) return
     // Written through the rule draft, so the new lines are visible, editable,
     // and gated by the same parse/Save rules as hand-typed ones.
-    onDraftChange(name, insertRoutingLines(ruleText, generated.split('\n')))
+    onDraftChange(name, insertRoutingLines(ruleText, pickLines))
   }
 
   const presetHint = !pickedProvider
@@ -267,10 +284,22 @@ function RouteCard({
                   <option key={item.model} value={item.model}>{item.modelName}</option>
                 ))}
               </select>
-              <button type="button" className="dsh-pure-btn" onClick={addEntry} disabled={pickedModel === ''}>
+              <button
+                type="button"
+                className="dsh-pure-btn"
+                onClick={addEntry}
+                disabled={pickLines.length === 0 || pickInRules}
+              >
                 + 添加条目
               </button>
             </div>
+            {pickLabel !== '' && (
+              <span className="dsh-pure-inline-note">
+                {pickInRules
+                  ? `「${pickLabel}」已在规则文本中，无需重复添加。`
+                  : `当前选择「${pickLabel}」还没写入规则文本：点「+ 添加条目」才会加进上面的规则。`}
+              </span>
+            )}
             <span className="dsh-pure-inline-note">{presetHint}</span>
           </>
         )}
@@ -306,6 +335,22 @@ export function ModelRoutingSettings({
 }: ModelRoutingSettingsProps) {
   const safeModels = models && typeof models === 'object' && !Array.isArray(models) ? models : {}
   const entries = useMemo(() => Object.entries(safeModels), [safeModels])
+  // Stable per-route React key: keying a card by its name means a rename
+  // unmounts and remounts it, which silently drops the card's own 「添加条目」
+  // selection (it falls back to the first catalog provider) and the name input
+  // focus — and a click whose mousedown triggered the rename hits a detached
+  // button, so the picked entry never reaches the rule text. The key moves with
+  // the rename instead.
+  const routeKeysRef = useRef(new Map<string, string>())
+  const nextRouteKeyRef = useRef(0)
+  const routeKey = (name: string): string => {
+    const existing = routeKeysRef.current.get(name)
+    if (existing !== undefined) return existing
+    nextRouteKeyRef.current += 1
+    const key = `route-${nextRouteKeyRef.current}`
+    routeKeysRef.current.set(name, key)
+    return key
+  }
   const providerOptions = useMemo(() => buildRoutingProviderOptions(dshCatalog, agyCatalog), [dshCatalog, agyCatalog])
   const issues = useMemo(() => validateLogicalModels(safeModels), [safeModels])
   const blockIssues = issues.filter(issue => issue.model === '')
@@ -348,15 +393,28 @@ export function ModelRoutingSettings({
       ) : (
         entries.map(([name, entry]) => (
           <RouteCard
-            key={name}
+            key={routeKey(name)}
             name={name}
             entry={entry}
             issues={issues.filter(issue => issue.model === name)}
             providerOptions={providerOptions}
             drafts={drafts}
             onDraftChange={onDraftChange}
-            onRename={nextName => onRenameRoute(name, nextName)}
+            onRename={nextName => {
+              const accepted = onRenameRoute(name, nextName)
+              // A rename keeps the card mounted: carry its stable key over so the
+              // next render resolves the new name to the same instance.
+              if (accepted) {
+                const key = routeKeysRef.current.get(name)
+                if (key !== undefined) {
+                  routeKeysRef.current.delete(name)
+                  routeKeysRef.current.set(nextName, key)
+                }
+              }
+              return accepted
+            }}
             onDelete={() => {
+              routeKeysRef.current.delete(name)
               const next = { ...safeModels }
               delete next[name]
               onChange(next)
