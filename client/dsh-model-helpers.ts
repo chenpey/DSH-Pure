@@ -332,7 +332,7 @@ export function validateLogicalModels(models: any): RoutingIssue[] {
       push(`路由「${name}」含未知字段「${unknownKeys.join('、')}」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）`)
     }
     if (!Array.isArray(entry.entries) || entry.entries.length === 0) {
-      push(`路由「${name}」的 entries 不能为空`)
+      push(`路由「${name}」还没有条目：至少写一条始终可用条目（如 * * provider/model）`)
       continue
     }
     entry.entries.forEach((item: any, index: number) => {

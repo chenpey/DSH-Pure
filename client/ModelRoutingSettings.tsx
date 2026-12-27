@@ -14,6 +14,10 @@
  * 「添加条目」row picks one of those `provider/model` pairs and pre-fills the
  * provider's off-peak window from `client/provider-discounts.ts`, then writes
  * the generated line(s) into the rule text (still freely editable there).
+ * Nothing is pre-selected for the user: a freshly added route has `entries: []`
+ * (an empty rule text) and both selects start on a placeholder, so neither the
+ * rule text nor the row carries a catalog guess that has to be deleted before
+ * adding a real entry, or that reads like the user's own choice.
  * 「+ 添加条目」 writes the pick into the rule text right away; a pick the user
  * chose but never added is reported up (`onPickChange`) so Save folds it in
  * instead of storing the previous rules unchanged, and the row says whether the
@@ -63,13 +67,6 @@ export interface ModelRoutingSettingsProps {
   /** Rename a route and carry its rule draft along; `false` when the name is taken. */
   onRenameRoute: (from: string, to: string) => boolean
   onChange: (nextModels: LogicalModelsConfig) => void
-}
-
-/** First selectable `provider/model` as the entry of a freshly added route. */
-function defaultEntry(providerOptions: RoutingProviderOption[]): RouteEntryConfig[] {
-  const option = providerOptions.find(item => item.models.length > 0)
-  const model = option?.models[0]?.model
-  return option && model ? [{ provider: option.provider, model }] : []
 }
 
 function bindingText(value: any): string {
@@ -175,7 +172,8 @@ function RouteCard({
   const [nameDraft, setNameDraft] = useState(name)
   const [nameHint, setNameHint] = useState<string | null>(null)
   const nameHintId = useId()
-  // 「添加条目」的选择：空串 = 还没手动选过，回退到当前目录的第一项。
+  // 「添加条目」的选择：空串 = 还没选；不回退到目录第一项，免得下拉显示一个
+  // 并非用户所选的默认值。
   const [pickProvider, setPickProvider] = useState('')
   const [pickModel, setPickModel] = useState('')
   // `true` once the user changed either select, until that pick reaches the rule
@@ -197,9 +195,9 @@ function RouteCard({
   const ruleText = drafts[name] ?? formatRoutingEntries(entries)
   const ruleErrors = parseRoutingText(ruleText).errors
   const writable = providerOptions.flatMap(option => option.models.map(item => `${option.provider}/${item.model}`))
-  const pickedProvider = providerOptions.find(option => option.provider === pickProvider) ?? providerOptions[0]
+  const pickedProvider = providerOptions.find(option => option.provider === pickProvider)
   const pickedModels = pickedProvider?.models ?? []
-  const pickedModel = pickedModels.some(item => item.model === pickModel) ? pickModel : (pickedModels[0]?.model ?? '')
+  const pickedModel = pickedModels.some(item => item.model === pickModel) ? pickModel : ''
   const pickedPreset = pickedProvider && pickedModel !== ''
     ? discountPresetFor(pickedProvider.provider, pickedModel)
     : null
@@ -271,10 +269,14 @@ function RouteCard({
   }
 
   const presetHint = !pickedProvider
-    ? '未读取到模型目录：请手动在规则文本里填写 provider/model。'
-    : pickedPreset
-      ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? '（已按此预填，可在规则文本里改）' : ''}`
-      : '未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。'
+    ? providerOptions.length === 0
+      ? '未读取到模型目录：请手动在规则文本里填写 provider/model。'
+      : '选好供应商与模型后点「+ 添加条目」，条目就会写入上面的规则文本；有分时优惠的供应商会自动带入其低谷时段。'
+    : pickedModel === ''
+      ? '再选一个模型，然后点「+ 添加条目」。'
+      : pickedPreset
+        ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? '（已按此预填，可在规则文本里改）' : ''}`
+        : '未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。'
 
   return (
     <div className="dsh-pure-card" data-route={name}>
@@ -341,6 +343,7 @@ function RouteCard({
                 value={pickedProvider?.provider ?? ''}
                 onChange={e => { setPickProvider(e.target.value); setPickModel(''); setPickStaged(true) }}
               >
+                <option value="" disabled>选择供应商</option>
                 {providerOptions.map(option => (
                   <option key={option.provider} value={option.provider}>{option.providerName}</option>
                 ))}
@@ -349,8 +352,10 @@ function RouteCard({
                 className="dsh-pure-input"
                 aria-label="模型"
                 value={pickedModel}
+                disabled={!pickedProvider}
                 onChange={e => { setPickModel(e.target.value); setPickStaged(true) }}
               >
+                <option value="" disabled>{pickedProvider ? '选择模型' : '先选供应商'}</option>
                 {pickedModels.map(item => (
                   <option key={item.model} value={item.model}>{item.modelName}</option>
                 ))}
@@ -437,7 +442,9 @@ export function ModelRoutingSettings({
       index += 1
       name = `new-route-${index}`
     }
-    onChange({ ...safeModels, [name]: { entries: defaultEntry(providerOptions) } })
+    // A new route starts empty: no catalog guess lands in its rule text, so
+    // nothing has to be deleted before adding the entries the user wants.
+    onChange({ ...safeModels, [name]: { entries: [] } })
   }
 
   return (

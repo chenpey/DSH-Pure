@@ -1125,7 +1125,7 @@ test('client model routing: auto provider switch, models save payload and routin
 
   assert.match(helpers.validateLogicalModels('nope')[0].message, /models 必须是按路由名分组的对象/u)
   assert.match(messagesOf({ inherit: { entries: [alwaysAvailable] } }).join(), /路由名「inherit」不合法/u)
-  assert.match(messagesOf({ 'm-a': { entries: [] } }).join(), /路由「m-a」的 entries 不能为空/u)
+  assert.match(messagesOf({ 'm-a': { entries: [] } }).join(), /路由「m-a」还没有条目：至少写一条始终可用条目/u)
   assert.match(
     messagesOf({ 'm-a': { entries: [{ provider: 'p', model: 'm', days: [1] }] } }).join(),
     /路由「m-a」至少需要一条始终可用的条目（不写星期也不写时间段）/u,
@@ -1287,10 +1287,18 @@ test('client model routing: auto provider switch, models save payload and routin
   assert.match(routingPanel, /onPickChange\(name, stagedPick\)/u)
   assert.match(routingPanel, /return \(\) => onPickChange\(name, ''\)/u)
   assert.match(routingPanel, /onPickChange=\{onPickChange\}/u)
-  // Both selects mark the pick as staged; the fallback pick (what the selects
-  // show before any interaction) is never staged on its own.
+  // Both selects mark the pick as staged. Nothing is pre-selected for the user:
+  // a fresh route has an empty rule text and both selects sit on a placeholder
+  // option, so no catalog guess lands in the rules or reads as a real choice.
   assert.match(routingPanel, /onChange=\{e => \{ setPickProvider\(e\.target\.value\); setPickModel\(''\); setPickStaged\(true\) \}\}/u)
   assert.match(routingPanel, /onChange=\{e => \{ setPickModel\(e\.target\.value\); setPickStaged\(true\) \}\}/u)
+  assert.match(routingPanel, /onChange\(\{ \.\.\.safeModels, \[name\]: \{ entries: \[\] \} \}\)/u, 'a new route must start with no entries')
+  assert.ok(!routingPanel.includes('defaultEntry'), 'no catalog entry is guessed for a new route')
+  assert.ok(!routingPanel.includes('?? providerOptions[0]'), 'the provider select must not fall back to the first catalog provider')
+  assert.ok(!routingPanel.includes('pickedModels[0]?.model'), 'the model select must not fall back to the first provider model')
+  assert.match(routingPanel, /<option value="" disabled>选择供应商<\/option>/u)
+  assert.match(routingPanel, /<option value="" disabled>\{pickedProvider \? '选择模型' : '先选供应商'\}<\/option>/u)
+  assert.match(routingPanel, /disabled=\{!pickedProvider\}/u, 'the model select stays disabled until a provider is picked')
   // The pick is consumed once its line is in the rule text, so a line deleted
   // from the text afterwards is never written back by the next save; 「+ 添加条目」
   // consumes it directly too.
@@ -1337,7 +1345,7 @@ test('client routing-text: rule parsing, formatting round-trip and per-line erro
   const errorsOf = text => parseRoutingText(text).errors
 
   // An empty textarea is a legal parse: `entries: []` is then flagged by
-  // `validateLogicalModels` («entries 不能为空») instead of by a special case.
+  // `validateLogicalModels` («还没有条目») instead of by a special case.
   assert.deepEqual(parseRoutingText(''), { entries: [], errors: [] })
   assert.deepEqual(parseRoutingText('\n# 注释行\n   \n'), { entries: [], errors: [] })
   assert.deepEqual(parseRoutingText('# note\n1-5 09:00-12:00 prov-a/m1'), {

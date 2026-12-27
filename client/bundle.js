@@ -307,7 +307,7 @@ window.__ModuleLoader__.load({
           push(`路由「${name2}」含未知字段「${unknownKeys.join("、")}」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）`);
         }
         if (!Array.isArray(entry.entries) || entry.entries.length === 0) {
-          push(`路由「${name2}」的 entries 不能为空`);
+          push(`路由「${name2}」还没有条目：至少写一条始终可用条目（如 * * provider/model）`);
           continue;
         }
         entry.entries.forEach((item, index) => {
@@ -912,11 +912,6 @@ window.__ModuleLoader__.load({
     }
 
     // client/ModelRoutingSettings.tsx
-    function defaultEntry(providerOptions) {
-      const option = providerOptions.find((item) => item.models.length > 0);
-      const model = option?.models[0]?.model;
-      return option && model ? [{ provider: option.provider, model }] : [];
-    }
     function bindingText(value) {
       if (!value) return "—";
       if (typeof value === "string") return value;
@@ -978,9 +973,9 @@ window.__ModuleLoader__.load({
       const ruleText = drafts[name2] ?? formatRoutingEntries(entries);
       const ruleErrors = parseRoutingText(ruleText).errors;
       const writable = providerOptions.flatMap((option) => option.models.map((item) => `${option.provider}/${item.model}`));
-      const pickedProvider = providerOptions.find((option) => option.provider === pickProvider) ?? providerOptions[0];
+      const pickedProvider = providerOptions.find((option) => option.provider === pickProvider);
       const pickedModels = pickedProvider?.models ?? [];
-      const pickedModel = pickedModels.some((item) => item.model === pickModel) ? pickModel : pickedModels[0]?.model ?? "";
+      const pickedModel = pickedModels.some((item) => item.model === pickModel) ? pickModel : "";
       const pickedPreset = pickedProvider && pickedModel !== "" ? discountPresetFor(pickedProvider.provider, pickedModel) : null;
       const pickLines = pickedProvider && pickedModel !== "" ? formatRoutingEntries(routingEntriesForModel(pickedProvider.provider, pickedModel)).split("\n").filter((line) => line !== "") : [];
       const pickKey = pickLines.join("\n");
@@ -1022,7 +1017,7 @@ window.__ModuleLoader__.load({
         setPickStaged(false);
         onDraftChange(commitName(), insertRoutingLines(ruleText, pickLines));
       };
-      const presetHint = !pickedProvider ? "未读取到模型目录：请手动在规则文本里填写 provider/model。" : pickedPreset ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? "（已按此预填，可在规则文本里改）" : ""}` : "未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。";
+      const presetHint = !pickedProvider ? providerOptions.length === 0 ? "未读取到模型目录：请手动在规则文本里填写 provider/model。" : "选好供应商与模型后点「+ 添加条目」，条目就会写入上面的规则文本；有分时优惠的供应商会自动带入其低谷时段。" : pickedModel === "" ? "再选一个模型，然后点「+ 添加条目」。" : pickedPreset ? `${pickedPreset.label}：${pickedPreset.detail}${pickedPreset.spans.length > 0 ? "（已按此预填，可在规则文本里改）" : ""}` : "未收录该供应商（按 provider id / 模型名首段精确匹配），按始终可用（* *）添加；要分时优惠可在规则文本里手写时间段。";
       return /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-card", "data-route": name2 }, /* @__PURE__ */ import_react2.default.createElement("header", { className: "dsh-pure-card-head dsh-pure-route-head" }, /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-route-name" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "路由名"), /* @__PURE__ */ import_react2.default.createElement(
         "input",
         {
@@ -1070,6 +1065,7 @@ window.__ModuleLoader__.load({
             setPickStaged(true);
           }
         },
+        /* @__PURE__ */ import_react2.default.createElement("option", { value: "", disabled: true }, "选择供应商"),
         providerOptions.map((option) => /* @__PURE__ */ import_react2.default.createElement("option", { key: option.provider, value: option.provider }, option.providerName))
       ), /* @__PURE__ */ import_react2.default.createElement(
         "select",
@@ -1077,11 +1073,13 @@ window.__ModuleLoader__.load({
           className: "dsh-pure-input",
           "aria-label": "模型",
           value: pickedModel,
+          disabled: !pickedProvider,
           onChange: (e) => {
             setPickModel(e.target.value);
             setPickStaged(true);
           }
         },
+        /* @__PURE__ */ import_react2.default.createElement("option", { value: "", disabled: true }, pickedProvider ? "选择模型" : "先选供应商"),
         pickedModels.map((item) => /* @__PURE__ */ import_react2.default.createElement("option", { key: item.model, value: item.model }, item.modelName))
       ), /* @__PURE__ */ import_react2.default.createElement(
         "button",
@@ -1128,7 +1126,7 @@ window.__ModuleLoader__.load({
           index += 1;
           name2 = `new-route-${index}`;
         }
-        onChange({ ...safeModels, [name2]: { entries: defaultEntry(providerOptions) } });
+        onChange({ ...safeModels, [name2]: { entries: [] } });
       };
       return /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-section-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-title" }, "模型路由（路由 → 模型 + 可用时间）"), /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-section-hint" }, "角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，失败顺次尝试后续可用条目；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。")), routing && typeof routing === "object" && /* @__PURE__ */ import_react2.default.createElement(RoutingSummary, { routing }), blockIssues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-alert dsh-pure-alert--error", role: "alert" }, blockIssues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "dsh-pure-actions" }, /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: addRoute }, "+ 添加路由")), entries.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "dsh-pure-inline-note" }, "当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。") : entries.map(([name2, entry]) => /* @__PURE__ */ import_react2.default.createElement(
         RouteCard,
