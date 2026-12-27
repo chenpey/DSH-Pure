@@ -11,27 +11,75 @@
  *
  * Returning a `ToolResult` here short-circuits the native tool's `execute()`
  * while still passing through `guard.js`'s `tools/post-execute` redaction.
+ *
+ * DSH validates every returned `value` against the native tool's declared
+ * output schema, which is strict (`additionalProperties: false`):
+ * `wait_agent` -> `{ timedOut }`, `send_message` -> `{ messageId }`,
+ * `interrupt_agent` -> `{ accepted }`, `list_agents` ->
+ * `{ running, limit, agents: [{ name, status, description? }] }` with `status`
+ * pinned to `running|inactive|corrupt|unsupported|unavailable`. A `value` that
+ * carries extra fields fails with `INVALID_TOOL_OUTPUT` and the whole result is
+ * lost to the model, so the rich agy payloads (settled results, receipts,
+ * cancel details, per-run agy state) travel in the model-facing `content`
+ * instead, installed by `createUnifiedControlContentMiddleware`.
  */
-import { makeJsonToolResult, makeToolError } from './delegation-boundary.js'
+import { makeToolError } from './delegation-boundary.js'
 import { isRecord } from './shared.js'
 
 const CONTROL_TOOLS = new Set(['wait_agent', 'send_message', 'interrupt_agent', 'list_agents'])
 const MIN_WAIT_TIMEOUT_MS = 10_000
 const MAX_WAIT_TIMEOUT_MS = 3_600_000
+const LIST_AGENT_RUNNING = 'running'
+const LIST_AGENT_INACTIVE = 'inactive'
+
+/** Rich agy payloads waiting for the `tools/post-execute` content phase, keyed by call execution. */
+const richPayloads = new WeakMap()
 
 function parentSessionIdOf(exec) {
   const id = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
   return typeof id === 'string' && id.trim().length > 0 ? id : null
 }
 
-function buildAgyWaitResult({ aborted, timedOut, results, remaining, running }) {
-  return makeJsonToolResult({
+/**
+ * Build one agy control-tool result: `value` is the host-schema payload the
+ * model never needs verbatim; the full agy payload rides in the model-facing
+ * content installed by `createUnifiedControlContentMiddleware` (a `content`
+ * returned here would be re-rendered from `value` by the host and dropped).
+ */
+function agyControlResult(exec, value, payload) {
+  if (exec !== null && typeof exec === 'object') richPayloads.set(exec, payload)
+  return { isError: false, value }
+}
+
+function buildAgyWaitResult(exec, { aborted, timedOut, results, remaining, running }) {
+  const payload = {
     ...(aborted === true ? { aborted: true } : {}),
-    timedOut,
+    timedOut: timedOut === true,
     ...(Array.isArray(results) && results.length > 0 ? { agyResults: results } : {}),
     ...(Array.isArray(running) && running.length > 0 ? { runningAgy: running } : {}),
     ...(typeof remaining === 'number' && remaining > 0 ? { pendingAgyResults: remaining } : {}),
-  })
+  }
+  return agyControlResult(exec, { timedOut: payload.timedOut }, payload)
+}
+
+/**
+ * `tools/post-execute` middleware installing the agy payload recorded by the
+ * execute middleware as this call's model-facing content. Runs for the four
+ * control tools only (any other call has no recorded payload) and leaves the
+ * already validated `value` untouched.
+ */
+export function createUnifiedControlContentMiddleware() {
+  return async (exec, result, next) => {
+    const decision = await next()
+    const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
+    if (payload === undefined) return decision
+    richPayloads.delete(exec)
+    if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
+    const content = [{ type: 'text', text: JSON.stringify(payload) }]
+    return decision.additionalContexts === undefined
+      ? { kind: 'accept', content }
+      : { kind: 'accept', content, additionalContexts: decision.additionalContexts }
+  }
 }
 
 export function createUnifiedControlMiddleware({ delegation }) {
@@ -48,7 +96,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
       if (!target.matched) return next()
       const res = await delegation.handleAgyCancel(exec.agent, { runId: target.runId })
       if (res?.isError) return res
-      return makeJsonToolResult({ accepted: true, ...(res?.value ?? {}) })
+      return agyControlResult(exec, { accepted: true }, { accepted: true, ...(res?.value ?? {}) })
     }
 
     if (toolName === 'send_message') {
@@ -59,10 +107,8 @@ export function createUnifiedControlMiddleware({ delegation }) {
         prompt: args.message,
       })
       if (res?.isError) return res
-      return makeJsonToolResult({
-        messageId: res?.value?.runId ?? target.runId,
-        ...(res?.value ?? {}),
-      })
+      const messageId = String(res?.value?.runId ?? target.runId)
+      return agyControlResult(exec, { messageId }, { messageId, ...(res?.value ?? {}) })
     }
 
     if (toolName === 'list_agents') {
@@ -72,31 +118,20 @@ export function createUnifiedControlMiddleware({ delegation }) {
       if (agyRows.length === 0) return dshResult
       const baseValue = isRecord(dshResult.value) ? dshResult.value : {}
       const baseAgents = Array.isArray(baseValue.agents) ? baseValue.agents : []
-      const activeAgyCount = agyRows.filter(row => row.status === 'running').length
+      const activeAgyCount = agyRows.filter(row => row.status === LIST_AGENT_RUNNING).length
       const mergedRunning = (typeof baseValue.running === 'number' ? baseValue.running : 0) + activeAgyCount
       const mergedAgents = [
         ...baseAgents,
-        ...agyRows.map(({ name, status, description }) => ({ name, status, description })),
+        // DSH pins `status` to its own enum, so terminal agy states (completed /
+        // failed / canceled / timed_out) collapse to `inactive`; the real agy
+        // state stays visible to the model as `agyStatus=<status>`.
+        ...agyRows.map(row => ({
+          name: row.name,
+          status: row.status === LIST_AGENT_RUNNING ? LIST_AGENT_RUNNING : LIST_AGENT_INACTIVE,
+          description: `${row.description}, agyStatus=${row.status}`,
+        })),
       ]
-      const mergedValue = {
-        ...baseValue,
-        running: mergedRunning,
-        agents: mergedAgents,
-      }
-      const existingText = typeof dshResult.content?.[0]?.text === 'string'
-        ? dshResult.content[0].text
-        : ''
-      const updatedHeader = existingText.replace(
-        /Subagent capacity:\s*running=\d+/u,
-        `Subagent capacity: running=${mergedRunning}`,
-      )
-      const agyLines = agyRows.map(row => `${row.name} [${row.status}] — ${row.description}`).join('\n')
-      const mergedText = updatedHeader ? `${updatedHeader}\n${agyLines}` : agyLines
-      return {
-        ...dshResult,
-        value: mergedValue,
-        content: [{ type: 'text', text: mergedText }],
-      }
+      return { ...dshResult, value: { ...baseValue, running: mergedRunning, agents: mergedAgents } }
     }
 
     // toolName === 'wait_agent'
@@ -119,7 +154,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
     // 1. Drain any already-settled uncollected agy runs immediately.
     const immediate = delegation.collectSettledAgyRuns(parentSessionId)
     if (immediate.results.length > 0) {
-      return buildAgyWaitResult({
+      return buildAgyWaitResult(exec, {
         timedOut: false,
         results: immediate.results,
         remaining: immediate.remaining,
@@ -141,7 +176,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
         timeoutMs,
         signal: exec?.signal ?? null,
       })
-      return buildAgyWaitResult(waited)
+      return buildAgyWaitResult(exec, waited)
     }
 
     // 3. Mixed wait: race active agy runs against DSH's native wait_agent.
@@ -181,7 +216,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
       }
 
       if (raced.winner === 'agy') {
-        return buildAgyWaitResult(raced.value)
+        return buildAgyWaitResult(exec, raced.value)
       }
 
       agyAbort.abort()
@@ -189,10 +224,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
       if (dshResult && !dshResult.isError && dshResult.value?.timedOut === true) {
         const runningAgy = delegation.activeAgySummaries(parentSessionId)
         if (runningAgy.length > 0) {
-          return makeJsonToolResult({
-            ...dshResult.value,
-            runningAgy,
-          })
+          return agyControlResult(exec, { timedOut: true }, { timedOut: true, runningAgy })
         }
       }
       return dshResult

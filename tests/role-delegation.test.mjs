@@ -1693,8 +1693,37 @@ test('agy_wait/agy_cancel/agy_continue are not registered, unified tools/execute
   }
 })
 
+// DSH 0.4.0-rc.1 declares these four control tools' output schemas with
+// `additionalProperties: false`, and `list_agents` pins its row status enum
+// (dsh-tool-subagent-control: wait-agent.ts / list-agents.ts / index.ts). The
+// host rejects any returning `value` that breaks them, so mirror the contract
+// here: agy payloads must ride in the model-facing content instead.
+const HOST_LIST_AGENT_STATUS = new Set(['running', 'inactive', 'corrupt', 'unsupported', 'unavailable'])
+function assertHostControlValue(tool, value) {
+  const keys = Object.keys(value).sort()
+  if (tool === 'wait_agent') {
+    assert.deepEqual(keys, ['timedOut'])
+    assert.equal(typeof value.timedOut, 'boolean')
+  } else if (tool === 'send_message') {
+    assert.deepEqual(keys, ['messageId'])
+    assert.equal(typeof value.messageId, 'string')
+  } else if (tool === 'interrupt_agent') {
+    assert.deepEqual(keys, ['accepted'])
+    assert.equal(typeof value.accepted, 'boolean')
+  } else if (tool === 'list_agents') {
+    assert.deepEqual(keys, ['agents', 'limit', 'running'])
+    assert.ok(Number.isInteger(value.running) && Number.isInteger(value.limit))
+    for (const row of value.agents) {
+      assert.deepEqual(Object.keys(row).sort(), Object.hasOwn(row, 'description') ? ['description', 'name', 'status'] : ['name', 'status'])
+      assert.equal(typeof row.name, 'string')
+      assert.ok(HOST_LIST_AGENT_STATUS.has(row.status), `list_agents status must stay in host enum: ${row.status}`)
+      if (Object.hasOwn(row, 'description')) assert.equal(typeof row.description, 'string')
+    }
+  }
+}
+
 test('unified control-plane middleware routes wait_agent, send_message, interrupt_agent, and list_agents across DSH and agy', async t => {
-  const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const resolvers = new Map()
   const subagents = {
     listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
@@ -1717,7 +1746,16 @@ test('unified control-plane middleware routes wait_agent, send_message, interrup
   })
   t.after(() => delegation.abortAgyRuns())
   const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware()
   const parent = { id: 'sess-unified', session: { id: 'sess-unified', header: { cwd: process.cwd() }, events: [] } }
+  // Drive the pipeline's `tools/post-execute` content phase for one control call.
+  const runContent = async (exec, result) => {
+    const decision = await contentMiddleware(exec, result, async () => ({ kind: 'accept' }))
+    return {
+      decision,
+      payload: decision.kind === 'accept' && decision.content ? JSON.parse(decision.content[0].text) : undefined,
+    }
+  }
 
   // 1. No agy runs yet: wait_agent passes through to DSH next().
   let nextCalls = 0
@@ -1757,14 +1795,14 @@ test('unified control-plane middleware routes wait_agent, send_message, interrup
     }),
   )
   assert.equal(listed.isError, false)
+  assertHostControlValue('list_agents', listed.value)
   assert.equal(listed.value.running, 2)
+  assert.equal(listed.value.limit, 6)
   assert.equal(listed.value.agents.length, 2)
   assert.equal(listed.value.agents[1].name, runId1)
   assert.equal(listed.value.agents[1].status, 'running')
   assert.match(listed.value.agents[1].description, /alias=des-main/u)
-  assert.match(listed.content[0].text, /Subagent capacity: running=2\/6/u)
-  assert.ok(listed.content[0].text.includes(`${runId1} [running]`), 'list_agents text must include agy runId row')
-  assert.match(listed.content[0].text, /alias=des-main/u)
+  assert.match(listed.value.agents[1].description, /agyStatus=running/u)
 
   // 3. send_message while agy run is still running returns AGY_RUN_NOT_TERMINAL (never falls through to DSH).
   let unexpectedNext = 0
@@ -1776,67 +1814,100 @@ test('unified control-plane middleware routes wait_agent, send_message, interrup
   assert.equal(earlySend.isError, true)
   assert.equal(earlySend.error.info.code, 'AGY_RUN_NOT_TERMINAL')
 
-  // 4. wait_agent drains already-settled agy run once and marks it collected.
+  // 4. wait_agent drains already-settled agy runs once: schema-valid `value` + rich content payload.
   clients[0].finish('```json\n{"summary":"s1","recommendation":"r1"}\n```')
   await new Promise(r => setTimeout(r, 15))
+  const drainedExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
   const drained = await middleware(
-    { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent },
+    drainedExec,
     async () => { unexpectedNext++; return { isError: false, value: { timedOut: true } } },
   )
   assert.equal(unexpectedNext, 0)
   assert.equal(drained.isError, false)
-  assert.equal(drained.value.timedOut, false)
-  assert.equal(drained.value.agyResults.length, 1)
-  assert.equal(drained.value.agyResults[0].runId, runId1)
-  assert.equal(drained.value.agyResults[0].status, 'completed')
-  assert.equal(drained.value.agyResults[0].nextRequiredStep, 'delegate_review(stage:"design")')
+  assertHostControlValue('wait_agent', drained.value)
+  assert.deepEqual(drained.value, { timedOut: false })
+  const drainedContent = await runContent(drainedExec, drained)
+  assert.equal(drainedContent.decision.kind, 'accept')
+  assert.equal(drainedContent.payload.timedOut, false)
+  assert.equal(drainedContent.payload.agyResults.length, 1)
+  assert.equal(drainedContent.payload.agyResults[0].runId, runId1)
+  assert.equal(drainedContent.payload.agyResults[0].status, 'completed')
+  assert.equal(drainedContent.payload.agyResults[0].nextRequiredStep, 'delegate_review(stage:"design")')
+  // The rich content is delivered once per call (a second post-execute pass stays plain).
+  const drainedAgain = await contentMiddleware(drainedExec, drained, async () => ({ kind: 'accept' }))
+  assert.deepEqual(drainedAgain, { kind: 'accept' })
+
+  // 4b. After settlement, list_agents collapses terminal agy states into the host enum
+  // and keeps the real agy state visible in `description`.
+  const listedTerminal = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [] }, content: [] }),
+  )
+  assert.equal(listedTerminal.isError, false)
+  assertHostControlValue('list_agents', listedTerminal.value)
+  assert.equal(listedTerminal.value.running, 0)
+  const terminalRow = listedTerminal.value.agents.find(row => row.name === runId1)
+  assert.ok(terminalRow, 'settled agy run must still be listed')
+  assert.equal(terminalRow.status, 'inactive')
+  assert.match(terminalRow.description, /agyStatus=completed/u)
 
   // After collection, wait_agent has no uncollected/active agy runs and falls back to DSH next().
   const afterDrain = await middleware({ name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }, dshPass({ timedOut: true }))
   assert.equal(nextCalls, 3)
   assert.equal(afterDrain.value.timedOut, true)
 
-  // 5. send_message on settled agy run (by name alias) starts round 2 and returns messageId + new runId.
+  // 5. send_message on settled agy run (by name alias) starts round 2: value is `{ messageId }`, receipt rides in content.
+  const sentExec = { name: 'send_message', arguments: { agent: 'des-main', message: 'revise scope' }, agent: parent }
   const sent = await middleware(
-    { name: 'send_message', arguments: { agent: 'des-main', message: 'revise scope' }, agent: parent },
+    sentExec,
     async () => { unexpectedNext++; return { isError: false, value: {} } },
   )
   assert.equal(unexpectedNext, 0)
   assert.equal(sent.isError, false, JSON.stringify(sent.error ?? {}))
-  assert.equal(sent.value.round, 2)
-  assert.equal(sent.value.continuedFrom, runId1)
-  assert.equal(sent.value.messageId, sent.value.runId)
+  assertHostControlValue('send_message', sent.value)
+  const sentContent = await runContent(sentExec, sent)
+  assert.equal(sentContent.payload.round, 2)
+  assert.equal(sentContent.payload.continuedFrom, runId1)
+  assert.equal(sentContent.payload.messageId, sentContent.payload.runId)
+  assert.equal(sent.value.messageId, sentContent.payload.runId)
 
   // 6. Mixed wait: active DSH + active agy races both; agy settling first wins.
   const dshStart = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev shard', name: 'dev-mix' })
   assert.equal(dshStart.isError, false)
   assert.equal(dshStart.value.agentId, 'dev-mix')
   setTimeout(() => clients[1].finish('```json\n{"summary":"s2","recommendation":"r2"}\n```'), 15)
+  const racedExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
   const raced = await middleware(
-    { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent },
+    racedExec,
     () => new Promise(resolve => setTimeout(() => resolve({ isError: false, value: { timedOut: true } }), 500)),
   )
   assert.equal(raced.isError, false)
-  assert.equal(raced.value.timedOut, false)
-  assert.equal(raced.value.agyResults[0].runId, sent.value.runId)
-  assert.equal(raced.value.agyResults[0].round, 2)
+  assertHostControlValue('wait_agent', raced.value)
+  assert.deepEqual(raced.value, { timedOut: false })
+  const racedContent = await runContent(racedExec, raced)
+  assert.equal(racedContent.payload.agyResults[0].runId, sentContent.payload.runId)
+  assert.equal(racedContent.payload.agyResults[0].round, 2)
 
   // Settle the DSH shard.
   resolvers.get(dshStart.value.childId)({ stopReason: 'completed' })
   await new Promise(r => setTimeout(r, 15))
 
-  // 7. interrupt_agent cancels an active agy run (returning accepted: true) and passes unknown DSH names through.
+  // 7. interrupt_agent cancels an active agy run (value `{ accepted: true }` + cancel details in content) and passes unknown DSH names through.
   const agyToCancel = await delegation.dispatchRole(parent, 'design', { prompt: 'Cancel me', name: 'des-cancel' })
   assert.equal(agyToCancel.isError, false)
+  const cancelExec = { name: 'interrupt_agent', arguments: { agent: 'des-cancel' }, agent: parent }
   const cancelled = await middleware(
-    { name: 'interrupt_agent', arguments: { agent: 'des-cancel' }, agent: parent },
+    cancelExec,
     async () => { unexpectedNext++; return { isError: false, value: { accepted: false } } },
   )
   assert.equal(unexpectedNext, 0)
   assert.equal(cancelled.isError, false)
-  assert.equal(cancelled.value.accepted, true)
-  assert.equal(cancelled.value.canceled, true)
-  assert.equal(cancelled.value.status, 'canceled')
+  assertHostControlValue('interrupt_agent', cancelled.value)
+  assert.deepEqual(cancelled.value, { accepted: true })
+  const cancelledContent = await runContent(cancelExec, cancelled)
+  assert.equal(cancelledContent.payload.accepted, true)
+  assert.equal(cancelledContent.payload.canceled, true)
+  assert.equal(cancelledContent.payload.status, 'canceled')
 
   const dshInterrupt = await middleware(
     { name: 'interrupt_agent', arguments: { agent: 'some-dsh-agent' }, agent: parent },

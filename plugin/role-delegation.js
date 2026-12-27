@@ -34,7 +34,7 @@ import { createRouteBreaker } from './lib/route-breaker.js'
 import { registerAgyFeed } from './lib/agy-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
-import { createUnifiedControlMiddleware } from './lib/unified-control.js'
+import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
 
 export const name = 'easydev-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
@@ -575,8 +575,12 @@ export function apply(ctx) {
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
 
   // Bridge DSH's 4 native subagent control tools across both DSH and agy runs.
+  // The execute half keeps `value` inside each host tool's strict output schema;
+  // the post-execute half installs the rich agy payload as the model-facing content.
   const disposeUnifiedControl = ctx.on('tools/execute', createUnifiedControlMiddleware({ delegation }))
   if (typeof disposeUnifiedControl === 'function') disposers.push(disposeUnifiedControl)
+  const disposeUnifiedControlContent = ctx.on('tools/post-execute', createUnifiedControlContentMiddleware())
+  if (typeof disposeUnifiedControlContent === 'function') disposers.push(disposeUnifiedControlContent)
 
   // Register the 6 tools: 5 role delegation tools + easydev_get_config
   if (tools && typeof tools.register === 'function') {

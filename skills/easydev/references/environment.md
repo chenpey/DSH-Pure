@@ -14,5 +14,5 @@
 
 ## 分派与监督
 
-- 统一控制面（DSH 与 `agy` 子代理通用）：`list_agents`、`wait_agent`、`send_message`、`interrupt_agent`。对 `agy` 运行，`agent` 参数可传回执的 `runId`（`agentId`）或可选 `name`；`send_message` 用于对已终态 `agy` 运行同会话续聊（返回新 `runId` / `messageId`，再用 `wait_agent` 收取）。
+- 统一控制面（DSH 与 `agy` 子代理通用）：`list_agents`、`wait_agent`、`send_message`、`interrupt_agent`。对 `agy` 运行，`agent` 参数可传回执的 `runId`（`agentId`）或可选 `name`；`send_message` 用于对已终态 `agy` 运行同会话续聊（返回新 `runId` / `messageId`，再用 `wait_agent` 收取）。各工具的结构化 `value` 只有宿主 schema 内的字段（`wait_agent`: `{ timedOut }`、`send_message`: `{ messageId }`、`interrupt_agent`: `{ accepted }`、`list_agents`: `{ running, limit, agents }`），`agy` 载荷（`agyResults` / `runningAgy` / `pendingAgyResults`、续聊回执、取消细节）在返回的 JSON 文本 content 中；`list_agents` 的 agy 行 `status` 归入宿主枚举（运行中 `running`，其余 `inactive`），真实 agy 状态见 `description` 的 `agyStatus=<status>`。
 - **fail-closed 兜底**：模型不在 Host 白名单、storage 不可用、子代理记录缺失或 `aborted` 均停派报受阻，禁止静默降级或绕过。

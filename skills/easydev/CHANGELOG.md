@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.30.3 更新说明（2026-12-27）
+
+按小版本（修订）升级：`@local/easydev` 0.30.2→0.30.3。修复统一控制面 4 个工具的输出违反 DSH 严格输出 schema 导致 `INVALID_TOOL_OUTPUT`（`wait_agent` / `list_agents` / `send_message` / `interrupt_agent` 在 agy 路径上返回结果被宿主拒收、结果对主代理不可达），并修复 GitHub Actions 在本仓库 SHA-256 对象格式下 checkout 失败。
+
+- **统一控制面输出契约**（`plugin/lib/unified-control.js`、`plugin/role-delegation.js`）：DSH 0.4.0-rc.1 对 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 的 `value` 做 `additionalProperties: false` 严格校验（分别只允许 `{ timedOut }`、`{ messageId }`、`{ accepted }`，`list_agents` 的 `agents[].status` 限定为 `running|inactive|corrupt|unsupported|unavailable`）。现 `value` 只写宿主声明字段；EasyDev 的 agy 载荷（`agyResults` / `runningAgy` / `pendingAgyResults`、续聊回执 `runId` / `round` / `continuedFrom`、取消细节 `canceled` / `status` / `idempotent`）改由新增的 `createUnifiedControlContentMiddleware`（`tools/post-execute`）写入模型可见的 JSON 文本 `content`。`list_agents` 的 agy 行 `status` 归一为 `running` / `inactive`，真实 agy 状态写在其 `description` 的 `agyStatus=<status>`。
+- **提示词与文档口径**（`cordis.patch.yml` persona、`SpecDesign.md` §3.1/§3.3、`skills/easydev/references/{agy,environment}.md`）：同步说明 `value` 与 JSON 文本 `content` 的分工。
+- **CI checkout**（`.github/workflows/ci.yml`）：本仓库对象格式为 `extensions.objectformat=sha256`，`actions/checkout` 以 SHA-1 `git init` 后按提交 id 抓取必然失败，改为 `git init --object-format=sha256` + 按 `GITHUB_REF` 名称抓取 + detached checkout。
+- **回归测试**（`tests/role-delegation.test.mjs`）：新增宿主 schema 断言助手 `assertHostControlValue`，覆盖 4 个工具在 agy 路径上的 `value`；断言富载荷经 post-execute content 投递且每次调用只投递一次；并覆盖终态 agy 行在 `list_agents` 归一为 `inactive` 且 `description` 带 `agyStatus=completed`。
+- **版本**：`package.json`（0.30.2→0.30.3）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`node --test tests/*.test.mjs` 491 项全部通过；`node scripts/build-client.mjs --check` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 7 项通过（本机未安装 pytest，按 stdlib 直接调用）。
+
 ## 0.30.2 更新说明（2026-12-27）
 
 按小版本（修订）升级：`@local/easydev` 0.30.1→0.30.2。修复 DSH 宿主加载 `easydev` preset 时因 `easydevAuditLog` 未声明隔离域导致新建会话失败的问题，无配置 schema、工具或 RPC 契约变更。
