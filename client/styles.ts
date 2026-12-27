@@ -5,6 +5,8 @@
  * preferences follow the rest of DeepSeek Harness. Plain CSS text keeps the
  * single-source esbuild pipeline unchanged (no second CSS artifact).
  */
+import { NOTICE_FADE_MS } from './notice-timing.ts'
+
 export const PURE_STYLES = `
 .dsh-pure-root {
   display: block;
@@ -176,7 +178,7 @@ export const PURE_STYLES = `
 /* Transient save notice: the settings page flips is-fading NOTICE_FADE_MS
    before unmounting the banner at noticeTtlMs(kind). */
 .dsh-pure-alert--notice {
-  transition: opacity 320ms ease-in;
+  transition: opacity ${NOTICE_FADE_MS}ms ease-in;
 }
 .dsh-pure-alert--notice.is-fading {
   opacity: 0;
@@ -350,12 +352,13 @@ select.dsh-pure-input { appearance: auto; cursor: pointer; }
 }
 .dsh-pure-card[data-role] .dsh-pure-field > .dsh-pure-label { margin-bottom: 0; }
 .dsh-pure-card[data-role] .dsh-pure-field > :not(.dsh-pure-label) { grid-column: 2; min-width: 0; }
-/* 「添加条目」row of a route card. */
 /* Route card header: 「路由名 [input] … 删除路由」 on one row, no 路由 N title. */
 .dsh-pure-route-head { flex-wrap: wrap; }
+.dsh-pure-route-head > .dsh-pure-btn { margin-left: auto; }
 .dsh-pure-route-name { display: flex; align-items: center; gap: 6px; flex: 1 1 240px; min-width: 0; }
 .dsh-pure-route-name > .dsh-pure-label { margin-bottom: 0; white-space: nowrap; }
 .dsh-pure-route-name > .dsh-pure-input { flex: 0 1 260px; width: auto; min-width: 120px; }
+/* 「添加条目」row of a route card. */
 .dsh-pure-route-add { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .dsh-pure-route-add .dsh-pure-label { margin-bottom: 0; }
 .dsh-pure-route-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }

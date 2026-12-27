@@ -26,7 +26,7 @@
  * The read-only `config.routing` summary (only when the Host RPC provides it)
  * is rendered for reference and is never written back to `config/save`.
  */
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
 import {
   buildRoutingProviderOptions,
   validateLogicalModels,
@@ -156,6 +156,7 @@ function RouteCard({
 }: RouteCardProps) {
   const [nameDraft, setNameDraft] = useState(name)
   const [nameHint, setNameHint] = useState<string | null>(null)
+  const nameHintId = useId()
   // 「添加条目」的选择：空串 = 还没手动选过，回退到当前目录的第一项。
   const [pickProvider, setPickProvider] = useState('')
   const [pickModel, setPickModel] = useState('')
@@ -163,7 +164,7 @@ function RouteCard({
   // `ModelRoutingSettings`), so the committed name can change under it — keep
   // the draft in sync (e.g. it was trimmed on commit). Typing never changes
   // `name`, so this cannot fight the input.
-  useEffect(() => { setNameDraft(name) }, [name])
+  useEffect(() => { setNameDraft(name); setNameHint(null) }, [name])
   const current = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}
   const entries: RouteEntryConfig[] = Array.isArray(current.entries) ? current.entries : []
   const ruleText = drafts[name] ?? formatRoutingEntries(entries)
@@ -231,14 +232,27 @@ function RouteCard({
             value={nameDraft}
             placeholder="例如 deepseek-v4.1-flash"
             spellCheck={false}
-            onChange={e => setNameDraft(e.target.value)}
+            aria-invalid={nameHint !== null || undefined}
+            aria-describedby={nameHint !== null ? nameHintId : undefined}
+            onChange={e => {
+              setNameDraft(e.target.value)
+              if (nameHint !== null) setNameHint(null)
+            }}
             onBlur={commitName}
-            onKeyDown={e => { if (e.key === 'Enter') commitName() }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                commitName()
+              } else if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                setNameDraft(name)
+                setNameHint(null)
+              }
+            }}
           />
         </label>
-        <button type="button" className="dsh-pure-btn" onClick={onDelete}>删除路由</button>
+        <button type="button" className="dsh-pure-btn" aria-label={`删除路由 ${name}`} onClick={onDelete}>删除路由</button>
       </header>
-      {nameHint && <span className="dsh-pure-inline-note dsh-pure-inline-note--warn">{nameHint}</span>}
+      {nameHint && <span id={nameHintId} role="status" className="dsh-pure-inline-note dsh-pure-inline-note--warn">{nameHint}</span>}
 
       <label className="dsh-pure-field">
         <span className="dsh-pure-label">规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）</span>

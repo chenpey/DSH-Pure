@@ -47,7 +47,7 @@ import { parseRoutingText } from './routing-text.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
 import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
-import { NOTICE_FADE_MS, noticeTtlMs, type Notice } from './notice-timing.ts'
+import { NOTICE_FADE_MS, noticeAutoDismisses, noticeTtlMs, type Notice } from './notice-timing.ts'
 
 const EMPTY_LIST: any[] = []
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
@@ -153,14 +153,20 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     void loadModels()
   }, [loadConfig, loadModels])
 
-  // Save notices are transient: they fade out over the last NOTICE_FADE_MS of
-  // their TTL and are unmounted at the end, so a stale save result never
-  // lingers over later edits (an edit or reload already clears it early).
+  // Transient save notices fade out over the last NOTICE_FADE_MS of their TTL
+  // and unmount at the end; persistent save warnings (!persisted or
+  // editedDuringSave) stay on screen until cleared by an edit, reload, or save.
   useEffect(() => {
-    if (!notice) return
+    if (!notice || !noticeAutoDismisses(notice)) {
+      setFadingNotice(prev => (prev === null ? prev : null))
+      return
+    }
     const ttl = noticeTtlMs(notice.kind)
     const fadeTimer = setTimeout(() => setFadingNotice(notice), Math.max(0, ttl - NOTICE_FADE_MS))
-    const hideTimer = setTimeout(() => setNotice(null), ttl)
+    const hideTimer = setTimeout(() => {
+      setFadingNotice(null)
+      setNotice(null)
+    }, ttl)
     return () => {
       clearTimeout(fadeTimer)
       clearTimeout(hideTimer)
@@ -338,7 +344,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         setNotice(
           persisted
             ? { kind: 'success', text: '配置已保存并热更新，无需重启或重新加载。' }
-            : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。' },
+            : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。', persistent: true },
         )
       } else {
         setNumericDrafts(remainingDrafts)
@@ -349,6 +355,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         setNotice({
           kind: 'warn',
           text: persisted ? `${head}。` : `${head}；${editorWarn}`,
+          persistent: true,
         })
       }
     } catch (err: any) {
@@ -452,7 +459,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       <SettingsStatusBanners
         error={error}
         notice={notice}
-        noticeFading={notice !== null && fadingNotice === notice}
+        noticeFading={noticeAutoDismisses(notice) && fadingNotice === notice}
         invalidNumericKeys={invalidNumericKeys}
         modelsError={modelsError}
         agyStatus={agyStatus}

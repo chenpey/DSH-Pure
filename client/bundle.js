@@ -924,10 +924,12 @@ window.__ModuleLoader__.load({
     }) {
       const [nameDraft, setNameDraft] = (0, import_react2.useState)(name2);
       const [nameHint, setNameHint] = (0, import_react2.useState)(null);
+      const nameHintId = (0, import_react2.useId)();
       const [pickProvider, setPickProvider] = (0, import_react2.useState)("");
       const [pickModel, setPickModel] = (0, import_react2.useState)("");
       (0, import_react2.useEffect)(() => {
         setNameDraft(name2);
+        setNameHint(null);
       }, [name2]);
       const current = entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {};
       const entries = Array.isArray(current.entries) ? current.entries : [];
@@ -973,13 +975,24 @@ window.__ModuleLoader__.load({
           value: nameDraft,
           placeholder: "例如 deepseek-v4.1-flash",
           spellCheck: false,
-          onChange: (e) => setNameDraft(e.target.value),
+          "aria-invalid": nameHint !== null || void 0,
+          "aria-describedby": nameHint !== null ? nameHintId : void 0,
+          onChange: (e) => {
+            setNameDraft(e.target.value);
+            if (nameHint !== null) setNameHint(null);
+          },
           onBlur: commitName,
           onKeyDown: (e) => {
-            if (e.key === "Enter") commitName();
+            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              commitName();
+            } else if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              setNameDraft(name2);
+              setNameHint(null);
+            }
           }
         }
-      )), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", onClick: onDelete }, "删除路由")), nameHint && /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, nameHint), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）"), /* @__PURE__ */ import_react2.default.createElement(
+      )), /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "dsh-pure-btn", "aria-label": `删除路由 ${name2}`, onClick: onDelete }, "删除路由")), nameHint && /* @__PURE__ */ import_react2.default.createElement("span", { id: nameHintId, role: "status", className: "dsh-pure-inline-note dsh-pure-inline-note--warn" }, nameHint), /* @__PURE__ */ import_react2.default.createElement("label", { className: "dsh-pure-field" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "dsh-pure-label" }, "规则（每行一条：星期 时间段 provider/模型 [推理深度] [超时秒]；时间固定按北京时间 UTC+8）"), /* @__PURE__ */ import_react2.default.createElement(
         "textarea",
         {
           className: "dsh-pure-input",
@@ -1114,6 +1127,9 @@ window.__ModuleLoader__.load({
     }
 
     // client/notice-timing.ts
+    function noticeAutoDismisses(notice) {
+      return notice != null && notice.persistent !== true;
+    }
     function noticeTtlMs(kind) {
       return kind === "warn" ? 1e4 : 5e3;
     }
@@ -1191,10 +1207,16 @@ window.__ModuleLoader__.load({
         void loadModels();
       }, [loadConfig, loadModels]);
       (0, import_react4.useEffect)(() => {
-        if (!notice) return;
+        if (!notice || !noticeAutoDismisses(notice)) {
+          setFadingNotice((prev) => prev === null ? prev : null);
+          return;
+        }
         const ttl = noticeTtlMs(notice.kind);
         const fadeTimer = setTimeout(() => setFadingNotice(notice), Math.max(0, ttl - NOTICE_FADE_MS));
-        const hideTimer = setTimeout(() => setNotice(null), ttl);
+        const hideTimer = setTimeout(() => {
+          setFadingNotice(null);
+          setNotice(null);
+        }, ttl);
         return () => {
           clearTimeout(fadeTimer);
           clearTimeout(hideTimer);
@@ -1338,7 +1360,7 @@ window.__ModuleLoader__.load({
             setNumericDrafts({});
             setRoutingDrafts({});
             setNotice(
-              persisted ? { kind: "success", text: "配置已保存并热更新，无需重启或重新加载。" } : { kind: "warn", text: "配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。" }
+              persisted ? { kind: "success", text: "配置已保存并热更新，无需重启或重新加载。" } : { kind: "warn", text: "配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。", persistent: true }
             );
           } else {
             setNumericDrafts(remainingDrafts);
@@ -1346,7 +1368,8 @@ window.__ModuleLoader__.load({
             const head = remainingInvalid ? "保存期间有未完成的修改，请确认后再保存" : "已保存提交时的配置；保存期间产生的新修改尚未保存，请确认后再保存一次";
             setNotice({
               kind: "warn",
-              text: persisted ? `${head}。` : `${head}；${editorWarn}`
+              text: persisted ? `${head}。` : `${head}；${editorWarn}`,
+              persistent: true
             });
           }
         } catch (err) {
@@ -1416,7 +1439,7 @@ window.__ModuleLoader__.load({
         {
           error,
           notice,
-          noticeFading: notice !== null && fadingNotice === notice,
+          noticeFading: noticeAutoDismisses(notice) && fadingNotice === notice,
           invalidNumericKeys,
           modelsError,
           agyStatus,
@@ -1849,7 +1872,7 @@ window.__ModuleLoader__.load({
     /* Transient save notice: the settings page flips is-fading NOTICE_FADE_MS
        before unmounting the banner at noticeTtlMs(kind). */
     .dsh-pure-alert--notice {
-      transition: opacity 320ms ease-in;
+      transition: opacity ${NOTICE_FADE_MS}ms ease-in;
     }
     .dsh-pure-alert--notice.is-fading {
       opacity: 0;
@@ -2023,12 +2046,13 @@ window.__ModuleLoader__.load({
     }
     .dsh-pure-card[data-role] .dsh-pure-field > .dsh-pure-label { margin-bottom: 0; }
     .dsh-pure-card[data-role] .dsh-pure-field > :not(.dsh-pure-label) { grid-column: 2; min-width: 0; }
-    /* 「添加条目」row of a route card. */
     /* Route card header: 「路由名 [input] … 删除路由」 on one row, no 路由 N title. */
     .dsh-pure-route-head { flex-wrap: wrap; }
+    .dsh-pure-route-head > .dsh-pure-btn { margin-left: auto; }
     .dsh-pure-route-name { display: flex; align-items: center; gap: 6px; flex: 1 1 240px; min-width: 0; }
     .dsh-pure-route-name > .dsh-pure-label { margin-bottom: 0; white-space: nowrap; }
     .dsh-pure-route-name > .dsh-pure-input { flex: 0 1 260px; width: auto; min-width: 120px; }
+    /* 「添加条目」row of a route card. */
     .dsh-pure-route-add { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
     .dsh-pure-route-add .dsh-pure-label { margin-bottom: 0; }
     .dsh-pure-route-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
