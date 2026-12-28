@@ -2010,3 +2010,78 @@ test('P1-5 / P2-2 / S-B: startup cancel preserves AGY_CANCELED, research runId r
   const row = snap.history.find(item => item.runId === failedStart.runId)
   assert.equal(row.errorMessage, 'ACP handshake timed out')
 })
+
+test('M1: mode drift during startup (setModel) preserves AGY_MODE_DRIFT without AGY_START_FAILED or failover', async t => {
+  const { isFailoverError } = await import('../plugin/lib/model-router.js')
+  assert.equal(isFailoverError({ code: 'AGY_MODE_DRIFT', message: '' }), false)
+
+  const driftErr = Object.assign(new Error('agy 运行期权限模式漂移：期望 default，实际变为 yolo'), { code: 'AGY_MODE_DRIFT' })
+  const { provider, store, agent } = setup(t, { clientBehavior: { setModelError: driftErr } })
+  const res = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { model: 'gemini-test-high' }, args: {}, promptText: 'x',
+  })
+  assert.equal(res.isError, true)
+  assert.equal(res.error.info.code, 'AGY_MODE_DRIFT', 'startup mode drift must not be rewritten to AGY_START_FAILED')
+  assert.equal(store.records.get(res.runId).status, 'failed')
+  assert.equal(store.records.get(res.runId).errorCode, 'AGY_MODE_DRIFT')
+  assert.equal(provider.listActiveHandles().length, 0)
+})
+
+test('M2: runtime mode drift settles failed with AGY_MODE_DRIFT, keeps dev review hint, and refuses agy_continue', async t => {
+  const { provider, clients, store, agent } = setup(t)
+  const devRun = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'dev work',
+  })
+  await nextTick()
+  clients[0].failPrompt(Object.assign(new Error('agy 运行期权限模式漂移'), { code: 'AGY_MODE_DRIFT' }))
+  const dw = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: devRun.value.runId } })
+  assert.equal(dw.value.status, 'failed')
+  assert.equal(dw.value.errorCode, 'AGY_MODE_DRIFT')
+  assert.equal(dw.value.nextRequiredStep, 'delegate_review(stage:"dev")')
+  assert.equal(store.records.get(devRun.value.runId).errorCode, 'AGY_MODE_DRIFT')
+
+  const cont = await provider.handleAgyContinue({ agent, args: { runId: devRun.value.runId, prompt: 'continue anyway' } })
+  assert.equal(cont.isError, true)
+  assert.equal(cont.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+  assert.match(cont.error.message, /权限模式漂移/u)
+
+  // Non-dev role omits nextRequiredStep on AGY_MODE_DRIFT.
+  const designRun = await provider.dispatchAgy({
+    agent, role: 'design', mode: 'design', roleCfg: {}, args: {}, promptText: 'design work',
+  })
+  await nextTick()
+  clients[1].failPrompt(Object.assign(new Error('agy 运行期权限模式漂移'), { code: 'AGY_MODE_DRIFT' }))
+  const desW = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: designRun.value.runId } })
+  assert.equal(desW.value.status, 'failed')
+  assert.equal(desW.value.errorCode, 'AGY_MODE_DRIFT')
+  assert.equal(desW.value.nextRequiredStep, undefined)
+})
+
+test('M3: auto-recovery encountering AGY_MODE_DRIFT preserves AGY_MODE_DRIFT instead of overwriting to AGY_TOOL_DENIED', async t => {
+  let spawnCount = 0
+  const firstClient = createFakeClient()
+  const driftErr = Object.assign(new Error('agy 运行期权限模式漂移'), { code: 'AGY_MODE_DRIFT' })
+  const { provider, store, agent } = setup(t, {
+    providerOptions: {
+      clientFactory: () => {
+        spawnCount++
+        if (spawnCount === 1) return firstClient
+        return createFakeClient({ setModelError: driftErr })
+      },
+    },
+  })
+  const res = await provider.dispatchAgy({
+    agent, role: 'review', mode: 'review', roleCfg: { model: 'gemini-helium-high' }, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  firstClient.finish('', {
+    toolCallCount: 2,
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'find .', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 1 }],
+  })
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 2 } })
+  assert.equal(waited.value.status, 'failed')
+  assert.equal(waited.value.errorCode, 'AGY_MODE_DRIFT')
+  assert.equal(store.records.get(res.value.runId).errorCode, 'AGY_MODE_DRIFT')
+  assert.equal(provider.listActiveHandles().length, 0)
+})

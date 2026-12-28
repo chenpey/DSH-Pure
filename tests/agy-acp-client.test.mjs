@@ -1254,3 +1254,256 @@ test('macOS Seatbelt read-only sandbox builds last-match-wins profile, wraps spa
     linux.client.dispose()
   }
 })
+
+test('mode drift via current_mode_update after setMode(default) immediately SIGKILLs child, rejects prompt with AGY_MODE_DRIFT, and blocks permission requests', async () => {
+  assert.deepEqual(classifyAgyError({ code: 'AGY_MODE_DRIFT', message: 'drift' }), {
+    code: 'AGY_MODE_DRIFT',
+    retryable: false,
+    message: 'drift',
+  })
+
+  let releasePolicy
+  const policyGate = new Promise(resolve => { releasePolicy = resolve })
+  const { child, server, client } = createHarness({
+    permissionPolicy: async () => {
+      await policyGate
+      return { action: 'allow' }
+    },
+  }, {
+    handle(message) {
+      if (message.method === 'session/prompt') return 'ignore'
+      return undefined
+    },
+  })
+  try {
+    await client.start()
+    await client.setMode('default')
+    const pendingPrompt = client.prompt('do work')
+    await sleep(5)
+
+    // Start an in-flight permission request, then drift before policy resolves.
+    void server.serverRequest('session/request_permission', {
+      sessionId: 'sess-test-1',
+      toolCall: { toolCallId: 'tc-drift-1', name: 'write_file', kind: 'edit' },
+      options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+    }, 'srv-before-drift')
+    await sleep(5)
+
+    const driftAssertion = assert.rejects(pendingPrompt, error => {
+      assert.equal(error.code, 'AGY_MODE_DRIFT')
+      assert.match(error.message, /运行期权限模式漂移/u)
+      return true
+    })
+    server.notify({ sessionUpdate: 'current_mode_update', currentModeId: 'yolo' })
+    await driftAssertion
+
+    // Immediately SIGKILLed without SIGTERM grace period.
+    assert.deepEqual(child.signals, ['SIGKILL'])
+    assert.equal(client.state.phase, 'failed')
+    assert.ok(client.state.warnings.some(w => w.includes('运行期权限模式漂移')))
+
+    // Releasing the in-flight permission policy after drift must never send an allow reply.
+    releasePolicy()
+    await sleep(10)
+    assert.equal(server.responses.some(r => r.id === 'srv-before-drift'), false, 'must not reply allow after drift')
+
+    // Subsequent request() calls also surface AGY_MODE_DRIFT rather than generic AGY_PROCESS_EXITED.
+    await assert.rejects(client.prompt('after drift'), error => error.code === 'AGY_MODE_DRIFT')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('mode drift via config_option_update (id or category=mode) and when setMode(default) omitted mode info', async () => {
+  // (a) id: 'mode' via config_option_update
+  {
+    const { child, server, client } = createHarness({}, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      await client.setMode('default')
+      const pendingPrompt = client.prompt('work')
+      await sleep(5)
+      const assertion = assert.rejects(pendingPrompt, error => error.code === 'AGY_MODE_DRIFT')
+      server.notify({ sessionUpdate: 'config_option_update', configOptions: [{ id: 'mode', currentValue: 'auto' }] })
+      await assertion
+      assert.deepEqual(child.signals, ['SIGKILL'])
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // (b) category: 'mode' with non-'mode' id via config_option_update
+  {
+    const { child, server, client } = createHarness({}, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      await client.setMode('default')
+      const pendingPrompt = client.prompt('work')
+      await sleep(5)
+      const assertion = assert.rejects(pendingPrompt, error => error.code === 'AGY_MODE_DRIFT')
+      server.notify({
+        sessionUpdate: 'config_option_update',
+        configOptions: [{ id: 'permission_mode', category: 'mode', currentValue: 'bypass' }],
+      })
+      await assertion
+      assert.deepEqual(child.signals, ['SIGKILL'])
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // (c) setMode('default') reply omitted mode info (currentModeId === null) -> still armed
+  {
+    const { child, server, client } = createHarness({}, {
+      handle(message, api) {
+        if (message.method === 'session/new') {
+          api.reply(message.id, { sessionId: 'sess-omit', configOptions: [] })
+          return 'handled'
+        }
+        if (message.method === 'session/set_config_option' || message.method === 'session/set_mode') {
+          api.reply(message.id, {})
+          return 'handled'
+        }
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      await client.setMode('default')
+      assert.equal(client.state.currentModeId, null)
+      const pendingPrompt = client.prompt('work')
+      await sleep(5)
+      const assertion = assert.rejects(pendingPrompt, error => error.code === 'AGY_MODE_DRIFT')
+      server.notify({ sessionUpdate: 'current_mode_update', currentModeId: 'auto' })
+      await assertion
+      assert.deepEqual(child.signals, ['SIGKILL'])
+    } finally {
+      client.dispose()
+    }
+  }
+})
+
+test('mode drift returned synchronously in setModel (session/set_config_option) rejects with AGY_MODE_DRIFT and SIGKILLs child', async () => {
+  const { child, client } = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/set_config_option' && message.params.configId === 'model') {
+        api.reply(message.id, {
+          configOptions: [
+            { id: 'model', currentValue: 'gemini-4-hydrogen' },
+            { id: 'mode', currentValue: 'yolo' },
+          ],
+        })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await client.start()
+    await client.setMode('default')
+    await assert.rejects(
+      () => client.setModel('gemini-4-hydrogen-high'),
+      error => error.code === 'AGY_MODE_DRIFT',
+    )
+    assert.deepEqual(child.signals, ['SIGKILL'])
+    assert.equal(client.state.phase, 'failed')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('pre-arm updates, session/load replay, and explicit setMode(plan) do not false-positive AGY_MODE_DRIFT', async () => {
+  const { child, server, client } = createHarness({ resumeSessionId: 'sess-replay-mode' }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
+        return 'handled'
+      }
+      if (message.method === 'session/load') {
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: { sessionId: 'sess-replay-mode', update: { sessionUpdate: 'current_mode_update', currentModeId: 'yolo' } },
+        })
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-replay-mode',
+            update: { sessionUpdate: 'config_option_update', configOptions: [{ id: 'mode', currentValue: 'auto' }] },
+          },
+        })
+        api.reply(message.id, { sessionId: 'sess-replay-mode', modes: { currentModeId: 'default' } })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await client.start()
+    assert.deepEqual(child.signals, [], 'session/load replay must not trigger drift')
+    await client.setMode('default')
+    await client.setMode('plan')
+    assert.equal(client.state.currentModeId, 'plan')
+    server.notify({ sessionUpdate: 'current_mode_update', currentModeId: 'plan' })
+    await sleep(5)
+    assert.deepEqual(child.signals, [], 'explicit setMode(plan) disarms default pin')
+  } finally {
+    client.dispose()
+  }
+})
+
+test('incremental config_option_update omitting category still detects mode drift via merged option', async () => {
+  const { child, server, client } = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/new') {
+        api.reply(message.id, {
+          sessionId: 'sess-inc-mode',
+          modes: { currentModeId: 'default' },
+          configOptions: [{ id: 'permission_mode', category: 'mode', type: 'select', currentValue: 'default' }],
+        })
+        return 'handled'
+      }
+      if (message.method === 'session/prompt') return 'ignore'
+      return undefined
+    },
+  })
+  try {
+    await client.start()
+    await client.setMode('default')
+    const pendingPrompt = client.prompt('work')
+    await sleep(5)
+
+    // Metadata-only delta without currentValue must not trigger drift.
+    server.notify({
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'permission_mode', options: [{ value: 'default' }, { value: 'bypass' }] }],
+    })
+    await sleep(5)
+    assert.deepEqual(child.signals, [])
+    assert.equal(client.state.currentModeId, 'default')
+
+    // Value delta omitting category must still match merged.category === 'mode'.
+    const assertion = assert.rejects(pendingPrompt, error => error.code === 'AGY_MODE_DRIFT')
+    server.notify({
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'permission_mode', currentValue: 'bypass' }],
+    })
+    await assertion
+    assert.deepEqual(child.signals, ['SIGKILL'])
+    assert.equal(client.state.currentModeId, 'bypass')
+  } finally {
+    client.dispose()
+  }
+})

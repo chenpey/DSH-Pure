@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.4 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.34.3→0.34.4。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：`agy` 运行期权限模式从 `default` 发生漂移时立即中止子进程并返回新错误码 `AGY_MODE_DRIFT`（不可重试、不触发 `provider: "auto"` 故障转移或熔断、禁止续聊），堵住钉死的 `mode=default` 可被运行期悄悄改回 `auto` / `accept-edits` / `plan` 的缺口。
+
+- **客户端漂移检测与立即强杀**（`plugin/lib/agy-acp-client.js`）：`AGY_ERROR_CODES` 新增 `AGY_MODE_DRIFT`（`classifyAgyError` 返回 `retryable: false`，不命中模型路由的故障转移模式）。`failProtocol(message, code = 'AGY_PROTOCOL_ERROR')` 扩展自定义错误码：置 `transportClosed` / `phase = 'failed'`、记录 `transportError`、清理定时器、reject 全部在途请求，并经 `destroyChildProcess()` 直接 `SIGKILL`（不走取消 5s 宽限与 forceKill 2s 宽限）；后续 `request()` 直接返回保留的 `transportError`（不降级为 `AGY_PROCESS_EXITED`）。武装时机：`setMode('default')` 成功且当前模式为未回报或 `default` 时置 `pinnedModeId = 'default'`（`start()` / `session/load` 历史回放不武装，回放到的模式不误报），显式切非 `default` 模式即解除武装。检测覆盖 `current_mode_update` 与 `mergeConfigOptions`（`config_option_update` 通知与 `session/set_config_option` 同步回包；按合并后的 option 判定 `id === 'mode'` 或 `category === 'mode'`，服务端只发省略 `category` 的增量 delta 也能检出，仅含元数据无 `currentValue` 的 delta 不触发），漂移即记 warning 并 `failProtocol(..., 'AGY_MODE_DRIFT')`；`setConfigOption` 合并后已有 `transportError` 直接抛出，`setMode` 不对 `AGY_MODE_DRIFT` 回退 `session/set_mode`。`handleServerRequest` 在 `await permissionPolicy(...)` 前后各检一次 `transportClosed || childExited`，漂移后不再向 stdin 写回 allow。
+- **Provider 保留错误码与禁止续聊**（`plugin/lib/agy-provider.js`）：`dispatchAgy` 启动 catch 与 `attemptReadOnlyShellRecovery` catch 遇到 `AGY_MODE_DRIFT` 原样保留（不改写为 `AGY_START_FAILED` / `AGY_TOOL_DENIED`，避免 `provider: "auto"` 故障转移或熔断）；`NON_RESUMABLE_FAILURE_CODES` 新增 `AGY_MODE_DRIFT`，`isHandleResumable` 返回 false，`handleAgyContinue` 以 `AGY_CONTINUE_UNAVAILABLE`（权限模式漂移）拒绝续聊；`dev` 角色失败仍保持 `nextRequiredStep: 'delegate_review(stage:"dev")'`。
+- **回归测试**（`tests/agy-acp-client.test.mjs`、`tests/agy-provider.test.mjs`）：客户端新增 5 组——`current_mode_update` 漂移立即 SIGKILL 并阻断在途 `session/request_permission` 回包、`config_option_update`（`id: 'mode'` / `category: 'mode'` 及 `setMode('default')` 未回报模式仍武装）、`setModel` 同步回包漂移、武装前 / `session/load` 回放 / 显式 `setMode('plan')` 不误报、省略 `category` 的增量 `config_option_update` 经合并对象检出；Provider 新增 M1–M3——启动期 `setModel` 漂移保留 `AGY_MODE_DRIFT` 且 `isFailoverError === false`、运行期 dev/design 漂移结算与 `handleAgyContinue` 拒绝、只读自动纠偏中遇到漂移不覆盖为 `AGY_TOOL_DENIED`。
+- **文档**：`SpecDesign.md` §3.3（协议与进程边界、常见错误码、多轮追问）与 §4.1 Enforced 清单校准运行期模式漂移即中止、`AGY_MODE_DRIFT` 语义与不可续聊失败码。
+- **独立审查**：`delegate_review`（standalone，agy `gemini-helium-high`，1 分片，深/静态）结论 approve、findings 0；报出的唯一残余风险为「服务端只发省略 `category` 的非 `mode` id 增量 option 会漏检」，已改为按合并后 option 判定并补回归用例（该 1 行代码与用例为审查后增量，主代理自查（非独立）+ 全量测试覆盖）。未实测真实 `agy acp` 进程的漂移强杀与 stderr/exit 竞态时序。
+- **测试**：本机 `npm test` 530 项全部通过（Node v24.21.0）；`npm run check:client` 与 `node scripts/compose-rules.mjs --check` 通过；`npm run test:browser` 与 `npm run test:py` 未运行（本次未触及 `client/` 与技能 Python 代码）。
+- **版本**：`package.json`（0.34.3→0.34.4）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.3 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.34.2→0.34.3。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：修复会话侧栏「Agy 智能体」在空列表或上一批运行刚结束时停止轮询，导致新起的 agy 子智能体不自动出现、必须手动点「刷新」的问题。

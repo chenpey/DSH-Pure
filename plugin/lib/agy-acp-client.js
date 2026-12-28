@@ -38,6 +38,7 @@ const AGY_ERROR_CODES = new Set([
   'AGY_PROCESS_EXITED',
   'AGY_NOT_AUTHENTICATED',
   'AGY_PROTOCOL_ERROR',
+  'AGY_MODE_DRIFT',
   'AGY_TIMEOUT',
   'AGY_CANCELED',
   'AGY_RPC_ERROR',
@@ -248,6 +249,7 @@ export function createAgyAcpClient(options = {}) {
   let childSpawned = false
   let childExited = false
   let transportClosed = false
+  let transportError = null
   let disposed = false
   let startPromise = null
 
@@ -270,6 +272,7 @@ export function createAgyAcpClient(options = {}) {
   let lastUpdateAt = lastActivityAt
   let configOptions = []
   let currentModeId = null
+  let pinnedModeId = null
   let resumedVia = null
   // True while a `session/load` replay is in flight (see doStart).
   let suppressEvents = false
@@ -340,12 +343,13 @@ export function createAgyAcpClient(options = {}) {
     sendSignal('SIGKILL')
   }
 
-  function failProtocol(message) {
+  function failProtocol(message, code = 'AGY_PROTOCOL_ERROR') {
     if (transportClosed) return
     transportClosed = true
     phase = 'failed'
     clearAllTimers()
-    const error = makeAgyError({ code: 'AGY_PROTOCOL_ERROR', message })
+    const error = makeAgyError({ code, message })
+    transportError = error
     failAllPending(error)
     destroyChildProcess()
   }
@@ -410,17 +414,35 @@ export function createAgyAcpClient(options = {}) {
     if (killTimer === null) killTimer = scheduleTimer(escalateKill, killGraceMs)
   }
 
-  function mergeConfigOptions(list) {
-    if (!Array.isArray(list)) return
+  function checkModeDrift(observedModeId, source) {
+    if (pinnedModeId === null || typeof observedModeId !== 'string' || observedModeId === '' || observedModeId === pinnedModeId) {
+      return false
+    }
+    const msg = `agy 运行期权限模式漂移：期望 ${pinnedModeId}，实际变为 ${observedModeId}（来源：${source}），已立即终止子进程`
+    warnings.push(msg)
+    log.warn?.(msg)
+    failProtocol(msg, 'AGY_MODE_DRIFT')
+    return true
+  }
+
+  function mergeConfigOptions(list, source = 'config_option') {
+    if (!Array.isArray(list)) return false
+    let drifted = false
     for (const option of list) {
       if (!option || typeof option.id !== 'string') continue
       const index = configOptions.findIndex(item => item.id === option.id)
-      if (index >= 0) configOptions[index] = { ...configOptions[index], ...option }
-      else configOptions.push({ ...option })
-      if (option.id === 'mode' && typeof option.currentValue === 'string') {
+      const merged = index >= 0 ? { ...configOptions[index], ...option } : { ...option }
+      if (index >= 0) configOptions[index] = merged
+      else configOptions.push(merged)
+      if ((merged.id === 'mode' || merged.category === 'mode') && typeof option.currentValue === 'string') {
         currentModeId = option.currentValue
+        if (checkModeDrift(option.currentValue, source)) {
+          drifted = true
+          break
+        }
       }
     }
+    return drifted
   }
 
   function emitEvent(event) {
@@ -469,13 +491,15 @@ export function createAgyAcpClient(options = {}) {
         break
       }
       case 'config_option_update': {
-        mergeConfigOptions(update.configOptions)
+        const drifted = mergeConfigOptions(update.configOptions, 'config_option_update')
         emitEvent({ type: 'config_option_update', configOptions: update.configOptions })
+        if (drifted) return
         break
       }
       case 'current_mode_update': {
         currentModeId = update.currentModeId ?? currentModeId
         emitEvent({ type: 'current_mode_update', currentModeId })
+        checkModeDrift(update.currentModeId, 'current_mode_update')
         break
       }
       case 'session_info_update': {
@@ -525,6 +549,7 @@ export function createAgyAcpClient(options = {}) {
   }
 
   async function handleServerRequest(message) {
+    if (transportClosed || childExited) return
     if (message.method === 'session/request_permission') {
       const params = message.params ?? {}
       const options = Array.isArray(params.options) ? params.options : []
@@ -542,6 +567,7 @@ export function createAgyAcpClient(options = {}) {
           log.warn?.('agy permissionPolicy threw; denying tool call:', error?.message)
         }
       }
+      if (transportClosed || childExited) return
       if (action !== 'allow') {
         deniedPermissionCount += 1
         const denial = summarizeDeniedToolCall(params.toolCall, decision, now())
@@ -672,7 +698,9 @@ export function createAgyAcpClient(options = {}) {
 
   function request(method, params, { timeoutMs } = {}) {
     if (transportClosed || childExited || disposed) {
-      return Promise.reject(makeAgyError({ code: 'AGY_PROCESS_EXITED', message: 'agy ACP session is closed' }))
+      return Promise.reject(
+        transportError ?? makeAgyError({ code: 'AGY_PROCESS_EXITED', message: 'agy ACP session is closed' }),
+      )
     }
     try {
       ensureChild()
@@ -779,7 +807,8 @@ export function createAgyAcpClient(options = {}) {
       value,
     }, { timeoutMs })
     const list = Array.isArray(result) ? result : result?.configOptions
-    mergeConfigOptions(list)
+    mergeConfigOptions(list, 'session/set_config_option')
+    if (transportError) throw transportError
     return result
   }
 
@@ -808,22 +837,30 @@ export function createAgyAcpClient(options = {}) {
         return true
       }
       const list = Array.isArray(result) ? result : result?.configOptions
-      return Array.isArray(list) && list.some(o => o?.id === 'mode' && typeof o?.currentValue === 'string')
+      return Array.isArray(list) && list.some(o => (o?.id === 'mode' || o?.category === 'mode') && typeof o?.currentValue === 'string')
     }
     const noteUnverified = () => {
       const msg = `agy setMode(${modeId}) 未在回包中回报当前模式，无法验证`
       warnings.push(msg)
       log.warn?.(msg)
     }
+    const armIfDefaultPinned = () => {
+      if (modeId === 'default' && (currentModeId === null || currentModeId === 'default')) {
+        pinnedModeId = 'default'
+      }
+    }
+    if (modeId !== 'default') pinnedModeId = null
     try {
       const result = await setConfigOption('mode', modeId, { timeoutMs })
       if (!hasObservedMode(result)) noteUnverified()
+      armIfDefaultPinned()
       return result
     } catch (error) {
-      // A timed-out set_config_option must not blindly fall back and double the wait.
-      if (error?.code === 'AGY_TIMEOUT') throw error
+      // A timed-out set_config_option or mode drift must not blindly fall back.
+      if (error?.code === 'AGY_TIMEOUT' || error?.code === 'AGY_MODE_DRIFT') throw error
       const result = await request('session/set_mode', { sessionId, modeId }, { timeoutMs })
       if (!hasObservedMode(result)) noteUnverified()
+      armIfDefaultPinned()
       return result
     }
   }

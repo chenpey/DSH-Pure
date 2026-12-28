@@ -287,12 +287,13 @@ export function createAgyProvider(options = {}) {
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
+  const NON_RESUMABLE_FAILURE_CODES = new Set(['AGY_TOOL_DENIED', 'AGY_EMPTY_OUTPUT', 'AGY_MODE_DRIFT'])
   const isSettled = handle => handle.result !== null
   const isHandleResumable = handle => (
     isSettled(handle)
     && typeof handle.acpSessionId === 'string'
     && handle.acpSessionId !== ''
-    && !(handle.status === 'failed' && (handle.failureCode === 'AGY_TOOL_DENIED' || handle.failureCode === 'AGY_EMPTY_OUTPUT'))
+    && !(handle.status === 'failed' && NON_RESUMABLE_FAILURE_CODES.has(handle.failureCode))
   )
   const mapResumeMethod = via => (via === 'resume' ? 'session/resume' : (via === 'load' ? 'session/load' : null))
 
@@ -794,12 +795,14 @@ export function createAgyProvider(options = {}) {
       handles.delete(runId)
       disposeClient(client)
       releaseSession(handle.sessionKey, handle.sessionClaim)
-      // A resumed session that agy no longer knows is a distinct, actionable
-      // failure (re-dispatch instead of retrying the follow-up). A fresh
-      // dispatch keeps AGY_START_FAILED so routed failover still applies.
-      const failureCode = continueFrom !== null && error?.code === 'AGY_SESSION_NOT_FOUND'
-        ? 'AGY_SESSION_NOT_FOUND'
-        : 'AGY_START_FAILED'
+      // Preserve AGY_MODE_DRIFT verbatim (must never be rewritten to
+      // AGY_START_FAILED, which would trip failover/breaker). A resumed session
+      // that agy no longer knows stays AGY_SESSION_NOT_FOUND.
+      const failureCode = error?.code === 'AGY_MODE_DRIFT'
+        ? 'AGY_MODE_DRIFT'
+        : (continueFrom !== null && error?.code === 'AGY_SESSION_NOT_FOUND'
+            ? 'AGY_SESSION_NOT_FOUND'
+            : 'AGY_START_FAILED')
       try {
         await store.updateAgyRun(runId, {
           status: 'failed',
@@ -906,7 +909,9 @@ export function createAgyProvider(options = {}) {
         if (isSettled(handle)) return
         if (recoveryClient) disposeClient(recoveryClient)
         handle.roundText = ''
-        if (!handle.cancelRequested && !handle.overrideStatus) handle.failureCode = 'AGY_TOOL_DENIED'
+        if (!handle.cancelRequested && !handle.overrideStatus) {
+          handle.failureCode = error?.code === 'AGY_MODE_DRIFT' ? 'AGY_MODE_DRIFT' : 'AGY_TOOL_DENIED'
+        }
         const msg = error instanceof Error ? error.message : String(error)
         settle(
           handle,
@@ -1289,9 +1294,10 @@ export function createAgyProvider(options = {}) {
       if (handle.acpSessionId !== acpSessionId) continue
       if ((handle.round ?? 1) > (latest.round ?? 1)) latest = handle
     }
-    if (latest.status === 'failed' && (latest.failureCode === 'AGY_TOOL_DENIED' || latest.failureCode === 'AGY_EMPTY_OUTPUT')) {
+    if (latest.status === 'failed' && NON_RESUMABLE_FAILURE_CODES.has(latest.failureCode)) {
+      const reasonLabel = latest.failureCode === 'AGY_MODE_DRIFT' ? '权限模式漂移' : '空输出'
       return makeToolError(
-        `该 agy 运行因 ${latest.failureCode} 空输出失败，ACP 会话状态不可可靠续聊，请重新派发对应角色工具`,
+        `该 agy 运行因 ${latest.failureCode} ${reasonLabel}失败，ACP 会话状态不可可靠续聊，请重新派发对应角色工具`,
         'AGY_CONTINUE_UNAVAILABLE',
       )
     }
