@@ -384,7 +384,12 @@ export function createStateStore(ctx, options = {}) {
     async updateSubagentStatus(childId, status, extra = {}) {
       return this.mutateSubagent(childId, existing => {
         if (!existing) throw new Error(`subagent record not found: ${childId}`)
-        return { write: true, record: { ...existing, ...extra, status } }
+        const record = { ...existing, ...extra, status }
+        if (status === 'active' || status === 'completed') {
+          if (!Object.hasOwn(extra, 'stopReason')) delete record.stopReason
+          if (!Object.hasOwn(extra, 'errorCode')) delete record.errorCode
+        }
+        return { write: true, record }
       })
     },
 

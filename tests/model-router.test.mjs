@@ -606,3 +606,34 @@ test('P2-3: nextSwitchAt compares resolved bindings so explicit role effort and 
     shanghaiMs(2024, 3, 4, 12),
   )
 })
+
+test('route-breaker: asyncSettlement transient failures use 5-minute cooldown while sync transient stays 30s', () => {
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const asyncCand = { backend: 'dsh', provider: 'magpie', model: 'async-cand' }
+  const syncCand = { backend: 'dsh', provider: 'magpie', model: 'sync-cand' }
+
+  // Sync transient: 2 consecutive failures -> 30s cooldown.
+  assert.equal(breaker.recordFailure(syncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 0)
+  assert.equal(breaker.recordFailure(syncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 30_000)
+
+  // Async settlement transient: 1st failure does not trip; 2nd consecutive opens 5-minute (300_000ms) cooldown.
+  const first = breaker.recordFailure(asyncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }, clock, { asyncSettlement: true })
+  assert.equal(first.cooldownMs, 0)
+  assert.equal(breaker.isCoolingDown(asyncCand), false)
+
+  const second = breaker.recordFailure(asyncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }, clock, { asyncSettlement: true })
+  assert.equal(second.cooldownMs, 5 * 60_000)
+  assert.equal(breaker.isCoolingDown(asyncCand), true)
+
+  // After 60s, sync candidate has exited cooldown, while async candidate is still cooling down.
+  clock += 60_000
+  assert.equal(breaker.isCoolingDown(syncCand), false)
+  assert.equal(breaker.isCoolingDown(asyncCand), true)
+
+  // After 5m + 1ms, async candidate exits cooldown and a subsequent success clears its breaker state.
+  clock += 4 * 60_000 + 1
+  assert.equal(breaker.isCoolingDown(asyncCand), false)
+  breaker.recordSuccess(asyncCand)
+  assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(asyncCand)), false)
+})

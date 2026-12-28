@@ -57,7 +57,73 @@ function formatWriteSetDenyReason(attempted, writeSet) {
     + '严禁使用 bash（如 sed -i、重定向或脚本）绕过写入；若确需越界改动，请立即停写并在终态汇报给主代理。'
 }
 
-export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId }) {
+// Structured error codes only: UPPER_SNAKE_CASE codes or well-known errno
+// values. Bare uppercase words (HTTP / API / LLM / EOF) must never be taken
+// for an error code, or the todo badge would show a meaningless abbreviation.
+const SNAKE_ERROR_CODE_RE = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/u
+const ERRNO_ERROR_CODE_RE = /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/u
+
+function extractDshFailureDetail(payload, rejectedError = null) {
+  const rawStop = typeof payload?.stopReason === 'string' && payload.stopReason.trim() !== ''
+    ? payload.stopReason.trim()
+    : undefined
+  const codeCandidates = [
+    payload?.errorCode,
+    payload?.error?.code,
+    payload?.error?.info?.code,
+    payload?.code,
+    rejectedError?.code,
+    rejectedError?.info?.code,
+  ]
+  let errorCode = null
+  for (const candidate of codeCandidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '' && candidate.trim().toLowerCase() !== 'error') {
+      errorCode = candidate.trim()
+      break
+    }
+  }
+  const msgCandidates = [
+    payload?.errorMessage,
+    payload?.error?.message,
+    payload?.message,
+    typeof payload?.error === 'string' ? payload.error : null,
+    rejectedError instanceof Error ? rejectedError.message : (typeof rejectedError === 'string' ? rejectedError : null),
+  ]
+  let errorMessage = ''
+  for (const candidate of msgCandidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') {
+      errorMessage = candidate.trim()
+      break
+    }
+  }
+  if (!errorCode && errorMessage) {
+    if (/pi_ai_error/iu.test(errorMessage)) {
+      errorCode = 'PI_AI_ERROR'
+    } else if (/an empty reply|empty reply/iu.test(errorMessage)) {
+      errorCode = 'EMPTY_REPLY'
+    } else {
+      const matched = SNAKE_ERROR_CODE_RE.exec(errorMessage) ?? ERRNO_ERROR_CODE_RE.exec(errorMessage)
+      if (matched && matched[1]) errorCode = matched[1]
+    }
+  }
+  return { stopReason: rawStop, errorCode, errorMessage }
+}
+
+function parseBindingFromRecord(record) {
+  if (!record || typeof record !== 'object') return { provider: '', model: '' }
+  if (typeof record.provider === 'string' && record.provider.trim() !== '') {
+    return { provider: record.provider.trim(), model: typeof record.model === 'string' ? record.model : '' }
+  }
+  const combined = typeof record.model === 'string' ? record.model.trim() : ''
+  if (!combined || combined === 'inherit') return { provider: '', model: '' }
+  const slash = combined.indexOf('/')
+  if (slash > 0) {
+    return { provider: combined.slice(0, slash), model: combined.slice(slash + 1) }
+  }
+  return { provider: '', model: combined }
+}
+
+export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled = null }) {
   // Child session id -> parent session id, filled at dispatch time. Untracked
   // handles are reconciled against the store record on demand.
   const handleParents = new Map()
@@ -66,9 +132,43 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   const handleDevShards = new Map()
   // Child session id -> agent alias name, for O(1) active send_message lookup.
   const handleNames = new Map()
+  // Child session id -> { provider, model } retained across cold-resumes so
+  // follow-up turns report the concrete binding to routeBreaker.
+  const handleBindings = new Map()
+  // Child session id -> active turn metadata, consumed synchronously on the
+  // first settlement path (`activation.result` or `subagent/end`) so double
+  // host signals never double-count in `routeBreaker`.
+  const activeTurns = new Map()
   // Child session ids currently between `reserveSubagent` and `handlesMap.set`.
   // Always cleared in `finally` so early returns (e.g. CHILD_ID_MISMATCH) never leak.
   const startingChildIds = new Set()
+
+  const reportTurnSettledOnce = (childId, source, { status, stopReason, errorCode, errorMessage }, payload = null) => {
+    const turn = activeTurns.get(childId)
+    if (!turn) return
+    activeTurns.delete(childId)
+    if (status === 'failed') {
+      const payloadKeys = payload && typeof payload === 'object' ? Object.keys(payload).sort().join(',') : typeof payload
+      ctx.logger?.debug?.(
+        `easydev role-delegation: dsh settlement probe childId=${childId} source=${source} status=${status} stopReason=${String(stopReason ?? '')} errorCode=${String(errorCode ?? '')} payloadKeys=[${payloadKeys}]`,
+      )
+    }
+    if (typeof onRunSettled === 'function') {
+      try {
+        onRunSettled({
+          childId,
+          source,
+          provider: turn.provider,
+          model: turn.model,
+          role: turn.role,
+          status,
+          stopReason,
+          errorCode,
+          errorMessage,
+        })
+      } catch {}
+    }
+  }
   // Per-agent disposer for the writeSet pre-execute guard so re-entrant
   // `agent/created` calls replace rather than stack duplicate hooks.
   const writeSetDisposers = new WeakMap()
@@ -407,6 +507,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         handleParents.delete(childId)
         handleNames.delete(childId)
         handleDevShards.delete(childId)
+        handleBindings.delete(childId)
+        activeTurns.delete(childId)
         try { await store.updateSubagentStatus(childId, 'aborted') } catch { /* best-effort rollback */ }
         return makeToolError(
           `Failed to start ${role} subagent: ${error instanceof Error ? error.message : String(error)}`,
@@ -456,6 +558,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       handleParents.set(effectiveChildId, parentSessionId)
     }
     handleNames.set(effectiveChildId, agentName)
+    const concreteBinding = { provider: roleCfg?.provider ?? '', model: roleCfg?.model ?? '' }
+    handleBindings.set(effectiveChildId, concreteBinding)
     if (role === 'dev') {
       handleDevShards.set(effectiveChildId, {
         id: effectiveChildId,
@@ -466,29 +570,49 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     onHandleRegistered?.()
 
     if (activation?.result && typeof activation.result.then === 'function') {
+      activeTurns.set(effectiveChildId, { ...concreteBinding, role })
       activation.result.then(
         async childResult => {
-          const stopReason = childResult?.stopReason
+          const detail = extractDshFailureDetail(childResult)
+          const stopReason = detail.stopReason
           const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
+          reportTurnSettledOnce(
+            effectiveChildId,
+            'activation.result',
+            { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage },
+            childResult,
+          )
           try {
             await store.updateSubagentStatus(effectiveChildId, finalStatus, {
               ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+              ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
             })
           } catch {} finally {
             getHandles().delete(effectiveChildId)
             handleParents.delete(effectiveChildId)
             handleDevShards.delete(effectiveChildId)
             handleNames.delete(effectiveChildId)
+            handleBindings.delete(effectiveChildId)
           }
         },
-        async () => {
+        async rejectedError => {
+          const detail = extractDshFailureDetail(null, rejectedError)
+          reportTurnSettledOnce(
+            effectiveChildId,
+            'activation.result.reject',
+            { status: 'failed', stopReason: detail.stopReason ?? 'error', errorCode: detail.errorCode, errorMessage: detail.errorMessage },
+            rejectedError,
+          )
           try {
-            await store.updateSubagentStatus(effectiveChildId, 'failed')
+            await store.updateSubagentStatus(effectiveChildId, 'failed', {
+              ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
+            })
           } catch {} finally {
             getHandles().delete(effectiveChildId)
             handleParents.delete(effectiveChildId)
             handleDevShards.delete(effectiveChildId)
             handleNames.delete(effectiveChildId)
+            handleBindings.delete(effectiveChildId)
           }
         },
       )
@@ -502,6 +626,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         handleParents.delete(effectiveChildId)
         handleDevShards.delete(effectiveChildId)
         handleNames.delete(effectiveChildId)
+        handleBindings.delete(effectiveChildId)
       }
     }
 
@@ -648,6 +773,11 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     if (typeof record.name === 'string' && record.name.length > 0) {
       handleNames.set(childId, record.name)
     }
+    const binding = handleBindings.get(childId) ?? parseBindingFromRecord(record)
+    if (binding.provider || binding.model) handleBindings.set(childId, binding)
+    if (!activeTurns.has(childId)) {
+      activeTurns.set(childId, { ...binding, role: record.role ?? '' })
+    }
     if (record.role === 'dev') {
       handleDevShards.set(childId, {
         id: childId,
@@ -667,17 +797,26 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   const onSubagentEnd = async payload => {
     const childId = childIdFromEvent(payload)
     if (!childId) return
+    const detail = extractDshFailureDetail(payload)
+    const stopReason = detail.stopReason
+    const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
+    reportTurnSettledOnce(
+      childId,
+      'subagent/end',
+      { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage },
+      payload,
+    )
     getHandles().delete(childId)
     handleParents.delete(childId)
     handleDevShards.delete(childId)
     handleNames.delete(childId)
+    handleBindings.delete(childId)
     try {
       const record = await getStore().getSubagent(childId)
       if (record && record.status === 'active') {
-        const stopReason = payload?.stopReason
-        const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
         await getStore().updateSubagentStatus(childId, finalStatus, {
           ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+          ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
         })
       }
     } catch { /* best-effort */ }

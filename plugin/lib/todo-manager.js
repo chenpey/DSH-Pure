@@ -659,9 +659,11 @@ export function createTodoManager({
       const endedAt = ACTIVE_RUN_STATUSES.has(status) || status === 'interrupted'
         ? null
         : (Number.isFinite(rec.updatedAt) ? rec.updatedAt : null)
-      const errorCode = typeof rec.stopReason === 'string' && rec.stopReason !== '' && rec.stopReason !== 'completed'
-        ? safeText(rec.stopReason)
-        : null
+      const errorCode = typeof rec.errorCode === 'string' && rec.errorCode !== ''
+        ? safeText(rec.errorCode)
+        : (typeof rec.stopReason === 'string' && rec.stopReason !== '' && rec.stopReason !== 'completed'
+            ? safeText(rec.stopReason)
+            : null)
       pushRun(todoId, {
         id: rec.childId,
         provider: 'dsh_subagent',

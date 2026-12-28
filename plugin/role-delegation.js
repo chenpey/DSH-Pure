@@ -110,7 +110,32 @@ export function createRoleDelegation(ctx, internals = {}) {
     return svc
   }
 
-  const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId })
+  // User/control stopReasons must never trip the model circuit breaker.
+  const NON_BREAKER_DSH_STOP_REASONS = new Set(['aborted', 'interrupted', 'canceled', 'cancelled', 'user', 'max_turns'])
+
+  const onDshSettled = ({ provider, model, status, stopReason, errorCode, errorMessage }) => {
+    if (!provider || provider === 'inherit' || provider === 'auto') return
+    const binding = { provider, model: model ?? '' }
+    if (status === 'completed') {
+      routeBreaker.recordSuccess(binding)
+      return
+    }
+    if (status !== 'failed') return
+    const normalizedStop = typeof stopReason === 'string' ? stopReason.trim().toLowerCase() : ''
+    if (normalizedStop && NON_BREAKER_DSH_STOP_REASONS.has(normalizedStop)) return
+    const envelope = {
+      code: errorCode || stopReason || 'DSH_RUNTIME_ERROR',
+      message: errorMessage || '',
+    }
+    // Same gate as onAgySettled: only provider-level failures (quota / 5xx /
+    // timeout / empty reply) may trip the breaker; business or context errors
+    // (max_tokens, tool errors, ...) must leave the model pool untouched.
+    if (isFailoverError(envelope)) {
+      routeBreaker.recordFailure(binding, envelope, now(), { asyncSettlement: true })
+    }
+  }
+
+  const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled: onDshSettled })
   /**
    * Current concrete binding of a role for a follow-up round: hot-reloaded
    * model / `totalTimeoutSec` take effect on the next round, and a
@@ -151,7 +176,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!code) return
     const envelope = { code, message: '' }
     if (isFailoverError(envelope)) {
-      routeBreaker.recordFailure(binding, envelope, now())
+      routeBreaker.recordFailure(binding, envelope, now(), { asyncSettlement: true })
     }
   }
 
@@ -470,9 +495,8 @@ export function createRoleDelegation(ctx, internals = {}) {
         const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending, { preDevSnapshot: snapshots.preDevSnapshot, reviewDiff: snapshots.reviewDiff })
         const latencyMs = Math.max(0, now() - attemptStart)
         if (!result?.isError) {
-          // For agy, settlement runs asynchronously and calls recordSuccess on actual
-          // completion (avoids erasing a fast settle failure in a microtask race).
-          if (binding.provider !== 'agy') routeBreaker.recordSuccess(binding)
+          // Both agy and dsh_subagent settle asynchronously and call routeBreaker.recordSuccess
+          // on actual completion via onAgySettled / onDshSettled (never on dispatch alone).
           attempts.push({ provider: binding.provider, model: binding.model, outcome: 'ok', latencyMs })
           const dispatchId = result.value?.runId ?? result.value?.childId ?? result.value?.agentId ?? null
           getAuditLog()?.recordRouting?.({

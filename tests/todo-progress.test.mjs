@@ -1043,3 +1043,67 @@ test('P2-2: isFailedRunSuperseded never masks overlapping parallel non-dev shard
   assert.equal(snap.items.find(i => i.id === 't3').hasFailedRuns, true, 'same-timestamp createdAt === endedAt must not mask failure')
   assert.equal(snap.summary.failedItems, 3)
 })
+
+test('DSH subagent cold-resume clears stale stopReason/errorCode in store and todo projection prefers errorCode over stopReason', async () => {
+  let clock = 1_000_000
+  const { store, delegation } = makeHarness({ now: () => clock })
+  const agent = makeAgent('sess-dsh-cold-resume-clear')
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [{ title: '冷续清理残留错误码', status: 'in_progress' }],
+  })
+
+  await store.reserveSubagent({
+    childId: 'dev-cold-1',
+    parentSessionId: agent.id,
+    role: 'dev',
+    allowedTools: ['read'],
+    todoId: 't1',
+    model: 'opencode-go/deepseek-v4.1-flash',
+  })
+  await store.updateSubagentStatus('dev-cold-1', 'failed', { stopReason: 'error', errorCode: 'PI_AI_ERROR' })
+
+  const failedSnap = await delegation.getTodoSnapshot(agent.id)
+  const failedItem = failedSnap.items.find(i => i.id === 't1')
+  assert.equal(failedItem.displayState, 'shard_failed')
+  assert.equal(failedItem.runs[0].status, 'failed')
+  assert.equal(failedItem.runs[0].errorCode, 'PI_AI_ERROR', 'todo projection must prefer errorCode over generic stopReason')
+
+  // Cold-resume via subagent/start -> active clears stale stopReason/errorCode immediately.
+  clock += 1_000
+  await delegation.onSubagentStart({ childId: 'dev-cold-1', parentSessionId: agent.id })
+  const activeRec = await store.getSubagent('dev-cold-1')
+  assert.equal(activeRec.status, 'active')
+  assert.equal(Object.hasOwn(activeRec, 'stopReason'), false)
+  assert.equal(Object.hasOwn(activeRec, 'errorCode'), false)
+
+  // Cold-resume completes via subagent/end -> completed has no residual errorCode and moves to awaiting_review.
+  clock += 1_000
+  await delegation.onSubagentEnd({ childId: 'dev-cold-1', stopReason: 'completed' })
+  const doneRec = await store.getSubagent('dev-cold-1')
+  assert.equal(doneRec.status, 'completed')
+  assert.equal(Object.hasOwn(doneRec, 'stopReason'), false)
+  assert.equal(Object.hasOwn(doneRec, 'errorCode'), false)
+
+  const doneSnap = await delegation.getTodoSnapshot(agent.id)
+  const doneItem = doneSnap.items.find(i => i.id === 't1')
+  assert.equal(doneItem.displayState, 'awaiting_review')
+  assert.equal(doneItem.hasFailedRuns, false)
+  assert.equal(doneItem.runs[0].status, 'completed')
+  assert.equal(Object.hasOwn(doneItem.runs[0], 'errorCode'), false, 'completed run must not project any errorCode')
+
+  // Projection falls back to stopReason when no structured errorCode is stored.
+  await store.reserveSubagent({
+    childId: 'dev-cold-2',
+    parentSessionId: agent.id,
+    role: 'dev',
+    allowedTools: ['read'],
+    todoId: 't1',
+    model: 'opencode-go/deepseek-v4.1-flash',
+  })
+  await store.updateSubagentStatus('dev-cold-2', 'failed', { stopReason: 'error' })
+  const fallbackSnap = await delegation.getTodoSnapshot(agent.id)
+  const fallbackRun = fallbackSnap.items.find(i => i.id === 't1').runs.find(r => r.id === 'dev-cold-2')
+  assert.equal(fallbackRun.errorCode, 'error', 'projection must fall back to stopReason when errorCode is absent')
+})

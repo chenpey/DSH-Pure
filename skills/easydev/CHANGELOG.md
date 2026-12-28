@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.39.0 更新说明（2026-12-29）
+
+按中版本升级：`@local/easydev` 0.38.0→0.39.0。无工具移除、无配置 schema / RPC 契约破坏；**一处对外行为变化**：DSH 子代理的异步结算失败现回灌模型路由熔断器（瞬时故障连续 2 次冷却 5 分钟），并把结构化错误码透出到任务进度投影与侧边栏徽标。
+
+- **DSH 异步结算回灌熔断器（`plugin/lib/dsh-subagent-provider.js`、`plugin/role-delegation.js`、`plugin/lib/route-breaker.js`、`plugin/lib/model-router.js`）**：`createDshSubagentProvider` 新增 `onRunSettled` 回调与进程内 `activeTurns` / `handleBindings`：每轮结算先 `activeTurns.delete` 再回调，同轮 `activation.result` 与 `subagent/end` 双信号只计数 1 次；冷续轮由 `subagent/start` 重新登记、`subagent/end` 结算；`dispatchRoutedRole` 移除「DSH 派发即刻 `recordSuccess`」的不对称逻辑，成功一律由异步结算回调记成功。`route-breaker.js` 新增 `asyncTransientCooldownMs`（5 分钟）：`recordFailure(binding, resultOrError, nowMs, { asyncSettlement: true })` 命中瞬时档且连续 2 次时取 5 分钟冷却，同步派发仍 30 秒，冷却仍只增不减。`onDshSettled` 失败先排除 `aborted` / `interrupted` / `canceled` / `cancelled` / `user` / `max_turns`，再经 `isFailoverError` 门控后回灌；`FAILOVER_PATTERNS` 补 `/pi_ai_error/`、`/empty_reply/`、`/empty reply/`；`onAgySettled` 同步传入 `asyncSettlement: true`。熔断仅作用于 `provider: "auto"` 候选池，直配单一模型的角色不受影响；失败结算另输出 1 条结构化 debug 探测日志（仅 `childId` / `source` / `status` / `stopReason` / `errorCode` / `payloadKeys`，不含 prompt 与错误正文）。
+- **残留错误状态清理与错误码透出（`plugin/state-store.js`、`plugin/lib/todo-manager.js`、`plugin/lib/dsh-subagent-provider.js`）**：`updateSubagentStatus` 在状态切回 `active` 或 `completed` 时自动删除旧的 `stopReason` 与 `errorCode`（本次调用显式传入时除外），冷续成功后侧边栏不再残留旧错误标签；`todo-manager.js` 的 DSH 运行投影优先展示 `rec.errorCode`、缺省回退非 `completed` 的 `rec.stopReason` 再省略字段（与 `agy` 投影一致）；新增 `extractDshFailureDetail` 从宿主结算载荷 / rejection 取结构化 `code`，或从文案识别 `PI_AI_ERROR` / `EMPTY_REPLY`、UPPER_SNAKE_CASE 码与常见 errno（`ECONNRESET` / `ECONNREFUSED` / `ETIMEDOUT` / `ENOTFOUND` / `EAI_AGAIN` / `EPIPE`），裸大写词（`HTTP` / `API` / `LLM`）不再被误当错误码写入记录或徽标。
+- **独立审查修复**：两轮独立审查共 2 条 P1 + 2 条 P2 全部修复——`onDshSettled` 未经 `isFailoverError` 门控导致 `max_tokens` / 工具错误等非供应商失败误熔断主模型、`todo-progress` 新增用例对省略字段断言 `null` 必败、错误码回退正则过宽误抓裸大写词、`handleBindings` 结算后未清理在长会话内单调增长。
+- **主代理恢复规程（`skills/easydev/references/engineering.md`）**：在「处理审查反馈」补 DSH 子代理末轮 `PI_AI_ERROR` / 空回复的处理口径——不直接重派新分片，优先对同一子代理调 1 次 `send_message` 仅催收汇总（禁止再改文件或重跑全套命令），续聊失败立即转主代理自行核对工作区改动与测试结果；独立审查（`delegate_review`）照常执行。
+- **测试**（`tests/model-router.test.mjs`、`tests/todo-progress.test.mjs`、`tests/role-delegation.test.mjs`）：新增 4 条回归——异步结算 5 分钟冷却 vs 同步 30 秒冷却与到期 `recordSuccess` 清态、冷续清除残留 `stopReason` / `errorCode` 与投影 `errorCode` 优先及回退 `stopReason`、同轮双信号去重 + 非熔断 `stopReason` 过滤 + 连续 2 次异步失败触发 5 分钟冷却切备选 + 探测日志与错误码提取 + 冷续成功清熔断、非路由失败（`max_tokens` / 上下文与工具错误）不熔断且 `HTTP 503` 不落 `errorCode` 但按 5xx 计数并切备选。
+- **文档**（`SpecDesign.md`、`README.md`）：§3.1.6 补 `updateSubagentStatus` 清态与 `errorCode` / `stopReason` 口径，§3.2 补 DSH 异步结算去重与熔断回灌（含 `isFailoverError` 门控与 5 分钟冷却），§3.6 补运行投影 `errorCode` 优先与回退规则；根 `README.md` §2 熔断段补异步结算 5 分钟冷却与「仅供应商级故障计数」说明。
+- **版本**：`package.json`（0.38.0→0.39.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.38.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.37.1→0.38.0。无工具移除、无配置 schema / RPC 契约破坏；新增 `agy` 角色 `specRef` 边界前置校验与 `easydev_todo` 状态防漏同步（派发自动推进 `pending → in_progress`、`wait_agent` 回注 `todoReminder`），并修正 `hasFailedRuns` / `summary.failedItems` 的失败误吞与终态不归零。

@@ -4279,3 +4279,176 @@ test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut
   const afterDoneDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
   assert.deepEqual(afterDoneDecision, { kind: 'accept' })
 })
+
+test('DSH async settlement feeds routeBreaker with 5m cooldown, per-turn dedup, non-breaker stopReason filter, errorCode extraction, and debug probe', async () => {
+  let clock = 1_000_000
+  const resolvers = new Map()
+  const startedModels = []
+  const debugLogs = []
+
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ],
+    startActivation: async opts => {
+      startedModels.push(`${opts.agentOptions.provider}/${opts.agentOptions.model}`)
+      return {
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }
+    },
+  }
+
+  const { ctx, store, delegation } = makeHarness({
+    subagents,
+    now: () => clock,
+    config: ROUTED_CONFIG(undefined, [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ]),
+  })
+  ctx.logger = { warn() {}, debug: msg => debugLogs.push(String(msg)) }
+  const parent = { id: 'sess-dsh-breaker', session: { id: 'sess-dsh-breaker', header: { cwd: process.cwd() }, events: [] } }
+  const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+
+  // 1. Dispatch does NOT call recordSuccess synchronously; first async failure with BOTH
+  // activation.result AND subagent/end firing must be deduped to 1 failure (does NOT trip threshold=2).
+  const r1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 1', writeSet: ['src/s1.js'] })
+  assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
+  assert.equal(r1.value.model, 'opencode-go/cand-primary')
+
+  const failPayload = {
+    stopReason: 'error',
+    errorMessage: 'PI_AI_ERROR: OpenCode Go: an empty reply (the model answered nothing; try again)',
+  }
+  resolvers.get(r1.value.childId)(failPayload)
+  await delegation.onSubagentEnd({ childId: r1.value.childId, ...failPayload })
+  await new Promise(r => setTimeout(r, 15))
+
+  assert.equal(
+    delegation.routeBreaker.isCoolingDown(primaryBinding),
+    false,
+    'duplicate activation.result + subagent/end for the same turn must count only once',
+  )
+  const rec1 = await store.getSubagent(r1.value.childId)
+  assert.equal(rec1.status, 'failed')
+  assert.equal(rec1.stopReason, 'error')
+  assert.equal(rec1.errorCode, 'PI_AI_ERROR', 'PI_AI_ERROR must be extracted into stored errorCode')
+  assert.ok(
+    debugLogs.some(line => line.includes('dsh settlement probe') && line.includes(`childId=${r1.value.childId}`) && line.includes('errorCode=PI_AI_ERROR')),
+    `expected debug probe log for failed DSH settlement, got: ${JSON.stringify(debugLogs)}`,
+  )
+
+  // 2. Non-breaker stopReason (e.g. canceled / aborted / max_turns) must NOT trip the breaker.
+  const rCancel = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard cancel', writeSet: ['src/s2.js'] })
+  assert.equal(rCancel.isError, false)
+  assert.equal(rCancel.value.model, 'opencode-go/cand-primary')
+  resolvers.get(rCancel.value.childId)({ stopReason: 'aborted' })
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'aborted stopReason must not count toward breaker')
+
+  // 3. Second consecutive runtime failure opens the 5-minute async cooldown and routes the next dispatch to fallback.
+  const r2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 2', writeSet: ['src/s3.js'] })
+  assert.equal(r2.isError, false)
+  assert.equal(r2.value.model, 'opencode-go/cand-primary')
+  resolvers.get(r2.value.childId)({ stopReason: 'error', errorMessage: 'an empty reply' })
+  await new Promise(r => setTimeout(r, 15))
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd consecutive async runtime failure must open breaker')
+  const rec2 = await store.getSubagent(r2.value.childId)
+  assert.equal(rec2.errorCode, 'EMPTY_REPLY')
+
+  // Even 2 minutes later (past the old 30s sync cooldown), primary stays in 5m cooldown and fallback is chosen.
+  clock += 120_000
+  const r3 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 3', writeSet: ['src/s4.js'] })
+  assert.equal(r3.isError, false)
+  assert.equal(r3.value.model, 'opendesign/cand-fallback')
+  resolvers.get(r3.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 15))
+
+  // 4. Cold-resuming r2 via subagent/start + subagent/end(completed) reports success once and clears primary's breaker.
+  await delegation.onSubagentStart({ childId: r2.value.childId, parentSessionId: parent.id })
+  await delegation.onSubagentEnd({ childId: r2.value.childId, stopReason: 'completed' })
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'cold-resume completion must clear primary breaker')
+
+  const r4 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 4', writeSet: ['src/s5.js'] })
+  assert.equal(r4.isError, false)
+  assert.equal(r4.value.model, 'opencode-go/cand-primary')
+  resolvers.get(r4.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 15))
+
+  assert.deepEqual(startedModels, [
+    'opencode-go/cand-primary',
+    'opencode-go/cand-primary',
+    'opencode-go/cand-primary',
+    'opendesign/cand-fallback',
+    'opencode-go/cand-primary',
+  ])
+})
+
+test('DSH async settlement gate: non-routing failures never trip the breaker and bare uppercase words never become errorCode', async () => {
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { store, delegation } = makeHarness({
+    subagents,
+    now: () => 1_000_000,
+    config: ROUTED_CONFIG(undefined, [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ]),
+  })
+  const parent = { id: 'sess-dsh-gate', session: { id: 'sess-dsh-gate', header: { cwd: process.cwd() }, events: [] } }
+  const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+
+  // 1. Non-routing failures (max_tokens, context/tool errors) must leave the model pool untouched.
+  const nonRouting = [
+    { stopReason: 'max_tokens' },
+    { stopReason: 'error', errorMessage: 'context length exceeded: tool call arguments invalid' },
+  ]
+  for (const [idx, payload] of nonRouting.entries()) {
+    const r = await delegation.dispatchRole(parent, 'dev', { prompt: `Non-routing ${idx}`, writeSet: [`src/non-routing-${idx}.js`] })
+    assert.equal(r.isError, false, JSON.stringify(r.error ?? {}))
+    assert.equal(r.value.model, 'opencode-go/cand-primary')
+    resolvers.get(r.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    assert.equal(
+      delegation.routeBreaker.isCoolingDown(primaryBinding),
+      false,
+      `non-routing DSH failure ${idx} must not count toward the breaker`,
+    )
+  }
+
+  // 2. A real provider failure (5xx) still counts, but its bare 'HTTP' prefix must not be stored as errorCode.
+  const rHttp1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Provider 5xx #1', writeSet: ['src/provider-5xx-1.js'] })
+  assert.equal(rHttp1.isError, false, JSON.stringify(rHttp1.error ?? {}))
+  resolvers.get(rHttp1.value.childId)({ stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const recHttp1 = await store.getSubagent(rHttp1.value.childId)
+  assert.equal(recHttp1.status, 'failed')
+  assert.equal(recHttp1.stopReason, 'error')
+  assert.equal(Object.hasOwn(recHttp1, 'errorCode'), false, 'bare uppercase word HTTP must not become errorCode')
+
+  const rHttp2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Provider 5xx #2', writeSet: ['src/provider-5xx-2.js'] })
+  assert.equal(rHttp2.isError, false, JSON.stringify(rHttp2.error ?? {}))
+  assert.equal(rHttp2.value.model, 'opencode-go/cand-primary')
+  resolvers.get(rHttp2.value.childId)({ stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd provider-level async failure must open the breaker')
+
+  const rNext = await delegation.dispatchRole(parent, 'dev', { prompt: 'After cooldown', writeSet: ['src/provider-after.js'] })
+  assert.equal(rNext.isError, false, JSON.stringify(rNext.error ?? {}))
+  assert.equal(rNext.value.model, 'opendesign/cand-fallback', 'cooled primary must route to the fallback candidate')
+  resolvers.get(rNext.value.childId)({ stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+})

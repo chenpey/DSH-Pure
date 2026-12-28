@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.38.0`
+- **版本**：`v0.39.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话侧栏面板（任务进度 / Agy 智能体）。
 
@@ -138,7 +138,7 @@ EasyDev/
    - 有 `subagent/descriptor` 且同时满足：① `header.origin` 为空（任何非空 `origin`，包括 `subagent`、`side`、`rewind` 等一律直接拒斥）；② descriptor 的 `childId` 不等于当前会话 ID，且非本会话自有事件（优先扫描事件取 `seq`：`session.isOwnSeq(seq) === true` 视为自有；显式 `false` 视为权威的继承证据；其余结论不明时才回退到 `seq < inheritedEventCount`，且 `inheritedEventCount` 缺失即判为自有；`isOwnSeq` 仅在 `seq` 存在时调用；仅当 `seq` 缺失时要求显式 verified fork 元数据，此时以属性回退取得的 descriptor 不算继承证据）；③ 匹配已验证的用户 fork 独立根会话条件（显式 verified 元数据或 `isSeeded === true && inheritedEventCount > 0`）→ 作为独立根会话放行；
    - 其余带 `subagent/descriptor` 的会话一律按受管子会话执行 fail-closed 校验：若 `descriptor.childId !== sessionId`、`childId` 缺失、查询 `storage(childId)` 故障/缺记录、`status === "aborted"` 或 `record.role` 非法，立即锁定（deny-all）并抛错；`record.allowedTools` 非法类型（既非数组也非 `null`/`undefined`）同样立即锁定并抛错；有效记录按 `record.allowedTools ∩ ROLE_TOOL_ALLOWLISTS[record.role]`（缺省或为 `null` 时取完整角色白名单，空数组保持空集不回退扩权）施加 `tools.restrict`。主策略（`policy.js`）在预设探针或会话分类异常时同样 fail-closed 锁定。
 5. **Delivery 与返回语义**：`provider !== 'agy'` 时使用 `startActivation(..., { delivery: "parent" })`，立即返回含 `childId`、`name`、`agentId`、`role`、`model` 等字段的 JSON 派发回执，完成结果通过 DSH completion notice 异步投递。`provider === 'agy'` 时 `agy-provider` 立即返回 `{ runId, agentId, name?, role, mode, provider: "agy", model, effectModel, effectThoughtLevel, timeoutSec, hardDeadlineSec }`，主代理与 DSH 子代理统一经 `wait_agent` 收取终态、`interrupt_agent` 取消、`list_agents` 列举、`send_message` 对已终态 `agy` 运行在同一 agy 会话里追问新一轮（回执另带 `messageId` / `round` / `continuedFrom`）。DSH `dev` 派发回执附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`；`agy` 终态结果在 `design` 模式附带 `nextRequiredStep: 'delegate_review(stage:"design")'`、`dev` 模式附带 `nextRequiredStep: 'delegate_review(stage:"dev")'`。
-6. **状态持久化与 GC**：DSH 子代理记录状态流转为 `active` → `aborted` / `completed` / `failed`，有效且可恢复的 Session（含归档会话）永久保留角色记录。`agy` 运行摘要使用 `agy-` 前缀记录 `{ runId, parentSessionId, role, provider:'agy', model, status, createdAt, updatedAt, endedAt }`（不含 `runDir`/`hardDeadlineAt`/`runner`），插件启动时调用 `abortStaleAgyRuns()` 将所有遗留非终态记录置 `failed`（`stopReason:'host_restart'`）；按 `endedAt ?? updatedAt ?? createdAt` 满 7 天惰性 GC。
+6. **状态持久化与 GC**：DSH 子代理记录状态流转为 `active` → `aborted` / `completed` / `failed`，有效且可恢复的 Session（含归档会话）永久保留角色记录。`updateSubagentStatus` 在状态切回 `active` 或 `completed` 时自动清除残留的 `stopReason` 与 `errorCode`（本次调用显式传入该字段时除外），冷续成功后侧边栏不再残留旧错误标签；`errorCode` 与 `stopReason` 并存——前者为结构化错误码（如 `PI_AI_ERROR` / `EMPTY_REPLY`，取自宿主结算载荷的结构化 `code`、UPPER_SNAKE_CASE 码或常见 errno，裸大写词如 `HTTP` 不取），后者为宿主原始停止原因。`agy` 运行摘要使用 `agy-` 前缀记录 `{ runId, parentSessionId, role, provider:'agy', model, status, createdAt, updatedAt, endedAt }`（不含 `runDir`/`hardDeadlineAt`/`runner`），插件启动时调用 `abortStaleAgyRuns()` 将所有遗留非终态记录置 `failed`（`stopReason:'host_restart'`）；按 `endedAt ?? updatedAt ?? createdAt` 满 7 天惰性 GC。
 
 ### 3.2 统一在途分片并发上限
 
@@ -146,7 +146,7 @@ EasyDev/
 - 开发、审查与全部委派角色共享该在途槽位（统计活跃 DSH 子代理 handle、活跃 `agy` 内存句柄及派发中占位，`countActiveShards` 合并计数）；终态结算或取消后立即释放槽位。
 - 缺失 `parentSessionId` 返回 `MISSING_PARENT_SESSION`（fail-closed）；超限返回 `CONCURRENCY_LIMIT_REACHED`（主代理须先等待现有分片完成或合并分片再续派）。
 - **并行写集互斥（`findWriteSetConflicts`）**：同会话在途/派发中的 `dev` 分片按规范化写集判重（相同或互为父子目录即冲突，返回 `WRITESET_CONFLICT`）；**未显式声明 `writeSet` 的 `dev` 分片按占用整个会话工作区建模（`writeSet === null`）**，因此不能再与其它 `dev` 分片并行派发（不相交的 git worktree 不误报）。冲突检测覆盖 DSH 在途句柄、`agy` 在途句柄与待派发占位三处。
-- **`send_message` 冷恢复预留与生命周期钩子**：`send_message` 指向已结算 DSH 子代理（冷恢复）时先走同一槽位预检（并发上限与继承/在途 `writeSet` 冲突），占位在 `next()` 返回后释放；宿主 `subagent/start` / `subagent/end` 钩子把冷恢复分片重新计入在途计数与冲突表，并在结束时幂等清理；`startActivation` 抛错时除把记录标为 `aborted` 外，同时幂等清理宿主若已提前触发 `subagent/start` 写入的句柄/父会话/名称/开发分片表项，避免失败启动占用并发槽位与写集。
+- **`send_message` 冷恢复预留与生命周期钩子**：`send_message` 指向已结算 DSH 子代理（冷恢复）时先走同一槽位预检（并发上限与继承/在途 `writeSet` 冲突），占位在 `next()` 返回后释放；宿主 `subagent/start` / `subagent/end` 钩子把冷恢复分片重新计入在途计数与冲突表，并在结束时幂等清理；`startActivation` 抛错时除把记录标为 `aborted` 外，同时幂等清理宿主若已提前触发 `subagent/start` 写入的句柄/父会话/名称/开发分片表项，避免失败启动占用并发槽位与写集。DSH 子代理结算异步回灌路由熔断器：每轮结算只上报 1 次（进程内 `activeTurns` 先删后回调，同轮 `activation.result` 与 `subagent/end` 双信号去重；冷续轮由 `subagent/start` 重新登记、`subagent/end` 结算），派发成功不再即刻记 `recordSuccess`；结算为 `completed` 记成功清态，失败先排除 `aborted`/`interrupted`/`canceled`/`cancelled`/`user`/`max_turns`，再经 `isFailoverError` 门控（`FAILOVER_PATTERNS` 含 `pi_ai_error` / `empty_reply` / `empty reply`）后以 `{ asyncSettlement: true }` 回灌 `routeBreaker.recordFailure`——瞬时故障连续 2 次冷却 5 分钟（同步派发瞬时故障仍 30 秒），业务/上下文类失败（如 `max_tokens`）不计数；熔断仅作用于 `provider: "auto"` 候选池，直配单一模型的角色不受影响。失败结算另输出 1 条 debug 探测日志（仅 `childId` / `source` / `status` / `stopReason` / `errorCode` / `payloadKeys`，不含 prompt 与错误正文）。
 - 失控子代理（无论 DSH 或 `agy`）均由主代理统一调用 `interrupt_agent` 终止。工作流审查轮次遵循 `workflow.defaultDesignRounds` / `defaultReviewRounds`（默认 2 轮）软约定。
 
 ### 3.3 `agy acp` 适配器契约
@@ -190,7 +190,7 @@ EasyDev/
 - **显式 `todoId` 绑定与读时拼接（`plugin/lib/todo-manager.js`）**：
   - 5 个 `delegate_*` 工具支持可选显式 `todoId`（不做猜测式弱关联），分别写入 `subagent-` 与 `agy-` 持久化记录；`agy` 内存运行句柄同时持有 `todoId`，`handleAgyContinue` 发起续聊时自动继承源运行的 `todoId`。
   - DSH 路径维护进程内 `startingChildIds`，并以 `try/finally` 覆盖从 `reserveSubagent` 到 `handlesMap.set` 的启动窗口，确保 `CHILD_ID_MISMATCH` 等提前返回路径不会残留「启动中」标记。
-  - `/easydev` 带外 RPC 的 `todo/get`（经 `plugin/lib/todo-feeds.js` 跨 realm 桥接至根域 `plugin/settings-rpc.js`）**直接读取 `subagent-` / `agy-` 存储记录**（不复用面向 Agy 面板的 `listRuns()`），先过滤 `status === 'aborted'`，再按 `todoId` 聚合 1 对多运行记录：DSH `active` 记录结合 `activeHandles` 与 `startingChildIds` 核对活体（均不在列即投影为 `interrupted`，避免 Host 重启后假“运行中”）；`agy` `running` 记录结合内存活跃句柄核对活体（不在列同样投影为 `interrupted`）。
+  - `/easydev` 带外 RPC 的 `todo/get`（经 `plugin/lib/todo-feeds.js` 跨 realm 桥接至根域 `plugin/settings-rpc.js`）**直接读取 `subagent-` / `agy-` 存储记录**（不复用面向 Agy 面板的 `listRuns()`），先过滤 `status === 'aborted'`，再按 `todoId` 聚合 1 对多运行记录：DSH `active` 记录结合 `activeHandles` 与 `startingChildIds` 核对活体（均不在列即投影为 `interrupted`，避免 Host 重启后假“运行中”）；`agy` `running` 记录结合内存活跃句柄核对活体（不在列同样投影为 `interrupted`）。投影 run 的 `errorCode` 优先取记录的结构化 `errorCode`，缺省回退到非 `completed` 的 `stopReason`，两者皆无时省略该字段（DSH 与 `agy` 投影一致）。
   - **状态推导、自动推进与失败收敛**：`delegate_*` 带 `todoId` 派发成功时自动将 `pending` 项推进为 `in_progress`（绝不自动标 `done`）；`wait_agent` 在非错误、非 `timedOut` 且会话仍有未关闭 todo 时经 `tools/post-execute` 附带 1 行 `todoReminder` 提醒同步。区分分片结束（`completed` → `awaiting_review` 待验收）与任务验收完成（`done`）。非终态任务下，主状态按最新 `createdAt` 推导，只要存在未被覆盖的非 `aborted` 失败分片（`failed` / `timed_out` / `interrupted`）即附带 `hasFailedRuns: true`（「含失败分片」标记）并计入 `summary.failedItems`——并行 `dev` 分片、`interrupted` 分片（无 `endedAt`）及时间重叠的并行非 `dev` 分片永不被静默覆盖；仅当非 `dev` 角色在失败结束之后发起严格串行重试并完成（`other.createdAt > failedRun.endedAt`）时视为已覆盖；任务进入终态（`done` / `skipped`）后 `hasFailedRuns` 归零并移出 `summary.failedItems`，历史失败记录仍保留在 `runs[]` 供审计。
   - **脱敏与侧栏面板（`client/TodoProgressPanel.tsx`）**：`todo/get` 返回的标题、备注与错误码经 `guard/rules.js` 脱敏；侧栏注册 `conversation.session.panel.section`（id `easydev-todo`，`order: 45`），空列表时仍保持页面可见期间每 5 秒轮询（隐藏暂停），对终态项隐藏「含失败分片」徽标，对「`in_progress` + 无在途分片 + 超过 10 分钟未更新」标出可能未同步提示。
 

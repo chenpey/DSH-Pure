@@ -19,6 +19,7 @@ export const DEFAULT_BREAKER_OPTIONS = Object.freeze({
   authCooldownMs: 30 * 60_000,
   rateLimitCooldownMs: 60_000,
   transientCooldownMs: 30_000,
+  asyncTransientCooldownMs: 5 * 60_000,
   transientThreshold: 2,
   minRetryAfterMs: 1_000,
   maxRetryAfterMs: 300_000,
@@ -122,7 +123,7 @@ export function createRouteBreaker(options = {}) {
     if (key) states.delete(key)
   }
 
-  const recordFailure = (binding, resultOrError, nowMs = now()) => {
+  const recordFailure = (binding, resultOrError, nowMs = now(), failureOpts = {}) => {
     const key = typeof binding === 'string' ? binding : breakerKeyOf(binding)
     if (!key) return null
     const tier = classifyFailoverTier(resultOrError, cfg)
@@ -134,7 +135,10 @@ export function createRouteBreaker(options = {}) {
     } else if (tier.kind === 'rate_limit') {
       cooldownMs = tier.retryAfterMs ?? cfg.rateLimitCooldownMs
     } else if (consecutiveFails >= cfg.transientThreshold) {
-      cooldownMs = tier.retryAfterMs ?? cfg.transientCooldownMs
+      const baseTransientCooldown = failureOpts?.asyncSettlement === true
+        ? cfg.asyncTransientCooldownMs
+        : cfg.transientCooldownMs
+      cooldownMs = tier.retryAfterMs ?? baseTransientCooldown
     }
     const prevUntil = prev?.cooldownUntil ?? 0
     const next = {

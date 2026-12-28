@@ -268,6 +268,11 @@ const FAILOVER_PATTERNS = Object.freeze([
   /agy_start_failed/u,
   /agy_timeout/u,
   /model_not_authorized/u,
+  // Provider-side empty reply: DSH subagents settle asynchronously, so these
+  // surface only via the settlement envelope (errorCode / stopReason / message).
+  /pi_ai_error/u,
+  /empty_reply/u,
+  /empty reply/u,
 ])
 
 function failureText(resultOrError) {
