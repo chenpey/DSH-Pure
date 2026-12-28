@@ -15,7 +15,7 @@ license: LicenseRef-MITNC-1.1
 
 默认 auto。仅要 `design`/`plan`/`debug`/`review`/`audit`（只读）或 `demo`（`throwaway`）只交产物，不改代码、不跑全量检查：`design`/`plan`/`demo` 读 [design](references/design.md)，`review`/`audit` 读 [review](references/review.md)（审计加读 [audit](references/audit.md)），`debug` 读 [debug](references/debug.md#根因排障)。
 
-自问四项：**① ≥2 调用方？② 改共享契约且有未改方？③ 无改前检查拦回归？④ 要求独立审查？** 任一成立或涉 [高风险边界](references/triage.md#高风险边界) 读 [分流判定](references/triage.md#分流判定)。涉 ≥2 互斥写模块、≥2 只读调查面或 `normal`/`full` 改 ≥6 文件必读 [并行执行](references/parallel.md#并行执行)；单模块单调查面 `quick` 直走下方核心。
+自问四项：**① ≥2 调用方？② 改共享契约且有未改方？③ 缺覆盖该风险面的自动检查（含 UI 交互/视口反馈）？④ 要求独立审查？** 任一成立或涉 [高风险边界](references/triage.md#高风险边界) 读 [分流判定](references/triage.md#分流判定)。涉 ≥2 互斥写模块、≥2 只读调查面或 `normal`/`full` 改 ≥6 文件必读 [并行执行](references/parallel.md#并行执行)；单模块单调查面 `quick` 直走下方核心。
 
 | 路径 | 条件与动作 |
 | --- | --- |

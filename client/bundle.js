@@ -1595,6 +1595,7 @@ window.__ModuleLoader__.load({
       const invalidNumericKeys = config ? listInvalidNumericDrafts(numericDrafts, config) : [];
       const saveDisabled = loading || saving || !config || !(dirty || stagedPickDirty) || invalidNumericKeys.length > 0 || routingDraftErrors2.length > 0;
       const numericInvalid = (key) => isInvalidNumericDraft(numericDrafts, key, config);
+      const toolbarStatus = error ? { kind: "error", text: error } : invalidNumericKeys.length > 0 ? { kind: "error", text: `存在未完成或非法的数字输入（${invalidNumericKeys.join("、")}），请修正后再保存。` } : modelsError ? { kind: "warn", text: `模型目录加载失败：${modelsError}` } : notice ? { kind: notice.kind === "success" ? "ok" : "warn", text: notice.text } : null;
       const renderRoleCard = (meta) => /* @__PURE__ */ import_react4.default.createElement(
         RoleCard,
         {
@@ -1614,19 +1615,7 @@ window.__ModuleLoader__.load({
           onUpdateNumericDraft: updateNumericDraft
         }
       );
-      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-actions" }, loading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip easydev-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip easydev-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react4.default.createElement(
-        "button",
-        {
-          type: "button",
-          className: "easydev-btn",
-          onClick: refreshModels,
-          disabled: saving || modelsLoading,
-          "aria-busy": modelsLoading,
-          title: "重新执行 agy models 并更新本地模型缓存（约 4 秒）"
-        },
-        modelsLoading ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react4.default.createElement("span", { "aria-hidden": "true" }, "↻"),
-        "刷新模型列表"
-      ), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "easydev-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react4.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "easydev-btn easydev-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "保存更改"))), /* @__PURE__ */ import_react4.default.createElement(
+      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。"))), /* @__PURE__ */ import_react4.default.createElement(
         SettingsStatusBanners,
         {
           error,
@@ -1690,7 +1679,27 @@ window.__ModuleLoader__.load({
           onRenameRoute: renameRoute,
           onChange: updateModels
         }
-      )), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react4.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-footnote" }, 'Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，派发时按该路由的条目（每行的星期 / 时间段 / provider-model）按序解析真实供应商：当前时段可用的条目中第一条即首选，额度或不可用类失败在同一路由内顺次 failover 到后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（写作 * *），且必须排在所有带时间条件的条目之后。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')));
+      )), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react4.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-footnote" }, 'Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，派发时按该路由的条目（每行的星期 / 时间段 / provider-model）按序解析真实供应商：当前时段可用的条目中第一条即首选，额度或不可用类失败在同一路由内顺次 failover 到后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（写作 * *），且必须排在所有带时间条件的条目之后。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-toolbar", role: "group", "aria-label": "保存与重新加载" }, toolbarStatus && /* @__PURE__ */ import_react4.default.createElement(
+        "span",
+        {
+          className: `easydev-toolbar-status easydev-toolbar-status--${toolbarStatus.kind}`,
+          title: toolbarStatus.text,
+          "aria-hidden": "true"
+        },
+        toolbarStatus.text
+      ), loading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "正在加载配置…"), !loading && modelsLoading && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "正在加载模型目录…"), config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip easydev-chip--dirty" }, "● 有未保存的更改"), config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-chip easydev-chip--ok" }, "✓ 已与 Host 同步"), /* @__PURE__ */ import_react4.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "easydev-btn",
+          onClick: refreshModels,
+          disabled: saving || modelsLoading,
+          "aria-busy": modelsLoading,
+          title: "重新执行 agy models 并更新本地模型缓存（约 4 秒）"
+        },
+        modelsLoading ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react4.default.createElement("span", { "aria-hidden": "true" }, "↻"),
+        "刷新模型列表"
+      ), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "easydev-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react4.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "easydev-btn easydev-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "保存更改")));
     }
 
     // client/ContextAuditPanel.tsx
@@ -1981,6 +1990,56 @@ window.__ModuleLoader__.load({
       align-items: center;
       justify-content: flex-end;
       gap: 8px;
+    }
+    /* Floating action bar pinned to the bottom of the settings scroll viewport so
+       「重新加载」/「保存更改」 and the dirty chip stay reachable while editing the
+       long role form. Kept out of .easydev-hero on purpose: the hero's
+       overflow:hidden would make it the sticky scrollport and stop it sticking. */
+    .easydev-toolbar {
+      position: sticky;
+      bottom: 10px;
+      z-index: 20;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+      border-radius: var(--dsw-radius-lg, 16px);
+      background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #ffffff) 92%, transparent);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+      -webkit-backdrop-filter: blur(10px);
+      backdrop-filter: blur(10px);
+    }
+    /* In-viewport summary of the top banners (save errors / save notices / model
+       catalog failures), clamped to two lines so a long routing error cannot grow
+       the sticky bar; the full text is in the banner above and the title tooltip. */
+    .easydev-toolbar-status {
+      flex: 1 1 200px;
+      min-width: 0;
+      padding: 3px 9px;
+      border-radius: var(--dsw-radius-sm, 8px);
+      font-size: 11px;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      overflow: hidden;
+    }
+    .easydev-toolbar-status--ok {
+      background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 12%, transparent);
+      color: var(--dsw-alias-state-success-primary, #15803d);
+    }
+    .easydev-toolbar-status--warn {
+      background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 14%, transparent);
+      color: var(--dsw-alias-state-warn-label, #b45309);
+    }
+    .easydev-toolbar-status--error {
+      background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 12%, transparent);
+      color: var(--dsw-alias-state-error-primary, #b91c1c);
     }
 
     /* Buttons */
@@ -2528,6 +2587,7 @@ window.__ModuleLoader__.load({
     @media (max-width: 520px) {
       .easydev-hero { padding: 12px; }
       .easydev-actions { justify-content: flex-start; }
+      .easydev-toolbar { bottom: 8px; padding: 8px; justify-content: flex-start; }
     }
     `;
 

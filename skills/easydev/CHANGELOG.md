@@ -2,6 +2,19 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.33.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.32.0→0.33.0。无破坏性变更（无工具移除、无配置 schema/RPC 契约破坏）：模型与运行配置页的操作条改为底部粘性浮动条，并在条内就近镜像保存/刷新状态；同步收紧内置 easydev 技能的分流判定（UI 交互/视口反馈缺自动检查升 `normal`）。
+
+- **配置页浮动操作条**（`client/RoleModelSettings.tsx`、`client/styles.ts`、`client/bundle.js`）：把「刷新模型列表 / 重新加载 / 保存更改」按钮与「● 有未保存的更改 / ✓ 已与 Host 同步 / 加载中」提示从 `.easydev-hero` 移出，改为 `.easydev-page` 末尾的 `.easydev-toolbar`（`position: sticky; bottom: 10px; z-index: 20`，半透明底 + 毛玻璃 + 阴影，≤520px 收紧间距与对齐）吸底显示，修改下方模型路由与角色卡片时无需滚回顶部即可保存。不放进 hero 是刻意的：hero 的 `overflow: hidden` 会自身成为 sticky 滚动容器而使吸附失效。按钮事件、`disabled`、`aria-busy`、文案与 dirty/同步判定与移出前逐字一致。
+- **底栏就地状态反馈**（`client/RoleModelSettings.tsx`、`client/styles.ts`）：`.easydev-toolbar` 首位新增两行截断摘要 `.easydev-toolbar-status`（`--ok` / `--warn` / `--error`），优先级与顶部 `SettingsStatusBanners` 一致：错误 > 非法数字草稿 > 模型目录加载失败 > 保存结果提示（含 `!persisted` 与「保存期间有新修改」持久化告警）；`title` 带全文，`aria-hidden` 避免与顶部 live region 重复播报。修复操作条移到底部后，在页面下方点保存/刷新失败时当前视口无反馈、`notice` 期间底栏状态 chip 空白 5 秒的问题；顶部横幅保留权威全文与重试入口。
+- **内置 easydev 技能分流收紧**（`skills/easydev/SKILL.md`、`skills/easydev/references/triage.md`）：入口四问第 ③ 项由「无改前检查拦回归？」收紧为「缺覆盖该风险面的自动检查（含 UI 交互/视口反馈）？」；明确 ③ 以能校验本次风险面为准，类型/lint 或静态字符串单测不替代 UI 交互与视口反馈验证；纯样式微调（仅改配色/字号/间距且不动区域归属与条件渲染）仍豁免走 `quick`，但跨区域迁移操作入口/反馈区（如顶栏↔底栏/sticky/弹窗）及修改状态/告警/提示渲染条件或时序须升 `normal`；`normal` 第 2 步补充：仅因单模块 UI 交互/反馈缺自动验证升 `normal` 且无高风险时，按 `review.md`「轻」强度定向核验操作-反馈同屏可见性、条件渲染空窗与遮挡，局部 P2 优先走条件放行单轮收敛。
+- **文档**：`SpecDesign.md` 校准配置卡说明（底部粘性浮动操作条、状态摘要镜像的优先级与 `aria-hidden` 约定、不放进 `.easydev-hero` 的原因）。
+- **回归测试**：`tests/settings-scenarios.test.mjs` 新增「settings actions live in a sticky footer that mirrors save/refresh status」（sticky 底部定位、bundle 含 `easydev-toolbar-status`、hero 不含按钮/`easydev-actions`、`toolbarStatus` 覆盖 error/invalidNumericKeys/modelsError/notice 四类来源）。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）两轮。首轮有条件放行并报 1 条 P2（底栏缺少保存/刷新错误与告警的就近反馈），按建议补齐状态镜像与回归断言后第二轮复核通过（P0/P1/P2 = 0）。技能分流文本为另一会话所作，未纳入本次独立审查，仅做引用锚点与一致性静态核对。
+- **版本**：`package.json`（0.32.0→0.33.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`npm test` 510 项全部通过；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 全部通过（本机未安装 pytest，按 stdlib 直接调用）。
+
 ## 0.32.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.31.0→0.32.0。无破坏性变更（无工具移除、无既有配置/RPC 契约破坏；新增字段与工具均可选/隔离授予）：`delegate_review` 自动附带只读脱敏 Git Diff 快照（方案 A），新增只读无 shell 工具 `easydev_git_read`（方案 B，仅授予 review 三档角色），同步加固全部 git 调用与敏感路径/临时目录边界；另新增审计摩擦摘要、模型路由 `ruleText` 注释保留、`blockedQuestions` 结构化待决策问题、agy 续聊信息展示与 5s 轮询。

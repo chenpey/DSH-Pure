@@ -157,3 +157,27 @@ test('preset metadata, patch and README no longer advertise the removed circuit 
   assert.ok(!patch.includes('easydevLivenessGovernor'), 'cordis.patch.yml must not isolate easydevLivenessGovernor')
   assert.ok(!patch.includes('liveness-governor'), 'cordis.patch.yml must not mount liveness-governor')
 })
+
+test('settings actions live in a sticky footer that mirrors save/refresh status', () => {
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const styles = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  // Sticky footer: must pin to the bottom of the host scroll viewport so the
+  // long role form never forces a scroll back to the hero to save.
+  assert.match(styles, /\.easydev-toolbar \{[^}]*position: sticky;[^}]*bottom: /u)
+  for (const [name, text] of [['RoleModelSettings.tsx', settings], ['bundle.js', bundle]]) {
+    assert.ok(text.includes('easydev-toolbar-status'), `${name} must mirror save/refresh status inside the toolbar`)
+  }
+  // The hero keeps only its title/subtitle: buttons back inside it would both
+  // lose the floating bar and stop sticking (hero has overflow: hidden).
+  const hero = settings.slice(settings.indexOf('<div className="easydev-hero">'), settings.indexOf('<SettingsStatusBanners'))
+  for (const banned of ['保存更改', '重新加载', 'easydev-actions']) {
+    assert.ok(!hero.includes(banned), `hero must not contain ${banned}`)
+  }
+  // Error, invalid numeric drafts, model catalog failures and save notices all
+  // feed the toolbar mirror (order matches the top banner precedence).
+  const status = settings.slice(settings.indexOf('const toolbarStatus'), settings.indexOf('const renderRoleCard'))
+  for (const source of ['error', 'invalidNumericKeys', 'modelsError', 'notice']) {
+    assert.ok(status.includes(source), `toolbarStatus must surface ${source}`)
+  }
+})

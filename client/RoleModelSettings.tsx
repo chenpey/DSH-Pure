@@ -474,6 +474,19 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // Same predicate as the Save gate, so `aria-invalid` and the blocked Save
   // button can never disagree.
   const numericInvalid = (key: string): boolean => isInvalidNumericDraft(numericDrafts, key, config)
+  // In-viewport mirror of the top status banners. The actions live in a sticky
+  // footer now, so a Save / 刷新模型列表 pressed at the bottom of the page must
+  // report its result right there; the full text (and the retry link) stays in
+  // SettingsStatusBanners at the top. Precedence mirrors that banner order.
+  const toolbarStatus = error
+    ? { kind: 'error', text: error }
+    : invalidNumericKeys.length > 0
+      ? { kind: 'error', text: `存在未完成或非法的数字输入（${invalidNumericKeys.join('、')}），请修正后再保存。` }
+      : modelsError
+        ? { kind: 'warn', text: `模型目录加载失败：${modelsError}` }
+        : notice
+          ? { kind: notice.kind === 'success' ? 'ok' : 'warn', text: notice.text }
+          : null
 
   const renderRoleCard = (meta: RoleMeta) => (
     <RoleCard
@@ -502,31 +515,6 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <p className="easydev-subtitle">
             按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。
           </p>
-        </div>
-        <div className="easydev-actions">
-          {loading && <span className="easydev-chip"><span className="easydev-spinner" aria-hidden="true" />正在加载配置…</span>}
-          {!loading && modelsLoading && <span className="easydev-chip"><span className="easydev-spinner" aria-hidden="true" />正在加载模型目录…</span>}
-          {config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && <span className="easydev-chip easydev-chip--dirty">● 有未保存的更改</span>}
-          {config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && <span className="easydev-chip easydev-chip--ok">✓ 已与 Host 同步</span>}
-          <button
-            type="button"
-            className="easydev-btn"
-            onClick={refreshModels}
-            disabled={saving || modelsLoading}
-            aria-busy={modelsLoading}
-            title="重新执行 agy models 并更新本地模型缓存（约 4 秒）"
-          >
-            {modelsLoading ? <span className="easydev-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
-            刷新模型列表
-          </button>
-          <button type="button" className="easydev-btn" onClick={refreshAll} disabled={loading || saving} aria-busy={loading}>
-            {loading ? <span className="easydev-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
-            重新加载
-          </button>
-          <button type="button" className="easydev-btn easydev-btn--primary" onClick={handleSave} disabled={saveDisabled} aria-busy={saving}>
-            {saving && <span className="easydev-spinner" aria-hidden="true" />}
-            保存更改
-          </button>
         </div>
       </div>
 
@@ -652,6 +640,46 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           </p>
         </>
       )}
+
+      {/* Sticky footer: the role/routing form is long, so the dirty chip and the
+          reload/save buttons stay pinned to the bottom of the scroll viewport
+          instead of forcing a scroll back to the hero. */}
+      <div className="easydev-toolbar" role="group" aria-label="保存与重新加载">
+        {/* Sighted-user mirror only: the live top banner already announces this
+            to assistive tech, so this copy stays out of the a11y tree. */}
+        {toolbarStatus && (
+          <span
+            className={`easydev-toolbar-status easydev-toolbar-status--${toolbarStatus.kind}`}
+            title={toolbarStatus.text}
+            aria-hidden="true"
+          >
+            {toolbarStatus.text}
+          </span>
+        )}
+        {loading && <span className="easydev-chip"><span className="easydev-spinner" aria-hidden="true" />正在加载配置…</span>}
+        {!loading && modelsLoading && <span className="easydev-chip"><span className="easydev-spinner" aria-hidden="true" />正在加载模型目录…</span>}
+        {config && !loading && (dirty || routingDraftDirty || stagedPickDirty) && <span className="easydev-chip easydev-chip--dirty">● 有未保存的更改</span>}
+        {config && !loading && !dirty && !routingDraftDirty && !stagedPickDirty && notice === null && <span className="easydev-chip easydev-chip--ok">✓ 已与 Host 同步</span>}
+        <button
+          type="button"
+          className="easydev-btn"
+          onClick={refreshModels}
+          disabled={saving || modelsLoading}
+          aria-busy={modelsLoading}
+          title="重新执行 agy models 并更新本地模型缓存（约 4 秒）"
+        >
+          {modelsLoading ? <span className="easydev-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
+          刷新模型列表
+        </button>
+        <button type="button" className="easydev-btn" onClick={refreshAll} disabled={loading || saving} aria-busy={loading}>
+          {loading ? <span className="easydev-spinner" aria-hidden="true" /> : <span aria-hidden="true">↻</span>}
+          重新加载
+        </button>
+        <button type="button" className="easydev-btn easydev-btn--primary" onClick={handleSave} disabled={saveDisabled} aria-busy={saving}>
+          {saving && <span className="easydev-spinner" aria-hidden="true" />}
+          保存更改
+        </button>
+      </div>
     </div>
   )
 }

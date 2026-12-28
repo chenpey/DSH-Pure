@@ -66,6 +66,56 @@ export const EASYDEV_STYLES = `
   justify-content: flex-end;
   gap: 8px;
 }
+/* Floating action bar pinned to the bottom of the settings scroll viewport so
+   「重新加载」/「保存更改」 and the dirty chip stay reachable while editing the
+   long role form. Kept out of .easydev-hero on purpose: the hero's
+   overflow:hidden would make it the sticky scrollport and stop it sticking. */
+.easydev-toolbar {
+  position: sticky;
+  bottom: 10px;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-1, #ffffff) 92%, transparent);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.12);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+}
+/* In-viewport summary of the top banners (save errors / save notices / model
+   catalog failures), clamped to two lines so a long routing error cannot grow
+   the sticky bar; the full text is in the banner above and the title tooltip. */
+.easydev-toolbar-status {
+  flex: 1 1 200px;
+  min-width: 0;
+  padding: 3px 9px;
+  border-radius: var(--dsw-radius-sm, 8px);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.easydev-toolbar-status--ok {
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 12%, transparent);
+  color: var(--dsw-alias-state-success-primary, #15803d);
+}
+.easydev-toolbar-status--warn {
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 14%, transparent);
+  color: var(--dsw-alias-state-warn-label, #b45309);
+}
+.easydev-toolbar-status--error {
+  background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #dc2626) 12%, transparent);
+  color: var(--dsw-alias-state-error-primary, #b91c1c);
+}
 
 /* Buttons */
 .easydev-btn {
@@ -612,5 +662,6 @@ select.easydev-input { appearance: auto; cursor: pointer; }
 @media (max-width: 520px) {
   .easydev-hero { padding: 12px; }
   .easydev-actions { justify-content: flex-start; }
+  .easydev-toolbar { bottom: 8px; padding: 8px; justify-content: flex-start; }
 }
 `
