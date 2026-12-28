@@ -113,7 +113,9 @@ test('client bundle registers the Plugins settings card and the session audit se
   assert.equal(todoRegistration?.definition.order, 45)
   assert.equal(todoRegistration?.definition.label(), '任务进度')
   assert.equal(auditRegistration?.definition.id, 'easydev')
-  assert.equal(auditRegistration?.definition.order, 50)
+  // Order 500 sorts past every built-in section and activity (≤ 400), so the
+  // audit block renders last and styles.ts can stick it to the panel bottom.
+  assert.equal(auditRegistration?.definition.order, 500)
   assert.equal(auditRegistration?.definition.label(), 'EasyDev 审计')
   assert.equal(agyRegistration?.definition.id, 'easydev-agy')
   assert.equal(agyRegistration?.definition.order, 55)
@@ -420,6 +422,42 @@ test('transient save notices auto-dismiss after a TTL while persistent and state
   assert.match(bundle, /noticeTtlMs\(notice\.kind\)/u)
   assert.ok(bundle.includes('easydev-alert--notice'), 'generated bundle must carry the fading notice class')
   assert.ok(bundle.includes('is-fading'), 'generated bundle must carry the fade-out class')
+})
+
+test('session panel audit section carries the panel-bottom sticky rule in source and bundle', () => {
+  const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
+  const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  // `:last-child` only sticks the audit section when it really renders last: a
+  // stored drag order can park easydev mid-panel, where sticky would cover the
+  // preceding section instead of pinning to the bottom.
+  const selector = 'aside[data-session-panel] > [data-session-panel-section="easydev"]:last-child'
+  for (const [name, text] of [['client/styles.ts', stylesSource], ['client/bundle.js', bundle]]) {
+    const at = text.indexOf(selector)
+    assert.ok(at >= 0, `${name} must carry the panel-bottom sticky selector`)
+    const close = text.indexOf('}', at)
+    assert.ok(close > at, `${name} must carry a closed rule body for the sticky selector`)
+    const rule = text.slice(at, close + 1)
+    assert.match(rule, /position:\s*sticky;/u, `${name} sticky rule must set position: sticky`)
+    assert.match(rule, /bottom:\s*0;/u, `${name} sticky rule must pin bottom: 0`)
+    assert.match(rule, /box-sizing:\s*border-box;/u, `${name} sticky rule must charge host padding to the cap`)
+    // The cap is variable-driven: the host resets its height vars inside the
+    // panel, so CSS cannot read the panel height and the component measures it.
+    assert.match(
+      rule,
+      /max-height:\s*var\(--easydev-audit-max-h,\s*60dvh\);/u,
+      `${name} sticky rule must cap via --easydev-audit-max-h with a dvh fallback`,
+    )
+  }
+  for (const [name, text] of [['client/index.tsx', source], ['client/bundle.js', bundle]]) {
+    assert.match(text, /new ResizeObserver\(/u, `${name} must measure the panel with a ResizeObserver`)
+    assert.match(text, /setProperty\(\s*['"]--easydev-audit-max-h['"]/u, `${name} must publish --easydev-audit-max-h`)
+    assert.match(text, /removeProperty\(\s*['"]--easydev-audit-max-h['"]/u, `${name} must clear --easydev-audit-max-h on unmount`)
+    // The host panel has only max-height (no height), so clientHeight is
+    // content-driven and depends on the cap itself: the basis must be the
+    // resolved max-height, with clientHeight only as a fixed-height fallback.
+    assert.match(text, /getComputedStyle\(panel\)\.maxHeight/u, `${name} must derive the cap basis from the panel's resolved max-height`)
+  }
 })
 
 test('client source keeps per-session audit RPC, Plugins settings registration, and validated numeric drafts', () => {

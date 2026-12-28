@@ -309,6 +309,352 @@ test('context audit panel: switching session clears previous audit snapshot', as
   }
 })
 
+test('session panel: audit section sorts last and stays pinned to the bottom of the panel', async () => {
+  const harness = await startHarness()
+  try {
+    // The mock panel is 420px tall, so the component publishes a 252px cap
+    // (60% of the measured panel height) instead of the old 60dvh (360px).
+    await withPage(harness, { viewport: { width: 1280, height: 600 } }, async page => {
+      await page.goto(`${harness.url}/?layout=panel&panel=audit&session=session-A`)
+      await page.getByRole('button', { name: '生成审计快照' }).waitFor()
+
+      const readLayout = () => page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        const audit = panel.querySelector('[data-session-panel-section="easydev"]')
+        const agy = panel.querySelector('[data-session-panel-section="easydev-agy"]')
+        const sections = [...panel.querySelectorAll(':scope > [data-session-panel-section]')]
+        const style = getComputedStyle(audit)
+        const panelRect = panel.getBoundingClientRect()
+        const auditRect = audit.getBoundingClientRect()
+        return {
+          position: style.position,
+          bottom: style.bottom,
+          lastSectionId: sections.at(-1)?.dataset.sessionPanelSection,
+          panel: {
+            top: panelRect.top,
+            bottom: panelRect.bottom,
+            paddingBottom: parseFloat(getComputedStyle(panel).paddingBottom),
+            clientHeight: panel.clientHeight,
+            scrollTop: panel.scrollTop,
+            maxScroll: panel.scrollHeight - panel.clientHeight,
+          },
+          audit: {
+            top: auditRect.top,
+            bottom: auditRect.bottom,
+            height: auditRect.height,
+            clientHeight: audit.clientHeight,
+            scrollHeight: audit.scrollHeight,
+            maxHeight: style.maxHeight,
+            position: style.position,
+          },
+          agyBottom: agy.getBoundingClientRect().bottom,
+        }
+      })
+
+      const atTop = await readLayout()
+      assert.equal(atTop.position, 'sticky', 'audit section must use position: sticky')
+      assert.equal(atTop.bottom, '0px', 'audit section must pin to bottom: 0')
+      assert.equal(atTop.lastSectionId, 'easydev', 'audit section must be the last section of the panel')
+      assert.ok(atTop.panel.maxScroll > 0, 'mock panel must scroll for the sticky check to mean anything')
+      assert.equal(atTop.panel.scrollTop, 0)
+      // A sticky child is clamped to the scroll container's content box, so
+      // `bottom: 0` lands on the panel's content bottom (DSH: 6px panel bottom
+      // padding stays clear, exactly where a static last section would end).
+      const contentBottom = atTop.panel.bottom - atTop.panel.paddingBottom
+      assert.ok(
+        Math.abs(atTop.audit.bottom - contentBottom) <= 1,
+        `audit section must stick to the panel bottom (${atTop.audit.bottom} vs ${contentBottom})`,
+      )
+      assert.ok(
+        atTop.audit.top >= atTop.panel.top - 1,
+        `audit section must stay inside the panel view (top ${atTop.audit.top} vs panel ${atTop.panel.top})`,
+      )
+
+      await page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        panel.scrollTop = panel.scrollHeight
+      })
+      const atBottom = await readLayout()
+      assert.ok(atBottom.panel.scrollTop > 0, 'panel must scroll to the bottom')
+      assert.ok(
+        atBottom.audit.top >= atBottom.panel.top - 1,
+        `audit section must stay inside the panel when scrolled to the end (top ${atBottom.audit.top} vs panel ${atBottom.panel.top})`,
+      )
+      assert.ok(
+        atBottom.audit.bottom <= atBottom.panel.bottom + 1,
+        `scrolled to the end the audit section must stay visible (bottom ${atBottom.audit.bottom} vs panel ${atBottom.panel.bottom})`,
+      )
+      assert.ok(
+        atBottom.audit.top >= atBottom.agyBottom - 1,
+        `audit section must stay last in flow (top ${atBottom.audit.top} vs agy bottom ${atBottom.agyBottom})`,
+      )
+
+      await page.getByRole('button', { name: '生成审计快照' }).click()
+      await page.getByText('12,345').waitFor()
+      const expanded = await readLayout()
+      assert.equal(expanded.audit.position, 'sticky', 'the last section must still be sticky once a snapshot renders')
+      assert.ok(
+        expanded.audit.height <= Math.round(expanded.panel.clientHeight * 0.6) + 1,
+        `audit section (${expanded.audit.height}) must be capped at 60% of the measured panel height (${expanded.panel.clientHeight})`,
+      )
+      assert.ok(
+        expanded.audit.height <= expanded.panel.clientHeight,
+        `audit section (${expanded.audit.height}) must never exceed the panel height (${expanded.panel.clientHeight})`,
+      )
+      assert.ok(
+        expanded.audit.scrollHeight > expanded.audit.clientHeight,
+        `a tall snapshot must scroll inside the audit section (${expanded.audit.scrollHeight} vs ${expanded.audit.clientHeight})`,
+      )
+      assert.ok(
+        expanded.audit.top >= expanded.panel.top - 1,
+        `a tall snapshot must not push the audit section top out of view (top ${expanded.audit.top} vs panel ${expanded.panel.top})`,
+      )
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('session panel: a short panel keeps the whole audit section in view and re-caps it on resize', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, { viewport: { width: 1280, height: 600 } }, async page => {
+      await page.goto(`${harness.url}/?layout=panel&panel=audit&session=session-A`)
+      await page.getByRole('button', { name: '生成审计快照' }).waitFor()
+
+      // A tall multi-line composer (or attachments) shrinks the DSH panel well
+      // below 60dvh of the viewport; a 240px panel reproduces that. The old
+      // viewport-based 360px cap made the section taller than its own scroll
+      // container, so scrolled to the panel bottom its title row was clipped
+      // above the panel top.
+      const setPanelHeight = px => page.evaluate(height => {
+        document.querySelector('[data-session-panel]').style.height = `${height}px`
+      }, px)
+      const waitForCap = expected => page.waitForFunction(want => {
+        const section = document.querySelector('[data-session-panel-section="easydev"]')
+        return section.style.getPropertyValue('--easydev-audit-max-h') === want
+      }, expected)
+      const readFit = () => page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        const audit = panel.querySelector('[data-session-panel-section="easydev"]')
+        const p = panel.getBoundingClientRect()
+        const a = audit.getBoundingClientRect()
+        return {
+          panel: {
+            top: p.top,
+            bottom: p.bottom,
+            clientHeight: panel.clientHeight,
+            scrollTop: panel.scrollTop,
+            maxScroll: panel.scrollHeight - panel.clientHeight,
+          },
+          audit: {
+            top: a.top,
+            bottom: a.bottom,
+            height: a.height,
+            clientHeight: audit.clientHeight,
+            scrollHeight: audit.scrollHeight,
+          },
+        }
+      })
+
+      await setPanelHeight(240)
+      await waitForCap('144px')
+      await page.getByRole('button', { name: '生成审计快照' }).click()
+      await page.getByText('12,345').waitFor()
+
+      // Both scroll extremes: a section taller than the panel loses its top at
+      // one end and overflows the panel at the other.
+      for (const [label, scroll] of [['panel scrolled to top', 0], ['panel scrolled to bottom', null]]) {
+        await page.evaluate(to => {
+          const panel = document.querySelector('[data-session-panel]')
+          panel.scrollTop = to === null ? panel.scrollHeight : to
+        }, scroll)
+        const fit = await readFit()
+        const atBottom = scroll === null
+        assert.ok(atBottom ? fit.panel.scrollTop > 0 : fit.panel.scrollTop === 0, `${label}: scroll position must take effect`)
+        assert.ok(fit.audit.height <= 144 + 1, `${label}: audit section (${fit.audit.height}) must be capped at 60% of the 240px panel`)
+        assert.ok(
+          fit.audit.top >= fit.panel.top - 1,
+          `${label}: audit section top (${fit.audit.top}) must stay inside the panel (top ${fit.panel.top})`,
+        )
+        assert.ok(
+          fit.audit.bottom <= fit.panel.bottom + 1,
+          `${label}: audit section bottom (${fit.audit.bottom}) must stay inside the panel (bottom ${fit.panel.bottom})`,
+        )
+        assert.ok(
+          fit.audit.scrollHeight > fit.audit.clientHeight,
+          `${label}: the long snapshot must scroll inside the audit section (${fit.audit.scrollHeight} vs ${fit.audit.clientHeight})`,
+        )
+      }
+
+      // A taller panel (composer collapsed, larger window) must lift the cap
+      // through the ResizeObserver instead of keeping the first measurement.
+      await setPanelHeight(320)
+      await waitForCap('192px')
+      await page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        panel.scrollTop = panel.scrollHeight
+      })
+      const grown = await readFit()
+      assert.ok(grown.audit.height > 144 + 1, `raising the panel must raise the cap (${grown.audit.height} vs 144)`)
+      assert.ok(grown.audit.height <= 320 * 0.6 + 1, `audit section (${grown.audit.height}) must follow the 320px panel cap (192px)`)
+      assert.ok(
+        grown.audit.height <= grown.panel.clientHeight,
+        `audit section (${grown.audit.height}) must fit the grown panel (${grown.panel.clientHeight})`,
+      )
+      assert.ok(
+        grown.audit.top >= grown.panel.top - 1,
+        `grown panel: audit section top (${grown.audit.top}) must stay inside the panel (top ${grown.panel.top})`,
+      )
+      assert.ok(
+        grown.audit.bottom <= grown.panel.bottom + 1,
+        `grown panel: audit section bottom (${grown.audit.bottom}) must stay inside the panel (bottom ${grown.panel.bottom})`,
+      )
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('session panel: a max-height-only panel (real host shape) keeps a full-size audit cap', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, { viewport: { width: 1280, height: 600 } }, async page => {
+      await page.goto(`${harness.url}/?layout=panel&panel=audit&session=session-A`)
+      await page.getByRole('button', { name: '生成审计快照' }).waitFor()
+
+      // DSH's `.panel` only sets max-height (no height), so its clientHeight is
+      // content-driven and shrinks to whatever the audit cap allows. A brand new
+      // session has no todo/agy rows, so the audit section is the only content:
+      // reading clientHeight as the basis fed the cap its own output and parked
+      // the snapshot in an 80px sliver.
+      await page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        panel.style.height = 'auto'
+        panel.style.maxHeight = '600px'
+        for (const id of ['easydev-todo', 'easydev-agy']) {
+          panel.querySelector(`[data-session-panel-section="${id}"]`).style.display = 'none'
+        }
+      })
+      const cap = () => page.evaluate(() => {
+        const section = document.querySelector('[data-session-panel-section="easydev"]')
+        return section.style.getPropertyValue('--easydev-audit-max-h')
+      })
+      // 60% of the resolved max-height (600px), independent of how short the
+      // panel currently is; settles on whatever the observer picks.
+      await page.waitForFunction(() => {
+        const value = document.querySelector('[data-session-panel-section="easydev"]').style.getPropertyValue('--easydev-audit-max-h')
+        return Boolean(value) && value !== '252px'
+      })
+      assert.equal(await cap(), '360px', 'the cap must follow the resolved max-height (0.6 x 600px), not the content-driven clientHeight')
+
+      await page.getByRole('button', { name: '生成审计快照' }).click()
+      await page.getByText('12,345').waitFor()
+
+      const layout = await page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        const audit = panel.querySelector('[data-session-panel-section="easydev"]')
+        const p = panel.getBoundingClientRect()
+        const a = audit.getBoundingClientRect()
+        return {
+          cap: audit.style.getPropertyValue('--easydev-audit-max-h'),
+          panel: { top: p.top, bottom: p.bottom, clientHeight: panel.clientHeight },
+          audit: {
+            top: a.top,
+            bottom: a.bottom,
+            height: a.height,
+            clientHeight: audit.clientHeight,
+            scrollHeight: audit.scrollHeight,
+          },
+        }
+      })
+      assert.equal(layout.cap, '360px', 'rendering a snapshot must not rewrite the cap from the shrunken panel height')
+      assert.ok(
+        layout.audit.height > 340 && layout.audit.height <= 361,
+        `the tall snapshot must expand to the 360px cap (got ${layout.audit.height}, not an 80px sliver)`,
+      )
+      assert.ok(
+        layout.audit.scrollHeight > layout.audit.clientHeight,
+        `the snapshot must scroll inside the audit section (${layout.audit.scrollHeight} vs ${layout.audit.clientHeight})`,
+      )
+      assert.ok(
+        layout.audit.top >= layout.panel.top - 1,
+        `audit section top (${layout.audit.top}) must stay inside the panel (top ${layout.panel.top})`,
+      )
+      assert.ok(
+        layout.audit.bottom <= layout.panel.bottom + 1,
+        `audit section bottom (${layout.audit.bottom}) must stay inside the panel (bottom ${layout.panel.bottom})`,
+      )
+      assert.ok(
+        layout.panel.clientHeight <= 600,
+        `the panel must stay within its own max-height (clientHeight ${layout.panel.clientHeight})`,
+      )
+
+      // Shrinking the panel's max-height tightens the cap; growing it back cannot
+      // be noticed by ResizeObserver while the panel stays short, so a window
+      // resize must lift the cap again instead of leaving it at the tight value.
+      await page.evaluate(() => { document.querySelector('[data-session-panel]').style.maxHeight = '240px' })
+      await page.waitForFunction(() => document.querySelector('[data-session-panel-section="easydev"]')
+        .style.getPropertyValue('--easydev-audit-max-h') === '144px')
+      await page.evaluate(() => {
+        document.querySelector('[data-session-panel]').style.maxHeight = '600px'
+        window.dispatchEvent(new Event('resize'))
+      })
+      await page.waitForFunction(() => document.querySelector('[data-session-panel-section="easydev"]')
+        .style.getPropertyValue('--easydev-audit-max-h') === '360px')
+      assert.equal(await cap(), '360px', 'a window resize must lift the cap back after the panel grew roomier')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('session panel: an audit section dragged out of last place renders as a plain block', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, { viewport: { width: 1280, height: 600 } }, async page => {
+      await page.goto(`${harness.url}/?layout=panel&panel=audit&session=session-A`)
+      await page.getByRole('button', { name: '生成审计快照' }).waitFor()
+      await page.getByRole('button', { name: '生成审计快照' }).click()
+      await page.getByText('12,345').waitFor()
+
+      // A stored drag order (localStorage dsh.sessionPanel.sectionOrder) can
+      // leave a section after the audit one; sticky there would cover that
+      // section mid-panel instead of pinning to the bottom.
+      await page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        const trailing = document.createElement('section')
+        trailing.className = 'section'
+        trailing.dataset.sessionPanelSection = 'zz-last'
+        trailing.textContent = '拖到审计区之后的区块'
+        panel.appendChild(trailing)
+      })
+      const layout = await page.evaluate(() => {
+        const panel = document.querySelector('[data-session-panel]')
+        const audit = panel.querySelector('[data-session-panel-section="easydev"]')
+        const style = getComputedStyle(audit)
+        return {
+          lastSectionId: [...panel.querySelectorAll(':scope > [data-session-panel-section]')].at(-1)?.dataset.sessionPanelSection,
+          position: style.position,
+          maxHeight: style.maxHeight,
+          clientHeight: audit.clientHeight,
+          scrollHeight: audit.scrollHeight,
+        }
+      })
+      assert.equal(layout.lastSectionId, 'zz-last', 'the trailing section must come after the audit section')
+      assert.notEqual(layout.position, 'sticky', 'a non-last audit section must not stick to the panel bottom')
+      assert.equal(layout.position, 'relative', 'a non-last audit section must fall back to the host section positioning')
+      assert.equal(layout.maxHeight, 'none', 'a non-last audit section must not be capped by the sticky rule')
+      assert.ok(
+        layout.clientHeight >= layout.scrollHeight,
+        `an uncapped audit section must not scroll internally (${layout.scrollHeight} vs ${layout.clientHeight})`,
+      )
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('agy runs panel: cancel button does not toggle <details> and 5s polling survives settle', async () => {
   const harness = await startHarness({
     agyRuns: {

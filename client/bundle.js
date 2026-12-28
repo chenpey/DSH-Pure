@@ -367,7 +367,7 @@ window.__ModuleLoader__.load({
           }
           if (item.windows !== void 0) {
             const windows = item.windows;
-            const windowsValid = Array.isArray(windows) && windows.length > 0 && windows.every((window) => Array.isArray(window) && window.length === 2 && typeof window[0] === "string" && HH_MM_RE.test(window[0]) && typeof window[1] === "string" && HH_MM_RE.test(window[1]) && window[0] !== window[1]);
+            const windowsValid = Array.isArray(windows) && windows.length > 0 && windows.every((window2) => Array.isArray(window2) && window2.length === 2 && typeof window2[0] === "string" && HH_MM_RE.test(window2[0]) && typeof window2[1] === "string" && HH_MM_RE.test(window2[1]) && window2[0] !== window2[1]);
             if (!windowsValid) push(`${label} 的时间窗必须是 [HH:MM, HH:MM] 且起止不同`);
           }
         });
@@ -2791,6 +2791,33 @@ window.__ModuleLoader__.load({
       overflow: auto;
     }
 
+    /* Session panel audit section (id easydev, registered at order 500 so it is the
+       last section): DSH's aside[data-session-panel] is the scroll container and
+       every section is its direct child, so a sticky last section with bottom: 0
+       stays visible at the panel bottom while earlier sections scroll under its
+       opaque panel-tinted background.
+       :last-child keeps that off a stored drag order (SectionOrder) or a manual
+       drag that leaves the section mid-panel: sticky there covers the preceding
+       section and detaches mid-scroll, so it degrades to a normal block instead.
+       (A trailing host section hidden with display:none also defeats the selector;
+       the audit section then renders unstuck, an accepted degradation.)
+       max-height bounds an expanded snapshot to a share of the *panel* height: the
+       component publishes --easydev-audit-max-h from the measured panel height
+       because the host resets its height vars inside .panel > .section; the
+       viewport fallback (vh, then dvh) only covers renders outside a panel.
+       border-box charges the host's padding/border to the cap, and inner scroll
+       keeps a long snapshot from pushing the section's own title out of reach. */
+    aside[data-session-panel] > [data-session-panel-section="easydev"]:last-child {
+      position: sticky;
+      bottom: 0;
+      z-index: 1;
+      box-sizing: border-box;
+      max-height: var(--easydev-audit-max-h, 60vh);
+      max-height: var(--easydev-audit-max-h, 60dvh);
+      overflow-y: auto;
+      background: var(--dsw-alias-bg-layer-1, #fff);
+    }
+
     /* Session todo progress panel (easydev-todo) */
     .easydev-todo { display: flex; flex-direction: column; gap: 8px; }
     .easydev-todo-progress {
@@ -3051,7 +3078,30 @@ window.__ModuleLoader__.load({
           setError(null);
         }, [sessionId]);
         const handleError = (0, import_react8.useCallback)((message) => setError(message), []);
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement("header", { className: "easydev-audit-head" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-audit-title" }, "上下文审计"), /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-audit-sub" }, "会话级 · 手动刷新")), error && /* @__PURE__ */ import_react8.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), /* @__PURE__ */ import_react8.default.createElement(ContextAuditPanel, { key: `audit:${sessionId ?? "none"}`, rpc, onError: handleError }));
+        const rootRef = (0, import_react8.useRef)(null);
+        (0, import_react8.useEffect)(() => {
+          const root = rootRef.current;
+          const panel = root?.closest("aside[data-session-panel]");
+          const section = root?.closest("[data-session-panel-section]");
+          if (!panel || !section) return;
+          const apply2 = () => {
+            const cssMax = parseFloat(getComputedStyle(panel).maxHeight);
+            const basis = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : panel.clientHeight;
+            if (basis <= 0) return;
+            const next = `${Math.max(80, Math.round(basis * 0.6))}px`;
+            if (section.style.getPropertyValue("--easydev-audit-max-h") !== next) section.style.setProperty("--easydev-audit-max-h", next);
+          };
+          apply2();
+          const observer = new ResizeObserver(apply2);
+          observer.observe(panel);
+          window.addEventListener("resize", apply2);
+          return () => {
+            window.removeEventListener("resize", apply2);
+            observer.disconnect();
+            section.style.removeProperty("--easydev-audit-max-h");
+          };
+        }, [sessionId]);
+        return /* @__PURE__ */ import_react8.default.createElement("div", { ref: rootRef, className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement("header", { className: "easydev-audit-head" }, /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-audit-title" }, "上下文审计"), /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-audit-sub" }, "会话级 · 手动刷新")), error && /* @__PURE__ */ import_react8.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), /* @__PURE__ */ import_react8.default.createElement(ContextAuditPanel, { key: `audit:${sessionId ?? "none"}`, rpc, onError: handleError }));
       };
     }
     function createTodoSection(ctx) {
@@ -3096,7 +3146,10 @@ window.__ModuleLoader__.load({
         return slots.register({
           name: "conversation.session.panel.section",
           id: "easydev",
-          order: 50,
+          // Past every built-in section and activity (Computer use 400, default
+          // 200) so the audit section renders last; `styles.ts` then sticks it to
+          // the bottom of the scrolling panel.
+          order: 500,
           label: () => "EasyDev 审计"
         }, AuditSection);
       });

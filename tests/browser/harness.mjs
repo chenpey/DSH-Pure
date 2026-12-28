@@ -52,11 +52,27 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 .bar{display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid #d0d7de;background:#f6f8fa}
 .bar button{padding:4px 10px;cursor:pointer}.bar button[aria-pressed="true"]{font-weight:700}
 #root{max-width:960px;margin:0 auto;padding:16px}
+/* ?layout=panel mimics the DSH Session panel: one scrolling aside with direct
+   section children (same class-level specificity as the host CSS), so the
+   audit section's sticky rule can be exercised against the real structure. */
+#dsh-panel{display:none}
+body[data-layout="panel"] #root{display:none}
+body[data-layout="panel"] #dsh-panel{display:block;margin:12px}
+.panel{position:relative;box-sizing:border-box;width:320px;height:420px;overflow-y:auto;overscroll-behavior:contain;padding:6px 8px;border-right:2px solid transparent;border-radius:16px;background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 4px 16px rgba(0,0,0,.12)}
+.section{position:relative;padding:4px 0 6px}
+.panel > .section + .section{margin-top:2px;padding-top:8px;border-top:.5px solid rgba(0,0,0,.12)}
+.mock-rows{display:flex;flex-direction:column;gap:6px}
+.mock-row{display:flex;align-items:center;height:36px;padding:0 8px;border:1px solid rgba(0,0,0,.08);border-radius:8px;background:#fafafa;font-size:12px}
 </style></head><body>
 <nav class="bar">
   <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="audit">上下文审计</button><button data-panel="agy">Agy 运行</button>
   <span style="margin-left:auto">会话:</span><button data-session="session-A">session-A</button><button data-session="session-B">session-B</button>
 </nav><main id="root"></main>
+<aside class="panel" data-session-panel="docked" id="dsh-panel">
+  <section class="section" data-session-panel-section="easydev-todo"><div class="mock-rows" id="mock-todo-rows"></div></section>
+  <section class="section" data-session-panel-section="easydev-agy"><div class="mock-rows" id="mock-agy-rows"></div></section>
+  <section class="section" data-session-panel-section="easydev"></section>
+</aside>
 <script src="/react-shim.js"></script>
 <script>const loaded=[];window.__ModuleLoader__={load(d){loaded.push(d)}};</script>
 <script src="/bundle.js"></script>
@@ -69,7 +85,14 @@ const ctx={
   remote:{commands:{execute:(sessionId,line)=>post('/command',{sessionId,line})}},
 };
 loaded[0].factory(n=>{if(n==='react')return React;throw new Error('unexpected require: '+n)}).apply(ctx);
-const qs=new URLSearchParams(location.search),st={panel:qs.get('panel')||'settings',sessionId:qs.get('session')||'session-A'},root=createRoot(document.getElementById('root'));
+const qs=new URLSearchParams(location.search),layout=qs.get('layout')==='panel'?'panel':'page',st={panel:qs.get('panel')||(layout==='panel'?'audit':'settings'),sessionId:qs.get('session')||'session-A'},root=createRoot(layout==='panel'?document.querySelector('[data-session-panel-section="easydev"]'):document.getElementById('root'));
+if(layout==='panel'){
+  document.body.dataset.layout='panel';
+  for(const [hostId,prefix] of [['mock-todo-rows','任务行'],['mock-agy-rows','运行行']]){
+    const host=document.getElementById(hostId);
+    for(let i=1;i<=6;i+=1){const row=document.createElement('div');row.className='mock-row';row.textContent=prefix+' '+i;host.appendChild(row)}
+  }
+}
 function render(){
   document.querySelectorAll('[data-panel]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.panel===st.panel)));
   document.querySelectorAll('[data-session]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.session===st.sessionId)));

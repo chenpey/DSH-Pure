@@ -18,7 +18,7 @@
  *    run list, read over the same `/easydev` Host channel (`agy/list`) so it
  *    stays off the command log and is not blocked by a busy session.
  */
-import React, { useState, useCallback, useMemo, useEffect } from 'react'
+import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import type { HostSettingsRpcClient, EasyDevRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
@@ -172,9 +172,50 @@ function createAuditSection(ctx: any) {
     // changes so cached snapshots never leak between sessions.
     useEffect(() => { setError(null) }, [sessionId])
     const handleError = useCallback((message: string | null) => setError(message), [])
+    const rootRef = useRef<HTMLDivElement | null>(null)
+
+    // The sticky rule in `styles.ts` caps this section at a share of the *panel*
+    // height. CSS cannot read that height: the host resets its composer/viewport
+    // height vars on `.panel > .section`, and a tall composer shrinks the panel
+    // below any viewport-based cap, which would let the section overflow its own
+    // scroll container and clip its own title row. So measure the panel here and
+    // republish the cap whenever the panel or the window resizes. Re-run per
+    // sessionId since a reused slot remounts the root.
+    useEffect(() => {
+      const root = rootRef.current
+      const panel = root?.closest<HTMLElement>('aside[data-session-panel]')
+      const section = root?.closest<HTMLElement>('[data-session-panel-section]')
+      if (!panel || !section) return
+      const apply = () => {
+        // DSH's panel sets only max-height (no height), so panel.clientHeight is
+        // content-driven and depends on this very cap: read the resolved
+        // max-height first and fall back to clientHeight for a fixed-height
+        // panel (whose max-height resolves to none).
+        const cssMax = parseFloat(getComputedStyle(panel).maxHeight)
+        const basis = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : panel.clientHeight
+        if (basis <= 0) return
+        // 80px floor: in a tiny panel the section must still show its title row
+        // and refresh button rather than collapse into an unusable sliver.
+        const next = `${Math.max(80, Math.round(basis * 0.6))}px`
+        // Skip no-op writes: re-setting an identical value would still nudge
+        // layout and could re-trigger this observer's own resize loop.
+        if (section.style.getPropertyValue('--easydev-audit-max-h') !== next) section.style.setProperty('--easydev-audit-max-h', next)
+      }
+      apply()
+      const observer = new ResizeObserver(apply)
+      observer.observe(panel)
+      // A taller max-height does not resize a short panel, so the observer stays
+      // quiet when the window grows back after shrinking it; re-run on resize.
+      window.addEventListener('resize', apply)
+      return () => {
+        window.removeEventListener('resize', apply)
+        observer.disconnect()
+        section.style.removeProperty('--easydev-audit-max-h')
+      }
+    }, [sessionId])
 
     return (
-      <div className="easydev-root easydev-audit">
+      <div ref={rootRef} className="easydev-root easydev-audit">
         <style>{EASYDEV_STYLES}</style>
         <header className="easydev-audit-head">
           <span className="easydev-audit-title">上下文审计</span>
@@ -259,7 +300,10 @@ export function apply(ctx: any) {
     return slots.register({
       name: 'conversation.session.panel.section',
       id: 'easydev',
-      order: 50,
+      // Past every built-in section and activity (Computer use 400, default
+      // 200) so the audit section renders last; `styles.ts` then sticks it to
+      // the bottom of the scrolling panel.
+      order: 500,
       label: () => 'EasyDev 审计',
     }, AuditSection)
   })

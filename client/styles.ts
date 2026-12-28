@@ -656,6 +656,33 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   overflow: auto;
 }
 
+/* Session panel audit section (id easydev, registered at order 500 so it is the
+   last section): DSH's aside[data-session-panel] is the scroll container and
+   every section is its direct child, so a sticky last section with bottom: 0
+   stays visible at the panel bottom while earlier sections scroll under its
+   opaque panel-tinted background.
+   :last-child keeps that off a stored drag order (SectionOrder) or a manual
+   drag that leaves the section mid-panel: sticky there covers the preceding
+   section and detaches mid-scroll, so it degrades to a normal block instead.
+   (A trailing host section hidden with display:none also defeats the selector;
+   the audit section then renders unstuck, an accepted degradation.)
+   max-height bounds an expanded snapshot to a share of the *panel* height: the
+   component publishes --easydev-audit-max-h from the measured panel height
+   because the host resets its height vars inside .panel > .section; the
+   viewport fallback (vh, then dvh) only covers renders outside a panel.
+   border-box charges the host's padding/border to the cap, and inner scroll
+   keeps a long snapshot from pushing the section's own title out of reach. */
+aside[data-session-panel] > [data-session-panel-section="easydev"]:last-child {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  box-sizing: border-box;
+  max-height: var(--easydev-audit-max-h, 60vh);
+  max-height: var(--easydev-audit-max-h, 60dvh);
+  overflow-y: auto;
+  background: var(--dsw-alias-bg-layer-1, #fff);
+}
+
 /* Session todo progress panel (easydev-todo) */
 .easydev-todo { display: flex; flex-direction: column; gap: 8px; }
 .easydev-todo-progress {
