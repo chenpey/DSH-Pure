@@ -354,11 +354,15 @@ export function validateLogicalModels(models: any): RoutingIssue[] {
       push(`路由「${name}」必须是对象`)
       continue
     }
-    // Mirrors the Host `assertOnlyKeys(raw, ['entries'])`: `timeZone` retired
-    // (windows are always Beijing time) and no other route-level field exists.
-    const unknownKeys = Object.keys(entry).filter(key => key !== 'entries')
+    // Mirrors the Host `assertOnlyKeys(raw, ['entries', 'ruleText'])`: `timeZone`
+    // retired (windows are always Beijing time); optional `ruleText` preserves
+    // `#` comment lines for UI display.
+    const unknownKeys = Object.keys(entry).filter(key => key !== 'entries' && key !== 'ruleText')
     if (unknownKeys.length > 0) {
-      push(`路由「${name}」含未知字段「${unknownKeys.join('、')}」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）`)
+      push(`路由「${name}」含未知字段「${unknownKeys.join('、')}」（只支持 entries / ruleText；时间固定北京时间，已退役的 timeZone 请删除）`)
+    }
+    if (entry.ruleText !== undefined && (typeof entry.ruleText !== 'string' || entry.ruleText.includes('\0') || entry.ruleText.length > 65536)) {
+      push(`路由「${name}」的 ruleText 必须是合法字符串（不超过 65536 字符）`)
     }
     if (!Array.isArray(entry.entries) || entry.entries.length === 0) {
       push(`路由「${name}」还没有条目：至少写一条始终可用条目（如 * * provider/model）`)

@@ -274,6 +274,37 @@ export function ContextAuditPanel({
           </div>
         </div>
       </section>
+
+      {audit.friction && (
+        <section className="easydev-audit-section">
+          <div className="easydev-audit-section-title">摩擦与异常摘要</div>
+          <div className="easydev-audit-grid">
+            <div className="easydev-stat">
+              <div className="easydev-stat-label">agy 权限拒止</div>
+              <div className="easydev-stat-value">{numberText(audit.friction.agyDeniedPermissions ?? 0)}</div>
+            </div>
+            <div className="easydev-stat">
+              <div className="easydev-stat-label">agy 工具拒止失败</div>
+              <div className="easydev-stat-value">{numberText(audit.friction.agyToolDenied ?? 0)}</div>
+            </div>
+            <div className="easydev-stat">
+              <div className="easydev-stat-label">护栏拦截 / 豁免</div>
+              <div className="easydev-stat-value">
+                {numberText(audit.friction.guardDeny ?? 0)} / {numberText(audit.friction.guardWaive ?? 0)}
+              </div>
+            </div>
+            <div className="easydev-stat">
+              <div className="easydev-stat-label">路由故障转移</div>
+              <div className="easydev-stat-value">{numberText(audit.friction.routingFailovers ?? 0)}</div>
+            </div>
+          </div>
+          {Array.isArray(audit.friction.lowCacheHitRoles) && audit.friction.lowCacheHitRoles.length > 0 && (
+            <div className="easydev-audit-empty">
+              低缓存命中角色（&lt;20%）：{audit.friction.lowCacheHitRoles.map((r: string) => roleLabel(r)).join('、')}
+            </div>
+          )}
+        </section>
+      )}
     </div>
   )
 }

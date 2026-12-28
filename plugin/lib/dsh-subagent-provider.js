@@ -20,7 +20,7 @@ import { CONFIG_ROLES } from '../config.js'
 import { getService } from '../ctx-service.js'
 import { cwdOf } from '../guard/path-guard.js'
 import { classifySession } from './session-classifier.js'
-import { specRefBriefHeader } from './role-prompt.js'
+import { reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import {
   REVIEW_ROLES,
@@ -303,7 +303,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   /**
    * Dispatch a `dsh_subagent` role delegation (parent delivery, immediate return).
    */
-  const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null) => {
+  const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null, extra = {}) => {
     if (!CONFIG_ROLES.includes(role)) {
       return makeToolError(`Unknown EasyDev role: ${String(role)}`, 'INVALID_ROLE')
     }
@@ -341,8 +341,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       return makeToolError(scope.reason, scope.code)
     }
     const specRef = scope.specRef
+    const reviewDiff = REVIEW_ROLES.has(role) ? (extra?.reviewDiff ?? null) : null
     const header = REVIEW_ROLES.has(role)
-      ? (specRef === '' ? '' : specRefBriefHeader(specRef, 'review'))
+      ? `${specRef === '' ? '' : specRefBriefHeader(specRef, 'review')}${reviewDiffBriefHeader(reviewDiff, { runner: 'dsh' })}`
       : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : '')
     const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
 
@@ -359,6 +360,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         allowedTools,
         writeSet: scope.writeSet,
         writeSetCwd,
+        preDevSnapshot: extra?.preDevSnapshot ?? null,
       })
     } catch (error) {
       return makeToolError(
@@ -467,6 +469,17 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
 
     store.runLazyGc().catch(() => {})
 
+    const reviewDiffSummary = reviewDiff
+      ? {
+          baseRef: reviewDiff.baseRef,
+          baseSource: reviewDiff.baseSource,
+          mode: reviewDiff.mode,
+          diffBytes: reviewDiff.diffBytes ?? 0,
+          truncated: reviewDiff.truncated === true,
+          ...(reviewDiff.diffPath ? { diffPath: reviewDiff.diffPath } : {}),
+        }
+      : null
+
     return makeJsonToolResult({
       childId: effectiveChildId,
       agentId: agentName,
@@ -474,6 +487,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       role,
       runner: 'dsh_subagent',
       model,
+      ...(extra?.preDevSnapshot ? { preDevSnapshot: extra.preDevSnapshot } : {}),
+      ...(reviewDiffSummary ? { reviewDiff: reviewDiffSummary } : {}),
       ...(role === 'dev'
         ? { nextRequiredStep: 'delegate_review(stage:"dev")' }
         : (role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {})),

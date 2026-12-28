@@ -45,6 +45,7 @@ import {
 } from './dsh-model-helpers.ts'
 import {
   applyStagedPicks,
+  hasRoutingComments,
   parseRoutingText,
   routingDraftErrors as collectRoutingDraftErrors,
 } from './routing-text.ts'
@@ -310,11 +311,15 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     // Only a clean parse reaches the config; the draft keeps the raw text so
     // the user sees the broken line and Save stays disabled until it parses.
     if (parsed.errors.length > 0) return
+    const normalizedText = text.replace(/\r\n/gu, '\n')
     setConfig((prev: any) => {
       if (!prev) return prev
       const models = prev.models && typeof prev.models === 'object' && !Array.isArray(prev.models) ? prev.models : {}
       if (!Object.hasOwn(models, name)) return prev
-      return { ...prev, models: { ...models, [name]: { ...models[name], entries: parsed.entries } } }
+      const nextRoute: Record<string, any> = { ...models[name], entries: parsed.entries }
+      if (hasRoutingComments(normalizedText)) nextRoute.ruleText = normalizedText
+      else delete nextRoute.ruleText
+      return { ...prev, models: { ...models, [name]: nextRoute } }
     })
   }
 

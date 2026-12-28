@@ -38,8 +38,10 @@ const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
 const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
 // Routing windows are always evaluated in Beijing time (`ROUTING_TIME_ZONE` in
-// `lib/model-router.js`).
-const MODEL_FIELDS = Object.freeze(['entries'])
+// `lib/model-router.js`). Optional `ruleText` preserves `#` comments in the UI
+// without affecting runtime routing (which reads `entries` only).
+const MODEL_FIELDS = Object.freeze(['entries', 'ruleText'])
+const MAX_RULE_TEXT_CHARS = 65536
 const ENTRY_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'days', 'windows'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
@@ -285,6 +287,13 @@ function validateModelEntry(key, raw) {
   const firstAlwaysAvailable = model.entries.findIndex(isAlwaysAvailableEntry)
   if (!model.entries.slice(firstAlwaysAvailable).every(isAlwaysAvailableEntry)) {
     throw new TypeError(`easydev config ${label}.entries must list all time-windowed entries before the first always-available entry`)
+  }
+  if (raw.ruleText !== undefined) {
+    if (typeof raw.ruleText !== 'string' || raw.ruleText.includes('\0') || raw.ruleText.length > MAX_RULE_TEXT_CHARS) {
+      throw new TypeError(`easydev config ${label}.ruleText must be a NUL-free string of at most ${MAX_RULE_TEXT_CHARS} chars`)
+    }
+    const normalizedRuleText = raw.ruleText.replace(/\r\n/gu, '\n')
+    if (normalizedRuleText.length > 0) model.ruleText = normalizedRuleText
   }
   return Object.freeze(model)
 }

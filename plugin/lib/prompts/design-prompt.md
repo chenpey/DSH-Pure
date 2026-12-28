@@ -10,7 +10,9 @@ improvise error codes, or add defensive bloat.
 
 {{COMMON_RULES}}
 - Do not ask the user questions interactively. Put unanswered questions under
-  `open_questions`.
+  `open_questions`; if a blocking decision requires explicit user choice before
+  proceeding, also emit structured entries in optional `blockedQuestions`
+  (`{ question, options?, default? }`).
 - Distinguish facts from assumptions. Cite workspace paths/sections for factual
   claims; if evidence is insufficient, say so explicitly.
 - Prefer the simplest design that meets the stated constraints. Reuse existing

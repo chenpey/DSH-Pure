@@ -173,6 +173,19 @@ export function parseRoutingText(text: string): { entries: RouteEntryConfig[]; e
  * non-default effort is appended, and `totalTimeoutSec` is written only for the
  * slug-carrying provider and only when it differs from the Host default (1200).
  */
+/** True when the rule text contains at least one `#` comment line to preserve across save/reload. */
+export function hasRoutingComments(text: string): boolean {
+  return String(text ?? '').split(/\r?\n/u).some(line => line.trim().startsWith('#'))
+}
+
+/** Prefer the stored `ruleText` (preserving `#` comments) over canonical `formatRoutingEntries(entries)`. */
+export function routeRuleText(route: any): string {
+  if (route && typeof route === 'object' && typeof route.ruleText === 'string' && route.ruleText.length > 0) {
+    return route.ruleText
+  }
+  return formatRoutingEntries(Array.isArray(route?.entries) ? route.entries : [])
+}
+
 export function formatRoutingEntries(entries: RouteEntryConfig[]): string {
   const list = Array.isArray(entries) ? entries : []
   return list.map(entry => {
@@ -245,13 +258,16 @@ export function applyStagedPicks(
     if (lines.length === 0) continue
     const current = Object.hasOwn(nextDrafts, name)
       ? nextDrafts[name]
-      : formatRoutingEntries(safeModels[name]?.entries ?? [])
+      : routeRuleText(safeModels[name])
     const merged = insertRoutingLines(current, lines)
     if (merged === current) continue
     const parsed = parseRoutingText(merged)
     if (parsed.errors.length > 0) continue
     setOwn(nextDrafts, name, merged)
-    setOwn(nextModels, name, { ...safeModels[name], entries: parsed.entries })
+    const nextRoute: Record<string, any> = { ...safeModels[name], entries: parsed.entries }
+    if (hasRoutingComments(merged)) nextRoute.ruleText = merged
+    else delete nextRoute.ruleText
+    setOwn(nextModels, name, nextRoute)
     applied.push(name)
   }
   return { drafts: nextDrafts, models: nextModels, applied }

@@ -470,7 +470,7 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
 
-test('agy session panel lists runs with a running-only 4s poll and keeps the run fields reachable', () => {
+test('agy session panel lists runs with a running-only 5s poll and keeps the run fields reachable', () => {
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
   const panel = readFileSync(join(ROOT, 'client', 'AgyRunsPanel.tsx'), 'utf8')
@@ -497,9 +497,9 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
   }
 
   for (const [name, text] of [['AgyRunsPanel.tsx', panel], ['bundle.js', bundle]]) {
-    // Poll only while something is in flight, every 4 seconds (esbuild may
-    // print the literal as `4e3` in the generated bundle).
-    assert.match(text, /POLL_INTERVAL_MS = (?:4000|4e3)/u)
+    // Poll only while something is in flight, every 5 seconds (esbuild may
+    // print the literal as `5e3` in the generated bundle).
+    assert.match(text, /POLL_INTERVAL_MS = (?:5000|5e3)/u)
     assert.match(text, /setInterval\(\(\) => \{\s*\n?\s*refresh\(true\)/u)
     assert.match(text, /if \(!hasRunning\) return/u)
     assert.match(text, /\[hasRunning, refresh\]/u)
@@ -517,7 +517,7 @@ test('agy session panel lists runs with a running-only 4s poll and keeps the run
       '摘要已截断',
       '缺少会话 ID，无法读取 Agy 运行。',
       'Agy 运行源不可用（预设未加载或正在重载）。',
-      '会话级 · 有在途运行时每 4 秒刷新，全部结束后自动停止',
+      '会话级 · 有在途运行时每 5 秒刷新，全部结束后自动停止',
     ]) {
       assert.ok(text.includes(marker), `${name} must carry ${marker}`)
     }
@@ -1205,7 +1205,7 @@ test('client model routing: auto provider switch, models save payload and routin
   )
   assert.match(
     messagesOf({ 'm-a': { timeZone: 'Asia/Shanghai', entries: [alwaysAvailable] } }).join(),
-    /路由「m-a」含未知字段「timeZone」（只支持 entries；时间固定北京时间，已退役的 timeZone 请删除）/u,
+    /路由「m-a」含未知字段「timeZone」（只支持 entries \/ ruleText；时间固定北京时间，已退役的 timeZone 请删除）/u,
   )
   assert.deepEqual(messagesOf({ 'm-a': { entries: [alwaysAvailable] } }), [], 'a valid route carries only entries')
   assert.match(entryMessages, /条目 1 不是 agy 条目，不能设置 totalTimeoutSec/u)
@@ -1811,4 +1811,89 @@ test('client routing-text: a staged 「添加条目」 pick reaches the saved ru
   assert.deepEqual(routingDraftErrors({ gone: '1 *', 'kimi-k3.2-flash': formatRoutingEntries(models['kimi-k3.2-flash'].entries) }, models), [])
   assert.deepEqual(routingDraftErrors({}, models), [])
   assert.deepEqual(routingDraftErrors({ x: '1 *' }, null), [])
+})
+
+test('routing # comment lines persist in ruleText while staying ignored at runtime', async () => {
+  const { normalizeEasyDevConfig } = await import('../plugin/config.js')
+  const { validateLogicalModels } = await import('../client/dsh-model-helpers.ts')
+  const { hasRoutingComments, routeRuleText, applyStagedPicks } = await import('../client/routing-text.ts')
+
+  const commentedText = [
+    '# 1-5 09:00-12:00,14:00-18:00 magpie/opendesign/deepseek-v4.1-flash-1214',
+    '1-5 12:00-14:00,18:00-09:00 magpie/opencode-go/deepseek-v4.1-flash',
+    '6-7 * magpie/opencode-go/deepseek-v4.1-flash',
+    '* * deepseek-account/deepseek-flash',
+  ].join('\n')
+
+  assert.equal(hasRoutingComments(commentedText), true)
+  assert.equal(hasRoutingComments('* * deepseek-account/deepseek-flash'), false)
+
+  const route = {
+    entries: [
+      { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash', days: [1, 2, 3, 4, 5], windows: [['12:00', '14:00'], ['18:00', '09:00']] },
+      { provider: 'magpie', model: 'opencode-go/deepseek-v4.1-flash', days: [6, 7] },
+      { provider: 'deepseek-account', model: 'deepseek-flash' },
+    ],
+    ruleText: commentedText,
+  }
+  assert.deepEqual(validateLogicalModels({ r: route }), [])
+  const normalized = normalizeEasyDevConfig({ models: { r: route } })
+  assert.equal(normalized.models.r.ruleText, commentedText)
+  assert.equal(normalized.models.r.entries.length, 3)
+  assert.equal(routeRuleText(normalized.models.r), commentedText)
+
+  const merged = applyStagedPicks({ r: normalized.models.r }, {}, { r: '* * magpie/fallback' })
+  assert.equal(hasRoutingComments(merged.models.r.ruleText), true)
+  assert.ok(merged.models.r.ruleText.includes('# 1-5 09:00-12:00,14:00-18:00 magpie/opendesign/deepseek-v4.1-flash-1214'))
+  assert.equal(merged.models.r.entries.length, 4)
+})
+
+test('P0 contracts: runner capabilities, preDevSnapshot, blockedQuestions, friction summary and cross-file lock', async () => {
+  const { RUNNER_CAPABILITIES, ROLE_TOOL_ALLOWLISTS } = await import('../plugin/lib/delegation-boundary.js')
+  const { capturePreDevSnapshot } = await import('../plugin/lib/git-snapshot.js')
+  const { createAuditLog } = await import('../plugin/lib/audit-log.js')
+
+  assert.ok(RUNNER_CAPABILITIES.dsh_subagent && RUNNER_CAPABILITIES.agy)
+  assert.equal(RUNNER_CAPABILITIES.agy.resumeMechanism, 'acp_session_resume_or_load')
+  assert.equal(await capturePreDevSnapshot('/nonexistent/easydev-path-for-test'), null)
+
+  const log = createAuditLog()
+  const ev = log.recordDispatch({
+    sessionId: 's1',
+    dispatchId: 'child-1',
+    trigger: 'delegation',
+    role: 'dev',
+    provider: 'dsh_subagent',
+    model: 'inherit',
+    preDevSnapshot: { kind: 'head', ref: 'abc1234', head: 'abc1234', dirty: false },
+  })
+  assert.equal(ev.kind, 'dispatch')
+  assert.equal(ev.dispatchId, 'child-1')
+  assert.equal(ev.trigger, 'delegation')
+  assert.equal(ev.preDevSnapshot?.ref, 'abc1234')
+
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  const agyPanel = readFileSync(join(ROOT, 'client', 'AgyRunsPanel.tsx'), 'utf8')
+  const auditPanel = readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8')
+  const spec = readFileSync(join(ROOT, 'SpecDesign.md'), 'utf8')
+  const rolesDoc = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'roles.md'), 'utf8')
+  const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+
+  for (const [name, text] of [['AgyRunsPanel.tsx', agyPanel], ['bundle.js', bundle]]) {
+    assert.ok(text.includes('可续聊'), `${name} must render 可续聊 badge`)
+    assert.ok(text.includes('续聊方式'), `${name} must render 续聊方式 detail`)
+    assert.ok(text.includes('待决策问题'), `${name} must render 待决策问题 detail`)
+  }
+  for (const [name, text] of [['ContextAuditPanel.tsx', auditPanel], ['bundle.js', bundle]]) {
+    assert.ok(text.includes('摩擦与异常摘要'), `${name} must render 摩擦与异常摘要 section`)
+    assert.ok(text.includes('路由故障转移'), `${name} must render 路由故障转移 metric`)
+  }
+  assert.ok(spec.includes('### 4.1 Runner 能力矩阵与 Enforced vs Told 治理清单'))
+  assert.ok(spec.includes('不可信数据'))
+
+  // Cross-file consistency lock across cordis.patch.yml, delegation-boundary.js and roles.md.
+  for (const role of Object.keys(ROLE_TOOL_ALLOWLISTS)) {
+    assert.ok(rolesDoc.includes(role), `roles.md should document role ${role}`)
+  }
+  assert.ok(yaml.includes('delegate_review') && yaml.includes('delegate_dev') && yaml.includes('delegate_design'))
 })

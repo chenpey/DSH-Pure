@@ -2,6 +2,21 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.32.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.31.0→0.32.0。无破坏性变更（无工具移除、无既有配置/RPC 契约破坏；新增字段与工具均可选/隔离授予）：`delegate_review` 自动附带只读脱敏 Git Diff 快照（方案 A），新增只读无 shell 工具 `easydev_git_read`（方案 B，仅授予 review 三档角色），同步加固全部 git 调用与敏感路径/临时目录边界；另新增审计摩擦摘要、模型路由 `ruleText` 注释保留、`blockedQuestions` 结构化待决策问题、agy 续聊信息展示与 5s 轮询。
+
+- **审查自动 Diff 快照（方案 A）**（`plugin/lib/git-snapshot.js`、`plugin/role-delegation.js`、`plugin/lib/role-prompt.js`、`plugin/lib/{dsh-subagent-provider,agy-subagent-provider,agy-provider}.js`）：`delegate_review`（`dev`/`standalone`/省略 stage，以及显式传 `baseRef` 的 `design`）按「显式 `baseRef` > 同会话最近 `delegate_dev` 前置快照 > HEAD」选择基线并自动捕获脱敏快照；≤16 KiB 内联，超限落盘 `mkdtemp` 0700 目录内 0600 文件（24 小时惰性清理，`lstat`+uid 校验），落盘路径仅对该文件本体经 `extraReadRoots` 放行给 agy；DSH 路径以随机 nonce 围栏 + 围栏加宽隔离不可信仓库内容；显式 `baseRef` 不可解析返回 `BASE_REF_UNRESOLVED` 拒绝派发；捕获步骤失败标记 `degraded` 并在简报明示，不再把失败折叠成「无改动」。
+- **只读无 shell 工具 `easydev_git_read`（方案 B）**（`plugin/lib/git-snapshot.js`、`plugin/lib/delegation-boundary.js`、`plugin/role-delegation.js`）：支持 `status | diff | show | log | blame`；严格校验安全 ref/range 与工作区路径（拒绝 pathspec 魔术语法 `:`/`:(` 与通配符 `*?[]`，经 `resolveRealWithTail` + `isSensitivePath` 拦截，固定经 `--` 传参）；输出 `1024..65536` 字节截断与 fail-closed 脱敏（含 stderr）；仅加入 `REVIEW_ALLOWLIST`（`review`/`designReview`/`standaloneReview`），主会话工具面与其它角色不含。
+- **git 调用加固与快照方式变更**（`plugin/lib/git-snapshot.js`）：全部 `execFile('git', ...)` 前置 `SAFE_GIT_GLOBAL_ARGS`（`--no-pager`、`-c core.fsmonitor=false`、`-c diff.external=`、`-c core.hooksPath=<null>`）；`diff`/`show` 追加 `--no-ext-diff --no-textconv`、`blame` 追加 `--no-textconv`、`status` 追加 `--no-optional-locks`；`diff`/`show`/`log` 无条件附加由规则包派生的 `SENSITIVE_DIFF_EXCLUDES`（`.env*`、凭据目录、`.config/gh|gcloud`、`.git`，`icase`）；`capturePreDevSnapshot` 不再调用 `git stash create`（避免仓库可控 `filter.<driver>.clean` 执行），改为 HEAD + dirty 锚点。
+- **审计与面板**（`plugin/lib/audit-log.js`、`plugin/lib/audit-aggregator.js`、`client/ContextAuditPanel.tsx`、`client/AgyRunsPanel.tsx`、`client/bundle.js`）：审计聚合新增 `friction`（guard deny/waive、agy 工具/权限拒绝、路由故障转移、低缓存命中角色）、`hasDevWithoutReview`、`delegationsTruncated`；`dispatchId`/`trigger`/`preDevSnapshot` 留痕；agy 面板展示可续聊 / 续聊方式 / 待决策问题，轮询间隔 4s→5s。
+- **模型路由配置**（`plugin/config.js`、`client/*`）：模型条目新增可选 `ruleText` 保留 `#` 注释（运行期路由仍只读 `entries`；Host 校验 NUL、≤65536 字符并归一 CRLF→LF）。
+- **提示词与 schema**（`plugin/lib/prompts/{review,design}.{prompt.md,schema.json}`）：新增可选 `blockedQuestions`（design 与 review）及 `reachability` / `e2eImpact` / `specScope`（review）。
+- **文档**：`SpecDesign.md` 新增 §4.1 Runner 能力矩阵与 Enforced/Told 治理清单，§3.1 校准主会话工具面（`easydev_git_read` 仅在 review 角色白名单）、自动 Diff 快照与只读工具说明；`skills/easydev/references/roles.md`、`README.md` 同步。
+- **独立审查**：多轮独立只读静态审查（4 分片 → 2 分片 → 单分片合并终审）；P1/P2 全部关闭，终审 P0/P1/P2 = 0；剩余 3 条 P3（主会话工具面文档失真、快照捕获失败静默为空、`roles.md` 弱断言）已在本版修复并补回归测试。
+- **版本**：`package.json`（0.31.0→0.32.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`npm test` 509 项全部通过；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 7 项通过（本机未安装 pytest，按 stdlib 直接调用）。
+
 ## 0.31.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.30.4→0.31.0。无破坏性变更（无工具移除、无配置 schema/RPC 契约破坏）：新增会话审计 `byRole` 缓存 token 聚合与面板缓存命中率展示，`wait_agent` 对在途 `agy` 运行的默认等待由 30s 提升至 180s，并按工作流阶段澄清 `delegate_review` 三档路由口径；同步重组根 `README.md`。

@@ -122,6 +122,23 @@
       "type": "array",
       "items": { "type": "string" }
     },
+    "blockedQuestions": {
+      "type": "array",
+      "description": "Optional structured blocking decisions requiring human input before proceeding.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["question"],
+        "properties": {
+          "question": { "type": "string" },
+          "options": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "default": { "type": "string" }
+        }
+      }
+    },
     "references": {
       "type": "array",
       "items": {

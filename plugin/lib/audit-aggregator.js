@@ -436,6 +436,40 @@ export function createAuditAggregator(ctx, internals = {}) {
         const hasDevWithoutReview = latestDevs.length > 0
           && latestDevs.some(delegation => !completedReviews.some(review => reviewCovers(review, delegation)))
 
+        const auditLog = getService(ctx, 'easydevAuditLog')
+        let logSummary = null
+        if (auditLog && typeof auditLog.summarize === 'function') {
+          try { logSummary = auditLog.summarize(sessionId) } catch { logSummary = null }
+        }
+        const agyToolDenied = agyRuns.filter(r => r.errorCode === 'AGY_TOOL_DENIED').length
+        const agyDeniedPermissions = agyRuns.reduce((sum, r) => sum + safeNumber(r.deniedPermissionCount), 0)
+        const guardDeny = safeNumber(logSummary?.guard?.deny)
+        const guardWaive = safeNumber(logSummary?.guard?.waive)
+        const routingFailovers = safeNumber(logSummary?.routing?.failovers)
+        const lowCacheHitRoles = Object.entries(roleStats)
+          .filter(([, stats]) => {
+            const totalInput = safeNumber(stats.inputTokens) + safeNumber(stats.cachedInputTokens) + safeNumber(stats.cacheWriteTokens)
+            return totalInput >= 4000 && (safeNumber(stats.cachedInputTokens) / totalInput) < 0.2
+          })
+          .map(([role]) => role)
+          .slice(0, 5)
+        const hasFriction = agyToolDenied > 0
+          || agyDeniedPermissions > 0
+          || guardDeny > 0
+          || guardWaive > 0
+          || routingFailovers > 0
+          || lowCacheHitRoles.length > 0
+        const friction = hasFriction
+          ? {
+              agyToolDenied,
+              agyDeniedPermissions,
+              guardDeny,
+              guardWaive,
+              routingFailovers,
+              ...(lowCacheHitRoles.length > 0 ? { lowCacheHitRoles } : {}),
+            }
+          : null
+
         const audit = {
           sessionId,
           mainSessionMissing: !session,
@@ -448,6 +482,7 @@ export function createAuditAggregator(ctx, internals = {}) {
           agy: agySummary,
           delegations,
           hasDevWithoutReview,
+          ...(friction ? { friction } : {}),
         }
 
         // Enforce compact payload. Only rendered fields are shipped, so the
@@ -458,6 +493,10 @@ export function createAuditAggregator(ctx, internals = {}) {
         if (bytes > budget && audit.delegations.length > 0) {
           audit.delegations = []
           audit.delegationsTruncated = true
+          bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
+        }
+        if (bytes > budget && audit.friction?.lowCacheHitRoles) {
+          delete audit.friction.lowCacheHitRoles
           bytes = Buffer.byteLength(JSON.stringify(audit), 'utf8')
         }
         if (bytes > MAX_PAYLOAD_BYTES) {

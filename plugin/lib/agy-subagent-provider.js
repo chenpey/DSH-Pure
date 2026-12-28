@@ -57,8 +57,14 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     agyBin,
     clientFactory,
     readOnlySandboxFor: ({ role }) => roleCapabilities(role).readOnlySandbox,
-    permissionPolicyFor: ({ role, cwd, writeSet }) => {
+    permissionPolicyFor: ({ role, cwd, writeSet, extraReadRoots = [] }) => {
       const { canWrite, canShell, readOnlySandbox } = roleCapabilities(role)
+      const roots = [BUNDLED_SKILLS_ROOT]
+      if (Array.isArray(extraReadRoots)) {
+        for (const root of extraReadRoots) {
+          if (typeof root === 'string' && root.trim() !== '') roots.push(root)
+        }
+      }
       return buildAgyPermissionPolicy({
         cwd,
         canWrite,
@@ -66,7 +72,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
         writeSet,
         commandCheck: checkCommand,
         readOnlySandbox,
-        extraReadRoots: [BUNDLED_SKILLS_ROOT],
+        extraReadRoots: roots,
       })
     },
     makeToolError,
@@ -84,7 +90,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
 
   const parentSessionIdOf = agent => agent?.session?.id ?? agent?.id
 
-  const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null) => {
+  const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null, extra = {}) => {
     void signal
     const scope = resolveDelegationScope(agent, role, args)
     if (!scope.ok) {
@@ -94,7 +100,14 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     if (!rawPromptText.trim()) {
       return makeToolError(`${roleToolLabel(role)} requires a non-empty prompt`, 'INVALID_ARGS')
     }
-    const promptText = composeAgyPrompt({ role, promptText: rawPromptText, specRef: scope.specRef, writeSet: scope.writeSet })
+    const reviewDiff = extra?.reviewDiff ?? null
+    const promptText = composeAgyPrompt({
+      role,
+      promptText: rawPromptText,
+      specRef: scope.specRef,
+      writeSet: scope.writeSet,
+      reviewDiff,
+    })
     const mode = role === 'design' ? 'design' : (REVIEW_ROLES.has(role) ? 'review' : role)
     return agy.dispatchAgy({
       agent,
@@ -107,6 +120,8 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
       writeSet: scope.writeSet,
       hasSpecRef: scope.specRef !== '',
       onHandleRegistered,
+      preDevSnapshot: extra?.preDevSnapshot ?? null,
+      reviewDiff,
     })
   }
 

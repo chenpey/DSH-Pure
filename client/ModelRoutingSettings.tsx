@@ -49,7 +49,7 @@ import {
   type RoutingIssue,
   type RoutingProviderOption,
 } from './dsh-model-helpers.ts'
-import { formatRoutingEntries, insertRoutingLines, parseRoutingText, routingLineKey, routingLineKeySet } from './routing-text.ts'
+import { formatRoutingEntries, insertRoutingLines, parseRoutingText, routeRuleText, routingLineKey, routingLineKeySet } from './routing-text.ts'
 import { discountPresetFor, routingEntriesForModel } from './provider-discounts.ts'
 import { roleLabel } from './role-meta.ts'
 import type { LogicalModelsConfig, RouteEntryConfig, RoleRoutingSummary } from './types.ts'
@@ -198,7 +198,7 @@ function RouteCard({
   useEffect(() => { setPickProvider(''); setPickModel(''); setPickStaged(false) }, [pickEpoch])
   const current = entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : {}
   const entries: RouteEntryConfig[] = Array.isArray(current.entries) ? current.entries : []
-  const ruleText = drafts[name] ?? formatRoutingEntries(entries)
+  const ruleText = drafts[name] ?? routeRuleText(current)
   const ruleErrors = parseRoutingText(ruleText).errors
   const writable = providerOptions.flatMap(option => option.models.map(item => `${option.provider}/${item.model}`))
   const pickedProvider = providerOptions.find(option => option.provider === pickProvider)

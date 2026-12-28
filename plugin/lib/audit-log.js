@@ -2,10 +2,11 @@
  * Lightweight append-only JSONL audit & routing telemetry log
  * (`plugin/lib/audit-log.js`).
  *
- * Records two event kinds without ever persisting raw prompts, file contents,
+ * Records three event kinds without ever persisting raw prompts, file contents,
  * or secret values:
- *  - `guard`:   `{ ts, kind: 'guard', sessionId, tool, action, ruleId, summary }`
- *  - `routing`: `{ ts, kind: 'routing', sessionId, role, logicalModel, attempts, resolved, failoverCount, totalLatencyMs, status }`
+ *  - `guard`:    `{ ts, kind: 'guard', sessionId, dispatchId?, trigger?, tool, action, ruleId, summary }`
+ *  - `routing`:  `{ ts, kind: 'routing', sessionId, dispatchId?, trigger?, role, logicalModel, attempts, resolved, failoverCount, totalLatencyMs, status }`
+ *  - `dispatch`: `{ ts, kind: 'dispatch', sessionId, dispatchId, trigger, role, provider, model, preDevSnapshot? }`
  *
  * Keeps an in-memory ring buffer (default 200 events) for zero-IO inspection
  * and optionally appends to a rotated JSONL file on disk (best-effort: disk
@@ -34,11 +35,37 @@ function truncateSummary(text) {
     : singleLine
 }
 
+const VALID_TRIGGERS = new Set(['user', 'delegation', 'followup', 'recovery'])
+
+function sanitizeAttribution(raw) {
+  const out = {}
+  if (typeof raw?.dispatchId === 'string' && raw.dispatchId.trim() !== '') {
+    out.dispatchId = raw.dispatchId.trim().slice(0, 128)
+  }
+  if (typeof raw?.trigger === 'string' && VALID_TRIGGERS.has(raw.trigger)) {
+    out.trigger = raw.trigger
+  }
+  return out
+}
+
+function sanitizeSnapshot(raw) {
+  if (!raw || typeof raw !== 'object') return null
+  const ref = typeof raw.ref === 'string' && raw.ref.trim() !== '' ? raw.ref.trim().slice(0, 64) : null
+  if (!ref) return null
+  return {
+    kind: raw.kind === 'stash_commit' ? 'stash_commit' : 'head',
+    ref,
+    ...(typeof raw.head === 'string' && raw.head.trim() !== '' ? { head: raw.head.trim().slice(0, 64) } : {}),
+    dirty: raw.dirty === true,
+  }
+}
+
 function sanitizeGuardEvent(raw, nowMs) {
   return {
     ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
     kind: 'guard',
     sessionId: typeof raw?.sessionId === 'string' && raw.sessionId ? raw.sessionId : null,
+    ...sanitizeAttribution(raw),
     tool: typeof raw?.tool === 'string' ? raw.tool : 'unknown',
     action: raw?.action === 'deny' || raw?.action === 'withhold' || raw?.action === 'redact' || raw?.action === 'waive' ? raw.action : 'deny',
     ruleId: typeof raw?.ruleId === 'string' && raw.ruleId ? raw.ruleId : 'unknown',
@@ -66,6 +93,7 @@ function sanitizeRoutingEvent(raw, nowMs) {
     ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
     kind: 'routing',
     sessionId: typeof raw?.sessionId === 'string' && raw.sessionId ? raw.sessionId : null,
+    ...sanitizeAttribution(raw),
     role: typeof raw?.role === 'string' ? raw.role : 'unknown',
     logicalModel: typeof raw?.logicalModel === 'string' ? raw.logicalModel : '',
     attempts,
@@ -75,6 +103,21 @@ function sanitizeRoutingEvent(raw, nowMs) {
       ? Math.max(0, Math.round(raw.totalLatencyMs))
       : 0,
     status: raw?.status === 'ok' ? 'ok' : 'error',
+  }
+}
+
+function sanitizeDispatchEvent(raw, nowMs) {
+  const preDevSnapshot = sanitizeSnapshot(raw?.preDevSnapshot)
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'dispatch',
+    sessionId: typeof raw?.sessionId === 'string' && raw.sessionId ? raw.sessionId : null,
+    dispatchId: typeof raw?.dispatchId === 'string' && raw.dispatchId.trim() !== '' ? raw.dispatchId.trim().slice(0, 128) : null,
+    trigger: typeof raw?.trigger === 'string' && VALID_TRIGGERS.has(raw.trigger) ? raw.trigger : 'delegation',
+    role: typeof raw?.role === 'string' ? raw.role : 'unknown',
+    provider: typeof raw?.provider === 'string' ? raw.provider : 'unknown',
+    model: typeof raw?.model === 'string' ? raw.model : '',
+    ...(preDevSnapshot ? { preDevSnapshot } : {}),
   }
 }
 
@@ -128,7 +171,7 @@ export function createAuditLog(options = {}) {
     const ts = now()
     const event = raw?.kind === 'routing'
       ? sanitizeRoutingEvent(raw, ts)
-      : sanitizeGuardEvent(raw, ts)
+      : (raw?.kind === 'dispatch' ? sanitizeDispatchEvent(raw, ts) : sanitizeGuardEvent(raw, ts))
     ring.push(event)
     if (ring.length > ringCapacity) ring.shift()
     writeLine(JSON.stringify(event))
@@ -137,6 +180,7 @@ export function createAuditLog(options = {}) {
 
   const recordGuard = raw => record({ ...raw, kind: 'guard' })
   const recordRouting = raw => record({ ...raw, kind: 'routing' })
+  const recordDispatch = raw => record({ ...raw, kind: 'dispatch' })
 
   const recent = ({ sessionId = null, kind = null, limit = 50 } = {}) => {
     const filtered = ring.filter(ev =>
@@ -179,6 +223,7 @@ export function createAuditLog(options = {}) {
     record,
     recordGuard,
     recordRouting,
+    recordDispatch,
     recent,
     summarize,
     clear,

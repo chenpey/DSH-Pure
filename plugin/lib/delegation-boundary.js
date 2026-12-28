@@ -3,7 +3,7 @@
  *
  * Everything here is pure: role tables, argument validation (workspace `cwd`,
  * `writeSet`, `specRef`), the discriminated role-config → DSH/Host option
- * mapping, tool result envelopes, and the 6 tool definitions. No service
+ * mapping, tool result envelopes, and the 7 tool definitions. No service
  * access, no locks, no handles — so both providers
  * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
@@ -13,7 +13,7 @@ import { REVIEW_STAGE_ROLES, ROLES } from '../config.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { normalizeSpecRef } from './role-prompt.js'
 
-const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep'])
+const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_git_read'])
 export const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
@@ -26,6 +26,31 @@ export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   designReview: REVIEW_ALLOWLIST,
   standaloneReview: REVIEW_ALLOWLIST,
   research: Object.freeze(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch']),
+})
+
+/**
+ * Concise capability matrix contrasting EasyDev's two execution runners.
+ * Used for contract verification and documentation alignment.
+ */
+export const RUNNER_CAPABILITIES = Object.freeze({
+  dsh_subagent: Object.freeze({
+    resumable: true,
+    resumeMechanism: 'dsh_session_message',
+    streamProgress: false,
+    permissionBoundary: 'tools.restrict + pre-execute writeSet',
+    readOnlySandbox: 'host_sandbox',
+    structuredOutput: false,
+    isolatedProcess: false,
+  }),
+  agy: Object.freeze({
+    resumable: true,
+    resumeMechanism: 'acp_session_resume_or_load',
+    streamProgress: true,
+    permissionBoundary: 'acp_request_permission + readonly-shell + writeSet',
+    readOnlySandbox: 'macos_seatbelt_plus_allowlist',
+    structuredOutput: true,
+    isolatedProcess: true,
+  }),
 })
 
 // Single role metadata table: childId slug and model-facing label per profile.
@@ -289,7 +314,8 @@ export function canonicalToolValue(result) {
 }
 
 /**
- * Build the 6 `tools.register()` definitions (5 role tools + easydev_get_config).
+ * Build the 7 `tools.register()` definitions (5 role tools + easydev_get_config
+ * + easydev_git_read).
  * Subagent lifecycle control (`wait_agent` / `send_message` / `interrupt_agent` /
  * `list_agents`) is unified across DSH and agy via `unified-control.js`.
  * Pure envelope construction: every `execute` forwards to the injected
@@ -337,6 +363,10 @@ export function buildDelegationTools(delegation) {
         type: 'string',
         description: 'Optional frozen-spec path/identifier: prepended to the review prompt; agy reviews also report machine-counted outOfSpecCount.',
       }
+      properties.baseRef = {
+        type: 'string',
+        description: 'Optional safe git ref (e.g. HEAD, main, commit SHA) used as baseline for the auto-captured read-only diff snapshot. Defaults to the latest delegate_dev preDevSnapshot (for stage:"dev") or HEAD.',
+      }
     }
     definitions.push({
       name: toolName,
@@ -366,6 +396,76 @@ export function buildDelegationTools(delegation) {
     },
     output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async () => canonicalToolValue(delegation.handleGetConfig()),
+  })
+
+  definitions.push({
+    name: 'easydev_git_read',
+    description: 'Read-only, shell-free git inspection (status, diff, show, log, blame) for review and verification. Paths are strictly confined to the active workspace, refs are validated against flag injection, and all output is redacted and size-bounded.',
+    parameters: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['status', 'diff', 'show', 'log', 'blame'],
+          description: 'Read-only git operation to execute.',
+        },
+        ref: {
+          type: 'string',
+          description: 'Optional safe git ref (or a..b / a...b range for diff/log).',
+        },
+        baseRef: {
+          type: 'string',
+          description: 'Optional base git ref for diff (cannot be combined with ref).',
+        },
+        targetRef: {
+          type: 'string',
+          description: 'Optional target git ref for diff (cannot be combined with ref).',
+        },
+        path: {
+          type: 'string',
+          description: 'Workspace-relative file or directory path (required for blame; no pathspec magic or wildcards).',
+        },
+        cwd: {
+          type: 'string',
+          description: 'Optional workspace-relative subdirectory inside the session workspace.',
+        },
+        staged: {
+          type: 'boolean',
+          description: 'For diff: inspect staged (--cached) changes.',
+        },
+        statOnly: {
+          type: 'boolean',
+          description: 'For diff/show: return --stat summary only.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 50,
+          description: 'For log: maximum commit count (1..50, default 20).',
+        },
+        startLine: {
+          type: 'integer',
+          minimum: 1,
+          description: 'For blame: 1-based start line (max 200-line span).',
+        },
+        endLine: {
+          type: 'integer',
+          minimum: 1,
+          description: 'For blame: 1-based inclusive end line (max 200-line span).',
+        },
+        maxBytes: {
+          type: 'integer',
+          minimum: 1024,
+          maximum: 65536,
+          description: 'Maximum UTF-8 bytes to return (1024..65536, default 32768).',
+        },
+      },
+    },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
+    execute: async (args, execCtx) => canonicalToolValue(
+      await delegation.handleGitRead(execCtx?.agent, args),
+    ),
   })
 
   return definitions

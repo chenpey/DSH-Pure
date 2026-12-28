@@ -4,7 +4,7 @@
  *
  * Three layers, deliberately separated:
  *  - `plugin/lib/delegation-boundary.js` — stateless boundary: role tables,
- *    argument validation, tool result envelopes and the 6 tool definitions;
+ *    argument validation, tool result envelopes and the 7 tool definitions;
  *  - `plugin/lib/dsh-subagent-provider.js` — DSH native subagent provider
  *    (`agent/created` truth table, `subagents.startActivation` dispatch);
  *  - `plugin/lib/agy-subagent-provider.js` — agy provider facade over the
@@ -34,6 +34,7 @@ import { createRouteBreaker } from './lib/route-breaker.js'
 import { registerAgyFeed } from './lib/agy-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
+import { capturePreDevSnapshot, captureReviewDiffSnapshot, executeGitRead, isSafeSingleGitRef } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
 
 export const name = 'easydev-role-delegation'
@@ -58,10 +59,14 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
   const routeBreaker = internals.routeBreaker ?? createRouteBreaker({ now })
   const canAttempt = typeof internals.canAttempt === 'function' ? internals.canAttempt : null
+  const snapshotFn = typeof internals.capturePreDevSnapshot === 'function' ? internals.capturePreDevSnapshot : capturePreDevSnapshot
+  const reviewDiffFn = typeof internals.captureReviewDiffSnapshot === 'function' ? internals.captureReviewDiffSnapshot : captureReviewDiffSnapshot
+  const gitReadFn = typeof internals.executeGitRead === 'function' ? internals.executeGitRead : executeGitRead
   const getAuditLog = () => internals.auditLog ?? getService(ctx, 'easydevAuditLog') ?? null
   const pendingDispatches = new Map()
   const pendingWriteSets = new Map()
   const dispatchLocks = new Map()
+  const latestPreDevSnapshots = new Map()
 
   const withDispatchLock = (sessionId, fn) => {
     const prev = dispatchLocks.get(sessionId) ?? Promise.resolve()
@@ -270,11 +275,33 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   // One dispatch attempt against one concrete binding (never `provider: 'auto'`).
-  const dispatchWithBinding = (agent, role, binding, args, signal, releasePending) => (
+  const dispatchWithBinding = (agent, role, binding, args, signal, releasePending, extra = {}) => (
     binding.provider === 'agy'
-      ? agy.dispatch(agent, role, binding, args, signal, releasePending)
-      : dsh.dispatch(agent, role, binding, args, signal, releasePending)
+      ? agy.dispatch(agent, role, binding, args, signal, releasePending, extra)
+      : dsh.dispatch(agent, role, binding, args, signal, releasePending, extra)
   )
+
+  const recordDispatchSuccess = ({ sessionId, result, role, provider, model, trigger = 'delegation', preDevSnapshot = null }) => {
+    if (!result || result.isError) return
+    if (role === 'dev' && preDevSnapshot) {
+      if (latestPreDevSnapshots.size >= 100 && !latestPreDevSnapshots.has(sessionId)) {
+        const oldestKey = latestPreDevSnapshots.keys().next().value
+        if (oldestKey !== undefined) latestPreDevSnapshots.delete(oldestKey)
+      }
+      latestPreDevSnapshots.set(sessionId, preDevSnapshot)
+    }
+    const val = result.value ?? {}
+    const dispatchId = val.runId ?? val.childId ?? val.agentId ?? null
+    getAuditLog()?.recordDispatch?.({
+      sessionId,
+      dispatchId,
+      trigger,
+      role,
+      provider: val.provider ?? provider,
+      model: val.model ?? model ?? '',
+      ...(preDevSnapshot ? { preDevSnapshot } : {}),
+    })
+  }
 
   const describeFailure = input => {
     if (input && typeof input === 'object') {
@@ -305,7 +332,7 @@ export function createRoleDelegation(ctx, internals = {}) {
    * cooling-down bindings (failing open when every candidate is cooling down),
    * and try up to `maxFailoverAttempts` bindings in configured order.
    */
-  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet) => {
+  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, preDevSnapshot = null, reviewDiff = null) => {
     const startedAt = now()
     const cfg = getConfig()
     const plan = resolveRouting({
@@ -370,15 +397,18 @@ export function createRoleDelegation(ctx, internals = {}) {
         return slotError
       }
       try {
-        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending)
+        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending, { preDevSnapshot, reviewDiff })
         const latencyMs = Math.max(0, now() - attemptStart)
         if (!result?.isError) {
           // For agy, settlement runs asynchronously and calls recordSuccess on actual
           // completion (avoids erasing a fast settle failure in a microtask race).
           if (binding.provider !== 'agy') routeBreaker.recordSuccess(binding)
           attempts.push({ provider: binding.provider, model: binding.model, outcome: 'ok', latencyMs })
+          const dispatchId = result.value?.runId ?? result.value?.childId ?? result.value?.agentId ?? null
           getAuditLog()?.recordRouting?.({
             sessionId: parentSessionId,
+            dispatchId,
+            trigger: 'delegation',
             role: effectiveRole,
             logicalModel: plan.trace.logicalModel,
             attempts,
@@ -386,6 +416,15 @@ export function createRoleDelegation(ctx, internals = {}) {
             failoverCount,
             totalLatencyMs: Math.max(0, now() - startedAt),
             status: 'ok',
+          })
+          recordDispatchSuccess({
+            sessionId: parentSessionId,
+            result,
+            role: effectiveRole,
+            provider: binding.provider,
+            model: binding.model,
+            trigger: 'delegation',
+            preDevSnapshot,
           })
           return result
         }
@@ -471,15 +510,64 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
 
     const incomingWriteSet = resolveIncomingWriteSet(agent, effectiveRole, args)
+    let preDevSnapshot = null
+    let reviewDiff = null
+    if (effectiveRole === 'dev') {
+      const scope = resolveDelegationScope(agent, effectiveRole, args)
+      if (scope.ok) {
+        try { preDevSnapshot = await snapshotFn(scope.cwd) } catch { preDevSnapshot = null }
+      }
+    } else if (REVIEW_ROLES.has(effectiveRole)) {
+      const rawBaseRef = args?.baseRef
+      const hasExplicitBaseRef = rawBaseRef !== undefined && rawBaseRef !== null && rawBaseRef !== ''
+      if (hasExplicitBaseRef && !isSafeSingleGitRef(rawBaseRef)) {
+        return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
+      }
+      if (effectiveRole !== 'designReview' || hasExplicitBaseRef) {
+        const scope = resolveDelegationScope(agent, effectiveRole, args)
+        if (scope.ok) {
+          const prevSnap = effectiveRole === 'review' ? latestPreDevSnapshots.get(parentSessionId) : null
+          const baseRef = hasExplicitBaseRef ? rawBaseRef.trim() : (prevSnap?.ref ?? 'HEAD')
+          const baseSource = hasExplicitBaseRef ? 'explicit' : (prevSnap?.ref ? 'preDevSnapshot' : 'HEAD')
+          try {
+            reviewDiff = await reviewDiffFn(scope.cwd, {
+              baseRef,
+              baseSource,
+              fallbackToHead: !hasExplicitBaseRef,
+              now,
+            })
+          } catch {
+            reviewDiff = null
+          }
+          if (hasExplicitBaseRef && (!reviewDiff || reviewDiff.unavailable === true)) {
+            return makeToolError(
+              reviewDiff?.reason ?? `delegate_review 指定的 baseRef "${baseRef}" 无法在当前仓库解析`,
+              reviewDiff?.code ?? 'BASE_REF_UNRESOLVED',
+            )
+          }
+          if (reviewDiff?.unavailable === true) reviewDiff = null
+        }
+      }
+    }
 
     if (roleCfg.provider === 'auto') {
-      return dispatchRoutedRole(agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet)
+      return dispatchRoutedRole(agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, preDevSnapshot, reviewDiff)
     }
 
     const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
     if (slotError) return slotError
     try {
-      return await dispatchWithBinding(agent, effectiveRole, roleCfg, args, signal, releasePending)
+      const result = await dispatchWithBinding(agent, effectiveRole, roleCfg, args, signal, releasePending, { preDevSnapshot, reviewDiff })
+      recordDispatchSuccess({
+        sessionId: parentSessionId,
+        result,
+        role: effectiveRole,
+        provider: roleCfg.provider,
+        model: roleCfg.model,
+        trigger: 'delegation',
+        preDevSnapshot,
+      })
+      return result
     } finally {
       releasePending?.()
     }
@@ -510,7 +598,16 @@ export function createRoleDelegation(ctx, internals = {}) {
     const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
     if (slotError) return slotError
     try {
-      return await agy.continue(agent, args, releasePending)
+      const result = await agy.continue(agent, args, releasePending)
+      recordDispatchSuccess({
+        sessionId: parentSessionId,
+        result,
+        role: result?.value?.role ?? 'unknown',
+        provider: 'agy',
+        model: result?.value?.model ?? '',
+        trigger: 'followup',
+      })
+      return result
     } finally {
       releasePending?.()
     }
@@ -533,12 +630,21 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
   }
 
+  const handleGitRead = async (agent, args) => {
+    const scope = resolveDelegationScope(agent, 'review', { cwd: args?.cwd })
+    if (!scope.ok) return makeToolError(scope.reason, scope.code)
+    const res = await gitReadFn(scope.cwd, args)
+    if (!res?.ok) return makeToolError(res?.reason ?? 'git read failed', res?.code ?? 'GIT_READ_FAILED')
+    return makeJsonToolResult(res)
+  }
+
   return {
     get activeHandles() { return getHandles() },
     routeBreaker,
     onAgentCreated: dsh.onAgentCreated,
     dispatchRole,
     handleGetConfig,
+    handleGitRead,
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
     handleAgyContinue,
@@ -582,7 +688,7 @@ export function apply(ctx) {
   const disposeUnifiedControlContent = ctx.on('tools/post-execute', createUnifiedControlContentMiddleware())
   if (typeof disposeUnifiedControlContent === 'function') disposers.push(disposeUnifiedControlContent)
 
-  // Register the 6 tools: 5 role delegation tools + easydev_get_config
+  // Register the 7 tools: 5 role delegation tools + easydev_get_config + easydev_git_read
   if (tools && typeof tools.register === 'function') {
     for (const definition of buildDelegationTools(delegation)) {
       disposers.push(tools.register(definition))

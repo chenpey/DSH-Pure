@@ -8,14 +8,14 @@
  *
  * Reads the read-only `agy/list` Host RPC and stays off the `/command` channel,
  * so it is neither logged nor blocked by a busy session. Polling is a light
- * 4s tick that only runs while at least one run is still in flight, so a fully
+ * 5s tick that only runs while at least one run is still in flight, so a fully
  * settled session stops polling on its own.
  */
 import React, { useState, useCallback, useEffect, useRef } from 'react'
-import type { AgyHistoryRow, AgyRunningRow, AgyRunsSnapshot, HostSettingsRpcClient } from './types.ts'
+import type { AgyHistoryRow, AgyRunningRow, AgyRunsSnapshot, BlockedQuestion, HostSettingsRpcClient } from './types.ts'
 import { roleLabel } from './role-meta.ts'
 
-const POLL_INTERVAL_MS = 4000
+const POLL_INTERVAL_MS = 5000
 
 const STATUS_TEXT: Record<string, string> = {
   running: '运行中',
@@ -65,6 +65,9 @@ interface AgyRowView {
   outputTruncated: boolean
   round: number | null
   continuedFrom: string | null
+  resumable: boolean
+  resumeMethod: string | null
+  blockedQuestions: BlockedQuestion[]
 }
 
 function runningRowView(row: AgyRunningRow): AgyRowView {
@@ -90,6 +93,9 @@ function runningRowView(row: AgyRunningRow): AgyRowView {
     outputTruncated: false,
     round: row.round ?? null,
     continuedFrom: row.continuedFrom ?? null,
+    resumable: false,
+    resumeMethod: null,
+    blockedQuestions: [],
   }
 }
 
@@ -116,6 +122,9 @@ function historyRowView(row: AgyHistoryRow): AgyRowView {
     outputTruncated: row.outputTruncated === true,
     round: row.round ?? null,
     continuedFrom: row.continuedFrom ?? null,
+    resumable: row.resumable === true,
+    resumeMethod: row.resumeMethod ?? null,
+    blockedQuestions: Array.isArray(row.blockedQuestions) ? row.blockedQuestions : [],
   }
 }
 
@@ -211,7 +220,7 @@ export function AgyRunsPanel({
   return (
     <div className="easydev-agy">
       <div className="easydev-audit-toolbar">
-        <span className="easydev-section-hint">会话级 · 有在途运行时每 4 秒刷新，全部结束后自动停止</span>
+        <span className="easydev-section-hint">会话级 · 有在途运行时每 5 秒刷新，全部结束后自动停止</span>
         <button type="button" className="easydev-btn" disabled={busy} onClick={() => refresh()} aria-busy={busy}>
           {busy && <span className="easydev-spinner" aria-hidden="true" />}
           {busy ? '刷新中...' : '刷新'}
@@ -245,6 +254,12 @@ export function AgyRunsPanel({
             <span className="easydev-agy-model">{row.model || '—'}</span>
             {row.round !== null && row.round > 1 && (
               <span className="easydev-agy-round">第 {row.round} 轮</span>
+            )}
+            {row.resumable && (
+              <span className="easydev-agy-resumable">可续聊</span>
+            )}
+            {row.blockedQuestions.length > 0 && (
+              <span className="easydev-agy-blocked">待决策 {row.blockedQuestions.length}</span>
             )}
             <span className="easydev-agy-meta">
               <span className="easydev-agy-elapsed">{row.elapsedText}</span>
@@ -295,6 +310,12 @@ export function AgyRunsPanel({
               <span className="easydev-agy-detail-label">轮次</span>
               <span className="easydev-agy-detail-value">{roundText(row)}</span>
             </div>
+            {row.resumeMethod && (
+              <div className="easydev-agy-detail-line">
+                <span className="easydev-agy-detail-label">续聊方式</span>
+                <span className="easydev-agy-detail-value">{row.resumeMethod}</span>
+              </div>
+            )}
             <div className="easydev-agy-detail-line">
               <span className="easydev-agy-detail-label">状态</span>
               <span className="easydev-agy-detail-value">{statusText(row.status)}（{row.status}）</span>
@@ -303,6 +324,26 @@ export function AgyRunsPanel({
               <span className="easydev-agy-detail-label">开始 / 结束</span>
               <span className="easydev-agy-detail-value">{timeText(row.startedAt)} → {timeText(row.endedAt)}</span>
             </div>
+            {row.blockedQuestions.length > 0 && (
+              <div className="easydev-agy-detail-line">
+                <span className="easydev-agy-detail-label">待决策问题</span>
+                <div className="easydev-agy-detail-value">
+                  <ul className="easydev-agy-questions">
+                    {row.blockedQuestions.map((item, idx) => (
+                      <li key={idx}>
+                        <div>{item.question}</div>
+                        {Array.isArray(item.options) && item.options.length > 0 && (
+                          <div className="easydev-audit-sub">选项：{item.options.join(' / ')}</div>
+                        )}
+                        {item.default && (
+                          <div className="easydev-audit-sub">默认：{item.default}</div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
             <div className="easydev-agy-detail-line">
               <span className="easydev-agy-detail-label">输出摘要</span>
               <div className="easydev-agy-detail-value">

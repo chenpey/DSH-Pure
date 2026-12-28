@@ -26,7 +26,9 @@ perfection or pad non-blocking nits.
     machine `outOfSpecCount` tracking stays active; (2) when the brief
     explicitly asks for suggestions or `"simplification"`).
 - Do not ask the user questions interactively; list critical missing evidence in
-  `unknowns`.
+  `unknowns`, and emit optional structured `blockedQuestions`
+  (`{ question, options?, default? }`) when a blocking decision requires human
+  input before proceeding.
 - Set each finding's optional `specScope`: use `"out-of-spec"` when the finding is
   an input shape or case the frozen spec/brief never defined (report it for a
   residual-boundary note or a user decision — do not ask for a widened

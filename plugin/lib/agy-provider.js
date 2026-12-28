@@ -288,6 +288,13 @@ export function createAgyProvider(options = {}) {
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
   const isSettled = handle => handle.result !== null
+  const isHandleResumable = handle => (
+    isSettled(handle)
+    && typeof handle.acpSessionId === 'string'
+    && handle.acpSessionId !== ''
+    && !(handle.status === 'failed' && (handle.failureCode === 'AGY_TOOL_DENIED' || handle.failureCode === 'AGY_EMPTY_OUTPUT'))
+  )
+  const mapResumeMethod = via => (via === 'resume' ? 'session/resume' : (via === 'load' ? 'session/load' : null))
 
   const safeText = value => {
     if (typeof value !== 'string' || value === '') return value
@@ -371,6 +378,31 @@ export function createAgyProvider(options = {}) {
     ? handle.roundText
     : (typeof handle.client?.state?.text === 'string' ? handle.client.state.text : ''))
 
+  const normalizeBlockedQuestions = (structured) => {
+    const raw = structured?.ok === true ? structured.value?.blockedQuestions : null
+    if (!Array.isArray(raw) || raw.length === 0) return []
+    const out = []
+    for (const item of raw) {
+      if (out.length >= 5) break
+      if (!item || typeof item !== 'object') continue
+      const question = typeof item.question === 'string' ? safeText(item.question.trim()) : ''
+      if (!question) continue
+      const entry = { question: question.slice(0, 240) }
+      if (Array.isArray(item.options)) {
+        const opts = item.options
+          .filter(o => typeof o === 'string' && o.trim() !== '')
+          .slice(0, 6)
+          .map(o => safeText(o.trim()).slice(0, 120))
+        if (opts.length > 0) entry.options = opts
+      }
+      if (typeof item.default === 'string' && item.default.trim() !== '') {
+        entry.default = safeText(item.default.trim()).slice(0, 120)
+      }
+      out.push(entry)
+    }
+    return out
+  }
+
   const buildPayload = (handle) => {
     const text = roundTextOf(handle)
     const structured = extractAgyStructuredOutput(text)
@@ -379,6 +411,7 @@ export function createAgyProvider(options = {}) {
         ? validateAgyStructuredShape(handle.role, structured.value)
         : { ok: false, missing: ['<unparsed>'] }
     }
+    const blockedQuestions = normalizeBlockedQuestions(structured)
     const clientWarnings = (handle.client?.state?.warnings ?? [])
       .filter(w => !String(w).startsWith('Unknown ACP stopReason:'))
     const warnings = [...(handle.warnings ?? []), ...clientWarnings]
@@ -410,8 +443,11 @@ export function createAgyProvider(options = {}) {
       effectModel: handle.effectModel,
       effectThoughtLevel: handle.effectThoughtLevel,
       ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
+      ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
+      ...(handle.preDevSnapshot ? { preDevSnapshot: handle.preDevSnapshot } : {}),
       ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
       ...(handle.autoRecovered ? { autoRecovered: true } : {}),
+      ...(blockedQuestions.length > 0 ? { blockedQuestions } : {}),
       text,
       durationMs: Math.max(0, (handle.settledAt ?? now()) - handle.startedAt),
       toolCallCount,
@@ -470,7 +506,9 @@ export function createAgyProvider(options = {}) {
     // Release the child process once all payload fields are computed, unless
     // deferred to allow a graceful `session/cancel` window before forceKill.
     if (!deferDispose) disposeClient(handle.client)
-    releaseSession(handle.sessionKey, handle.sessionClaim)
+    // Settled-before-release invariant: never release the session lock before
+    // `handle.result` is materialized.
+    if (isSettled(handle)) releaseSession(handle.sessionKey, handle.sessionClaim)
 
     // Release the shard slot immediately at terminal settlement, while keeping
     // the settled handle reachable for terminal wait / idempotent cancel.
@@ -483,6 +521,10 @@ export function createAgyProvider(options = {}) {
         effectThoughtLevel: handle.effectThoughtLevel ?? null,
         toolCallCount: handle.result.toolCallCount,
         deniedPermissionCount: handle.result.deniedPermissionCount,
+        ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
+        ...(Array.isArray(handle.result.blockedQuestions) && handle.result.blockedQuestions.length > 0
+          ? { blockedQuestions: handle.result.blockedQuestions }
+          : {}),
         ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
         ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
         ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
@@ -513,7 +555,7 @@ export function createAgyProvider(options = {}) {
     pruneSettledHandles()
   }
 
-  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null }) => {
+  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null }) => {
     // A follow-up round (`send_message` / `handleAgyContinue`) resumes the same
     // agy conversation: its role, mode, cwd, writeSet scope, name and slug must
     // come from the settled source handle, never from the caller.
@@ -551,16 +593,21 @@ export function createAgyProvider(options = {}) {
       await store.reserveAgyRun({
         runId, parentSessionId, role, provider: 'agy', model, status: 'running', createdAt: startedAt,
         ...(round > 1 ? { round, continuedFrom } : {}),
+        ...(preDevSnapshot ? { preDevSnapshot } : {}),
       })
     } catch (error) {
       return makeToolError(`预登记 agy 运行记录失败：${error instanceof Error ? error.message : String(error)}`, 'STORAGE_ERROR')
     }
 
+    const reviewDiffPath = typeof reviewDiff?.diffPath === 'string' && reviewDiff.diffPath !== ''
+      ? reviewDiff.diffPath
+      : (typeof continueFrom?.reviewDiffPath === 'string' && continueFrom.reviewDiffPath !== '' ? continueFrom.reviewDiffPath : null)
+    const extraReadRoots = reviewDiffPath ? [reviewDiffPath] : []
     const readOnlySandbox = typeof readOnlySandboxFor === 'function'
       ? readOnlySandboxFor({ role, cwd, writeSet }) === true
       : false
     const permissionPolicy = typeof permissionPolicyFor === 'function'
-      ? permissionPolicyFor({ role, cwd, writeSet })
+      ? permissionPolicyFor({ role, cwd, writeSet, extraReadRoots })
       : undefined
     const client = clientFactory({
       cwd,
@@ -594,6 +641,9 @@ export function createAgyProvider(options = {}) {
       acpSessionId: null,
       round,
       continuedFrom,
+      resumeMethod: null,
+      preDevSnapshot: preDevSnapshot ?? null,
+      reviewDiffPath,
       roundText: null,
       // Aggregation & bounded read-only shell allowlist auto-recovery state.
       priorToolCallCount: 0,
@@ -641,10 +691,13 @@ export function createAgyProvider(options = {}) {
     try {
       await Promise.race([
         (async () => {
-          await client.start()
+          const startInfo = await client.start()
           // Capture the ACP session id that a later follow-up round will resume.
           const startedSessionId = client.state?.sessionId
           handle.acpSessionId = typeof startedSessionId === 'string' && startedSessionId !== '' ? startedSessionId : null
+          if (continueFrom) {
+            handle.resumeMethod = mapResumeMethod(startInfo?.resumedVia ?? client.state?.resumedVia)
+          }
           if (handle.acpSessionId === null) {
             handle.warnings.push('agy 未回报 ACP sessionId，本次运行无法续聊（send_message 续聊不可用）')
           }
@@ -918,6 +971,18 @@ export function createAgyProvider(options = {}) {
       timeoutSec,
       hardDeadlineSec: timeoutSec,
       ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
+      ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
+      ...(handle.preDevSnapshot ? { preDevSnapshot: handle.preDevSnapshot } : {}),
+      ...(reviewDiff ? {
+        reviewDiff: {
+          baseRef: reviewDiff.baseRef,
+          baseSource: reviewDiff.baseSource,
+          mode: reviewDiff.mode,
+          diffBytes: reviewDiff.diffBytes ?? 0,
+          truncated: reviewDiff.truncated === true,
+          ...(reviewDiff.diffPath ? { diffPath: reviewDiff.diffPath } : {}),
+        },
+      } : {}),
     })
   }
 
@@ -1096,6 +1161,11 @@ export function createAgyProvider(options = {}) {
         endedAt: handle.settledAt ?? null,
         durationMs: handle.result?.durationMs ?? null,
         ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),
+        resumable: isHandleResumable(handle),
+        ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
+        ...(Array.isArray(handle.result?.blockedQuestions) && handle.result.blockedQuestions.length > 0
+          ? { blockedQuestions: handle.result.blockedQuestions }
+          : {}),
         toolCallCount: handle.result?.toolCallCount ?? 0,
         deniedPermissionCount: handle.result?.deniedPermissionCount ?? 0,
         ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
@@ -1125,6 +1195,11 @@ export function createAgyProvider(options = {}) {
         durationMs: createdAt !== null && endedAt !== null ? Math.max(0, endedAt - createdAt) : null,
         ...(Number.isInteger(record.round) && record.round > 1
           ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
+          : {}),
+        resumable: false,
+        ...(typeof record.resumeMethod === 'string' && record.resumeMethod !== '' ? { resumeMethod: record.resumeMethod } : {}),
+        ...(Array.isArray(record.blockedQuestions) && record.blockedQuestions.length > 0
+          ? { blockedQuestions: record.blockedQuestions }
           : {}),
         ...(Number.isFinite(record.toolCallCount) ? { toolCallCount: record.toolCallCount } : {}),
         ...(Number.isFinite(record.deniedPermissionCount) ? { deniedPermissionCount: record.deniedPermissionCount } : {}),
@@ -1344,12 +1419,15 @@ export function createAgyProvider(options = {}) {
     return latestHandles.map(handle => {
       const settled = isSettled(handle)
       const status = settled ? handle.status : 'running'
+      const roundNum = handle.round ?? 1
+      const resumable = isHandleResumable(handle)
       const safeAlias = handle.name ? String(handle.name).replace(/[\r\n]+/gu, ' ') : null
       const description = [
         `agy/${handle.role}`,
         safeAlias ? `alias=${safeAlias}` : null,
         handle.effectModel || handle.model || null,
-        handle.round > 1 ? `round=${handle.round}` : null,
+        `round=${roundNum}`,
+        settled ? `resumable=${resumable}` : null,
         settled
           ? (handle.collected ? 'collected' : 'uncollected')
           : `${Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000))}s`,
@@ -1361,6 +1439,8 @@ export function createAgyProvider(options = {}) {
         provider: 'agy',
         runId: handle.runId,
         role: handle.role,
+        round: roundNum,
+        resumable,
         ...(handle.name ? { alias: handle.name } : {}),
       }
     })

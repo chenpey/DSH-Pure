@@ -36,6 +36,13 @@ export interface AgyRunningRow {
   autoRecovering?: boolean
 }
 
+/** Structured blocking question returned by a role that needs a human decision. */
+export interface BlockedQuestion {
+  question: string
+  options?: string[]
+  default?: string
+}
+
 /** One terminal agy run (`agy/list` → `history[]`). */
 export interface AgyHistoryRow {
   runId: string
@@ -57,6 +64,9 @@ export interface AgyHistoryRow {
   lastDeniedTarget?: string | null
   lastDeniedReason?: string | null
   autoRecovered?: boolean
+  resumable?: boolean
+  resumeMethod?: string | null
+  blockedQuestions?: BlockedQuestion[]
   outputSummary?: string
   outputTruncated?: boolean
 }
@@ -97,6 +107,8 @@ export interface RouteEntryConfig {
 /** One route (`models.<name>`): ordered entries = priority + failover chain. */
 export interface RouteConfig {
   entries: RouteEntryConfig[]
+  /** Optional raw rule text preserving `#` comments for UI display (ignored by runtime router). */
+  ruleText?: string
 }
 
 /** The whole `config.models` block, keyed by route name. */

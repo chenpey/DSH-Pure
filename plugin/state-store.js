@@ -329,6 +329,7 @@ export function createStateStore(ctx, options = {}) {
           allowedTools: [...(record.allowedTools ?? [])],
           writeSet: normalizedWriteSet,
           writeSetCwd: normalizedWriteSetCwd,
+          ...(record.preDevSnapshot && typeof record.preDevSnapshot === 'object' ? { preDevSnapshot: record.preDevSnapshot } : {}),
           createdAt: ts,
           updatedAt: ts,
         }
@@ -400,6 +401,7 @@ export function createStateStore(ctx, options = {}) {
           ...(Number.isInteger(record.round) && record.round > 1
             ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
             : {}),
+          ...(record.preDevSnapshot && typeof record.preDevSnapshot === 'object' ? { preDevSnapshot: record.preDevSnapshot } : {}),
         }
         return writeJson(key, payload)
       })

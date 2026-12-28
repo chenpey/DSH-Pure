@@ -529,6 +529,32 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   color: var(--dsw-alias-label-secondary, #4b5563);
   background: var(--dsw-alias-bg-secondary, rgba(107, 114, 128, 0.14));
 }
+.easydev-agy-resumable {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  color: var(--dsw-alias-state-success-primary, #15803d);
+  background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #16a34a) 14%, transparent);
+}
+.easydev-agy-blocked {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 500;
+  color: var(--dsw-alias-state-warn-label, #b45309);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #f59e0b) 18%, transparent);
+}
+.easydev-agy-questions {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
 .easydev-agy-meta {
   flex: none;
   margin-left: auto;
