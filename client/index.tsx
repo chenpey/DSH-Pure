@@ -217,10 +217,6 @@ function createAuditSection(ctx: any) {
     return (
       <div ref={rootRef} className="easydev-root easydev-audit">
         <style>{EASYDEV_STYLES}</style>
-        <header className="easydev-audit-head">
-          <span className="easydev-audit-title">上下文审计</span>
-          <span className="easydev-audit-sub">会话级 · 手动刷新</span>
-        </header>
         {error && (
           <div role="alert" className="easydev-alert easydev-alert--error">
             {error}

@@ -8,8 +8,10 @@ import { createRoleDelegation, ROLE_TOOL_ALLOWLISTS } from '../plugin/role-deleg
 import { createSettingsRpcHandler } from '../plugin/settings-rpc.js'
 import { createStateStore, SEVEN_DAYS_MS, TODO_GC_GRACE_MS } from '../plugin/state-store.js'
 import { registerTodoFeed } from '../plugin/lib/todo-feeds.js'
+import { TODO_DEPENDS_ON_MAX_ITEMS } from '../plugin/lib/delegation-boundary.js'
 import {
   DEFAULT_STALE_THRESHOLD_MS,
+  MAX_TODO_DEPENDS_ON,
   MAX_TODO_ITEMS,
   MAX_TODO_NOTE_CHARS,
   MAX_TODO_TITLE_CHARS,
@@ -627,4 +629,213 @@ test('settings-rpc todo/get probes feeds in order: first non-empty wins, all-emp
   assert.equal(allEmpty.value.version, 0)
   assert.deepEqual(allEmpty.value.items, [])
   assert.deepEqual(calls, [['A', 's-multi'], ['C', 's-multi']])
+})
+
+test('P3: easydev_todo writeSet/dependsOn CRUD, validation, and read-only parallelHint computation', async () => {
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    config: normalizeEasyDevConfig({
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        review: { provider: 'p', model: 'm' },
+      },
+      workflow: { maxActiveShards: 3 },
+    }),
+  })
+  const agent = makeAgent('sess-p3-hint')
+
+  // 1. init with writeSet & dependsOn computes readyTodoIds, readyBatch, conflictPairs, and remainingSlots.
+  const initRes = await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '模块 A', writeSet: ['./src/a.js'] },
+      { title: '模块 A 重叠', writeSet: ['src/a.js'] },
+      { title: '模块 B', writeSet: ['src/b.js'] },
+      { title: '依赖 t1 的下游', writeSet: ['src/c.js'], dependsOn: ['t1'] },
+    ],
+  })
+  assert.equal(initRes.isError, false, JSON.stringify(initRes.error ?? {}))
+  assert.deepEqual(initRes.value.items[0].writeSet, ['src/a.js'])
+  assert.deepEqual(initRes.value.items[3].dependsOn, ['t1'])
+  const hint1 = initRes.value.parallelHint
+  assert.equal(hint1.advisory, true)
+  assert.deepEqual(hint1.readyTodoIds, ['t1', 't2', 't3'])
+  assert.deepEqual(hint1.readyBatch, ['t1', 't3'])
+  assert.deepEqual(hint1.conflictPairs, [['t1', 't2']])
+  assert.equal(hint1.maxActiveShards, 3)
+  assert.equal(hint1.remainingSlots, 3)
+
+  // 2. Active review shard (non-dev role) reduces remainingSlots and caps readyBatch.
+  const rev1 = await delegation.dispatchRole(agent, 'review', { stage: 'dev', prompt: 'Review 1' })
+  const rev2 = await delegation.dispatchRole(agent, 'review', { stage: 'dev', prompt: 'Review 2' })
+  assert.equal(rev1.isError, false)
+  assert.equal(rev2.isError, false)
+  const getWithReviews = await delegation.handleTodo(agent, { op: 'get' })
+  assert.equal(getWithReviews.value.parallelHint.remainingSlots, 1)
+  assert.deepEqual(getWithReviews.value.parallelHint.readyBatch, ['t1'])
+
+  // Release review shards.
+  resolvers.get(rev1.value.childId)({ stopReason: 'completed' })
+  resolvers.get(rev2.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 15))
+
+  // 3. Completing t1 unblocks t4; clearing writeSet/dependsOn via null works; self-dependency & escaping writeSet are rejected.
+  const updDone = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'done' })
+  assert.equal(updDone.isError, false)
+  assert.deepEqual(updDone.value.parallelHint.readyTodoIds, ['t2', 't3', 't4'])
+  assert.deepEqual(updDone.value.parallelHint.readyBatch, ['t2', 't3', 't4'])
+
+  const cleared = await delegation.handleTodo(agent, { op: 'update', id: 't4', writeSet: null, dependsOn: null })
+  assert.equal(cleared.isError, false)
+  assert.equal(Object.hasOwn(cleared.value.items[3], 'writeSet'), false)
+  assert.equal(Object.hasOwn(cleared.value.items[3], 'dependsOn'), false)
+
+  const selfDep = await delegation.handleTodo(agent, { op: 'update', id: 't3', dependsOn: ['t3'] })
+  assert.equal(selfDep.isError, true)
+  assert.equal(selfDep.error.info.code, 'INVALID_ARGS')
+
+  const missingDepUpd = await delegation.handleTodo(agent, { op: 'update', id: 't3', dependsOn: ['t99'] })
+  assert.equal(missingDepUpd.isError, true)
+  assert.equal(missingDepUpd.error.info.code, 'INVALID_ARGS')
+
+  // 4. init/add reject self-dependency, unknown dependsOn targets, and > MAX_TODO_DEPENDS_ON items.
+  assert.equal(MAX_TODO_DEPENDS_ON, TODO_DEPENDS_ON_MAX_ITEMS)
+  const tooManyDeps = Array.from({ length: MAX_TODO_DEPENDS_ON + 1 }, (_, i) => `t${i + 1}`)
+  const overDeps = await delegation.handleTodo(agent, { op: 'add', title: '超上限依赖', dependsOn: tooManyDeps })
+  assert.equal(overDeps.isError, true)
+  assert.equal(overDeps.error.info.code, 'INVALID_ARGS')
+
+  const initSelfDep = await delegation.handleTodo(makeAgent('sess-p3-init-self'), {
+    op: 'init',
+    items: [{ title: '自依赖', dependsOn: ['t1'] }],
+  })
+  assert.equal(initSelfDep.isError, true)
+  assert.equal(initSelfDep.error.info.code, 'INVALID_ARGS')
+
+  const initMissingDep = await delegation.handleTodo(makeAgent('sess-p3-init-missing'), {
+    op: 'init',
+    items: [{ title: '悬空依赖', dependsOn: ['t99'] }],
+  })
+  assert.equal(initMissingDep.isError, true)
+  assert.equal(initMissingDep.error.info.code, 'INVALID_ARGS')
+
+  const addSelfDep = await delegation.handleTodo(agent, { op: 'add', title: '追加自依赖', dependsOn: ['t5'] })
+  assert.equal(addSelfDep.isError, true)
+  assert.equal(addSelfDep.error.info.code, 'INVALID_ARGS')
+
+  const addMissingDep = await delegation.handleTodo(agent, { op: 'add', title: '追加悬空依赖', dependsOn: ['t99'] })
+  assert.equal(addMissingDep.isError, true)
+  assert.equal(addMissingDep.error.info.code, 'INVALID_ARGS')
+
+  const addValidDep = await delegation.handleTodo(agent, { op: 'add', title: '合法依赖 t1', dependsOn: ['t1'] })
+  assert.equal(addValidDep.isError, false)
+  assert.deepEqual(addValidDep.value.items.at(-1).dependsOn, ['t1'])
+
+  // 5. init/add/update reject >=2-node dependsOn cycles without mutating stored items.
+  const initCycle = await delegation.handleTodo(makeAgent('sess-p3-init-cycle'), {
+    op: 'init',
+    items: [
+      { title: '环节点 A', dependsOn: ['t2'] },
+      { title: '环节点 B', dependsOn: ['t1'] },
+    ],
+  })
+  assert.equal(initCycle.isError, true)
+  assert.equal(initCycle.error.info.code, 'INVALID_ARGS')
+  assert.match(initCycle.error.message, /循环依赖/u)
+  assert.match(initCycle.error.message, /任务 t1 的 dependsOn 存在循环依赖：t1 → t2 → t1/u)
+
+  const addCycle = await delegation.handleTodo(agent, {
+    op: 'add',
+    items: [
+      { title: '追加环 A', dependsOn: ['t7'] },
+      { title: '追加环 B', dependsOn: ['t6'] },
+    ],
+  })
+  assert.equal(addCycle.isError, true)
+  assert.equal(addCycle.error.info.code, 'INVALID_ARGS')
+  assert.match(addCycle.error.message, /循环依赖/u)
+  assert.match(addCycle.error.message, /任务 t6 的 dependsOn 存在循环依赖：t6 → t7 → t6/u)
+
+  const updCycle = await delegation.handleTodo(agent, { op: 'update', id: 't1', dependsOn: ['t5'] })
+  assert.equal(updCycle.isError, true)
+  assert.equal(updCycle.error.info.code, 'INVALID_ARGS')
+  assert.match(updCycle.error.message, /循环依赖/u)
+  assert.match(updCycle.error.message, /任务 t1 的 dependsOn 存在循环依赖：t1 → t5 → t1/u)
+  const afterCycle = await delegation.handleTodo(agent, { op: 'get' })
+  assert.equal(Object.hasOwn(afterCycle.value.items[0], 'dependsOn'), false)
+
+  // Patching the dependent side names the patched item (not the DFS root) and prints the cycle from it.
+  const cycleSideAgent = makeAgent('sess-p3-cycle-side')
+  const sideInit = await delegation.handleTodo(cycleSideAgent, {
+    op: 'init',
+    items: [
+      { title: '下游', dependsOn: ['t2'] },
+      { title: '上游' },
+    ],
+  })
+  assert.equal(sideInit.isError, false, JSON.stringify(sideInit.error ?? {}))
+  const updCycleSide = await delegation.handleTodo(cycleSideAgent, { op: 'update', id: 't2', dependsOn: ['t1'] })
+  assert.equal(updCycleSide.isError, true)
+  assert.equal(updCycleSide.error.info.code, 'INVALID_ARGS')
+  assert.match(updCycleSide.error.message, /任务 t2 的 dependsOn 存在循环依赖：t2 → t1 → t2/u)
+  const afterSideCycle = await delegation.handleTodo(cycleSideAgent, { op: 'get' })
+  assert.equal(Object.hasOwn(afterSideCycle.value.items[1], 'dependsOn'), false)
+
+  const badWs = await delegation.handleTodo(agent, { op: 'add', title: '越界写集', writeSet: ['../outside.js'] })
+  assert.equal(badWs.isError, true)
+  assert.equal(badWs.error.info.code, 'INVALID_ARGS')
+})
+
+test('P3: delegate_dev(todoId) auto-inherits writeSet when omitted and lets explicit writeSet override', async () => {
+  const capturedPrompts = []
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => {
+      capturedPrompts.push(opts.prompt?.[0]?.text ?? '')
+      return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
+    },
+  }
+  const { delegation, store } = makeHarness({
+    subagents,
+    config: normalizeEasyDevConfig({ roles: { dev: { provider: 'p', model: 'm' } } }),
+  })
+  const agent = makeAgent('sess-p3-inherit')
+
+  const initRes = await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '实现 A', writeSet: ['src/mod-a.js'] },
+      { title: '实现 A2（同文件）', writeSet: ['src/mod-a.js'] },
+      { title: '实现 B（显式覆盖）', writeSet: ['src/mod-a.js'] },
+    ],
+  })
+  assert.equal(initRes.isError, false)
+
+  // 1. Omitting writeSet on delegate_dev(todoId: 't1') inherits ['src/mod-a.js'].
+  const d1 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Work on t1', todoId: 't1' })
+  assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
+  const rec1 = await store.getSubagent(d1.value.childId)
+  assert.deepEqual(rec1.writeSet, ['src/mod-a.js'])
+  assert.match(capturedPrompts[0], /授权写集（writeSet）：src\/mod-a\.js/u)
+
+  // 2. Dispatching t2 (which also inherits ['src/mod-a.js']) hits WRITESET_CONFLICT against active t1.
+  const d2 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Work on t2', todoId: 't2' })
+  assert.equal(d2.isError, true)
+  assert.equal(d2.error.info.code, 'WRITESET_CONFLICT')
+
+  // 3. Explicit writeSet on delegate_dev(todoId: 't3') overrides todo's writeSet and succeeds.
+  const d3 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Work on t3', todoId: 't3', writeSet: ['src/mod-b.js'] })
+  assert.equal(d3.isError, false, JSON.stringify(d3.error ?? {}))
+  const rec3 = await store.getSubagent(d3.value.childId)
+  assert.deepEqual(rec3.writeSet, ['src/mod-b.js'])
+  assert.match(capturedPrompts[1], /授权写集（writeSet）：src\/mod-b\.js/u)
 })

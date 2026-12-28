@@ -1121,18 +1121,18 @@ test('workflow.maxActiveShards caps dispatches and a volatile config edit raises
   const delegation = createRoleDelegation(ctx)
   const agent = { id: 'cap-sess', session: { id: 'cap-sess', header: { cwd: process.cwd() }, events: [] } }
 
-  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 1' })
+  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 1', writeSet: ['src/d1.js'] })
   assert.equal(first.isError, false)
-  const blocked = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2' })
+  const blocked = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2', writeSet: ['src/d2.js'] })
   assert.equal(blocked.isError, true)
   assert.equal(blocked.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
   assert.match(blocked.error.message, /1 个在途分片/u)
 
   // A `.volatile()` edit is re-read on the next dispatch (no preset re-mount).
   await ctx.get('easydevConfig').update(normalizeEasyDevConfig({ roles, workflow: { maxActiveShards: 2 } }), { persist: false })
-  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2 after raise' })
+  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2 after raise', writeSet: ['src/d2.js'] })
   assert.equal(second.isError, false)
-  const blockedAgain = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 3' })
+  const blockedAgain = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 3', writeSet: ['src/d3.js'] })
   assert.equal(blockedAgain.isError, true)
   assert.equal(blockedAgain.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
   assert.match(blockedAgain.error.message, /2 个在途分片/u)
@@ -1198,7 +1198,7 @@ test('concurrent Promise.all fan-out enforces the 6-shard ceiling without race c
   const agent = { id: 'sess-race', session: { id: 'sess-race', header: { cwd: '/tmp' }, events: [] } }
 
   const results = await Promise.all(
-    Array.from({ length: 8 }, (_, i) => delegation.dispatchRole(agent, 'dev', { prompt: `Shard ${i}` })),
+    Array.from({ length: 8 }, (_, i) => delegation.dispatchRole(agent, 'dev', { prompt: `Shard ${i}`, writeSet: [`src/s${i}.js`] })),
   )
   const ok = results.filter(r => !r.isError)
   const denied = results.filter(r => r.isError && r.error.info.code === 'CONCURRENCY_LIMIT_REACHED')
@@ -1978,15 +1978,15 @@ test('6-shard active concurrency cap spans mixed dsh_subagent and agy shards and
   const agent = { id: 'sess-mix', session: { id: 'sess-mix', header: { cwd: process.cwd() }, events: [] } }
 
   // 3 dsh dev + 3 agy design = 6 active shards.
-  const dev1 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 1' })
-  const dev2 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2' })
-  const dev3 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 3' })
+  const dev1 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 1', writeSet: ['src/d1.js'] })
+  const dev2 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 2', writeSet: ['src/d2.js'] })
+  const dev3 = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 3', writeSet: ['src/d3.js'] })
   const des1 = await delegation.dispatchRole(agent, 'design', { prompt: 'Design 1' })
   const des2 = await delegation.dispatchRole(agent, 'design', { prompt: 'Design 2' })
   const des3 = await delegation.dispatchRole(agent, 'design', { prompt: 'Design 3' })
   for (const r of [dev1, dev2, dev3, des1, des2, des3]) assert.equal(r.isError, false, JSON.stringify(r.error ?? {}))
 
-  const seventhDsh = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 7th' })
+  const seventhDsh = await delegation.dispatchRole(agent, 'dev', { prompt: 'Dev 7th', writeSet: ['src/d7.js'] })
   assert.equal(seventhDsh.isError, true)
   assert.equal(seventhDsh.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
   const seventhAgy = await delegation.dispatchRole(agent, 'design', { prompt: 'Design 7th' })
@@ -2298,7 +2298,7 @@ test('a quota-class failure fails over to the next candidate and the next call s
   })
   const agent = { id: 'parent-failover', session: { id: 'parent-failover', header: { cwd: process.cwd() }, events: [] } }
 
-  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'first call' })
+  const first = await delegation.dispatchRole(agent, 'dev', { prompt: 'first call', writeSet: ['src/f1.js'] })
   assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
   assert.equal(attempts.length, 2, 'the 429 candidate fails over to the second one')
   assert.notEqual(attempts[0], attempts[1], 'failover moves to another candidate')
@@ -2309,7 +2309,7 @@ test('a quota-class failure fails over to the next candidate and the next call s
 
   // Advance past the 60s rate_limit cooldown so cand-a enters half-open probe.
   clock += 61_000
-  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'second call' })
+  const second = await delegation.dispatchRole(agent, 'dev', { prompt: 'second call', writeSet: ['src/f2.js'] })
   assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
   assert.equal(attempts.length, 3)
   assert.equal(attempts[2], attempts[0], 'every call re-resolves and starts from ordered[0] again')
@@ -2319,7 +2319,7 @@ test('a quota-class failure fails over to the next candidate and the next call s
   const active = await store.listSubagentsByParent('parent-failover')
   assert.equal(active.filter(record => record.status === 'active').length, 2)
   // The cap itself still applies: two active shards fill the two slots.
-  const third = await delegation.dispatchRole(agent, 'dev', { prompt: 'over the cap' })
+  const third = await delegation.dispatchRole(agent, 'dev', { prompt: 'over the cap', writeSet: ['src/f3.js'] })
   assert.equal(third.isError, true)
   assert.equal(third.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
 })
@@ -2963,7 +2963,8 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
     nextChildOverride = null
 
     // 3. Unrestricted dev (no writeSet) stores null for writeSet/writeSetCwd and registers no pre-execute hook.
-    const unrestricted = await delegation.dispatchRole(parent, 'dev', { prompt: 'Unrestricted dev' })
+    const unrestrictedParent = { id: 'parent-ws-unrestricted', session: { id: 'parent-ws-unrestricted', header: { cwd: wsDir }, events: [] } }
+    const unrestricted = await delegation.dispatchRole(unrestrictedParent, 'dev', { prompt: 'Unrestricted dev' })
     assert.equal(unrestricted.isError, false)
     const unrestrictedRec = await store.getSubagent(unrestricted.value.childId)
     assert.equal(unrestrictedRec.writeSet, null)
@@ -3806,6 +3807,198 @@ test('Option B: executeGitRead and handleGitRead support status/diff/show/log/bl
     const badCwd = await delegation.handleGitRead(parent, { op: 'status', cwd: '../escape' })
     assert.equal(badCwd.isError, true)
     assert.equal(badCwd.error.info.code, 'INVALID_CWD')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('P1: unscoped dev shards occupy whole cwd across all 4 scoped/unscoped combinations and allow disjoint worktrees', async t => {
+  const wsA = mkdtempSync(join(tmpdir(), 'easydev-p1-ws-a-'))
+  const wsB = mkdtempSync(join(tmpdir(), 'easydev-p1-ws-b-'))
+  try {
+    mkdirSync(join(wsA, 'src'), { recursive: true })
+    mkdirSync(join(wsB, 'src'), { recursive: true })
+    const resolvers = new Map()
+    const subagents = {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    }
+    const { agyClientFactory, clients } = makeAgyClientFactory()
+    const { delegation } = makeHarness({
+      subagents,
+      agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: {
+          dev: { provider: 'p', model: 'm' },
+          design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        },
+      }),
+    })
+    t.after(() => delegation.abortAgyRuns())
+    const parent = { id: 'parent-p1-combo', session: { id: 'parent-p1-combo', header: { cwd: wsA }, events: [] } }
+
+    // 1. Unscoped active dev (writeSet: null) blocks both unscoped (null+null) and scoped (null+scoped) on same cwd.
+    const u1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Unscoped 1' })
+    assert.equal(u1.isError, false, JSON.stringify(u1.error ?? {}))
+
+    const u2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Unscoped 2' })
+    assert.equal(u2.isError, true)
+    assert.equal(u2.error.info.code, 'WRITESET_CONFLICT')
+    assert.match(u2.error.message, /<整个工作区>/u)
+
+    const scopedAfterUnscoped = await delegation.dispatchRole(parent, 'dev', { prompt: 'Scoped after unscoped', writeSet: ['src/a.js'] })
+    assert.equal(scopedAfterUnscoped.isError, true)
+    assert.equal(scopedAfterUnscoped.error.info.code, 'WRITESET_CONFLICT')
+
+    // Settle u1 so scoped dev can start.
+    resolvers.get(u1.value.childId)({ stopReason: 'completed' })
+    await new Promise(r => setTimeout(r, 15))
+
+    // 2. Scoped active dev blocks unscoped (scoped+null) and overlapping scoped, while disjoint scoped succeeds.
+    const s1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Scoped A', writeSet: ['src/a.js'] })
+    assert.equal(s1.isError, false, JSON.stringify(s1.error ?? {}))
+
+    const unscopedAfterScoped = await delegation.dispatchRole(parent, 'dev', { prompt: 'Unscoped after scoped' })
+    assert.equal(unscopedAfterScoped.isError, true)
+    assert.equal(unscopedAfterScoped.error.info.code, 'WRITESET_CONFLICT')
+
+    const s2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Scoped B', writeSet: ['src/b.js'] })
+    assert.equal(s2.isError, false, JSON.stringify(s2.error ?? {}))
+
+    // Settle s1 and s2.
+    resolvers.get(s1.value.childId)({ stopReason: 'completed' })
+    resolvers.get(s2.value.childId)({ stopReason: 'completed' })
+    await new Promise(r => setTimeout(r, 15))
+
+    // 3. Disjoint worktrees (wsA vs wsB) with unscoped dev do NOT conflict.
+    const wtParentA = { id: 'parent-p1-wt', session: { id: 'parent-p1-wt', header: { cwd: wsA }, events: [] } }
+    const wtParentB = { id: 'parent-p1-wt', session: { id: 'parent-p1-wt', header: { cwd: wsB }, events: [] } }
+    const wt1 = await delegation.dispatchRole(wtParentA, 'dev', { prompt: 'Worktree A' })
+    assert.equal(wt1.isError, false, JSON.stringify(wt1.error ?? {}))
+    const wt2 = await delegation.dispatchRole(wtParentB, 'dev', { prompt: 'Worktree B' })
+    assert.equal(wt2.isError, false, JSON.stringify(wt2.error ?? {}))
+
+    // 4. agy unscoped dev follow-up conflicts with active dev shard, while agy design follow-up does NOT.
+    const agyDevHarness = makeHarness({
+      subagents,
+      agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: {
+          dev: { provider: 'agy', model: 'dev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+          design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        },
+      }),
+    })
+    t.after(() => agyDevHarness.delegation.abortAgyRuns())
+    const pAgy = { id: 'parent-p1-agy', session: { id: 'parent-p1-agy', header: { cwd: wsA }, events: [] } }
+
+    const devUnscoped = await agyDevHarness.delegation.dispatchRole(pAgy, 'dev', { prompt: 'Agy dev unscoped' })
+    assert.equal(devUnscoped.isError, false, JSON.stringify(devUnscoped.error ?? {}))
+    const cDevUnscoped = clients[clients.length - 1]
+    cDevUnscoped.finish('done')
+    await agyDevHarness.delegation.handleAgyWait(pAgy, { runId: devUnscoped.value.runId })
+
+    const desRun = await agyDevHarness.delegation.dispatchRole(pAgy, 'design', { prompt: 'Agy design' })
+    assert.equal(desRun.isError, false)
+    const cDes = clients[clients.length - 1]
+    cDes.finish(JSON.stringify({ summary: 's', recommendation: 'r' }))
+    await agyDevHarness.delegation.handleAgyWait(pAgy, { runId: desRun.value.runId })
+
+    // Start another active dev shard on wsA (scoped to src/x.js).
+    const devActive = await agyDevHarness.delegation.dispatchRole(pAgy, 'dev', { prompt: 'Active dev', writeSet: ['src/x.js'] })
+    assert.equal(devActive.isError, false)
+
+    // Continuing the settled unscoped dev run must fail with WRITESET_CONFLICT.
+    const contDevConflict = await agyDevHarness.delegation.handleAgyContinue(pAgy, { runId: devUnscoped.value.runId, prompt: 'continue dev' })
+    assert.equal(contDevConflict.isError, true)
+    assert.equal(contDevConflict.error.info.code, 'WRITESET_CONFLICT')
+
+    // Continuing the settled design run must succeed even while devActive is running.
+    const contDesOk = await agyDevHarness.delegation.handleAgyContinue(pAgy, { runId: desRun.value.runId, prompt: 'continue design' })
+    assert.equal(contDesOk.isError, false, JSON.stringify(contDesOk.error ?? {}))
+  } finally {
+    rmSync(wsA, { recursive: true, force: true })
+    rmSync(wsB, { recursive: true, force: true })
+  }
+})
+
+test('P1: DSH send_message cold-resume reserves slot/writeSet and subagent/start+end lifecycle events maintain accounting', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-p1-dsh-resume-'))
+  try {
+    mkdirSync(join(wsDir, 'src'), { recursive: true })
+    const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+    const resolvers = new Map()
+    const subagents = {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    }
+    const { delegation, store } = makeHarness({
+      subagents,
+      config: normalizeEasyDevConfig({ roles: { dev: { provider: 'p', model: 'm' } } }),
+    })
+    const middleware = createUnifiedControlMiddleware({ delegation })
+    const parent = { id: 'parent-p1-resume', session: { id: 'parent-p1-resume', header: { cwd: wsDir }, events: [] } }
+
+    // 1. Dispatch dev-a with writeSet ['src/a.js'], then settle it so it becomes cold.
+    const devA = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev A', name: 'dev-a', writeSet: ['src/a.js'] })
+    assert.equal(devA.isError, false, JSON.stringify(devA.error ?? {}))
+    resolvers.get(devA.value.childId)({ stopReason: 'completed' })
+    await new Promise(r => setTimeout(r, 15))
+    assert.equal(store.activeHandles.has(devA.value.childId), false)
+
+    // 2. Dispatch dev-b overlapping src/a.js -> succeeds because dev-a is settled.
+    const devB = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev B', name: 'dev-b', writeSet: ['src/a.js'] })
+    assert.equal(devB.isError, false, JSON.stringify(devB.error ?? {}))
+
+    // 3. Cold-resuming dev-a via send_message must be blocked with WRITESET_CONFLICT without invoking next().
+    let nextCalls = 0
+    const passNext = async () => { nextCalls++; return { isError: false, value: { messageId: `m-${nextCalls}` } } }
+    const blockedResume = await middleware(
+      { name: 'send_message', arguments: { agent: 'dev-a', message: 'fix a' }, agent: parent },
+      passNext,
+    )
+    assert.equal(blockedResume.isError, true)
+    assert.equal(blockedResume.error.info.code, 'WRITESET_CONFLICT')
+    assert.equal(nextCalls, 0)
+
+    // 4. Sending a message to already-active dev-b passes through without consuming an extra slot or self-conflicting.
+    const activeSend = await middleware(
+      { name: 'send_message', arguments: { agent: 'dev-b', message: 'ping' }, agent: parent },
+      passNext,
+    )
+    assert.equal(activeSend.isError, false)
+    assert.equal(nextCalls, 1)
+
+    // 5. Settle dev-b; cold-resuming dev-a now succeeds.
+    resolvers.get(devB.value.childId)({ stopReason: 'completed' })
+    await new Promise(r => setTimeout(r, 15))
+    const okResume = await middleware(
+      { name: 'send_message', arguments: { agent: 'dev-a', message: 'resume now' }, agent: parent },
+      passNext,
+    )
+    assert.equal(okResume.isError, false, JSON.stringify(okResume.error ?? {}))
+    assert.equal(nextCalls, 2)
+
+    // 6. Lifecycle subagent/start re-registers dev-a in activeHandles + dev shard conflict tracking;
+    // another dev dispatch overlapping src/a.js is blocked until subagent/end fires.
+    await delegation.onSubagentStart({ childId: devA.value.childId, parentSessionId: parent.id })
+    assert.equal(store.activeHandles.has(devA.value.childId), true)
+    const conflictDuringLifecycle = await delegation.dispatchRole(parent, 'dev', { prompt: 'Overlap resumed', writeSet: ['src/a.js'] })
+    assert.equal(conflictDuringLifecycle.isError, true)
+    assert.equal(conflictDuringLifecycle.error.info.code, 'WRITESET_CONFLICT')
+
+    await delegation.onSubagentEnd({ childId: devA.value.childId })
+    assert.equal(store.activeHandles.has(devA.value.childId), false)
+    const afterLifecycleEnd = await delegation.dispatchRole(parent, 'dev', { prompt: 'After end', writeSet: ['src/a.js'] })
+    assert.equal(afterLifecycleEnd.isError, false, JSON.stringify(afterLifecycleEnd.error ?? {}))
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
   }

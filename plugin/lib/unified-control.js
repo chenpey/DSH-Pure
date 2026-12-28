@@ -118,7 +118,16 @@ export function createUnifiedControlMiddleware({ delegation }) {
 
     if (toolName === 'send_message') {
       const target = delegation.resolveAgyTarget(parentSessionId, args.agent)
-      if (!target.matched) return next()
+      if (!target.matched) {
+        if (typeof delegation.reserveDshSendMessage !== 'function') return next()
+        const { slotError, releasePending } = await delegation.reserveDshSendMessage(exec.agent, args.agent)
+        if (slotError) return slotError
+        try {
+          return await next()
+        } finally {
+          releasePending?.()
+        }
+      }
       const res = await delegation.handleAgyContinue(exec.agent, {
         runId: target.runId,
         prompt: args.message,

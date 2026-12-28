@@ -34,6 +34,27 @@ async function withPage(harness, options, fn) {
   }
 }
 
+// The compact audit toolbar rule lives on `.easydev-audit-toolbar--tight`, but
+// the todo and agy panels share the bare `.easydev-audit-toolbar` class. They
+// render no `title`, so an ellipsized hint would hide text from them: assert
+// the base toolbar keeps its wrapping hint and its 32px button.
+async function assertSharedToolbarUntouched(page, label) {
+  const bar = await page.evaluate(() => {
+    const el = document.querySelector('.easydev-audit-toolbar')
+    const hint = el?.querySelector('.easydev-section-hint')
+    const btn = el?.querySelector('.easydev-btn')
+    return el && {
+      tight: el.classList.contains('easydev-audit-toolbar--tight'),
+      btnHeight: btn?.getBoundingClientRect().height ?? null,
+      hintWhiteSpace: hint ? getComputedStyle(hint).whiteSpace : null,
+    }
+  })
+  assert.ok(bar, `${label} must render its toolbar`)
+  assert.equal(bar.tight, false, `${label} must keep the bare .easydev-audit-toolbar (no --tight)`)
+  assert.equal(bar.btnHeight, 32, `${label} button must keep the base 32px height, not the audit 28px rule`)
+  assert.notEqual(bar.hintWhiteSpace, 'nowrap', `${label} hint must stay wrapping, not ellipsized`)
+}
+
 test('settings page: load, edit, save via real Settings RPC, and persist across reload', async () => {
   const harness = await startHarness()
   try {
@@ -318,6 +339,47 @@ test('session panel: audit section sorts last and stays pinned to the bottom of 
       await page.goto(`${harness.url}/?layout=panel&panel=audit&session=session-A`)
       await page.getByRole('button', { name: '生成审计快照' }).waitFor()
 
+      // Pre-snapshot the pinned section must stay a single compact row: the
+      // redundant inner header is gone, the long hint ellipsizes on one line
+      // (full text stays reachable via `title`), and the toolbar button uses
+      // the compact 28px rule. Measured on this mock panel: section 43px
+      // (was 98.5px before compaction), hint 18px, button 28px.
+      const compact = await page.evaluate(() => {
+        const section = document.querySelector('[data-session-panel-section="easydev"]')
+        const hint = section.querySelector('.easydev-section-hint')
+        const btn = section.querySelector('.easydev-audit-toolbar--tight .easydev-btn')
+        return {
+          heads: document.querySelectorAll('.easydev-audit-head').length,
+          sectionHeight: section.getBoundingClientRect().height,
+          hintClientHeight: hint.clientHeight,
+          hintScrollWidth: hint.scrollWidth,
+          hintClientWidth: hint.clientWidth,
+          hintTitle: hint.getAttribute('title'),
+          btnHeight: btn.getBoundingClientRect().height,
+        }
+      })
+      assert.equal(compact.heads, 0, 'the redundant inner audit header (上下文审计 / 会话级 · 手动刷新) must be gone')
+      assert.ok(
+        compact.hintClientHeight <= 20,
+        `the audit hint must render on a single line (clientHeight ${compact.hintClientHeight})`,
+      )
+      assert.ok(
+        compact.hintScrollWidth > compact.hintClientWidth,
+        `the audit hint must ellipsize instead of wrapping (scrollWidth ${compact.hintScrollWidth} vs clientWidth ${compact.hintClientWidth})`,
+      )
+      assert.ok(
+        compact.hintTitle?.includes('不自动轮询'),
+        `the ellipsized audit hint must expose its full text via title (got ${JSON.stringify(compact.hintTitle)})`,
+      )
+      assert.ok(
+        compact.sectionHeight <= 50,
+        `the pre-snapshot audit section must stay about half its former 98.5px height (got ${compact.sectionHeight})`,
+      )
+      assert.ok(
+        compact.btnHeight <= 30,
+        `the audit toolbar button must use the compact 28px rule, below the 32px base .easydev-btn (got ${compact.btnHeight})`,
+      )
+
       const readLayout = () => page.evaluate(() => {
         const panel = document.querySelector('[data-session-panel]')
         const audit = panel.querySelector('[data-session-panel-section="easydev"]')
@@ -392,6 +454,27 @@ test('session panel: audit section sorts last and stays pinned to the bottom of 
       await page.getByRole('button', { name: '生成审计快照' }).click()
       await page.getByText('12,345').waitFor()
       const expanded = await readLayout()
+      const snapshotToolbar = await page.evaluate(() => {
+        const section = document.querySelector('[data-session-panel-section="easydev"]')
+        const bar = section.querySelector('.easydev-audit-toolbar')
+        const hint = bar.querySelector('.easydev-section-hint')
+        return {
+          isTight: bar.classList.contains('easydev-audit-toolbar--tight'),
+          height: bar.getBoundingClientRect().height,
+          hintClientHeight: hint.clientHeight,
+          grid: section.querySelectorAll('.easydev-audit-grid').length,
+        }
+      })
+      assert.ok(
+        snapshotToolbar.height <= 30,
+        `the snapshot toolbar must stay one compact row (height ${snapshotToolbar.height})`,
+      )
+      assert.equal(snapshotToolbar.isTight, true, 'the snapshot toolbar must opt into the audit-only tight modifier')
+      assert.ok(
+        snapshotToolbar.hintClientHeight <= 20,
+        `the snapshot hint must stay on one line (clientHeight ${snapshotToolbar.hintClientHeight})`,
+      )
+      assert.ok(snapshotToolbar.grid > 0, 'the snapshot stats grid must still render')
       assert.equal(expanded.audit.position, 'sticky', 'the last section must still be sticky once a snapshot renders')
       assert.ok(
         expanded.audit.height <= Math.round(expanded.panel.clientHeight * 0.6) + 1,
@@ -683,6 +766,7 @@ test('agy runs panel: cancel button does not toggle <details> and 5s polling sur
 
       const row = page.locator('details.easydev-agy-row').first()
       await row.waitFor()
+      await assertSharedToolbarUntouched(page, 'agy runs panel')
       // Open the row first so we can verify Cancel doesn't collapse it.
       await row.locator('summary').click()
       assert.equal(await row.evaluate(el => el.open), true, 'row should be expanded before clicking Cancel')
@@ -858,6 +942,7 @@ test('todo progress panel: idle panel picks up a newly initialized todo list wit
       await page.clock.install()
       await page.goto(`${harness.url}/?panel=todo&session=session-A`)
       await page.getByText('暂无任务清单').waitFor()
+      await assertSharedToolbarUntouched(page, 'todo progress panel')
       const callsBeforeInit = harness.getTodoCalls().length
 
       harness.setTodoSnapshot('session-A', {

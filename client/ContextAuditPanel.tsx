@@ -59,8 +59,11 @@ export function ContextAuditPanel({
   if (!audit) {
     return (
       <div className="easydev-audit">
-        <div className="easydev-audit-toolbar">
-          <span className="easydev-section-hint">零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。</span>
+        <div className="easydev-audit-toolbar easydev-audit-toolbar--tight">
+          <span
+            className="easydev-section-hint"
+            title="零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。"
+          >零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。</span>
           <button type="button" className="easydev-btn" disabled={busy} onClick={refresh} aria-busy={busy}>
             {busy && <span className="easydev-spinner" aria-hidden="true" />}
             {busy ? '聚合中...' : '生成审计快照'}
@@ -79,8 +82,8 @@ export function ContextAuditPanel({
 
   return (
     <div className="easydev-audit">
-      <div className="easydev-audit-toolbar">
-        <span className="easydev-section-hint">数据源：{audit.tokenSource} · 会话级只读快照</span>
+      <div className="easydev-audit-toolbar easydev-audit-toolbar--tight">
+        <span className="easydev-section-hint" title={`数据源：${audit.tokenSource} · 会话级只读快照`}>数据源：{audit.tokenSource} · 会话级只读快照</span>
         <button type="button" className="easydev-btn" disabled={busy} onClick={refresh} aria-busy={busy}>
           {busy && <span className="easydev-spinner" aria-hidden="true" />}
           {busy ? '刷新中...' : '刷新'}

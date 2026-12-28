@@ -61,9 +61,11 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // Child session id -> parent session id, filled at dispatch time. Untracked
   // handles are reconciled against the store record on demand.
   const handleParents = new Map()
-  // Child session id -> { id, writeSet, cwd }, cached at dispatch time
-  // for O(1) parallel writeSet overlap checks.
-  const handleWriteSets = new Map()
+  // Child session id -> { id, writeSet: string[] | null, cwd }, cached at
+  // dispatch/resume time for ALL active dev shards (writeSet: null = whole cwd).
+  const handleDevShards = new Map()
+  // Child session id -> agent alias name, for O(1) active send_message lookup.
+  const handleNames = new Map()
   // Child session ids currently between `reserveSubagent` and `handlesMap.set`.
   // Always cleared in `finally` so early returns (e.g. CHILD_ID_MISMATCH) never leak.
   const startingChildIds = new Set()
@@ -350,7 +352,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : '')
     const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
 
-    const writeSetCwd = scope.writeSet ? resolveRealWithTail(scope.cwd) : null
+    let resolvedCwd = scope.cwd
+    try { resolvedCwd = resolveRealWithTail(scope.cwd) ?? scope.cwd } catch { resolvedCwd = scope.cwd }
+    const writeSetCwd = scope.writeSet ? resolvedCwd : null
 
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
     let activation
@@ -362,6 +366,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           childId,
           parentSessionId,
           role,
+          name: agentName,
+          cwd: resolvedCwd,
           runner: 'dsh_subagent',
           model,
           allowedTools,
@@ -410,6 +416,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             childId: effectiveChildId,
             parentSessionId,
             role,
+            name: agentName,
+            cwd: resolvedCwd,
             runner: 'dsh_subagent',
             model,
             allowedTools,
@@ -441,11 +449,12 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     if (typeof parentSessionId === 'string' && parentSessionId.length > 0) {
       handleParents.set(effectiveChildId, parentSessionId)
     }
-    if (role === 'dev' && Array.isArray(scope.writeSet) && scope.writeSet.length > 0) {
-      handleWriteSets.set(effectiveChildId, {
+    handleNames.set(effectiveChildId, agentName)
+    if (role === 'dev') {
+      handleDevShards.set(effectiveChildId, {
         id: effectiveChildId,
-        writeSet: scope.writeSet,
-        cwd: writeSetCwd ?? scope.cwd,
+        writeSet: Array.isArray(scope.writeSet) && scope.writeSet.length > 0 ? scope.writeSet : null,
+        cwd: writeSetCwd ?? resolvedCwd,
       })
     }
     onHandleRegistered?.()
@@ -462,7 +471,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           } catch {} finally {
             getHandles().delete(effectiveChildId)
             handleParents.delete(effectiveChildId)
-            handleWriteSets.delete(effectiveChildId)
+            handleDevShards.delete(effectiveChildId)
+            handleNames.delete(effectiveChildId)
           }
         },
         async () => {
@@ -471,7 +481,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           } catch {} finally {
             getHandles().delete(effectiveChildId)
             handleParents.delete(effectiveChildId)
-            handleWriteSets.delete(effectiveChildId)
+            handleDevShards.delete(effectiveChildId)
+            handleNames.delete(effectiveChildId)
           }
         },
       )
@@ -483,7 +494,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       } catch {} finally {
         getHandles().delete(effectiveChildId)
         handleParents.delete(effectiveChildId)
-        handleWriteSets.delete(effectiveChildId)
+        handleDevShards.delete(effectiveChildId)
+        handleNames.delete(effectiveChildId)
       }
     }
 
@@ -540,12 +552,13 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         const owner = record?.parentSessionId ?? null
         if (owner && handlesMap.has(unknownChildIds[i])) {
           handleParents.set(unknownChildIds[i], owner)
-          if (record?.role === 'dev' && Array.isArray(record.writeSet) && record.writeSet.length > 0 && record.writeSetCwd) {
-            handleWriteSets.set(unknownChildIds[i], {
-              id: unknownChildIds[i],
-              writeSet: record.writeSet,
-              cwd: record.writeSetCwd,
-            })
+          if (typeof record?.name === 'string' && record.name.length > 0) {
+            handleNames.set(unknownChildIds[i], record.name)
+          }
+          if (record?.role === 'dev') {
+            const devCwd = record.writeSetCwd ?? record.cwd ?? null
+            const devWs = Array.isArray(record.writeSet) && record.writeSet.length > 0 ? record.writeSet : null
+            handleDevShards.set(unknownChildIds[i], { id: unknownChildIds[i], writeSet: devWs, cwd: devCwd })
           }
         }
         if (owner === parentSessionId) activeDsh++
@@ -555,10 +568,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   }
 
   /**
-   * Active `dev` shard writeSets owned by `parentSessionId` (reconciling any
-   * untracked handles from storage on demand).
+   * All active `dev` shards (both scoped and unrestricted `writeSet: null`)
+   * owned by `parentSessionId`, reconciling untracked handles from storage.
    */
-  const listActiveWriteSets = async parentSessionId => {
+  const listActiveDevShards = async parentSessionId => {
     const store = getStore()
     const handlesMap = getHandles()
     const out = []
@@ -568,8 +581,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       if (owner === undefined) {
         unknownChildIds.push(childId)
       } else if (owner === parentSessionId) {
-        const ws = handleWriteSets.get(childId)
-        if (ws && ws.cwd) out.push(ws)
+        const entry = handleDevShards.get(childId)
+        if (entry) out.push(entry)
       }
     }
     if (unknownChildIds.length > 0) {
@@ -579,9 +592,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         const owner = record?.parentSessionId ?? null
         if (owner && handlesMap.has(unknownChildIds[i])) {
           handleParents.set(unknownChildIds[i], owner)
-          if (record?.role === 'dev' && Array.isArray(record.writeSet) && record.writeSet.length > 0 && record.writeSetCwd) {
-            const entry = { id: unknownChildIds[i], writeSet: record.writeSet, cwd: record.writeSetCwd }
-            handleWriteSets.set(unknownChildIds[i], entry)
+          if (typeof record?.name === 'string' && record.name.length > 0) {
+            handleNames.set(unknownChildIds[i], record.name)
+          }
+          if (record?.role === 'dev') {
+            const devCwd = record.writeSetCwd ?? record.cwd ?? null
+            const devWs = Array.isArray(record.writeSet) && record.writeSet.length > 0 ? record.writeSet : null
+            const entry = { id: unknownChildIds[i], writeSet: devWs, cwd: devCwd }
+            handleDevShards.set(unknownChildIds[i], entry)
             if (owner === parentSessionId) out.push(entry)
           }
         }
@@ -590,5 +608,124 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     return out
   }
 
-  return { onAgentCreated, dispatch, countActive, listActiveWriteSets, getStartingChildIds: () => new Set(startingChildIds) }
+  const listActiveWriteSets = async parentSessionId => {
+    const entries = await listActiveDevShards(parentSessionId)
+    return entries.filter(e => Array.isArray(e.writeSet) && e.writeSet.length > 0 && Boolean(e.cwd))
+  }
+
+  const childIdFromEvent = payload => {
+    const raw = payload?.childId ?? payload?.sessionId ?? payload?.agent?.session?.id ?? payload?.agent?.id ?? null
+    return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
+  }
+
+  /**
+   * Lifecycle hook for `subagent/start`: re-registers handles on cold resume
+   * (via send_message, browser UI, or any host wake path) so slot counts and
+   * parallel dev writeSet checks stay accurate.
+   */
+  const onSubagentStart = async payload => {
+    const childId = childIdFromEvent(payload)
+    if (!childId) return
+    const handlesMap = getHandles()
+    if (handlesMap.has(childId)) return
+    let record
+    try {
+      record = await getStore().getSubagent(childId)
+    } catch {
+      return
+    }
+    if (!record || record.status === 'aborted') return
+    handlesMap.set(childId, { childId, resumed: true })
+    if (typeof record.parentSessionId === 'string' && record.parentSessionId.length > 0) {
+      handleParents.set(childId, record.parentSessionId)
+    }
+    if (typeof record.name === 'string' && record.name.length > 0) {
+      handleNames.set(childId, record.name)
+    }
+    if (record.role === 'dev') {
+      handleDevShards.set(childId, {
+        id: childId,
+        writeSet: Array.isArray(record.writeSet) && record.writeSet.length > 0 ? record.writeSet : null,
+        cwd: record.writeSetCwd ?? record.cwd ?? null,
+      })
+    }
+    if (record.status !== 'active') {
+      try { await getStore().updateSubagentStatus(childId, 'active') } catch { /* best-effort */ }
+    }
+  }
+
+  /**
+   * Lifecycle hook for `subagent/end`: idempotently releases handles and dev
+   * shard tracking when a cold-resumed (or initially spawned) subagent ends.
+   */
+  const onSubagentEnd = async payload => {
+    const childId = childIdFromEvent(payload)
+    if (!childId) return
+    getHandles().delete(childId)
+    handleParents.delete(childId)
+    handleDevShards.delete(childId)
+    handleNames.delete(childId)
+    try {
+      const record = await getStore().getSubagent(childId)
+      if (record && record.status === 'active') {
+        const stopReason = payload?.stopReason
+        const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
+        await getStore().updateSubagentStatus(childId, finalStatus, {
+          ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+        })
+      }
+    } catch { /* best-effort */ }
+  }
+
+  /**
+   * Resolve a DSH `send_message` target (`agent` name or childId) for a parent
+   * session so `unified-control.js` can pre-reserve a shard slot and check dev
+   * writeSet overlap before a settled subagent is cold-resumed.
+   */
+  const resolveSubagentForSendMessage = async (parentSessionId, agentRef) => {
+    if (typeof agentRef !== 'string' || agentRef.trim().length === 0) return { matched: false }
+    const ref = agentRef.trim()
+    const handlesMap = getHandles()
+    if (handlesMap.has(ref) && handleParents.get(ref) === parentSessionId) {
+      return { matched: true, active: true, childId: ref }
+    }
+    for (const childId of handlesMap.keys()) {
+      if (handleParents.get(childId) === parentSessionId && handleNames.get(childId) === ref) {
+        return { matched: true, active: true, childId }
+      }
+    }
+    let records
+    try {
+      records = await getStore().listSubagentsByParent(parentSessionId)
+    } catch {
+      return { matched: false }
+    }
+    let best = null
+    for (const rec of (records ?? [])) {
+      if (!rec || rec.status === 'aborted') continue
+      if (rec.childId !== ref && rec.name !== ref) continue
+      if (!best || (rec.createdAt ?? 0) > (best.createdAt ?? 0)) best = rec
+    }
+    if (!best) return { matched: false }
+    return {
+      matched: true,
+      active: handlesMap.has(best.childId),
+      childId: best.childId,
+      role: best.role ?? null,
+      writeSet: Array.isArray(best.writeSet) && best.writeSet.length > 0 ? best.writeSet : null,
+      cwd: best.writeSetCwd ?? best.cwd ?? null,
+    }
+  }
+
+  return {
+    onAgentCreated,
+    onSubagentStart,
+    onSubagentEnd,
+    dispatch,
+    countActive,
+    listActiveDevShards,
+    listActiveWriteSets,
+    resolveSubagentForSendMessage,
+    getStartingChildIds: () => new Set(startingChildIds),
+  }
 }

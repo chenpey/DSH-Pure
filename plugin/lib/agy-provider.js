@@ -1508,13 +1508,19 @@ export function createAgyProvider(options = {}) {
     return { results, remaining: uncollected.length - results.length }
   }
 
-  const getContinueWriteSet = (parentSessionId, runId) => {
+  const getContinueMeta = (parentSessionId, runId) => {
     if (typeof runId !== 'string' || runId.trim().length === 0) return null
     pruneSettledHandles()
     const source = handles.get(runId.trim())
     if (!source || source.parentSessionId !== parentSessionId) return null
-    if (source.role !== 'dev' || !Array.isArray(source.writeSet) || source.writeSet.length === 0) return null
-    return { writeSet: source.writeSet, cwd: source.cwd ?? null }
+    const writeSet = Array.isArray(source.writeSet) && source.writeSet.length > 0 ? source.writeSet : null
+    return { role: source.role ?? null, writeSet, cwd: source.cwd ?? null }
+  }
+
+  const getContinueWriteSet = (parentSessionId, runId) => {
+    const meta = getContinueMeta(parentSessionId, runId)
+    if (!meta || meta.role !== 'dev' || meta.writeSet === null) return null
+    return { writeSet: meta.writeSet, cwd: meta.cwd }
   }
 
   const waitAny = async ({ parentSessionId, timeoutMs = 30_000, signal = null } = {}) => {
@@ -1599,6 +1605,7 @@ export function createAgyProvider(options = {}) {
     handleAgyCancel,
     handleAgyContinue,
     validateAgyContinueArgs,
+    getContinueMeta,
     getContinueWriteSet,
     resolveTarget,
     listAgentRows,

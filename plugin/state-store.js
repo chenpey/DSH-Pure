@@ -332,6 +332,12 @@ export function createStateStore(ctx, options = {}) {
         const normalizedTodoId = typeof record.todoId === 'string' && record.todoId.trim().length > 0
           ? record.todoId.trim()
           : null
+        const normalizedName = typeof record.name === 'string' && record.name.trim().length > 0
+          ? record.name.trim()
+          : null
+        const normalizedCwd = typeof record.cwd === 'string' && record.cwd.trim().length > 0
+          ? record.cwd.trim()
+          : null
         const payload = {
           childId: record.childId,
           parentSessionId: record.parentSessionId ?? null,
@@ -342,6 +348,8 @@ export function createStateStore(ctx, options = {}) {
           allowedTools: [...(record.allowedTools ?? [])],
           writeSet: normalizedWriteSet,
           writeSetCwd: normalizedWriteSetCwd,
+          ...(normalizedName ? { name: normalizedName } : {}),
+          ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
           ...(normalizedTodoId ? { todoId: normalizedTodoId } : {}),
           ...(record.preDevSnapshot && typeof record.preDevSnapshot === 'object' ? { preDevSnapshot: record.preDevSnapshot } : {}),
           createdAt: ts,

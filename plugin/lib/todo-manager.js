@@ -10,14 +10,25 @@
  *    records plus live in-memory handles at read time.
  */
 import { loadRulePack, redactText } from '../guard/rules.js'
-import { TODO_ID_RE, makeJsonToolResult, makeToolError, normalizeTodoId } from './delegation-boundary.js'
+import {
+  TODO_DEPENDS_ON_MAX_ITEMS,
+  TODO_ID_RE,
+  findWriteSetConflicts,
+  makeJsonToolResult,
+  makeToolError,
+  normalizeTodoId,
+  resolveWorkspaceCwd,
+  resolveWriteSet,
+} from './delegation-boundary.js'
 import { isPlainObject } from './shared.js'
 
 export { TODO_ID_RE, normalizeTodoId }
 export const TODO_STATUSES = Object.freeze(['pending', 'in_progress', 'blocked', 'done', 'skipped'])
 export const TODO_STATUS_SET = Object.freeze(new Set(TODO_STATUSES))
 export const NON_TERMINAL_TODO_STATUSES = Object.freeze(new Set(['pending', 'in_progress', 'blocked']))
+const TERMINAL_TODO_STATUSES = Object.freeze(new Set(['done', 'skipped']))
 export const MAX_TODO_ITEMS = 50
+export const MAX_TODO_DEPENDS_ON = TODO_DEPENDS_ON_MAX_ITEMS
 export const MAX_TODO_TITLE_CHARS = 240
 export const MAX_TODO_NOTE_CHARS = 500
 export const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000
@@ -68,7 +79,37 @@ function normalizeStatus(raw, defaultValue = null) {
   return { ok: true, provided: true, value: raw }
 }
 
-function validateNewItem(raw, index) {
+function normalizeDependsOn(raw) {
+  if (raw === undefined) return { ok: true, provided: false, value: null }
+  if (raw === null) return { ok: true, provided: true, value: null }
+  if (!Array.isArray(raw)) return { ok: false, reason: 'dependsOn 必须是任务 ID 数组或 null' }
+  if (raw.length > MAX_TODO_DEPENDS_ON) {
+    return { ok: false, reason: `dependsOn 最多包含 ${MAX_TODO_DEPENDS_ON} 项` }
+  }
+  const seen = new Set()
+  const out = []
+  for (const entry of raw) {
+    const idRes = normalizeTodoId(entry)
+    if (!idRes.ok || !idRes.todoId) {
+      return { ok: false, reason: `dependsOn 包含无效任务 ID: ${String(entry)}` }
+    }
+    if (!seen.has(idRes.todoId)) {
+      seen.add(idRes.todoId)
+      out.push(idRes.todoId)
+    }
+  }
+  return { ok: true, provided: true, value: out.length > 0 ? out : null }
+}
+
+function normalizeTodoWriteSet(raw, cwd) {
+  if (raw === undefined) return { ok: true, provided: false, value: null }
+  if (raw === null) return { ok: true, provided: true, value: null }
+  const res = resolveWriteSet(cwd, raw)
+  if (!res.ok) return { ok: false, reason: res.reason }
+  return { ok: true, provided: true, value: res.paths }
+}
+
+function validateNewItem(raw, index, cwd) {
   if (!isPlainObject(raw)) return { ok: false, reason: `items[${index}] 必须是对象` }
   const title = normalizeTitle(raw.title)
   if (!title.ok) return { ok: false, reason: `items[${index}]: ${title.reason}` }
@@ -76,7 +117,113 @@ function validateNewItem(raw, index) {
   if (!status.ok) return { ok: false, reason: `items[${index}]: ${status.reason}` }
   const note = normalizeNote(raw.note)
   if (!note.ok) return { ok: false, reason: `items[${index}]: ${note.reason}` }
-  return { ok: true, item: { title: title.value, status: status.value, note: note.value } }
+  const writeSet = normalizeTodoWriteSet(raw.writeSet, cwd)
+  if (!writeSet.ok) return { ok: false, reason: `items[${index}]: ${writeSet.reason}` }
+  const dependsOn = normalizeDependsOn(raw.dependsOn)
+  if (!dependsOn.ok) return { ok: false, reason: `items[${index}]: ${dependsOn.reason}` }
+  return {
+    ok: true,
+    item: {
+      title: title.value,
+      status: status.value,
+      note: note.value,
+      writeSet: writeSet.value,
+      dependsOn: dependsOn.value,
+    },
+  }
+}
+
+function validateDependsOnRefs(allItems, itemsToCheck = allItems) {
+  const depsById = new Map()
+  for (const item of allItems) {
+    depsById.set(item.id, Array.isArray(item.dependsOn) ? item.dependsOn : [])
+  }
+  for (const item of itemsToCheck) {
+    const deps = depsById.get(item.id) ?? []
+    for (const depId of deps) {
+      if (depId === item.id) {
+        return { ok: false, reason: `任务 ${item.id} 的 dependsOn 不能包含自身` }
+      }
+      if (!depsById.has(depId)) {
+        return { ok: false, reason: `任务 ${item.id} 的 dependsOn 引用了不存在的任务 ID: ${depId}` }
+      }
+    }
+  }
+  const state = new Map()
+  const stack = []
+  const dfs = id => {
+    state.set(id, 1)
+    stack.push(id)
+    for (const depId of (depsById.get(id) ?? [])) {
+      const s = state.get(depId) ?? 0
+      if (s === 1) return stack.slice(stack.indexOf(depId))
+      if (s === 0) {
+        const hit = dfs(depId)
+        if (hit) return hit
+      }
+    }
+    stack.pop()
+    state.set(id, 2)
+    return null
+  }
+  const checkedIds = new Set(itemsToCheck.map(item => item.id))
+  for (const item of allItems) {
+    if ((state.get(item.id) ?? 0) === 0) {
+      const cycle = dfs(item.id)
+      if (cycle) {
+        // Prefer naming the item the caller actually touched, then print the
+        // cycle starting from that item.
+        const anchor = cycle.find(id => checkedIds.has(id)) ?? cycle[0]
+        const offset = cycle.indexOf(anchor)
+        const path = [...cycle.slice(offset), ...cycle.slice(0, offset), anchor]
+        return { ok: false, reason: `任务 ${anchor} 的 dependsOn 存在循环依赖：${path.join(' → ')}` }
+      }
+    }
+  }
+  return { ok: true }
+}
+
+function computeParallelHint(items, cwd, slotBudget) {
+  const doneIds = new Set(
+    items.filter(it => TERMINAL_TODO_STATUSES.has(it.status)).map(it => it.id),
+  )
+  const readyItems = items.filter(it => (
+    it.status === 'pending'
+    && (!Array.isArray(it.dependsOn) || it.dependsOn.every(dep => doneIds.has(dep)))
+  ))
+  const readyTodoIds = readyItems.map(it => it.id)
+  const scopedReady = readyItems.filter(it => Array.isArray(it.writeSet) && it.writeSet.length > 0)
+  const conflictPairs = []
+  for (let i = 0; i < scopedReady.length; i++) {
+    for (let j = i + 1; j < scopedReady.length; j++) {
+      const a = scopedReady[i]
+      const b = scopedReady[j]
+      const conflicts = findWriteSetConflicts(b.writeSet, cwd, [{ id: a.id, writeSet: a.writeSet, cwd }])
+      if (conflicts.length > 0) conflictPairs.push([a.id, b.id])
+    }
+  }
+  const maxActiveShards = Number.isInteger(slotBudget?.maxActiveShards) ? slotBudget.maxActiveShards : null
+  const activeShards = Number.isInteger(slotBudget?.activeShards) ? slotBudget.activeShards : 0
+  const remainingSlots = maxActiveShards !== null ? Math.max(0, maxActiveShards - activeShards) : null
+  const batchCap = remainingSlots !== null ? remainingSlots : scopedReady.length
+  const selected = []
+  const readyBatch = []
+  for (const item of scopedReady) {
+    if (readyBatch.length >= batchCap) break
+    const conflicts = findWriteSetConflicts(item.writeSet, cwd, selected)
+    if (conflicts.length === 0) {
+      selected.push({ id: item.id, writeSet: item.writeSet, cwd })
+      readyBatch.push(item.id)
+    }
+  }
+  return {
+    advisory: true,
+    readyTodoIds,
+    readyBatch,
+    conflictPairs,
+    remainingSlots,
+    maxActiveShards,
+  }
 }
 
 function summarizeItems(items) {
@@ -115,6 +262,7 @@ export function createTodoManager({
   getActiveDshIds = () => new Set(),
   getStartingDshIds = () => new Set(),
   getActiveAgyHandles = () => new Map(),
+  getSlotBudget = null,
   now = () => Date.now(),
   sanitizeText = defaultSanitizeText,
   staleThresholdMs = DEFAULT_STALE_THRESHOLD_MS,
@@ -134,8 +282,17 @@ export function createTodoManager({
     return typeof id === 'string' && id.trim().length > 0 ? id.trim() : null
   }
 
-  const formatToolResponse = (sessionId, record) => {
+  const resolveTodoCwd = agent => {
+    const resolved = resolveWorkspaceCwd(agent, undefined)
+    return resolved.ok ? resolved.cwd : process.cwd()
+  }
+
+  const formatToolResponse = async (sessionId, record, cwd) => {
     const items = Array.isArray(record?.items) ? record.items : []
+    let slotBudget = null
+    if (typeof getSlotBudget === 'function') {
+      try { slotBudget = await getSlotBudget(sessionId) } catch { slotBudget = null }
+    }
     return makeJsonToolResult({
       sessionId,
       version: Number.isInteger(record?.version) ? record.version : 0,
@@ -143,6 +300,7 @@ export function createTodoManager({
       updatedAt: record?.updatedAt ?? null,
       items,
       summary: summarizeItems(items),
+      parallelHint: computeParallelHint(items, cwd, slotBudget),
     })
   }
 
@@ -156,11 +314,12 @@ export function createTodoManager({
     }
     const store = getStore()
     const op = args.op
+    const cwd = resolveTodoCwd(agent)
 
     if (op === 'get') {
       try {
         const record = await store.getTodoList(sessionId)
-        return formatToolResponse(sessionId, record)
+        return await formatToolResponse(sessionId, record, cwd)
       } catch (error) {
         return makeToolError(
           `读取任务清单失败：${error instanceof Error ? error.message : String(error)}`,
@@ -178,7 +337,7 @@ export function createTodoManager({
       }
       const validated = []
       for (let i = 0; i < args.items.length; i++) {
-        const check = validateNewItem(args.items[i], i)
+        const check = validateNewItem(args.items[i], i, cwd)
         if (!check.ok) return makeToolError(check.reason, 'INVALID_ARGS')
         validated.push(check.item)
       }
@@ -204,9 +363,15 @@ export function createTodoManager({
             title: entry.title,
             status: entry.status,
             ...(entry.note ? { note: entry.note } : {}),
+            ...(entry.writeSet ? { writeSet: entry.writeSet } : {}),
+            ...(entry.dependsOn ? { dependsOn: entry.dependsOn } : {}),
             createdAt: ts,
             updatedAt: ts,
           }))
+          const refCheck = validateDependsOnRefs(items)
+          if (!refCheck.ok) {
+            return { write: false, result: makeToolError(refCheck.reason, 'INVALID_ARGS') }
+          }
           const version = (Number.isInteger(existing?.version) ? existing.version : 0) + 1
           const record = {
             sessionId,
@@ -216,8 +381,11 @@ export function createTodoManager({
             updatedAt: ts,
             items,
           }
-          return { write: true, record, result: formatToolResponse(sessionId, record) }
+          return { write: true, record, result: { ok: true, record } }
         })
+        if (outcome && outcome.ok === true && outcome.record) {
+          return await formatToolResponse(sessionId, outcome.record, cwd)
+        }
         return outcome
       } catch (error) {
         return makeToolError(
@@ -230,13 +398,15 @@ export function createTodoManager({
     if (op === 'add') {
       const rawItems = Array.isArray(args.items)
         ? args.items
-        : (args.title !== undefined ? [{ title: args.title, status: args.status, note: args.note }] : null)
+        : (args.title !== undefined
+            ? [{ title: args.title, status: args.status, note: args.note, writeSet: args.writeSet, dependsOn: args.dependsOn }]
+            : null)
       if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_TODO_ITEMS) {
         return makeToolError(`add 需要非空 items 数组（或单条 title），最多 ${MAX_TODO_ITEMS} 条`, 'INVALID_ARGS')
       }
       const validated = []
       for (let i = 0; i < rawItems.length; i++) {
-        const check = validateNewItem(rawItems[i], i)
+        const check = validateNewItem(rawItems[i], i, cwd)
         if (!check.ok) return makeToolError(check.reason, 'INVALID_ARGS')
         validated.push(check.item)
       }
@@ -256,9 +426,16 @@ export function createTodoManager({
             title: entry.title,
             status: entry.status,
             ...(entry.note ? { note: entry.note } : {}),
+            ...(entry.writeSet ? { writeSet: entry.writeSet } : {}),
+            ...(entry.dependsOn ? { dependsOn: entry.dependsOn } : {}),
             createdAt: ts,
             updatedAt: ts,
           }))
+          const nextItems = [...prevItems, ...added]
+          const refCheck = validateDependsOnRefs(nextItems, added)
+          if (!refCheck.ok) {
+            return { write: false, result: makeToolError(refCheck.reason, 'INVALID_ARGS') }
+          }
           const version = (Number.isInteger(existing?.version) ? existing.version : 0) + 1
           const record = {
             sessionId,
@@ -266,10 +443,13 @@ export function createTodoManager({
             nextSeq,
             createdAt: existing?.createdAt ?? ts,
             updatedAt: ts,
-            items: [...prevItems, ...added],
+            items: nextItems,
           }
-          return { write: true, record, result: formatToolResponse(sessionId, record) }
+          return { write: true, record, result: { ok: true, record } }
         })
+        if (outcome && outcome.ok === true && outcome.record) {
+          return await formatToolResponse(sessionId, outcome.record, cwd)
+        }
         return outcome
       } catch (error) {
         return makeToolError(
@@ -282,7 +462,9 @@ export function createTodoManager({
     if (op === 'update') {
       const rawUpdates = Array.isArray(args.updates)
         ? args.updates
-        : (args.id !== undefined ? [{ id: args.id, status: args.status, title: args.title, note: args.note }] : null)
+        : (args.id !== undefined
+            ? [{ id: args.id, status: args.status, title: args.title, note: args.note, writeSet: args.writeSet, dependsOn: args.dependsOn }]
+            : null)
       if (!Array.isArray(rawUpdates) || rawUpdates.length === 0 || rawUpdates.length > MAX_TODO_ITEMS) {
         return makeToolError('update 需要非空 updates 数组（或单条 id + 更新字段）', 'INVALID_ARGS')
       }
@@ -320,8 +502,25 @@ export function createTodoManager({
           patch.hasNote = true
           hasChange = true
         }
+        if (entry.writeSet !== undefined) {
+          const ws = normalizeTodoWriteSet(entry.writeSet, cwd)
+          if (!ws.ok) return makeToolError(`updates[${i}]: ${ws.reason}`, 'INVALID_ARGS')
+          patch.writeSet = ws.value
+          patch.hasWriteSet = true
+          hasChange = true
+        }
+        if (entry.dependsOn !== undefined) {
+          const dep = normalizeDependsOn(entry.dependsOn)
+          if (!dep.ok) return makeToolError(`updates[${i}]: ${dep.reason}`, 'INVALID_ARGS')
+          if (Array.isArray(dep.value) && dep.value.includes(idRes.todoId)) {
+            return makeToolError(`updates[${i}] (${idRes.todoId}): dependsOn 不能包含自身`, 'INVALID_ARGS')
+          }
+          patch.dependsOn = dep.value
+          patch.hasDependsOn = true
+          hasChange = true
+        }
         if (!hasChange) {
-          return makeToolError(`updates[${i}] (${idRes.todoId}) 至少需要 status / title / note 之一`, 'INVALID_ARGS')
+          return makeToolError(`updates[${i}] (${idRes.todoId}) 至少需要 status / title / note / writeSet / dependsOn 之一`, 'INVALID_ARGS')
         }
         normalized.push(patch)
       }
@@ -357,8 +556,20 @@ export function createTodoManager({
               if (patch.note) next.note = patch.note
               else delete next.note
             }
+            if (patch.hasWriteSet) {
+              if (patch.writeSet) next.writeSet = patch.writeSet
+              else delete next.writeSet
+            }
+            if (patch.hasDependsOn) {
+              if (patch.dependsOn) next.dependsOn = patch.dependsOn
+              else delete next.dependsOn
+            }
             return next
           })
+          const refCheck = validateDependsOnRefs(nextItems, nextItems.filter(item => patchMap.has(item.id)))
+          if (!refCheck.ok) {
+            return { write: false, result: makeToolError(refCheck.reason, 'INVALID_ARGS') }
+          }
           const version = (Number.isInteger(existing.version) ? existing.version : 0) + 1
           const record = {
             ...existing,
@@ -366,8 +577,11 @@ export function createTodoManager({
             updatedAt: ts,
             items: nextItems,
           }
-          return { write: true, record, result: formatToolResponse(sessionId, record) }
+          return { write: true, record, result: { ok: true, record } }
         })
+        if (outcome && outcome.ok === true && outcome.record) {
+          return await formatToolResponse(sessionId, outcome.record, cwd)
+        }
         return outcome
       } catch (error) {
         return makeToolError(
@@ -487,6 +701,8 @@ export function createTodoManager({
         title: safeText(item.title ?? ''),
         status: item.status,
         ...(typeof item.note === 'string' && item.note !== '' ? { note: safeText(item.note) } : {}),
+        ...(Array.isArray(item.writeSet) && item.writeSet.length > 0 ? { writeSet: item.writeSet } : {}),
+        ...(Array.isArray(item.dependsOn) && item.dependsOn.length > 0 ? { dependsOn: item.dependsOn } : {}),
         createdAt: item.createdAt ?? null,
         updatedAt: item.updatedAt ?? null,
         displayState,

@@ -131,6 +131,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     cancel: (agent, args) => agy.handleAgyCancel({ parentSessionId: parentSessionIdOf(agent), args }),
     continue: (agent, args, onHandleRegistered = null) => agy.handleAgyContinue({ agent, args, roleConfigFor, onHandleRegistered }),
     validateContinueArgs: args => agy.validateAgyContinueArgs(args),
+    getContinueMeta: (parentSessionId, runId) => agy.getContinueMeta(parentSessionId, runId),
     getContinueWriteSet: (parentSessionId, runId) => agy.getContinueWriteSet(parentSessionId, runId),
     resolveTarget: (parentSessionId, agentRef) => agy.resolveTarget(parentSessionId, agentRef),
     listAgentRows: parentSessionId => agy.listAgentRows(parentSessionId),
@@ -142,6 +143,13 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     listActiveHandles: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId),
     cancelRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     countActive: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId).length,
+    listActiveDevShards: parentSessionId => agy.listActiveHandles()
+      .filter(h => h.parentSessionId === parentSessionId && h.role === 'dev')
+      .map(h => ({
+        id: h.runId,
+        writeSet: Array.isArray(h.writeSet) && h.writeSet.length > 0 ? h.writeSet : null,
+        cwd: h.cwd ?? null,
+      })),
     listActiveWriteSets: parentSessionId => agy.listActiveHandles()
       .filter(h => h.parentSessionId === parentSessionId && h.role === 'dev' && Array.isArray(h.writeSet) && h.writeSet.length > 0)
       .map(h => ({ id: h.runId, writeSet: h.writeSet, cwd: h.cwd ?? null })),

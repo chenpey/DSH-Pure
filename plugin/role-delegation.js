@@ -66,7 +66,7 @@ export function createRoleDelegation(ctx, internals = {}) {
   const gitReadFn = typeof internals.executeGitRead === 'function' ? internals.executeGitRead : executeGitRead
   const getAuditLog = () => internals.auditLog ?? getService(ctx, 'easydevAuditLog') ?? null
   const pendingDispatches = new Map()
-  const pendingWriteSets = new Map()
+  const pendingDevShards = new Map()
   const dispatchLocks = new Map()
   const latestPreDevSnapshots = new Map()
 
@@ -170,6 +170,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     getActiveAgyHandles: sessionId => new Map(
       agy.listActiveHandles(sessionId).map(entry => [entry.runId, entry]),
     ),
+    getSlotBudget: async sessionId => ({
+      activeShards: await countActiveShards(sessionId),
+      maxActiveShards: resolveMaxActiveShards(),
+    }),
     now,
   })
 
@@ -200,11 +204,12 @@ export function createRoleDelegation(ctx, internals = {}) {
 
   /**
    * Reserve one in-flight shard slot for `parentSessionId` under the dispatch
-   * lock, and (when `incomingWriteSet` is provided) verify that it does not
-   * overlap any currently active or pending `dev` shard's `writeSet`.
+   * lock, and (when `incomingDevScope` is provided for a `dev` shard) verify
+   * that it does not overlap any currently active or pending `dev` shard
+   * (treating `writeSet: null` as occupying its entire `cwd`).
    * Returns the fail-closed error (if any) plus an idempotent release.
    */
-  const reserveShardSlot = async (parentSessionId, maxActiveShards, incomingWriteSet = null) => {
+  const reserveShardSlot = async (parentSessionId, maxActiveShards, incomingDevScope = null) => {
     let slotError = null
     let releasePending = null
     await withDispatchLock(parentSessionId, async () => {
@@ -225,15 +230,15 @@ export function createRoleDelegation(ctx, internals = {}) {
         )
         return
       }
-      if (incomingWriteSet && Array.isArray(incomingWriteSet.writeSet) && incomingWriteSet.writeSet.length > 0) {
+      if (incomingDevScope && typeof incomingDevScope.cwd === 'string' && incomingDevScope.cwd.length > 0) {
         let activeEntries
         try {
-          const [activeDshWs, activeAgyWs] = await Promise.all([
-            dsh.listActiveWriteSets(parentSessionId),
-            Promise.resolve(agy.listActiveWriteSets(parentSessionId)),
+          const [activeDshDevs, activeAgyDevs] = await Promise.all([
+            dsh.listActiveDevShards(parentSessionId),
+            Promise.resolve(agy.listActiveDevShards(parentSessionId)),
           ])
-          const pendingWs = [...(pendingWriteSets.get(parentSessionId) ?? [])]
-          activeEntries = [...activeDshWs, ...activeAgyWs, ...pendingWs]
+          const pendingDevs = [...(pendingDevShards.get(parentSessionId) ?? [])]
+          activeEntries = [...activeDshDevs, ...activeAgyDevs, ...pendingDevs]
         } catch (error) {
           slotError = makeToolError(
             `Storage unavailable while checking parallel writeSet overlap: ${error instanceof Error ? error.message : String(error)}`,
@@ -241,29 +246,33 @@ export function createRoleDelegation(ctx, internals = {}) {
           )
           return
         }
-        const conflicts = findWriteSetConflicts(incomingWriteSet.writeSet, incomingWriteSet.cwd, activeEntries)
+        const conflicts = findWriteSetConflicts(incomingDevScope.writeSet ?? null, incomingDevScope.cwd, activeEntries)
         if (conflicts.length > 0) {
           const detail = conflicts
             .slice(0, 5)
             .map(c => `${c.incoming} 冲突于在途分片 ${c.ownerId ?? 'pending'} (${c.existing})`)
             .join('；')
           slotError = makeToolError(
-            `并行分片 writeSet 重叠，拒绝派发（防止并发覆盖）：${detail}。请等待在途分片完成或拆分为互不相交的写集。`,
+            `并行 dev 分片写集重叠，拒绝派发（防止并发覆盖）：${detail}。未传 writeSet 的 dev 分片视为占用整个工作区，请为并行分片补传互不相交的 writeSet 或等待在途分片完成。`,
             'WRITESET_CONFLICT',
           )
           return
         }
       }
       pendingDispatches.set(parentSessionId, (pendingDispatches.get(parentSessionId) ?? 0) + 1)
-      let pendingWsToken = null
-      if (incomingWriteSet && Array.isArray(incomingWriteSet.writeSet) && incomingWriteSet.writeSet.length > 0) {
-        pendingWsToken = { id: 'pending', writeSet: incomingWriteSet.writeSet, cwd: incomingWriteSet.cwd }
-        let set = pendingWriteSets.get(parentSessionId)
+      let pendingDevToken = null
+      if (incomingDevScope && typeof incomingDevScope.cwd === 'string' && incomingDevScope.cwd.length > 0) {
+        pendingDevToken = {
+          id: 'pending',
+          writeSet: Array.isArray(incomingDevScope.writeSet) && incomingDevScope.writeSet.length > 0 ? incomingDevScope.writeSet : null,
+          cwd: incomingDevScope.cwd,
+        }
+        let set = pendingDevShards.get(parentSessionId)
         if (!set) {
           set = new Set()
-          pendingWriteSets.set(parentSessionId, set)
+          pendingDevShards.set(parentSessionId, set)
         }
-        set.add(pendingWsToken)
+        set.add(pendingDevToken)
       }
       // Release exactly once, either as soon as the dispatch is registered
       // in handlesMap (so it is not double-counted) or in finally.
@@ -274,11 +283,11 @@ export function createRoleDelegation(ctx, internals = {}) {
         const next = (pendingDispatches.get(parentSessionId) ?? 1) - 1
         if (next <= 0) pendingDispatches.delete(parentSessionId)
         else pendingDispatches.set(parentSessionId, next)
-        if (pendingWsToken !== null) {
-          const set = pendingWriteSets.get(parentSessionId)
+        if (pendingDevToken !== null) {
+          const set = pendingDevShards.get(parentSessionId)
           if (set) {
-            set.delete(pendingWsToken)
-            if (set.size === 0) pendingWriteSets.delete(parentSessionId)
+            set.delete(pendingDevToken)
+            if (set.size === 0) pendingDevShards.delete(parentSessionId)
           }
         }
       }
@@ -330,13 +339,15 @@ export function createRoleDelegation(ctx, internals = {}) {
       : ''
   )
 
-  const resolveIncomingWriteSet = (agent, role, args) => {
+  const resolveIncomingDevScope = (agent, role, args) => {
     if (role !== 'dev') return null
-    if (args?.writeSet === undefined || args?.writeSet === null) return null
     if (typeof args?.prompt !== 'string' || args.prompt.trim().length === 0) return null
     const scope = resolveDelegationScope(agent, role, args)
-    if (!scope.ok || !Array.isArray(scope.writeSet) || scope.writeSet.length === 0) return null
-    return { writeSet: scope.writeSet, cwd: scope.cwd }
+    if (!scope.ok) return null
+    return {
+      writeSet: Array.isArray(scope.writeSet) && scope.writeSet.length > 0 ? scope.writeSet : null,
+      cwd: scope.cwd,
+    }
   }
 
   /**
@@ -520,12 +531,36 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
       return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')
     }
+    const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
+    if (requestedName !== null && (!/^[a-z][a-z0-9-]{0,31}$/u.test(requestedName) || requestedName === 'lead')) {
+      return makeToolError('name must be 1-32 lower-case letters, digits or hyphens, starting with a letter, and must not be "lead"', 'INVALID_ARGS')
+    }
 
-    const incomingWriteSet = resolveIncomingWriteSet(agent, effectiveRole, args)
+    // Single-source-of-truth convenience (P3): when delegate_dev specifies todoId
+    // without an explicit writeSet, inherit writeSet from the matching todo item.
+    let effectiveArgs = args
+    if (
+      effectiveRole === 'dev'
+      && (args?.writeSet === undefined || args?.writeSet === null)
+      && typeof args?.todoId === 'string'
+      && args.todoId.trim().length > 0
+    ) {
+      try {
+        const todoRecord = await getStore().getTodoList(parentSessionId)
+        const todoItem = Array.isArray(todoRecord?.items)
+          ? todoRecord.items.find(item => item.id === args.todoId.trim())
+          : null
+        if (Array.isArray(todoItem?.writeSet) && todoItem.writeSet.length > 0) {
+          effectiveArgs = { ...args, writeSet: todoItem.writeSet }
+        }
+      } catch { /* best-effort inheritance; dispatch continues without todo writeSet */ }
+    }
+
+    const incomingDevScope = resolveIncomingDevScope(agent, effectiveRole, effectiveArgs)
     let preDevSnapshot = null
     let reviewDiff = null
     if (effectiveRole === 'dev') {
-      const scope = resolveDelegationScope(agent, effectiveRole, args)
+      const scope = resolveDelegationScope(agent, effectiveRole, effectiveArgs)
       if (scope.ok) {
         try { preDevSnapshot = await snapshotFn(scope.cwd) } catch { preDevSnapshot = null }
       }
@@ -563,13 +598,13 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
 
     if (roleCfg.provider === 'auto') {
-      return dispatchRoutedRole(agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, preDevSnapshot, reviewDiff)
+      return dispatchRoutedRole(agent, effectiveRole, roleCfg, effectiveArgs, signal, parentSessionId, maxActiveShards, incomingDevScope, preDevSnapshot, reviewDiff)
     }
 
-    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
+    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slotError) return slotError
     try {
-      const result = await dispatchWithBinding(agent, effectiveRole, roleCfg, args, signal, releasePending, { preDevSnapshot, reviewDiff })
+      const result = await dispatchWithBinding(agent, effectiveRole, roleCfg, effectiveArgs, signal, releasePending, { preDevSnapshot, reviewDiff })
       recordDispatchSuccess({
         sessionId: parentSessionId,
         result,
@@ -606,8 +641,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     // empty prompt must report INVALID_ARGS, not CONCURRENCY_LIMIT_REACHED.
     const argsError = agy.validateContinueArgs(args)
     if (argsError !== null) return argsError
-    const incomingWriteSet = agy.getContinueWriteSet?.(parentSessionId, args?.runId) ?? null
-    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
+    const continueMeta = agy.getContinueMeta?.(parentSessionId, args?.runId) ?? null
+    const incomingDevScope = continueMeta?.role === 'dev' && typeof continueMeta.cwd === 'string' && continueMeta.cwd.length > 0
+      ? { writeSet: continueMeta.writeSet ?? null, cwd: continueMeta.cwd }
+      : null
+    const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slotError) return slotError
     try {
       const result = await agy.continue(agent, args, releasePending)
@@ -650,10 +688,44 @@ export function createRoleDelegation(ctx, internals = {}) {
     return makeJsonToolResult(res)
   }
 
+  /**
+   * Pre-reserve a shard slot and check dev writeSet conflicts before DSH's
+   * native `send_message` cold-resumes a settled subagent. Already-active
+   * subagents pass through without taking a second slot.
+   */
+  const reserveDshSendMessage = async (agent, agentRef) => {
+    const parentSessionId = agent?.session?.id ?? agent?.id ?? null
+    if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
+      return { slotError: null, releasePending: null }
+    }
+    const target = await dsh.resolveSubagentForSendMessage(parentSessionId, agentRef)
+    if (!target.matched || target.active) {
+      return { slotError: null, releasePending: null }
+    }
+    let maxActiveShards
+    try {
+      maxActiveShards = resolveMaxActiveShards()
+    } catch (error) {
+      return {
+        slotError: makeToolError(error instanceof Error ? error.message : String(error), 'INVALID_CONFIG'),
+        releasePending: null,
+      }
+    }
+    const fallbackCwd = agent?.session?.header?.cwd ?? null
+    const targetCwd = target.cwd ?? (typeof fallbackCwd === 'string' && fallbackCwd.length > 0 ? fallbackCwd : null)
+    const incomingDevScope = target.role === 'dev' && targetCwd
+      ? { writeSet: target.writeSet ?? null, cwd: targetCwd }
+      : null
+    return reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
+  }
+
   return {
     get activeHandles() { return getHandles() },
     routeBreaker,
     onAgentCreated: dsh.onAgentCreated,
+    onSubagentStart: dsh.onSubagentStart,
+    onSubagentEnd: dsh.onSubagentEnd,
+    reserveDshSendMessage,
     dispatchRole,
     handleGetConfig,
     handleGitRead,
@@ -697,6 +769,12 @@ export function apply(ctx) {
 
   // Register `agent/created` listener (serial awaited before step 1)
   ctx.on('agent/created', async payload => delegation.onAgentCreated(payload))
+  // Re-register handles & dev writeSet accounting on DSH cold-resume paths
+  // (send_message / browser UI wake) and release idempotently on end.
+  const disposeSubagentStart = ctx.on('subagent/start', async payload => delegation.onSubagentStart(payload))
+  if (typeof disposeSubagentStart === 'function') disposers.push(disposeSubagentStart)
+  const disposeSubagentEnd = ctx.on('subagent/end', async payload => delegation.onSubagentEnd(payload))
+  if (typeof disposeSubagentEnd === 'function') disposers.push(disposeSubagentEnd)
 
   // Bridge DSH's 4 native subagent control tools across both DSH and agy runs.
   // The execute half keeps `value` inside each host tool's strict output schema;

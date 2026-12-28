@@ -2,6 +2,31 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.36.5 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.36.4→0.36.5。无工具移除、无配置 schema / RPC 契约破坏；**一处行为收紧**：未显式声明 `writeSet` 的 `dev` 分片现按占用整个会话工作区参与并行冲突检测，不能再与其它 `dev` 分片并行派发（返回 `WRITESET_CONFLICT`，需显式 `writeSet` 或等待在途分片结束）。
+
+- **任务写集与依赖（`plugin/lib/todo-manager.js`、`plugin/lib/delegation-boundary.js`）**：`easydev_todo` 任务项新增可选 `writeSet` 与 `dependsOn`（上限 16，工具 schema 与处理器共用 `TODO_DEPENDS_ON_MAX_ITEMS` 单一常量）；`init` / `add` / `update` 拒绝自依赖、悬空引用（同批前向引用与既有 ID 合法）与多节点循环依赖（全图 DFS，错误消息以本次操作项起始并给出环路径，失败不落盘）；`update` 传 `null` 清除字段。每次 `init` / `add` / `update` / `get` 响应附带只读 `parallelHint`（`readyTodoIds`、`readyBatch`、`conflictPairs`、`remainingSlots`、`maxActiveShards`）。
+- **写集自动继承**：`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承该任务的 `writeSet`（显式 `writeSet` 优先，任务无写集则不继承）。
+- **并行冲突检测与槽位（`plugin/role-delegation.js`、`plugin/lib/dsh-subagent-provider.js`、`plugin/lib/agy-provider.js`、`plugin/lib/agy-subagent-provider.js`、`plugin/state-store.js`）**：无 `writeSet` 的 `dev` 分片按占用整个会话工作区建模（`writeSet === null`，不相交的 git worktree 不误报）；`send_message` 指向已结算 DSH 子代理（冷恢复）时先走同一槽位/写集预检；新增宿主 `subagent/start` / `subagent/end` 钩子把冷恢复分片重新计入在途与冲突表并幂等清理；子代理记录补充 `name` / `cwd`（读取侧向后兼容，旧记录缺字段时按 `null` 处理）。
+- **提示词与技能文档**：`cordis.patch.yml` 主会话指引补 `easydev_todo` 的 `writeSet` / `dependsOn` / `parallelHint` 与「同轮派发全部就绪互斥分片」说明；`skills/easydev/references/parallel.md` 片数判据改为工作量/开销定性标准。
+- **测试**（`tests/todo-progress.test.mjs`、`tests/role-delegation.test.mjs`）：覆盖 `writeSet` / `dependsOn` CRUD 与校验（含上限、自依赖、悬空、循环与失败不落盘）、`parallelHint` 与槽位截断、`delegate_dev(todoId)` 继承/冲突/显式覆盖、并发上限与 `writeSet` 冲突四组合（含不相交 worktree 不误报）、`subagent/start|end` 钩子与 `send_message` 预检。
+- **文档**（`SpecDesign.md` §3.2/§3.6、`README.md` §2/§4）：补并行写集互斥、`send_message` 冷恢复预留、`writeSet` / `dependsOn` / `parallelHint` 与写集继承口径。
+- **版本**：`package.json`（0.36.4→0.36.5）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
+注：本次提交一并包含上一版未发布的 0.36.4 审计区紧凑化改动（见下方 0.36.4 条目）。
+
+## 0.36.4 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.36.3→0.36.4。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：把固定在侧边栏底部的「EasyDev 审计」区块（未生成快照态）压缩到约一半高度。
+
+- **去掉冗余内层标题行**（`client/index.tsx`、`client/styles.ts`）：删除审计区自带的「上下文审计 / 会话级 · 手动刷新」一行（区段标题已由宿主面板的「EasyDev 审计」承担），并删除随之失效的 `.easydev-audit-head` / `.easydev-audit-title` 规则（`.easydev-audit-sub` 仍被 Agy / Todo 面板使用，保留）。
+- **单行工具条**（`client/ContextAuditPanel.tsx`、`client/styles.ts`）：审计区两处工具条加 `easydev-audit-toolbar--tight` 修饰符——`flex-wrap: nowrap`，提示文案 `flex:1 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis` 单行省略并加 `title` 给全量文案（未生成快照那句与「数据源：… · 会话级只读快照」那句），按钮收紧到 `height: 28px; padding: 0 10px; font-size: 12px`。修饰符只作用于审计区：`easydev-todo` / `easydev-agy` 复用的 `.easydev-audit-toolbar` 保持 `flex-wrap: wrap` + 32px 按钮 + 换行提示（不再被单行截断）。
+- **实测高度**（mock 宿主同构面板 320px 宽，本机 Chrome）：审计 section 98.5px → **43px**（-56%）；提示 54px/3 行 → 18px/1 行（`scrollWidth 496 > clientWidth 200`，确实被省略号截断）；按钮 32px → 28px；叠上宿主自己的区块标题行与内边距后整块约 66px（原约 121px）。生成快照后的统计区排布不变（仍受面板 60% 上限约束并在区块内滚动）。
+- **测试**（`tests/browser/ui.test.mjs`，+85 行断言，无新增用例）：生成快照前断言无 `.easydev-audit-head`、提示单行（`clientHeight <= 20` 且被截断）且 `title` 含「不自动轮询」、审计 section 高度 `<= 50`、审计按钮 `<= 30`；快照后断言工具条仍单行且带 `--tight`、`.easydev-audit-grid` 正常；并在既有 `?panel=agy` / `?panel=todo` 用例加护栏 `assertSharedToolbarUntouched`（裸 `.easydev-audit-toolbar` 仍在、无 `--tight`、按钮计算高 `=== 32`、提示 `white-space !== 'nowrap'`），确保紧凑样式不外溢到另外两个区块。
+- **文档**（`SpecDesign.md` §3 会话审计段、`README.md` §4）：补紧凑排版口径（内层标题行删除、单行省略 + `title`、审计区 28px 按钮、修饰符不外溢），并把「滚到面板任一端仍能看到标题行」明确为「宿主面板的区块标题行」。
+- **版本**：`package.json`（0.36.3→0.36.4）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.36.3 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.36.2→0.36.3。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：`rm -rf` 护栏的拒绝提示只列真正违规的目标，并告知临时产物的合规落点。

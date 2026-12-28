@@ -144,6 +144,7 @@ export function resolveWorkspaceCwd(agent, rawCwd) {
  */
 export const WRITE_SET_MAX_ITEMS = 64
 export const WRITE_SET_PATH_MAX_CHARS = 256
+export const TODO_DEPENDS_ON_MAX_ITEMS = 16
 const UNSAFE_PATH_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u
 
 export function resolveWriteSet(workspaceCwd, rawWriteSet) {
@@ -191,13 +192,19 @@ export function resolveWriteSet(workspaceCwd, rawWriteSet) {
 }
 
 /**
- * Detect path overlaps between an incoming `dev` shard's `writeSet` and
- * currently active/pending `dev` shards in the same parent session.
- * Two canonical paths conflict when they are identical or one is strictly
- * inside the other (directory vs child file).
+ * Detect path overlaps between an incoming `dev` shard and currently
+ * active/pending `dev` shards in the same parent session.
+ *
+ * A `dev` shard with `writeSet === null` (no explicit writeSet) is modeled as
+ * occupying its entire `cwd` directory (`<整个工作区>`). Two canonical paths
+ * conflict when they are identical or one is strictly inside the other
+ * (directory vs child file), so all four combinations (scoped/unscoped) share
+ * one rule while disjoint git worktrees never false-positive.
  */
+export const WHOLE_WORKSPACE_LABEL = '<整个工作区>'
+
 export function findWriteSetConflicts(incomingPaths, incomingCwd, activeEntries) {
-  if (!Array.isArray(incomingPaths) || incomingPaths.length === 0) return []
+  if (incomingPaths !== null && (!Array.isArray(incomingPaths) || incomingPaths.length === 0)) return []
   if (!Array.isArray(activeEntries) || activeEntries.length === 0) return []
   let incomingBase
   try {
@@ -208,42 +215,56 @@ export function findWriteSetConflicts(incomingPaths, incomingCwd, activeEntries)
   const caseFold = process.platform === 'darwin' || process.platform === 'win32'
   const norm = p => (caseFold ? p.toLowerCase() : p)
   const incomingCanonical = []
-  for (const raw of incomingPaths) {
-    try {
-      incomingCanonical.push({
-        raw,
-        real: norm(resolveRealWithTail(raw, { baseDir: incomingBase })),
-      })
-    } catch {
-      // Unresolvable incoming path is rejected by resolveWriteSet; skip defensively here.
+  if (incomingPaths === null) {
+    incomingCanonical.push({ raw: WHOLE_WORKSPACE_LABEL, real: norm(incomingBase) })
+  } else {
+    for (const raw of incomingPaths) {
+      try {
+        incomingCanonical.push({
+          raw,
+          real: norm(resolveRealWithTail(raw, { baseDir: incomingBase })),
+        })
+      } catch {
+        // Unresolvable incoming path is rejected by resolveWriteSet; skip defensively here.
+      }
     }
   }
   if (incomingCanonical.length === 0) return []
   const conflicts = []
   for (const active of activeEntries) {
-    if (!Array.isArray(active?.writeSet) || active.writeSet.length === 0) continue
+    const isUnrestricted = active?.writeSet === null
+    if (!isUnrestricted && (!Array.isArray(active?.writeSet) || active.writeSet.length === 0)) continue
     let activeBase
     try {
       activeBase = resolveRealWithTail(active.cwd || incomingCwd)
     } catch {
       continue
     }
-    for (const activeRaw of active.writeSet) {
-      let activeReal
-      try {
-        activeReal = norm(resolveRealWithTail(activeRaw, { baseDir: activeBase }))
-      } catch {
-        continue
+    const activeCanonical = []
+    if (isUnrestricted) {
+      activeCanonical.push({ raw: WHOLE_WORKSPACE_LABEL, real: norm(activeBase) })
+    } else {
+      for (const activeRaw of active.writeSet) {
+        try {
+          activeCanonical.push({
+            raw: activeRaw,
+            real: norm(resolveRealWithTail(activeRaw, { baseDir: activeBase })),
+          })
+        } catch {
+          continue
+        }
       }
+    }
+    for (const act of activeCanonical) {
       for (const inc of incomingCanonical) {
         if (
-          inc.real === activeReal
-          || isStrictlyInside(inc.real, activeReal, { allowSame: false })
-          || isStrictlyInside(activeReal, inc.real, { allowSame: false })
+          inc.real === act.real
+          || isStrictlyInside(inc.real, act.real, { allowSame: false })
+          || isStrictlyInside(act.real, inc.real, { allowSame: false })
         ) {
           conflicts.push({
             incoming: inc.raw,
-            existing: activeRaw,
+            existing: act.raw,
             ownerId: active.id ?? null,
           })
         }
@@ -518,6 +539,19 @@ export function buildDelegationTools(delegation) {
               title: { type: 'string', description: 'Concise task title (1..240 chars).' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
               note: { type: 'string', description: 'Optional 1-line note or evidence (<=500 chars).' },
+              writeSet: {
+                type: 'array',
+                minItems: 1,
+                maxItems: WRITE_SET_MAX_ITEMS,
+                items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
+                description: 'Optional workspace-relative writable paths for this task; automatically inherited by delegate_dev(todoId) when writeSet is omitted.',
+              },
+              dependsOn: {
+                type: 'array',
+                maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
+                items: { type: 'string' },
+                description: 'Optional list of prerequisite todoIds (e.g. ["t1"]) that must finish before this task is ready.',
+              },
             },
           },
           description: 'For init / add: list of tasks to create or append.',
@@ -532,6 +566,17 @@ export function buildDelegationTools(delegation) {
               status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
               title: { type: 'string' },
               note: { type: 'string' },
+              writeSet: {
+                type: ['array', 'null'],
+                items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
+                description: 'Optional updated writeSet (pass null to clear).',
+              },
+              dependsOn: {
+                type: ['array', 'null'],
+                maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
+                items: { type: 'string' },
+                description: 'Optional updated prerequisite todoIds (pass null or [] to clear).',
+              },
             },
           },
           description: 'For update: batch of item patches.',
@@ -544,6 +589,17 @@ export function buildDelegationTools(delegation) {
           description: 'Shorthand for single-item add/update: task status.',
         },
         note: { type: 'string', description: 'Shorthand for single-item add/update: 1-line note/evidence.' },
+        writeSet: {
+          type: ['array', 'null'],
+          items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
+          description: 'Shorthand for single-item add/update: optional workspace-relative writeSet.',
+        },
+        dependsOn: {
+          type: ['array', 'null'],
+          maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
+          items: { type: 'string' },
+          description: 'Shorthand for single-item add/update: optional prerequisite todoIds.',
+        },
       },
     },
     output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },

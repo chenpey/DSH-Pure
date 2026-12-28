@@ -470,11 +470,21 @@ select.easydev-input { appearance: auto; cursor: pointer; }
 
 /* Session audit view */
 .easydev-audit { display: flex; flex-direction: column; gap: 10px; }
-.easydev-audit-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.easydev-audit-title { font-size: 13px; font-weight: 600; }
 .easydev-audit-sub { font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280); }
 .easydev-audit-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .easydev-audit-toolbar .easydev-section-hint { flex: 1 1 160px; }
+/* Audit-only compaction: one ellipsized hint line + a 28px button. Kept on a
+   modifier so the todo/agy toolbars, which share .easydev-audit-toolbar, keep
+   their wrapping hint (they expose no title tooltip for truncated text). */
+.easydev-audit-toolbar--tight { flex-wrap: nowrap; }
+.easydev-audit-toolbar--tight .easydev-section-hint {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.easydev-audit-toolbar--tight .easydev-btn { height: 28px; padding: 0 10px; font-size: 12px; }
 .easydev-audit-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
