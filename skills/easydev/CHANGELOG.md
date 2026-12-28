@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.35.3 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.35.2→0.35.3。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：EasyDev 设置 tab 的「有新版本」更新提示移到设置 tab 最顶部（「模型与运行配置」卡之上），其余状态横幅与底部浮动操作条的摘要逻辑不变。
+
+- **更新横幅位置**（`client/SettingsStatusBanners.tsx`、`client/RoleModelSettings.tsx`，重生成 `client/bundle.js`）：更新提示从 `SettingsStatusBanners` 拆为独立导出的 `UpdateBanner({ update })`，渲染为 `.easydev-page` 首个元素、位于 `.easydev-hero`（模型与运行配置卡）之上；显示条件（`update.hasUpdate && update.latest`）、类名（`easydev-alert--warn`）、`role="status"` 与「命令独占末行、可整行复制」的 DOM 均逐字保留，无更新时返回 `null` 不占位。`SettingsStatusBanners` 其余 8 条横幅（error / notice / 非法数字草稿 / 模型目录加载失败 / agy 不可用 / DSH 子智能体未授权三条）的顺序与触发条件未动，`SettingsStatusBannersProps` 移除 `update`；底部 `toolbarStatus` 摘要优先级未动（本来不含更新横幅）。
+- **浏览器回归**（`tests/browser/ui.test.mjs`）：原更新横幅用例追加位置断言——横幅是 `.easydev-page` 的 `firstElementChild`、前序兄弟数为 0，且 `banner.bottom <= hero.top + 1`（位于模型与运行配置卡之上）；保留原「命令独占末行」断言。改前红（`update banner must be the first element of .easydev-page`）、改后绿。
+- **文档**（`README.md`、`SpecDesign.md`）：更新提醒位置校准为「设置 tab 最顶部（模型与运行配置卡之上）」，`SpecDesign.md` 配置卡「自上而下」列表补上更新横幅仅在存在新版本时位于最前。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）结论 approve、findings 0（审查方只读环境未重跑动态命令，由主代理实跑）。
+- **测试**：`npm test` 530 项通过；`npm run test:browser` 11 项通过（本机 Google Chrome 实测）；`npm run check:client` 通过。
+- **版本**：`package.json`（0.35.2→0.35.3）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.35.2 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.35.1→0.35.2。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：命令护栏放行 Playwright 测试产物目录、审查快照在非 Git 目录下的报错带出实际检查目录并提示显式传 `cwd`，同时把 `delegate_review` / `easydev_git_read` 的多仓父目录用法补进参数说明与文档。

@@ -261,6 +261,27 @@ test('settings page: update banner puts the copyable update command on its own l
       assert.match(text, /更新方式不变，在终端运行：\n\s*dsh plugin --profile desktop exec easydev-update$/u)
       const lines = text.split('\n').map(line => line.trim()).filter(Boolean)
       assert.equal(lines.at(-1), 'dsh plugin --profile desktop exec easydev-update')
+
+      // The reminder sits at the very top of the settings tab: first child of
+      // `.easydev-page`, above the 模型与运行配置 hero card.
+      const placement = await page.evaluate(() => {
+        const root = document.querySelector('.easydev-page')
+        const bannerEl = [...root.children].find(el => el.matches('.easydev-alert--warn')
+          && (el.textContent ?? '').includes('EasyDev 有新版本'))
+        if (!bannerEl) return null
+        const heroEl = root.querySelector('.easydev-hero')
+        return {
+          isFirstChild: root.firstElementChild === bannerEl,
+          precedingSiblings: [...root.children].indexOf(bannerEl),
+          bannerBottom: bannerEl.getBoundingClientRect().bottom,
+          heroTop: heroEl.getBoundingClientRect().top,
+        }
+      })
+      assert.ok(placement, 'update banner must be a direct child of .easydev-page')
+      assert.equal(placement.isFirstChild, true, 'update banner must be the first element of .easydev-page')
+      assert.equal(placement.precedingSiblings, 0, 'nothing may render above the update banner in .easydev-page')
+      assert.ok(placement.bannerBottom <= placement.heroTop + 1,
+        `update banner (bottom ${placement.bannerBottom}) must sit above the hero card (top ${placement.heroTop})`)
     })
   } finally {
     await harness.close()

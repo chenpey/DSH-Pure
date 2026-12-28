@@ -52,7 +52,7 @@ import {
 } from './routing-text.ts'
 import { RoleCard } from './RoleCard.tsx'
 import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
-import { SettingsStatusBanners } from './SettingsStatusBanners.tsx'
+import { SettingsStatusBanners, UpdateBanner } from './SettingsStatusBanners.tsx'
 import { NOTICE_FADE_MS, noticeAutoDismisses, noticeTtlMs, type Notice } from './notice-timing.ts'
 
 const EMPTY_LIST: any[] = []
@@ -529,6 +529,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
   return (
     <div className="easydev-page">
+      {/* Top of the settings tab, above the hero card: an available update is
+          the one message that concerns the whole page, not the form below. */}
+      <UpdateBanner update={update} />
+
       <div className="easydev-hero">
         <div className="easydev-hero-main">
           <h4 className="easydev-title">模型与运行配置</h4>
@@ -539,7 +543,6 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       </div>
 
       <SettingsStatusBanners
-        update={update}
         error={error}
         notice={notice}
         noticeFading={noticeAutoDismisses(notice) && fadingNotice === notice}
