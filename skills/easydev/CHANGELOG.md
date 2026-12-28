@@ -2,6 +2,19 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.33.3→0.34.0。无破坏性变更（无工具移除、无配置 schema/RPC 契约变更；只读 shell 白名单放宽一项 `git -C <dir>`，同时把 `.git`/`gitdir:`/`commondir` 的仓库边界收紧到 cwd 内）：新增浏览器回归测试套件与 CI `browser-test` job，只读角色可放行 cwd 内的 `git -C <dir>`，规则与技能补充前端页面变更交付前的自动浏览器验证。
+
+- **浏览器回归测试套件与 CI**（`tests/browser/`、`package.json`、`.github/workflows/ci.yml`）：新增 `harness.mjs`（仅监听 `127.0.0.1:0`，用真实 `plugin/` 模块 + 本地 mock Host RPC 渲染 `client/bundle.js`，无外网依赖，`close()` 释放 feed 与 server）与 `ui.test.mjs` 6 条用例（配置页读写与重载持久化、模型路由改名保持输入焦点与暂存聚焦、暂存折入规则并持久化、0.33.0 底部粘性操作条在 1024×520 视口吸底、审计面板切换会话不残留旧快照、agy 面板点取消不折叠 `<details>` 且 5s 轮询在无在途运行后停止），每条用例均断言零 `pageerror`/`console.error`；`tests/browser/` 自带 `package.json` + `package-lock.json`（`playwright-core@1.66.1`、react/react-dom 18.3.1），依赖 `tests/browser/node_modules` 已被 `.gitignore` 的 `node_modules/` 覆盖；`package.json` 新增 `test:browser`（`node --test tests/browser/ui.test.mjs`，不进入 `npm test` 的 `tests/*.test.mjs` glob）与 `debug:browser`；CI 新增 `browser-test` job：SHA-256 checkout、Node 22、`setup-node` 多行 `cache-dependency-path` 同时覆盖根与 `tests/browser` 锁文件、`npm ci` + `npm --prefix tests/browser ci`、打印 `google-chrome --version` 后运行 `npm run test:browser`。
+- **只读 shell 护栏放行 `git -C <dir>`**（`plugin/guard/readonly-shell.js`）：只读角色允许单个位于子命令前、未加引号的 `-C <dir>`，要求目标目录 realpath 落在 cwd 内；随后从该目录向上逐级查找第一个 `.git`（目录、symlink 或 `gitdir:` 指针，`gitdir:` 相对该层解析），要求其 realpath 与有效 gitdir 内的 `commondir` 指针全部解析到 cwd 内，任一环节非 `ENOENT` 出错即 fail-closed 拒绝；`.git` 之后的 `<subcommand>` 仍在 `GIT_READONLY_SUBCOMMANDS` 内校验，位置参数改以该目录为基准解析（`git -C easysuite diff -- ../src/a.js` 允许、`../../outside/...` 拒绝）。`-c`/`--git-dir`/`--work-tree`/`--exec-path`/`--output`、多 `-C`、`-Cdir` 粘连、引号 `-C`、`~`、未加引号 glob 与 `..`/symlink 逃逸仍拒绝；非 git 动词语义不变。
+- **规则与技能补充前端页面自动验证**：`rules/base.md`（并同步 `rules/AGENTS.md`，由 `compose-rules` 合成）新增「涉及前端页面、UI 交互或布局变更时，交付前自动执行页面验证：优先跑目标仓库既有浏览器回归脚本；无浏览器测试且改动影响可见交互/布局时，在本地预览服务下用可用浏览器工具实测核心交互、视口可见性与零控制台/页面报错，结束即清理临时进程；环境缺失无法实测时须列入『未验证项』」；`skills/easydev/references/engineering.md` 给出三步验证调度（既有浏览器入口必跑 → 隔离端口 + 浏览器工具实测 → 均不可用时不得以纯单测充当页面已验，须列待人工核对项）；`skills/easydev/references/debug.md` 要求页面渲染/样式布局/DOM 交互排障优先在真实浏览器复现并采集 Console/Network/DOM 证据。
+- **文档**：`SpecDesign.md` §3.3 补充 `git -C <dir>` 放行及其 `.git`/`gitdir:`/`commondir` 的 cwd 边界；根 `README.md` 本地开发小节补 `npm run test:browser` / `npm run debug:browser` 与首次安装依赖命令。
+- **回归测试**（`tests/agy-permission.test.mjs`）：新增 `git -C <dir>` 用例，覆盖 6 条 allow（`.`、子目录、`rtk` 前缀、引号目录、多段链、cwd 内的 `..` 相对路径）与 14 条 deny（绝对/`..`/`~` 路径、symlink 与 `sub/symlink/..`、`../../outside` 路径、非只读子命令、`-C` 与 `-c`/第二 `-C` 组合、缺参数、引号 `-C`、`-Cdir` 粘连、未加引号 glob），并补 `.git` 边界断言：`normal-sub` / `in-cwd-sub` / `normal-sub/nested` / `commondir-ok` 允许，`symlink-git-sub` / `external-gitdir-sub` 及其 `nested` 子目录、`commondir-escape` 拒绝。
+- **独立审查**：`delegate_review`（agy `gemini-helium-high`，各轮新起独立实例）共 5 轮 7 个分片。第 1 轮（2 分片）报 P1：CI 缺 `tests/browser/package-lock.json` 使 `npm ci` 必败；P2：agy 面板用例两处 HTTP 竞态。第 2 轮（1 分片）确认两项关闭，0 findings。第 3 轮（2 分片）0 findings，但把 `git -C` 新增的 `.git` 指向 cwd 外列为待验证风险。第 4 轮（1 分片）确认该风险成立并报 P1（`isGitDirContained` 遇 `ENOENT` 直接放行，`git -C <sub-repo>/<subdir>` 可绕过 `.git` 校验）与 P2（未校验 `commondir` 指针）；改为向上逐级查找并校验 `gitdir:`/`commondir` 后，第 5 轮终审（stage `dev`）approve，findings 0，两项必关项均判定「已关闭」。
+- **测试**：`npm test` 521 项全部通过；`npm run test:browser` 6 项全部通过（本机 Google Chrome 实测）；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 7 项通过（本机无 pytest，按文件内置 stdlib runner 运行）。CI `browser-test` job 未在 GitHub Actions 上实跑（`playwright-core@1.66.1` 与 ubuntu-latest 系统 Chrome 的 CDP 兼容性待首次 CI 确认）。
+- **版本**：`package.json`（0.33.3→0.34.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.33.3 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.33.2→0.33.3。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：仅缩短更新提醒的 Host 侧版本检查缓存，让新版本发布后更快看到横幅。

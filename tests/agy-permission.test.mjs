@@ -698,3 +698,69 @@ test('P1-3: symlink followed by .. cannot escape workspace containment in readon
   assert.equal(policy({ kind: 'read', rawInput: { Path: 'sub/escape-link/../secret.txt' } }).action, 'deny')
   assert.equal(policy({ kind: 'edit', rawInput: { Path: 'sub/escape-link/../secret.txt' } }).action, 'deny')
 })
+
+test('git -C <dir> allows cwd-contained sub-repos and denies escapes, chaining, or non-readonly subcommands', (t) => {
+  const { ws, outside } = makeSandbox(t)
+  mkdirSync(join(ws, 'easysuite', 'easydsh', 'src'), { recursive: true })
+  mkdirSync(join(ws, 'sub'), { recursive: true })
+  symlinkSync(outside, join(ws, 'sub', 'escape-link'))
+  const cmd = (command) => isReadOnlyShellCommand(command, { cwd: ws })
+
+  for (const command of [
+    'git -C . status --short',
+    'git -C easysuite status --short',
+    'rtk git -C easysuite status --short',
+    'git -C "easysuite" diff -- easydsh/src',
+    'git -C easysuite status --short && git -C easysuite diff -- easydsh/src easydsh/test easydsh/README.md easydsh/docs',
+    'git -C easysuite diff -- ../src/a.js',
+  ]) {
+    assert.equal(cmd(command), true, `expected allow: ${command}`)
+  }
+
+  for (const command of [
+    'git -C /tmp status',
+    'git -C ../outside status',
+    'git -C ~/repo status',
+    'git -C escape-link status',
+    'git -C sub/escape-link/.. status',
+    'git -C easysuite diff -- ../../outside/secret.txt',
+    'git -C easysuite commit -m x',
+    'git -C easysuite -c core.pager=sh status',
+    'git -C easysuite -C src status',
+    'git -C',
+    'git -C easysuite',
+    'git "-C" easysuite status',
+    'git -Ceasysuite status',
+    'git -C * status',
+  ]) {
+    assert.equal(cmd(command), false, `expected deny: ${command}`)
+  }
+
+  // .git symlink or gitdir pointer escaping cwd must be denied; in-cwd .git / submodule pointer allowed.
+  mkdirSync(join(ws, 'normal-sub', '.git'), { recursive: true })
+  mkdirSync(join(ws, 'normal-sub', 'nested'), { recursive: true })
+  mkdirSync(join(ws, '.git', 'modules', 'in-cwd-sub'), { recursive: true })
+  mkdirSync(join(ws, 'in-cwd-sub'), { recursive: true })
+  writeFileSync(join(ws, 'in-cwd-sub', '.git'), 'gitdir: ../.git/modules/in-cwd-sub\n')
+  mkdirSync(join(ws, 'symlink-git-sub', 'nested'), { recursive: true })
+  symlinkSync(outside, join(ws, 'symlink-git-sub', '.git'))
+  mkdirSync(join(ws, 'external-gitdir-sub', 'nested'), { recursive: true })
+  writeFileSync(join(ws, 'external-gitdir-sub', '.git'), `gitdir: ${outside}\n`)
+  // `commondir` pointer inside the effective gitdir: escaping cwd denied, in-cwd allowed.
+  mkdirSync(join(ws, 'commondir-escape', '.git'), { recursive: true })
+  writeFileSync(join(ws, 'commondir-escape', '.git', 'commondir'), '../../../outside\n')
+  mkdirSync(join(ws, 'commondir-ok', '.git'), { recursive: true })
+  writeFileSync(join(ws, 'commondir-ok', '.git', 'commondir'), '../.git/modules/in-cwd-sub\n')
+
+  assert.equal(cmd('git -C normal-sub status'), true)
+  assert.equal(cmd('git -C in-cwd-sub status'), true)
+  assert.equal(cmd('git -C symlink-git-sub status'), false)
+  assert.equal(cmd('git -C external-gitdir-sub status'), false)
+  // Repository discovery walks upwards from `-C`: nested dirs must reach the
+  // same verdict as the sub-repo root, and `commondir` must stay in cwd.
+  assert.equal(cmd('git -C normal-sub/nested status'), true)
+  assert.equal(cmd('git -C commondir-ok status'), true)
+  assert.equal(cmd('git -C symlink-git-sub/nested status'), false)
+  assert.equal(cmd('git -C external-gitdir-sub/nested status'), false)
+  assert.equal(cmd('git -C commondir-escape status'), false)
+})

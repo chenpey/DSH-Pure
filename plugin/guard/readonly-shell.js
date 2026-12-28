@@ -16,7 +16,8 @@
  * pipelines. It consumes the same cwd realpath primitives as the rest of
  * `plugin/guard/` and must stay inside the security boundary.
  */
-import { resolve } from 'node:path'
+import { lstatSync, readFileSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { isStrictlyInside, resolveRealWithTail } from '../lib/shared.js'
 
 const GIT_READONLY_SUBCOMMANDS = new Set([
@@ -93,7 +94,7 @@ const FLAG_SPECS = {
   tr: { booleanShort: 'dsc', valueShort: {}, long: [] },
 }
 for (const verb of ['egrep', 'fgrep']) FLAG_SPECS[verb] = FLAG_SPECS.grep
-// git readonly subcommands get their own flag spec (no `-c`/`-C`/`-o`/`--output`).
+// git readonly subcommands get their own flag spec (no `-c`/`-o`/`--output`; a single cwd-contained `-C <dir>` before the subcommand is handled separately).
 const GIT_FLAG_SPEC = {
   booleanShort: 'pnisbwlFEq',
   valueShort: { n: 'digits', U: 'digits', e: 'text' },
@@ -310,6 +311,70 @@ function checkFlag(token, spec) {
  * agy has no dedicated grep tool (it shells out via `run_command`, often wrapped
  * in `rtk`), so read-only roles need a narrow allowlist for search/read pipelines.
  */
+function isGitDirContained(gitBaseReal, cwdReal) {
+  // `git -C <dir>` discovers its repository by walking `dirname` upwards from
+  // `<dir>`, so every level up to cwd is checked: the first `.git` found (dir,
+  // symlink, or `gitdir:` pointer) and that gitdir's `commondir` pointer must
+  // all resolve inside cwd. Reaching cwd without any `.git` stays allowed (same
+  // as a bare `git` with no enclosing repository in cwd).
+  let current = gitBaseReal
+  for (;;) {
+    const dotGit = join(current, '.git')
+    try {
+      lstatSync(dotGit)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false
+      const parent = dirname(current)
+      if (parent === current || !isStrictlyInside(cwdReal, parent, { allowSame: true })) return true
+      current = parent
+      continue
+    }
+    const dotGitReal = resolveRealWithTail(dotGit)
+    if (typeof dotGitReal !== 'string' || dotGitReal === '' || !isStrictlyInside(cwdReal, dotGitReal, { allowSame: true })) {
+      return false
+    }
+    let targetStat
+    try { targetStat = statSync(dotGitReal) } catch { return false }
+    let effectiveGitDir = dotGitReal
+    if (targetStat.isFile()) {
+      let firstLine = ''
+      try { firstLine = readFileSync(dotGitReal, 'utf8').split(/\r?\n/u)[0]?.trim() ?? '' } catch { return false }
+      const match = /^gitdir:\s*(.+)$/iu.exec(firstLine)
+      if (!match) return false
+      // `gitdir:` is relative to the directory holding `.git`, i.e. `current`.
+      const targetReal = resolveRealWithTail(match[1].trim(), { baseDir: current })
+      if (typeof targetReal !== 'string' || targetReal === '' || !isStrictlyInside(cwdReal, targetReal, { allowSame: true })) {
+        return false
+      }
+      effectiveGitDir = targetReal
+    }
+    // `commondir` (submodules / linked worktrees) redirects git at a shared
+    // gitdir, so its pointer must stay inside cwd as well.
+    const commonDir = join(effectiveGitDir, 'commondir')
+    let commonExists = true
+    try {
+      lstatSync(commonDir)
+    } catch (err) {
+      if (err?.code !== 'ENOENT') return false
+      commonExists = false
+    }
+    if (commonExists) {
+      const commonReal = resolveRealWithTail(commonDir)
+      if (typeof commonReal !== 'string' || commonReal === '' || !isStrictlyInside(cwdReal, commonReal, { allowSame: true })) {
+        return false
+      }
+      let commonFirstLine = ''
+      try { commonFirstLine = readFileSync(commonReal, 'utf8').split(/\r?\n/u)[0]?.trim() ?? '' } catch { return false }
+      if (commonFirstLine === '') return false
+      const commonTarget = resolveRealWithTail(commonFirstLine, { baseDir: effectiveGitDir })
+      if (typeof commonTarget !== 'string' || commonTarget === '' || !isStrictlyInside(cwdReal, commonTarget, { allowSame: true })) {
+        return false
+      }
+    }
+    return true
+  }
+}
+
 export function isReadOnlyShellCommand(command, { cwd } = {}) {
   try {
     if (typeof cwd !== 'string' || cwd.trim() === '') return false
@@ -331,20 +396,32 @@ export function isReadOnlyShellCommand(command, { cwd } = {}) {
 
       let flagSpec
       let isSearchSegment = false
+      let firstPositional = 1
+      let segmentBaseDir = cwdReal
       if (verb === 'git') {
-        const subToken = tokens[1]
+        let subIndex = 1
+        if (tokens[1]?.value === '-C' && tokens[1].quoted === false) {
+          const dirToken = tokens[2]
+          if (!dirToken || dirToken.value.startsWith('~') || dirToken.value.startsWith('-')) return false
+          if (!dirToken.quoted && /[*?[\]{}]/.test(dirToken.value)) return false
+          const gitBaseReal = resolveRealWithTail(dirToken.value, { baseDir: cwdReal })
+          if (typeof gitBaseReal !== 'string' || gitBaseReal === '') return false
+          if (!isStrictlyInside(cwdReal, gitBaseReal, { allowSame: true })) return false
+          if (!isGitDirContained(gitBaseReal, cwdReal)) return false
+          segmentBaseDir = gitBaseReal
+          subIndex = 3
+        }
+        const subToken = tokens[subIndex]
         if (!subToken || subToken.quoted || !GIT_READONLY_SUBCOMMANDS.has(subToken.value)) return false
         flagSpec = GIT_FLAG_SPEC
         isSearchSegment = subToken.value === 'grep'
+        firstPositional = subIndex + 1
       } else if (READONLY_SHELL_VERBS.has(verb)) {
         flagSpec = FLAG_SPECS[verb]
         isSearchSegment = SEARCH_VERBS.has(verb)
       } else {
         return false
       }
-      // `git <subcommand>` skips both `git` and the subcommand; every other verb
-      // skips only itself so verb/subcommand names are never stat'd as cwd paths.
-      const firstPositional = verb === 'git' ? 2 : 1
       let patternSupplied = false
       let patternSeen = false
       let endOfOptions = false
@@ -416,7 +493,7 @@ export function isReadOnlyShellCommand(command, { cwd } = {}) {
         // cwd (`cat escape-link/secret.txt`, `cat sub/escape-link/../secret.txt`,
         // `cat 1`), so realpath ownership is always checked left-to-right before
         // collapsing `..`.
-        const targetReal = resolveRealWithTail(value, { baseDir: cwdReal })
+        const targetReal = resolveRealWithTail(value, { baseDir: segmentBaseDir })
         if (typeof targetReal !== 'string' || targetReal === '') return false
         if (!isStrictlyInside(cwdReal, targetReal, { allowSame: true })) return false
       }

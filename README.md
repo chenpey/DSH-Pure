@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.33.3`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.34.0`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件——把**多角色分工协作**、**多模型分时省钱路由**、**运行期安全护栏**与**开箱即用的工程技能**融为一体，让日常开发更省心，复杂项目更可控。
 
@@ -158,6 +158,8 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 ```sh
 npm install && npm run build:client   # 构建 client/bundle.js；npm run check:client 校验同步
 npm test && npm run test:py           # 运行 Node 与 Python 回归测试
+npm --prefix tests/browser install    # 安装浏览器回归测试依赖（首次）
+npm run test:browser                  # 浏览器回归测试（驱动本机 Google Chrome）；debug:browser 有头调试
 npm run compose-rules                 # 从 rules/base.md + profile 重新合成 rules/AGENTS.md
 npm run sync:check                    # 规则同步预览（sync / sync:rollback 应用或回滚）
 npm run smoke                         # 隔离 SDK 实机冒烟测试

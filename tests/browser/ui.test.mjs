@@ -1,0 +1,242 @@
+import test, { before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { loadPlaywright, startHarness } from './harness.mjs'
+
+const { chromium } = await loadPlaywright()
+let sharedBrowser
+
+before(async () => {
+  sharedBrowser = await chromium.launch({ channel: 'chrome', headless: true })
+})
+
+after(async () => {
+  await sharedBrowser?.close()
+})
+
+async function withPage(harness, options, fn) {
+  const context = await sharedBrowser.newContext({ viewport: options?.viewport ?? { width: 1280, height: 800 } })
+  const page = await context.newPage()
+  const errors = []
+  page.on('pageerror', err => errors.push(`pageerror: ${err.message}`))
+  page.on('console', msg => {
+    if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`)
+  })
+  try {
+    await fn(page)
+    assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`)
+  } finally {
+    await context.close()
+  }
+}
+
+test('settings page: load, edit, save via real Settings RPC, and persist across reload', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const designRounds = page.getByLabel('默认设计审查轮次')
+      await designRounds.waitFor()
+      assert.equal(await designRounds.inputValue(), '2')
+
+      await designRounds.fill('4')
+      const saveBtn = page.getByRole('button', { name: '保存更改' })
+      await saveBtn.click()
+      await page.getByText('配置已保存并热更新').first().waitFor()
+      assert.equal(harness.getConfig().workflow.defaultDesignRounds, 4)
+
+      await page.reload()
+      await designRounds.waitFor()
+      assert.equal(await designRounds.inputValue(), '4')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('model routing: renaming a route keeps input focus and preserves picker state', async () => {
+  const harness = await startHarness({
+    initialConfig: {
+      models: {
+        'route-alpha': { entries: [{ provider: 'deepseek-account', model: 'deepseek-flash' }] },
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const routingSection = page.locator('[data-scenario="modelRouting"]')
+      await routingSection.waitFor()
+
+      // Pick a provider + model in 「添加条目」 before renaming.
+      const providerSelect = routingSection.getByLabel('供应商', { exact: true })
+      const modelSelect = routingSection.getByLabel('模型', { exact: true })
+      await providerSelect.selectOption('magpie')
+      await modelSelect.selectOption('opendesign/kimi-k3.2-flash')
+
+      // Rename the route via Enter and verify focus stays on the name input
+      // while the picker keeps the chosen provider/model (no card remount).
+      const nameInput = routingSection.getByLabel('路由名')
+      await nameInput.click()
+      await nameInput.fill('route-beta')
+      await nameInput.press('Enter')
+
+      assert.equal(await nameInput.evaluate(el => document.activeElement === el), true, 'route name input must keep focus')
+      assert.equal(await nameInput.inputValue(), 'route-beta')
+      assert.equal(await providerSelect.inputValue(), 'magpie', 'provider pick must survive route rename')
+      assert.equal(await modelSelect.inputValue(), 'opendesign/kimi-k3.2-flash', 'model pick must survive route rename')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('model routing: saving with a staged pick folds it into rules and persists', async () => {
+  const harness = await startHarness({
+    initialConfig: {
+      models: {
+        'route-main': { entries: [{ provider: 'deepseek-account', model: 'deepseek-flash' }] },
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const routingSection = page.locator('[data-scenario="modelRouting"]')
+      await routingSection.waitFor()
+
+      await routingSection.getByLabel('供应商', { exact: true }).selectOption('magpie')
+      await routingSection.getByLabel('模型', { exact: true }).selectOption('opendesign/kimi-k3.2-flash')
+
+      // Do NOT click 「+ 添加条目」 — click 「保存更改」 directly.
+      const saveBtn = page.getByRole('button', { name: '保存更改' })
+      assert.equal(await saveBtn.isDisabled(), false, 'staged pick must enable Save')
+      await saveBtn.click()
+      await page.getByText('已把「添加条目」的选择写入路由规则').first().waitFor()
+
+      const savedEntries = harness.getConfig().models['route-main'].entries
+      assert.ok(
+        savedEntries.some(e => e.provider === 'magpie' && e.model === 'opendesign/kimi-k3.2-flash'),
+        'staged pick must be persisted into config.models',
+      )
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('settings page: 0.33.0 sticky footer stays pinned in viewport while scrolling', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, { viewport: { width: 1024, height: 520 } }, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const toolbar = page.locator('.easydev-toolbar')
+      await toolbar.waitFor()
+
+      const pos = await toolbar.evaluate(el => getComputedStyle(el).position)
+      assert.equal(pos, 'sticky', 'toolbar must use position: sticky')
+
+      const beforeBox = await toolbar.boundingBox()
+      assert.ok(beforeBox && beforeBox.y + beforeBox.height <= 525, 'toolbar must sit inside viewport before scroll')
+
+      await page.evaluate(() => window.scrollTo(0, 600))
+      const afterBox = await toolbar.boundingBox()
+      assert.ok(afterBox && afterBox.y >= 0 && afterBox.y + afterBox.height <= 525, 'toolbar must stay pinned in viewport after scroll')
+
+      // Dirty chip appears inside the sticky bar when a field changes.
+      await page.getByLabel('默认设计审查轮次').fill('5')
+      await toolbar.getByText('有未保存的更改').waitFor()
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('context audit panel: switching session clears previous audit snapshot', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=audit&session=session-A`)
+      await page.getByRole('button', { name: '生成审计快照' }).click()
+      await page.getByText('12,345').waitFor()
+
+      await page.locator('[data-session="session-B"]').click()
+      // Old snapshot is cleared immediately upon session switch.
+      assert.equal(await page.getByText('12,345').count(), 0, 'previous session snapshot must be cleared')
+      await page.getByRole('button', { name: '生成审计快照' }).waitFor()
+
+      await page.getByRole('button', { name: '生成审计快照' }).click()
+      await page.getByText('999').waitFor()
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: cancel button does not toggle <details> and 5s polling stops after settle', async () => {
+  const harness = await startHarness({
+    agyRuns: {
+      'session-A': {
+        running: [
+          {
+            runId: 'run-live-1',
+            role: 'dev',
+            model: 'gemini-2.5-pro-high',
+            effectModel: 'gemini-2.5-pro-high',
+            effectThoughtLevel: 'high',
+            deniedPermissionCount: 0,
+            toolCallCount: 2,
+            startedAt: Date.now() - 4000,
+            elapsedSec: 4,
+          },
+        ],
+        history: [],
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+
+      const row = page.locator('details.easydev-agy-row').first()
+      await row.waitFor()
+      // Open the row first so we can verify Cancel doesn't collapse it.
+      await row.locator('summary').click()
+      assert.equal(await row.evaluate(el => el.open), true, 'row should be expanded before clicking Cancel')
+
+      // Advance fake clock 5s and wait for the actual agy/list HTTP response
+      // instead of asserting synchronously right after ticking the browser timer.
+      const beforePoll = harness.getAgyListCalls().length
+      const pollResponse = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"agy/list"'),
+      )
+      await Promise.all([pollResponse, page.clock.runFor(5100)])
+      assert.ok(harness.getAgyListCalls().length > beforePoll, '5s poll should fire while a run is active')
+
+      // Hold agy/cancel on the server with an explicit arrival gate so we can
+      // assert <details> stays open while canceling and never race releaseCancel().
+      let markCancelArrived
+      const cancelArrived = new Promise(resolve => { markCancelArrived = resolve })
+      let releaseCancel
+      const cancelGate = new Promise(resolve => { releaseCancel = () => resolve(null) })
+      harness.setRpcFault(method => {
+        if (method !== 'agy/cancel') return null
+        markCancelArrived()
+        return cancelGate
+      })
+      await row.getByRole('button', { name: '取消' }).click()
+      await row.getByRole('button', { name: '取消中...' }).waitFor()
+      assert.equal(await row.evaluate(el => el.open), true, 'clicking Cancel must not collapse <details>')
+      await cancelArrived
+      releaseCancel()
+
+      await page.getByRole('img', { name: '已取消' }).waitFor()
+      assert.equal(await page.locator('.easydev-alert--error').count(), 0)
+      const callsAfterSettle = harness.getAgyListCalls().length
+      await page.clock.runFor(11000)
+      assert.equal(harness.getAgyListCalls().length, callsAfterSettle, 'polling must stop once no runs are in flight')
+    })
+  } finally {
+    await harness.close()
+  }
+})

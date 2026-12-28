@@ -1,0 +1,10 @@
+{
+  "name": "@local/easydev-browser-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "1.66.1",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  }
+}
