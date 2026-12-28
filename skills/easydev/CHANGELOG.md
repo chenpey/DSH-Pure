@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.5 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.34.4→0.34.5。无破坏性变更（无工具、配置 schema、RPC 契约或客户端行为变更）：浏览器回归不再静默漏掉 4xx/5xx 响应，自动页面验证规则补齐临时预览页的 favicon 与失败响应定位口径。
+
+- **浏览器回归测试**（`tests/browser/ui.test.mjs`）：`withPage()` 新增 `page.on('response')` 监听，把 `status >= 400` 的响应以 `http <status>: <url>` 与 `pageerror` / `console.error` 合并写入断言失败输出，4xx/5xx 不再是看不出具体 URL 的「页面报错」；监听按 page context 隔离，`harness.mjs` 的 RPC 故障注入仍返回 HTTP 200，既有 9 条用例不受影响。
+- **规则**（`rules/base.md`，同步 `rules/AGENTS.md`）：前端页面/UI 交互/布局变更的自动页面验证中补充——临时预览页须加 `<link rel="icon" href="data:,">`（避免 favicon 404 假阳性）并同步记录 `status >= 400` 的响应 URL 便于定位 4xx/5xx。
+- **独立审查**：`delegate_review`（standalone，agy `gemini-helium-high`，1 分片）结论 approve、findings 0（静态核对 `rules/AGENTS.md` 与 `composeRulesText()` 合成结果逐字节一致、新句作用域无冲突、response 监听不误伤既有用例）；审查方因只读命令白名单未跑动态命令，由主代理补跑。
+- **测试**：`node scripts/compose-rules.mjs --check` 通过（`rules/AGENTS.md` 7449 字节）；`node --test tests/rules-sync.test.mjs` 11 项通过；`npm test` 通过；`npm run check:client` 通过；`npm run test:browser` 9 项通过（本机 Google Chrome 实测）；`skills/easydev/tests/test_ledger.py` 未运行（本次未触及技能 Python 代码）。
+- **版本**：`package.json`（0.34.4→0.34.5）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.4 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.34.3→0.34.4。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：`agy` 运行期权限模式从 `default` 发生漂移时立即中止子进程并返回新错误码 `AGY_MODE_DRIFT`（不可重试、不触发 `provider: "auto"` 故障转移或熔断、禁止续聊），堵住钉死的 `mode=default` 可被运行期悄悄改回 `auto` / `accept-edits` / `plan` 的缺口。

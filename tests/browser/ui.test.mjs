@@ -17,13 +17,18 @@ async function withPage(harness, options, fn) {
   const context = await sharedBrowser.newContext({ viewport: options?.viewport ?? { width: 1280, height: 800 } })
   const page = await context.newPage()
   const errors = []
+  const failedResponses = []
   page.on('pageerror', err => errors.push(`pageerror: ${err.message}`))
   page.on('console', msg => {
     if (msg.type() === 'error') errors.push(`console.error: ${msg.text()}`)
   })
+  page.on('response', res => {
+    if (res.status() >= 400) failedResponses.push(`http ${res.status()}: ${res.url()}`)
+  })
   try {
     await fn(page)
-    assert.deepEqual(errors, [], `unexpected browser errors:\n${errors.join('\n')}`)
+    const details = [...errors, ...failedResponses]
+    assert.deepEqual(details, [], `unexpected browser errors:\n${details.join('\n')}`)
   } finally {
     await context.close()
   }
