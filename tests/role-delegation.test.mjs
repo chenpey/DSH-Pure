@@ -4089,3 +4089,193 @@ test('startActivation failure releases handles registered by an early subagent/s
   const retry = await delegation.dispatchRole(mainAgent, 'scout', { prompt: 'Scan repo again' })
   assert.equal(retry.isError, false, `slot must be free after the failed start: ${JSON.stringify(retry.error ?? {})}`)
 })
+
+test('agy dispatch rejects out-of-workspace specRef at boundary with INVALID_ARGS before starting a client and allows in-workspace paths', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-agy-specref-ws-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'easydev-agy-specref-out-'))
+  try {
+    symlinkSync(outsideDir, join(wsDir, 'escape-link'), 'dir')
+    const { agyClientFactory, clients } = makeAgyClientFactory()
+    const { delegation } = makeHarness({
+      agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: {
+          review: { provider: 'agy', model: 'rev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+          dev: { provider: 'agy', model: 'dev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        },
+      }),
+    })
+    t.after(() => delegation.abortAgyRuns())
+    const parent = { id: 'sess-agy-specref', session: { id: 'sess-agy-specref', header: { cwd: wsDir }, events: [] } }
+
+    for (const badSpecRef of [
+      join(outsideDir, 'design.md'),
+      '../outside/design.md',
+      '~/design.md',
+      'escape-link/design.md',
+    ]) {
+      const revRes = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'Review', specRef: badSpecRef })
+      assert.equal(revRes.isError, true, `expected INVALID_ARGS for review specRef=${badSpecRef}`)
+      assert.equal(revRes.error.info.code, 'INVALID_ARGS')
+      assert.match(revRes.error.message, /specRef 必须位于当前工作区内/u)
+
+      const devRes = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev', specRef: badSpecRef })
+      assert.equal(devRes.isError, true, `expected INVALID_ARGS for dev specRef=${badSpecRef}`)
+      assert.equal(devRes.error.info.code, 'INVALID_ARGS')
+    }
+    assert.equal(clients.length, 0, 'rejected specRef must never spawn an agy client or consume a shard')
+
+    // In-workspace relative and absolute paths are accepted.
+    const okRel = await delegation.dispatchRole(parent, 'review', {
+      stage: 'dev',
+      prompt: 'Review rel',
+      specRef: 'scratch/task-1/design.md',
+    })
+    assert.equal(okRel.isError, false, JSON.stringify(okRel.error ?? {}))
+
+    const okAbs = await delegation.dispatchRole(parent, 'review', {
+      stage: 'dev',
+      prompt: 'Review abs',
+      specRef: join(wsDir, 'scratch/task-2/design.md'),
+    })
+    assert.equal(okAbs.isError, false, JSON.stringify(okAbs.error ?? {}))
+    assert.equal(clients.length, 2)
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('P2-1: agy specRef boundary rejects with INVALID_ARGS before reviewDiff capture, shard slot cap, and writeSet conflict (direct and routed)', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-agy-specref-order-ws-'))
+  const outsideDir = mkdtempSync(join(tmpdir(), 'easydev-agy-specref-order-out-'))
+  try {
+    const { agyClientFactory } = makeAgyClientFactory()
+    let reviewDiffCalls = 0
+    const { delegation } = makeHarness({
+      agyClientFactory,
+      maxActiveShards: 1,
+      captureReviewDiffSnapshot: async () => {
+        reviewDiffCalls++
+        return { empty: true, mode: 'inline', baseRef: 'HEAD', baseSource: 'HEAD', head: 'a'.repeat(40), statusShort: '', stat: '', untrackedFiles: [], inlineDiff: '', diffBytes: 0, truncated: false }
+      },
+      config: normalizeEasyDevConfig({
+        roles: {
+          dev: { provider: 'agy', model: 'dev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+          review: { provider: 'agy', model: 'rev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        },
+      }),
+    })
+    t.after(() => delegation.abortAgyRuns())
+    const parent = { id: 'sess-specref-order', session: { id: 'sess-specref-order', header: { cwd: wsDir }, events: [] } }
+
+    // Saturate the single shard slot AND occupy src/a.js.
+    const activeDev = await delegation.dispatchRole(parent, 'dev', { prompt: 'Hold slot', writeSet: ['src/a.js'] })
+    assert.equal(activeDev.isError, false, JSON.stringify(activeDev.error ?? {}))
+
+    const badSpec = join(outsideDir, 'design.md')
+    // 1. Direct agy review: INVALID_ARGS beats CONCURRENCY_LIMIT_REACHED and skips reviewDiff.
+    const revDenied = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'Review', specRef: badSpec })
+    assert.equal(revDenied.isError, true)
+    assert.equal(revDenied.error.info.code, 'INVALID_ARGS')
+    assert.equal(reviewDiffCalls, 0, 'rejected agy specRef must not trigger captureReviewDiffSnapshot')
+
+    // 2. Direct agy dev with overlapping writeSet: INVALID_ARGS beats WRITESET_CONFLICT / CONCURRENCY_LIMIT_REACHED.
+    const devDenied = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev', writeSet: ['src/a.js'], specRef: badSpec })
+    assert.equal(devDenied.isError, true)
+    assert.equal(devDenied.error.info.code, 'INVALID_ARGS')
+
+    // 3. Routed (provider: auto -> agy): INVALID_ARGS beats CONCURRENCY_LIMIT_REACHED
+    // and the rejected routed request never triggers reviewDiff capture.
+    const routedFactory = makeAgyClientFactory()
+    let routedReviewDiffCalls = 0
+    const routedHarness = makeHarness({
+      agyClientFactory: routedFactory.agyClientFactory,
+      maxActiveShards: 1,
+      captureReviewDiffSnapshot: async () => {
+        routedReviewDiffCalls++
+        return { empty: true, mode: 'inline', baseRef: 'HEAD', baseSource: 'HEAD', head: 'a'.repeat(40), statusShort: '', stat: '', untrackedFiles: [], inlineDiff: '', diffBytes: 0, truncated: false }
+      },
+      config: ROUTED_CONFIG(
+        { review: { provider: 'auto', model: 'logical', reasoningEffort: 'inherit' } },
+        [{ provider: 'agy', model: 'rev-routed-high', totalTimeoutSec: 300 }],
+      ),
+    })
+    t.after(() => routedHarness.delegation.abortAgyRuns())
+    const routedParent = { id: 'sess-specref-routed', session: { id: 'sess-specref-routed', header: { cwd: wsDir }, events: [] } }
+    const routedActive = await routedHarness.delegation.dispatchRole(routedParent, 'review', { stage: 'dev', prompt: 'Hold slot' })
+    assert.equal(routedActive.isError, false, JSON.stringify(routedActive.error ?? {}))
+    assert.equal(routedReviewDiffCalls, 1, 'routed review dispatch captures the diff snapshot exactly once')
+    const routedDenied = await routedHarness.delegation.dispatchRole(routedParent, 'review', { stage: 'dev', prompt: 'Bad spec', specRef: badSpec })
+    assert.equal(routedDenied.isError, true)
+    assert.equal(routedDenied.error.info.code, 'INVALID_ARGS')
+    assert.equal(routedReviewDiffCalls, 1, 'rejected routed agy specRef must not trigger captureReviewDiffSnapshot')
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+    rmSync(outsideDir, { recursive: true, force: true })
+  }
+})
+
+test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut wait_agent for both agy and DSH and omits it when timedOut or all done', async t => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-wait-reminder', session: { id: 'sess-wait-reminder', header: { cwd: process.cwd() }, events: [] } }
+
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [{ title: '待同步任务', status: 'pending' }],
+  })
+
+  // 1. DSH wait_agent (timedOut: false) appends a text content part with the todoReminder.
+  const dshExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const dshDoneResult = { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh shard completed' }] }
+  const dshDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
+  assert.equal(dshDecision.kind, 'accept')
+  assert.equal(dshDecision.content.length, 2)
+  assert.equal(dshDecision.content[0].text, 'dsh shard completed')
+  assert.match(dshDecision.content[1].text, /^\[easydev_todo\] 尚有 1\/1 项未关闭/u)
+
+  // 2. DSH wait_agent (timedOut: true) does NOT append a reminder.
+  const dshTimeoutResult = { isError: false, value: { timedOut: true }, content: [{ type: 'text', text: 'timed out' }] }
+  const timeoutDecision = await contentMiddleware(dshExec, dshTimeoutResult, async () => ({ kind: 'accept' }))
+  assert.deepEqual(timeoutDecision, { kind: 'accept' })
+
+  // 3. agy wait_agent (settled run) includes todoReminder in the JSON payload.
+  const started = await delegation.dispatchRole(parent, 'design', { prompt: 'Design with todo', todoId: 't1' })
+  assert.equal(started.isError, false)
+  clients[0].finish(JSON.stringify({ summary: 'ok', recommendation: 'go' }))
+  // Wait deterministically for the fake agy run to settle and project as completed.
+  const settleDeadline = Date.now() + 1000
+  let projectedRun = null
+  for (;;) {
+    const snap = await delegation.getTodoSnapshot(parent.id)
+    const item = snap.items.find(i => i.id === 't1')
+    projectedRun = (item?.runs ?? []).find(r => r.id === started.value.runId) ?? null
+    if (projectedRun?.status === 'completed') break
+    if (Date.now() > settleDeadline) {
+      throw new Error(`agy run did not project as completed within 1000ms: ${JSON.stringify(projectedRun)}`)
+    }
+    await new Promise(r => setTimeout(r, 5))
+  }
+  const agyExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const agyRes = await middleware(agyExec, async () => ({ isError: false, value: { timedOut: true } }))
+  const agyDecision = await contentMiddleware(agyExec, agyRes, async () => ({ kind: 'accept' }))
+  assert.equal(agyDecision.kind, 'accept')
+  const agyPayload = JSON.parse(agyDecision.content[0].text)
+  assert.match(agyPayload.todoReminder, /^\[easydev_todo\] 尚有 1\/1 项未关闭/u)
+  assert.match(agyPayload.todoReminder, /待验收：t1/u)
+
+  // 4. Once all todos are done, wait_agent omits todoReminder.
+  await delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+  const afterDoneDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
+  assert.deepEqual(afterDoneDecision, { kind: 'accept' })
+})

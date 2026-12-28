@@ -29,6 +29,7 @@ import {
   roleModelOf,
   roleSlugFor,
   roleToolLabel,
+  validateAgySpecRef,
 } from './delegation-boundary.js'
 
 let cachedRedactionPack
@@ -95,6 +96,12 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     const scope = resolveDelegationScope(agent, role, args)
     if (!scope.ok) {
       return makeToolError(scope.reason, scope.code)
+    }
+    if (scope.specRef) {
+      const specCheck = validateAgySpecRef(scope.cwd, scope.specRef)
+      if (!specCheck.ok) {
+        return makeToolError(specCheck.reason, 'INVALID_ARGS')
+      }
     }
     const rawPromptText = typeof args?.prompt === 'string' ? args.prompt : ''
     if (!rawPromptText.trim()) {

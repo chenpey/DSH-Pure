@@ -839,3 +839,207 @@ test('P3: delegate_dev(todoId) auto-inherits writeSet when omitted and lets expl
   assert.deepEqual(rec3.writeSet, ['src/mod-b.js'])
   assert.match(capturedPrompts[1], /授权写集（writeSet）：src\/mod-b\.js/u)
 })
+
+test('dispatchRole(todoId) auto-advances pending todo to in_progress without mutating done/blocked/in_progress items', async t => {
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(() => {}),
+      dispose: async () => {},
+    }),
+  }
+  const clients = []
+  const { delegation } = makeHarness({
+    subagents,
+    agyClientFactory: () => {
+      const c = createFakeAgyClient()
+      clients.push(c)
+      return c
+    },
+    config: normalizeEasyDevConfig({
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+        designReview: { provider: 'p', model: 'm' },
+      },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = makeAgent('sess-auto-advance')
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '待开始开发项', status: 'pending' },
+      { title: '待开始设计项', status: 'pending' },
+      { title: '阻塞项', status: 'blocked' },
+      { title: '已完成项', status: 'done' },
+    ],
+  })
+
+  // DSH dev dispatch advances t1 pending -> in_progress.
+  const d1 = await delegation.dispatchRole(agent, 'dev', { prompt: 'dev t1', todoId: 't1', writeSet: ['src/t1.js'] })
+  assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
+
+  // agy design dispatch advances t2 pending -> in_progress.
+  const d2 = await delegation.dispatchRole(agent, 'design', { prompt: 'design t2', todoId: 't2' })
+  assert.equal(d2.isError, false, JSON.stringify(d2.error ?? {}))
+
+  // Dispatching against blocked/done items must NOT overwrite their status.
+  const d3 = await delegation.dispatchRole(agent, 'review', { stage: 'design', prompt: 'review t3', todoId: 't3' })
+  assert.equal(d3.isError, false, JSON.stringify(d3.error ?? {}))
+  const d4 = await delegation.dispatchRole(agent, 'review', { stage: 'design', prompt: 'review t4', todoId: 't4' })
+  assert.equal(d4.isError, false, JSON.stringify(d4.error ?? {}))
+
+  const snap = await delegation.getTodoSnapshot(agent.id)
+  assert.deepEqual(snap.items.map(i => [i.id, i.status]), [
+    ['t1', 'in_progress'],
+    ['t2', 'in_progress'],
+    ['t3', 'blocked'],
+    ['t4', 'done'],
+  ])
+})
+
+test('hasFailedRuns and summary.failedItems clear on terminal todos and superseded non-dev retries while preserving audit runs', async () => {
+  let clock = 1_000_000
+  const { store, delegation } = makeHarness({ now: () => clock })
+  const agent = makeAgent('sess-failed-converge')
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '设计审先失败后成功', status: 'in_progress' },
+      { title: '并行开发后验收完成', status: 'in_progress' },
+      { title: '跳过项含历史失败', status: 'skipped' },
+    ],
+  })
+
+  // t1: standaloneReview failed first, then retried and completed -> superseded even while in_progress.
+  clock = 1_001_000
+  await store.reserveAgyRun({ runId: 'agy-rev-fail', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't1', createdAt: clock })
+  clock = 1_001_500
+  await store.updateAgyRun('agy-rev-fail', { status: 'failed', stopReason: 'AGY_TOOL_DENIED', endedAt: clock })
+  clock = 1_002_000
+  await store.reserveAgyRun({ runId: 'agy-rev-ok', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't1', createdAt: clock })
+  clock = 1_002_500
+  await store.updateAgyRun('agy-rev-ok', { status: 'completed', endedAt: clock })
+
+  // t2: dev shard failed + dev shard completed -> keeps hasFailedRuns:true while in_progress.
+  clock = 1_003_000
+  await store.reserveSubagent({ childId: 'dev-fail', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't2' })
+  await store.updateSubagentStatus('dev-fail', 'failed', { stopReason: 'PI_AI_ERROR' })
+  clock = 1_004_000
+  await store.reserveSubagent({ childId: 'dev-ok', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't2' })
+  await store.updateSubagentStatus('dev-ok', 'completed')
+
+  // t3: skipped item with a historical failed run -> terminal status clears hasFailedRuns.
+  clock = 1_005_000
+  await store.reserveSubagent({ childId: 'skip-fail', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't3' })
+  await store.updateSubagentStatus('skip-fail', 'failed', { stopReason: 'boom' })
+
+  const beforeDone = await delegation.getTodoSnapshot(agent.id)
+  const t1 = beforeDone.items.find(i => i.id === 't1')
+  const t2 = beforeDone.items.find(i => i.id === 't2')
+  const t3 = beforeDone.items.find(i => i.id === 't3')
+
+  assert.equal(t1.displayState, 'awaiting_review')
+  assert.equal(t1.hasFailedRuns, false, 'subsequent same-role non-dev completion supersedes earlier failed run')
+  assert.equal(t1.runs.length, 2, 'historical failed run remains in runs[] for auditability')
+
+  assert.equal(t2.displayState, 'awaiting_review')
+  assert.equal(t2.hasFailedRuns, true, 'in_progress dev todo retains hasFailedRuns until accepted')
+
+  assert.equal(t3.displayState, 'skipped')
+  assert.equal(t3.hasFailedRuns, false, 'skipped todo clears hasFailedRuns')
+  assert.equal(t3.runs.length, 1)
+  assert.equal(beforeDone.summary.failedItems, 1)
+
+  // Marking t2 done clears hasFailedRuns and drops summary.failedItems to 0 while retaining runs[].
+  await delegation.handleTodo(agent, { op: 'update', id: 't2', status: 'done' })
+  const afterDone = await delegation.getTodoSnapshot(agent.id)
+  const t2Done = afterDone.items.find(i => i.id === 't2')
+  assert.equal(t2Done.displayState, 'done')
+  assert.equal(t2Done.hasFailedRuns, false)
+  assert.equal(t2Done.runs.length, 2)
+  assert.equal(afterDone.summary.failedItems, 0)
+})
+
+test('getTodoSyncReminder summarizes open todos and returns null when empty or all terminal', async () => {
+  const { store, delegation } = makeHarness()
+  const agent = makeAgent('sess-reminder')
+
+  assert.equal(await delegation.getTodoSyncReminder(agent.id), null)
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '待验收项', status: 'in_progress' },
+      { title: '分片失败项', status: 'in_progress' },
+      { title: '待开始项', status: 'pending' },
+    ],
+  })
+  await store.reserveSubagent({ childId: 'rem-ok', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't1' })
+  await store.updateSubagentStatus('rem-ok', 'completed')
+  await store.reserveSubagent({ childId: 'rem-fail', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't2' })
+  await store.updateSubagentStatus('rem-fail', 'failed')
+
+  const reminder = await delegation.getTodoSyncReminder(agent.id)
+  assert.equal(typeof reminder, 'string')
+  assert.match(reminder, /^\[easydev_todo\] 尚有 3\/3 项未关闭/u)
+  assert.match(reminder, /待验收：t1/u)
+  assert.match(reminder, /分片失败：t2/u)
+  assert.match(reminder, /未完成：t3/u)
+
+  await delegation.handleTodo(agent, {
+    op: 'update',
+    updates: [
+      { id: 't1', status: 'done' },
+      { id: 't2', status: 'done' },
+      { id: 't3', status: 'skipped' },
+    ],
+  })
+  assert.equal(await delegation.getTodoSyncReminder(agent.id), null)
+})
+
+test('P2-2: isFailedRunSuperseded never masks overlapping parallel non-dev shards, interrupted runs, or same-ms runs', async () => {
+  let clock = 1_000_000
+  const { store, delegation } = makeHarness({ now: () => clock })
+  const agent = makeAgent('sess-parallel-nondev')
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '并行非 dev 兄弟分片快失败', status: 'in_progress' },
+      { title: '并行非 dev interrupted 后有成功分片', status: 'in_progress' },
+      { title: '同毫秒边界不误判覆盖', status: 'in_progress' },
+    ],
+  })
+
+  // t1: shard 1 starts at 1_000_000 and fails at 1_005_000; sibling shard 2 started
+  // concurrently at 1_001_000 (<= 1_005_000) and completed at 1_010_000 -> must NOT mask.
+  // (Overlapping parallel non-dev: this case also passes under the old probe, so the real
+  // red/green boundary vs the old `endedAt ?? createdAt` + `>=` check is drawn by t2/t3.)
+  await store.reserveAgyRun({ runId: 'par-rev-fail', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't1', createdAt: 1_000_000 })
+  await store.updateAgyRun('par-rev-fail', { status: 'failed', stopReason: 'AGY_TOOL_DENIED', endedAt: 1_005_000 })
+  await store.reserveAgyRun({ runId: 'par-rev-ok', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't1', createdAt: 1_001_000 })
+  await store.updateAgyRun('par-rev-ok', { status: 'completed', endedAt: 1_010_000 })
+
+  // t2: shard 1 is interrupted (persisted running without live handle -> endedAt: null);
+  // sibling shard 2 completes later -> interrupted run must NOT be masked.
+  await store.reserveAgyRun({ runId: 'int-rev-orphan', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't2', createdAt: 1_000_000 })
+  await store.reserveAgyRun({ runId: 'int-rev-ok', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't2', createdAt: 1_002_000 })
+  await store.updateAgyRun('int-rev-ok', { status: 'completed', endedAt: 1_003_000 })
+
+  // t3: strict > check: completed run createdAt === failed run endedAt -> must NOT mask.
+  await store.reserveAgyRun({ runId: 'eq-rev-fail', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't3', createdAt: 1_000_000 })
+  await store.updateAgyRun('eq-rev-fail', { status: 'failed', stopReason: 'boom', endedAt: 1_002_000 })
+  await store.reserveAgyRun({ runId: 'eq-rev-ok', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't3', createdAt: 1_002_000 })
+  await store.updateAgyRun('eq-rev-ok', { status: 'completed', endedAt: 1_004_000 })
+
+  const snap = await delegation.getTodoSnapshot(agent.id)
+  assert.equal(snap.items.find(i => i.id === 't1').hasFailedRuns, true, 'overlapping parallel non-dev sibling must not mask fast failure')
+  assert.equal(snap.items.find(i => i.id === 't2').hasFailedRuns, true, 'interrupted non-dev run (endedAt:null) must not be masked')
+  assert.equal(snap.items.find(i => i.id === 't3').hasFailedRuns, true, 'same-timestamp createdAt === endedAt must not mask failure')
+  assert.equal(snap.summary.failedItems, 3)
+})

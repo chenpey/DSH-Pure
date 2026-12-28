@@ -218,7 +218,7 @@ export function TodoProgressPanel({
                   <span className={`easydev-todo-pill easydev-todo-pill--${item.displayState}`}>
                     {displayStateLabel(item.displayState)}
                   </span>
-                  {item.hasFailedRuns && item.displayState !== 'shard_failed' && (
+                  {item.hasFailedRuns && item.displayState !== 'shard_failed' && item.displayState !== 'done' && item.displayState !== 'skipped' && (
                     <span className="easydev-todo-pill easydev-todo-pill--failed-warn">
                       含失败分片
                     </span>

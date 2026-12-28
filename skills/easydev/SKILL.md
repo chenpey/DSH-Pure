@@ -40,4 +40,4 @@ license: LicenseRef-MITNC-1.1
 - 区分自查/独立审查/受阻；无委派能力按 [能力降级](references/workspace.md#能力降级与审查包) 暂停确认，不虚称闭环。
 - 外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`/`extend`）；到顶退出 `3` 即停报用户。
-- 任务达到 ≥3 步且可用 `easydev_todo` 时建会话任务清单，委派分片时显式传 `todoId`，验收通过后再标 `done`。
+- 任务达到 ≥3 步且可用 `easydev_todo` 时建会话任务清单，委派分片时显式传 `todoId`（派发时自动推进 `pending → in_progress`；并行非 `dev` 分片如多片审查/探查独立跟踪时各自使用独立 `todoId`），验收通过后再标 `done`；**汇报最终交付前须先批量 `easydev_todo(op:"update")` 清零全部已完成项**。

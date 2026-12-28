@@ -28,6 +28,7 @@ import {
   makeToolError,
   resolveDelegationScope,
   resolveRoleForArgs,
+  validateAgySpecRef,
 } from './lib/delegation-boundary.js'
 import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
 import { createRouteBreaker } from './lib/route-breaker.js'
@@ -350,12 +351,21 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
   }
 
+  const precheckAgySpecRef = (agent, role, args) => {
+    if (typeof args?.specRef !== 'string' || args.specRef.trim() === '') return null
+    const scope = resolveDelegationScope(agent, role, args)
+    if (!scope.ok) return makeToolError(scope.reason, scope.code)
+    const specCheck = validateAgySpecRef(scope.cwd, scope.specRef)
+    if (!specCheck.ok) return makeToolError(specCheck.reason, 'INVALID_ARGS')
+    return null
+  }
+
   /**
    * `provider: 'auto'`: resolve the route on this call, filter out vetoed or
    * cooling-down bindings (failing open when every candidate is cooling down),
    * and try up to `maxFailoverAttempts` bindings in configured order.
    */
-  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, preDevSnapshot = null, reviewDiff = null) => {
+  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, captureSnapshots = null) => {
     const startedAt = now()
     const cfg = getConfig()
     const plan = resolveRouting({
@@ -403,8 +413,45 @@ export function createRoleDelegation(ctx, internals = {}) {
     const failures = []
     const attempts = []
     let failoverCount = 0
+    // Lazy and memoized: the snapshots are only captured after the agy specRef
+    // precheck passes for some candidate, and every candidate shares the result.
+    let snapshots = null
     for (const binding of candidates) {
       const attemptStart = now()
+      if (binding.provider === 'agy') {
+        const agySpecError = precheckAgySpecRef(agent, effectiveRole, args)
+        if (agySpecError) {
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code: failureCodeOf(agySpecError), latencyMs: 0 })
+          getAuditLog()?.recordRouting?.({
+            sessionId: parentSessionId,
+            role: effectiveRole,
+            logicalModel: plan.trace.logicalModel,
+            attempts,
+            resolved: null,
+            failoverCount,
+            totalLatencyMs: Math.max(0, now() - startedAt),
+            status: 'error',
+          })
+          return agySpecError
+        }
+      }
+      if (snapshots === null) {
+        snapshots = captureSnapshots ? await captureSnapshots() : { err: null, preDevSnapshot: null, reviewDiff: null }
+        if (snapshots.err) {
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code: failureCodeOf(snapshots.err), latencyMs: 0 })
+          getAuditLog()?.recordRouting?.({
+            sessionId: parentSessionId,
+            role: effectiveRole,
+            logicalModel: plan.trace.logicalModel,
+            attempts,
+            resolved: null,
+            failoverCount,
+            totalLatencyMs: Math.max(0, now() - startedAt),
+            status: 'error',
+          })
+          return snapshots.err
+        }
+      }
       const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
       if (slotError) {
         getAuditLog()?.recordRouting?.({
@@ -420,7 +467,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         return slotError
       }
       try {
-        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending, { preDevSnapshot, reviewDiff })
+        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending, { preDevSnapshot: snapshots.preDevSnapshot, reviewDiff: snapshots.reviewDiff })
         const latencyMs = Math.max(0, now() - attemptStart)
         if (!result?.isError) {
           // For agy, settlement runs asynchronously and calls recordSuccess on actual
@@ -447,8 +494,11 @@ export function createRoleDelegation(ctx, internals = {}) {
             provider: binding.provider,
             model: binding.model,
             trigger: 'delegation',
-            preDevSnapshot,
+            preDevSnapshot: snapshots.preDevSnapshot,
           })
+          if (typeof args?.todoId === 'string' && args.todoId.trim() !== '') {
+            try { await todoManager.markInProgressIfPending(parentSessionId, args.todoId) } catch { /* best-effort */ }
+          }
           return result
         }
         const code = failureCodeOf(result)
@@ -556,50 +606,80 @@ export function createRoleDelegation(ctx, internals = {}) {
       } catch { /* best-effort inheritance; dispatch continues without todo writeSet */ }
     }
 
+    if (roleCfg.provider === 'agy') {
+      const agySpecError = precheckAgySpecRef(agent, effectiveRole, effectiveArgs)
+      if (agySpecError) return agySpecError
+    }
+
     const incomingDevScope = resolveIncomingDevScope(agent, effectiveRole, effectiveArgs)
-    let preDevSnapshot = null
-    let reviewDiff = null
-    if (effectiveRole === 'dev') {
-      const scope = resolveDelegationScope(agent, effectiveRole, effectiveArgs)
-      if (scope.ok) {
-        try { preDevSnapshot = await snapshotFn(scope.cwd) } catch { preDevSnapshot = null }
-      }
-    } else if (REVIEW_ROLES.has(effectiveRole)) {
-      const rawBaseRef = args?.baseRef
-      const hasExplicitBaseRef = rawBaseRef !== undefined && rawBaseRef !== null && rawBaseRef !== ''
-      if (hasExplicitBaseRef && !isSafeSingleGitRef(rawBaseRef)) {
-        return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
-      }
-      if (effectiveRole !== 'designReview' || hasExplicitBaseRef) {
-        const scope = resolveDelegationScope(agent, effectiveRole, args)
+
+    // Review baseRef shape validation is pure (no git call), so it stays ahead of
+    // routing and snapshot capture to keep its INVALID_ARGS precedence.
+    const rawBaseRef = args?.baseRef
+    const hasExplicitBaseRef = rawBaseRef !== undefined && rawBaseRef !== null && rawBaseRef !== ''
+    if (REVIEW_ROLES.has(effectiveRole) && hasExplicitBaseRef && !isSafeSingleGitRef(rawBaseRef)) {
+      return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
+    }
+
+    // Adapted lazily: snapshots run only after the provider-specific boundary
+    // prechecks pass (agy specRef above, routed candidates inside
+    // dispatchRoutedRole) and at most once per dispatch (shared across candidates).
+    let snapshots = null
+    const captureSnapshots = async () => {
+      if (snapshots !== null) return snapshots
+      if (effectiveRole === 'dev') {
+        let preDevSnapshot = null
+        const scope = resolveDelegationScope(agent, effectiveRole, effectiveArgs)
         if (scope.ok) {
-          const prevSnap = effectiveRole === 'review' ? latestPreDevSnapshots.get(parentSessionId) : null
-          const baseRef = hasExplicitBaseRef ? rawBaseRef.trim() : (prevSnap?.ref ?? 'HEAD')
-          const baseSource = hasExplicitBaseRef ? 'explicit' : (prevSnap?.ref ? 'preDevSnapshot' : 'HEAD')
-          try {
-            reviewDiff = await reviewDiffFn(scope.cwd, {
-              baseRef,
-              baseSource,
-              fallbackToHead: !hasExplicitBaseRef,
-              now,
-            })
-          } catch {
-            reviewDiff = null
-          }
-          if (hasExplicitBaseRef && (!reviewDiff || reviewDiff.unavailable === true)) {
-            return makeToolError(
-              reviewDiff?.reason ?? `delegate_review 指定的 baseRef "${baseRef}" 无法在当前仓库解析`,
-              reviewDiff?.code ?? 'BASE_REF_UNRESOLVED',
-            )
-          }
-          if (reviewDiff?.unavailable === true) reviewDiff = null
+          try { preDevSnapshot = await snapshotFn(scope.cwd) } catch { preDevSnapshot = null }
         }
+        snapshots = { err: null, preDevSnapshot, reviewDiff: null }
+        return snapshots
       }
+      if (REVIEW_ROLES.has(effectiveRole)) {
+        let reviewDiff = null
+        if (effectiveRole !== 'designReview' || hasExplicitBaseRef) {
+          const scope = resolveDelegationScope(agent, effectiveRole, args)
+          if (scope.ok) {
+            const prevSnap = effectiveRole === 'review' ? latestPreDevSnapshots.get(parentSessionId) : null
+            const baseRef = hasExplicitBaseRef ? rawBaseRef.trim() : (prevSnap?.ref ?? 'HEAD')
+            const baseSource = hasExplicitBaseRef ? 'explicit' : (prevSnap?.ref ? 'preDevSnapshot' : 'HEAD')
+            try {
+              reviewDiff = await reviewDiffFn(scope.cwd, {
+                baseRef,
+                baseSource,
+                fallbackToHead: !hasExplicitBaseRef,
+                now,
+              })
+            } catch {
+              reviewDiff = null
+            }
+            if (hasExplicitBaseRef && (!reviewDiff || reviewDiff.unavailable === true)) {
+              snapshots = {
+                err: makeToolError(
+                  reviewDiff?.reason ?? `delegate_review 指定的 baseRef "${baseRef}" 无法在当前仓库解析`,
+                  reviewDiff?.code ?? 'BASE_REF_UNRESOLVED',
+                ),
+              }
+              return snapshots
+            }
+            if (reviewDiff?.unavailable === true) reviewDiff = null
+          }
+        }
+        snapshots = { err: null, preDevSnapshot: null, reviewDiff }
+        return snapshots
+      }
+      snapshots = { err: null, preDevSnapshot: null, reviewDiff: null }
+      return snapshots
     }
 
     if (roleCfg.provider === 'auto') {
-      return dispatchRoutedRole(agent, effectiveRole, roleCfg, effectiveArgs, signal, parentSessionId, maxActiveShards, incomingDevScope, preDevSnapshot, reviewDiff)
+      return dispatchRoutedRole(agent, effectiveRole, roleCfg, effectiveArgs, signal, parentSessionId, maxActiveShards, incomingDevScope, captureSnapshots)
     }
+
+    const captured = await captureSnapshots()
+    if (captured.err) return captured.err
+    const { preDevSnapshot, reviewDiff } = captured
 
     const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slotError) return slotError
@@ -614,6 +694,9 @@ export function createRoleDelegation(ctx, internals = {}) {
         trigger: 'delegation',
         preDevSnapshot,
       })
+      if (!result?.isError && typeof effectiveArgs?.todoId === 'string' && effectiveArgs.todoId.trim() !== '') {
+        try { await todoManager.markInProgressIfPending(parentSessionId, effectiveArgs.todoId) } catch { /* best-effort */ }
+      }
       return result
     } finally {
       releasePending?.()
@@ -731,6 +814,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     handleGitRead,
     handleTodo: todoManager.handleTodo,
     getTodoSnapshot: sessionId => todoManager.getSnapshot(sessionId),
+    getTodoSyncReminder: sessionId => todoManager.getSyncReminder(sessionId),
     getStartingDshIds: () => dsh.getStartingChildIds(),
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
@@ -781,7 +865,7 @@ export function apply(ctx) {
   // the post-execute half installs the rich agy payload as the model-facing content.
   const disposeUnifiedControl = ctx.on('tools/execute', createUnifiedControlMiddleware({ delegation }))
   if (typeof disposeUnifiedControl === 'function') disposers.push(disposeUnifiedControl)
-  const disposeUnifiedControlContent = ctx.on('tools/post-execute', createUnifiedControlContentMiddleware())
+  const disposeUnifiedControlContent = ctx.on('tools/post-execute', createUnifiedControlContentMiddleware({ delegation }))
   if (typeof disposeUnifiedControlContent === 'function') disposers.push(disposeUnifiedControlContent)
 
   // Register the 8 tools: 5 role delegation tools + easydev_get_config + easydev_git_read + easydev_todo

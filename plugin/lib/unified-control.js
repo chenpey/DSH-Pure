@@ -70,21 +70,49 @@ function buildAgyWaitResult(exec, { aborted, timedOut, results, remaining, runni
  * control tools only (any other call has no recorded payload) and leaves the
  * already validated `value` untouched.
  */
-export function createUnifiedControlContentMiddleware() {
+export function createUnifiedControlContentMiddleware({ delegation = null } = {}) {
   let cachedPack = null
   const redactControlPayload = payload => {
     if (!cachedPack) cachedPack = loadRulePack()
     return sanitizeJson(payload, cachedPack.local).value
   }
+  const maybeTodoReminder = async (exec, result) => {
+    if (exec?.name !== 'wait_agent') return null
+    if (result?.isError === true || result?.value?.timedOut === true) return null
+    if (typeof delegation?.getTodoSyncReminder !== 'function') return null
+    const parentSessionId = parentSessionIdOf(exec)
+    if (!parentSessionId) return null
+    try {
+      const reminder = await delegation.getTodoSyncReminder(parentSessionId)
+      return typeof reminder === 'string' && reminder.trim() !== '' ? reminder : null
+    } catch {
+      return null
+    }
+  }
   return async (exec, result, next) => {
     const decision = await next()
     const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
-    if (payload === undefined) return decision
-    richPayloads.delete(exec)
+    if (payload !== undefined) richPayloads.delete(exec)
     if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
+
+    const todoReminder = await maybeTodoReminder(exec, result)
+
+    if (payload === undefined) {
+      if (!todoReminder) return decision
+      const baseContent = Array.isArray(decision.content)
+        ? decision.content
+        : (Array.isArray(result?.content) ? result.content : null)
+      if (!baseContent) return decision
+      const content = [...baseContent, { type: 'text', text: todoReminder }]
+      return decision.additionalContexts === undefined
+        ? { kind: 'accept', content }
+        : { kind: 'accept', content, additionalContexts: decision.additionalContexts }
+    }
+
+    const enrichedPayload = todoReminder ? { ...payload, todoReminder } : payload
     let text
     try {
-      text = JSON.stringify(redactControlPayload(payload))
+      text = JSON.stringify(redactControlPayload(enrichedPayload))
     } catch (error) {
       cachedPack = null
       text = JSON.stringify({

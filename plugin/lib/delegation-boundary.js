@@ -310,6 +310,42 @@ export function resolveDelegationScope(agent, role, args) {
 }
 
 /**
+ * Validate `specRef` for `agy` roles at the dispatch boundary: `agy` denies
+ * any read/search outside `cwd` (resulting in a non-resumable `AGY_TOOL_DENIED`
+ * mid-run), so out-of-workspace paths (including `/tmp/...`, `../...`, `~/...`,
+ * or symlinks escaping `cwd`) must fail fast with `INVALID_ARGS` before
+ * consuming a shard slot or review round.
+ */
+export function validateAgySpecRef(workspaceCwd, specRef) {
+  if (typeof specRef !== 'string' || specRef.trim() === '') return { ok: true }
+  const trimmed = specRef.trim()
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return {
+      ok: false,
+      reason: `agy 角色禁止读取工作区外路径，specRef 必须位于当前工作区内（当前：${trimmed}）；请将规格文件放入工作区内（如 scratch/<task-id>/design.md）后重传，或改用 DSH provider。`,
+    }
+  }
+  let workspaceReal
+  let targetReal
+  try {
+    workspaceReal = resolveRealWithTail(workspaceCwd)
+    targetReal = resolveRealWithTail(trimmed, { baseDir: workspaceReal })
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `specRef 路径无法解析：${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  if (!targetReal || !isStrictlyInside(workspaceReal, targetReal, { allowSame: true })) {
+    return {
+      ok: false,
+      reason: `agy 角色禁止读取工作区外路径，specRef 必须位于当前工作区内（当前：${trimmed}）；请将规格文件放入工作区内（如 scratch/<task-id>/design.md）后重传，或改用 DSH provider。`,
+    }
+  }
+  return { ok: true }
+}
+
+/**
  * Model descriptor for a role, recorded in `easydevStateStore` and echoed in the
  * delegation tool result to reflect which model a delegation actually used.
  */
@@ -374,7 +410,7 @@ export function buildDelegationTools(delegation) {
       },
       todoId: {
         type: 'string',
-        description: 'Optional explicit easydev_todo item id (e.g. "t1") to associate this delegated run with in the session progress panel.',
+        description: 'Optional explicit easydev_todo item id (e.g. "t1") to associate this delegated run with in the session progress panel; use separate todoIds for parallel non-dev shards (e.g. multi-shard review/scout) when tracking them independently.',
       },
     }
     if (role === 'design' || role === 'review') {

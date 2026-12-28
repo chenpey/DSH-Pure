@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.38.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.37.1→0.38.0。无工具移除、无配置 schema / RPC 契约破坏；新增 `agy` 角色 `specRef` 边界前置校验与 `easydev_todo` 状态防漏同步（派发自动推进 `pending → in_progress`、`wait_agent` 回注 `todoReminder`），并修正 `hasFailedRuns` / `summary.failedItems` 的失败误吞与终态不归零。
+
+- **`agy` 角色 `specRef` 边界前置校验（`plugin/lib/delegation-boundary.js`、`plugin/role-delegation.js`、`plugin/lib/agy-subagent-provider.js`）**：新增 `validateAgySpecRef`，要求 `specRef` 严格位于当前工作区内（拒绝 `/tmp/...`、`../...`、`~/...` 与逃逸软链）；`precheckAgySpecRef` 在 `dispatchRole` 覆盖直配 `provider: "agy"`，并在 `dispatchRoutedRole` 逐候选覆盖 `provider: "auto"` 命中的 `agy` 候选，一律先于快照捕获（`dev` 的 `preDevSnapshot`、审查系 `reviewDiff` 与 `BASE_REF_UNRESOLVED` 判定，含大 diff 落盘临时补丁）与占槽，越界直接返回 `INVALID_ARGS`（不再先报 `CONCURRENCY_LIMIT_REACHED` / `WRITESET_CONFLICT`），避免运行中途因越界路径触发不可恢复的 `AGY_TOOL_DENIED`；快照捕获改为惰性且每次派发至多一次（多路由候选共享同一结果），`agy-subagent-provider.js` 内再作一次纵深校验。
+- **`easydev_todo` 状态防漏同步（`plugin/lib/todo-manager.js`、`plugin/role-delegation.js`、`plugin/lib/unified-control.js`、`cordis.patch.yml`、`skills/easydev/SKILL.md`、`skills/easydev/references/parallel.md`）**：`delegate_*` 带 `todoId` 派发成功时由 `markInProgressIfPending` 自动把 `pending` 项推进为 `in_progress`（绝不自动标 `done`，不改动 `done` / `blocked` / 已是 `in_progress` 的项）；新增 `getSyncReminder`（经 `getTodoSyncReminder` 暴露）生成 1 行 `[easydev_todo]` 同步提醒，`wait_agent` 在非错误、非 `timedOut` 且会话仍有未关闭 todo 时经 `tools/post-execute` 注入 `todoReminder`（`agy` 走 JSON 载荷字段 `todoReminder`，DSH 走追加文本 content）；`cordis.patch.yml` / `SKILL.md` / `parallel.md` 补闭环口径（派发自动推进、交付前批量 `easydev_todo(op:"update")` 清零已完成项）与「并行非 `dev` 分片独立跟踪时各用独立 `todoId`」约定（`delegate_*` 的 `todoId` 参数描述同步）。
+- **失败收敛与终态归零（`plugin/lib/todo-manager.js`、`client/TodoProgressPanel.tsx`，重建 `client/bundle.js`）**：`hasFailedRuns` 与 `summary.failedItems` 在任务进入终态（`done` / `skipped`）后归零并移出失败项计数，历史失败记录仍保留在 `runs[]` 供审计；非终态下，并行 `dev` 分片、`interrupted` 分片（无 `endedAt`）、时间重叠的并行非 `dev` 分片（`other.createdAt <= failedRun.endedAt`）与同毫秒边界（`createdAt === endedAt`）的完成均不再误吞失败；仅非 `dev` 角色在失败结束之后发起的严格串行重试并完成（`other.createdAt > failedRun.endedAt`）才视为已覆盖。客户端对终态（`done` / `skipped`）项隐藏「含失败分片」徽标。
+- **独立审查 P2 修复**：两轮独立审查共 3 条 P2 全部修复——`agy` `specRef` 边界校验顺序（`INVALID_ARGS` 先于占槽、写集冲突与快照捕获）、并行非 `dev` 分片失败被兄弟分片误吞、`provider: "auto"` 命中 `agy` 候选时仍在 `specRef` 预检前捕获快照。
+- **测试**（`tests/role-delegation.test.mjs`、`tests/todo-progress.test.mjs`）：新增 7 条回归——`agy` 越界 `specRef` 拒绝与工作区内路径放行、P2-1 校验顺序（直配 review/dev 与 routed 候选，含「被拒请求不触发快照捕获」的计数断言）、`wait_agent` 注入 `todoReminder`（agy / DSH，`timedOut` 与全部完成时不注入；结算等待改为轮询 `completed` 投影的确定性等待）、`todoId` 自动推进 `pending → in_progress`、终态归零与串行重试覆盖、`getTodoSyncReminder` 文案与空/终态返回 `null`、P2-2 并行/中断/同毫秒边界不误吞（含 `summary.failedItems` 计数）。
+- **文档**（`SpecDesign.md`、`skills/easydev/references/{agy,workspace,parallel}.md`、`cordis.patch.yml`、`skills/easydev/SKILL.md`）：§3.3 补 `specRef` 边界前置校验（直配与 `provider: "auto"` 候选同序）与惰性快照捕获口径，§3.6 补自动推进、`todoReminder`、失败收敛与终态徽标守卫口径；技能文档补 `specRef` 文件须落在工作区内的落盘指引与并行非 `dev` 独立 `todoId` 约定。
+- **版本**：`package.json`（0.37.1→0.38.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.37.1 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.37.0→0.37.1。无工具移除、无配置 schema / RPC 契约破坏；修复独立审查发现的 7 条缺陷（3 条 P1 安全护栏绕过 + 4 条 P2），并加固子代理启动失败的句柄回滚路径。

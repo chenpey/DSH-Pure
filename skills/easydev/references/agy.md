@@ -20,7 +20,7 @@
   - `dev`（`workspace-write`）：编辑须落在 `cwd` 内且（给定时）命中 `writeSet`，命令经 `commandCheck` 审核；`writeSet` 对 shell 写入仍为软约束；
   - `read`/`search` 允许工作区及内置技能只读目录（`PACKAGE_ROOT/skills/`），其余工作区外路径、`fetch`、`BypassSandbox` 与未知工具一律拒绝。
 - **简报与降级**：派发 `review`/`design` 时在 brief 直接附变更文件列表与 `git diff --stat`（或精简 diff），减少只读角色用 shell 探路。`agy` CLI 不可用时按 [能力降级](workspace.md#能力降级与审查包) 处置或改配 DSH provider / `'inherit'`。**涉密或禁外发仓禁配 `agy`**。
-- **规格与并发**：`delegate_dev` / `delegate_review` 可传 `specRef`（`delegate_dev` 另支持 `writeSet`），Host 在 brief 头部注入约束；`agy` 与 DSH 子代理共享 `workflow.maxActiveShards` 在途硬上限，退避遵 [parallel.md](parallel.md#并行执行)。
+- **规格与并发**：`delegate_dev` / `delegate_review` 可传 `specRef`（`delegate_dev` 另支持 `writeSet`），Host 在 brief 头部注入约束；`agy` 角色在派发边界前置校验 `specRef` 须位于当前工作区内（工作区外路径直接返回 `INVALID_ARGS`，避免运行中途 `AGY_TOOL_DENIED`）。`agy` 与 DSH 子代理共享 `workflow.maxActiveShards` 在途硬上限，退避遵 [parallel.md](parallel.md#并行执行)。
 
 ## 等待、取消与追问
 

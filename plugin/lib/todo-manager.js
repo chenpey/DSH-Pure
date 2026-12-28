@@ -238,9 +238,31 @@ function summarizeItems(items) {
   return summary
 }
 
+function isFailedRunSuperseded(failedRun, runs) {
+  // Parallel `dev` shards share a todoId and role, so a sibling dev shard's
+  // completion must never mask another shard's failure until the lead accepts
+  // the todo (`done`/`skipped`). For non-dev roles, only a strictly sequential
+  // same-role retry that started AFTER the failed run actually ended
+  // (`other.createdAt > failedRun.endedAt`) supersedes it; overlapping parallel
+  // shards (`other.createdAt <= failedRun.endedAt`) and `interrupted` runs
+  // (`endedAt === null`) are never masked.
+  if (!failedRun || failedRun.role === 'dev') return false
+  if (!Number.isFinite(failedRun.endedAt)) return false
+  return runs.some(other => (
+    other !== failedRun
+    && other.role === failedRun.role
+    && other.status === 'completed'
+    && Number.isFinite(other.createdAt)
+    && other.createdAt > failedRun.endedAt
+  ))
+}
+
 function deriveDisplayState(item, runs) {
   const activeRunCount = runs.filter(r => ACTIVE_RUN_STATUSES.has(r.status)).length
-  const hasFailedRuns = runs.some(r => FAILED_RUN_STATUSES.has(r.status))
+  const isTerminal = TERMINAL_TODO_STATUSES.has(item.status)
+  const hasFailedRuns = !isTerminal && runs.some(r => (
+    FAILED_RUN_STATUSES.has(r.status) && !isFailedRunSuperseded(r, runs)
+  ))
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const latestRunStatus = latestRun ? latestRun.status : null
 
@@ -730,8 +752,63 @@ export function createTodoManager({
     }
   }
 
+  /**
+   * Auto-advance a `pending` todo item to `in_progress` when a delegated shard
+   * referencing its `todoId` is successfully dispatched. Never auto-marks
+   * `done` (acceptance remains the main agent's responsibility).
+   */
+  const markInProgressIfPending = async (sessionId, todoId) => {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return false
+    if (typeof todoId !== 'string' || todoId.trim() === '') return false
+    const targetId = todoId.trim()
+    const store = getStore()
+    const outcome = await store.mutateTodoList(sessionId.trim(), existing => {
+      if (!existing || !Array.isArray(existing.items)) return { write: false, result: false }
+      const idx = existing.items.findIndex(item => item.id === targetId)
+      if (idx < 0 || existing.items[idx].status !== 'pending') return { write: false, result: false }
+      const ts = now()
+      const nextItems = existing.items.map((item, i) => (
+        i === idx ? { ...item, status: 'in_progress', updatedAt: ts } : item
+      ))
+      const version = (Number.isInteger(existing.version) ? existing.version : 0) + 1
+      return { write: true, record: { ...existing, version, updatedAt: ts, items: nextItems }, result: true }
+    })
+    return outcome === true
+  }
+
+  /**
+   * Build a concise 1-line sync reminder for the main agent when open todo
+   * items remain after a delegated shard settles. Returns `null` when the
+   * session has no todo list or every item is already terminal.
+   */
+  const getSyncReminder = async (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return null
+    const snap = await getSnapshot(sessionId.trim())
+    if (!snap || !Array.isArray(snap.items) || snap.items.length === 0) return null
+    const open = snap.items.filter(item => NON_TERMINAL_TODO_STATUSES.has(item.status))
+    if (open.length === 0) return null
+    const awaitingReview = []
+    const shardFailed = []
+    const staleItems = []
+    const otherOpen = []
+    for (const item of open) {
+      if (item.displayState === 'awaiting_review') awaitingReview.push(item.id)
+      else if (item.displayState === 'shard_failed') shardFailed.push(item.id)
+      else if (item.stale) staleItems.push(item.id)
+      else otherOpen.push(item.id)
+    }
+    const parts = []
+    if (awaitingReview.length > 0) parts.push(`待验收：${awaitingReview.join(', ')}`)
+    if (shardFailed.length > 0) parts.push(`分片失败：${shardFailed.join(', ')}`)
+    if (staleItems.length > 0) parts.push(`可能未同步：${staleItems.join(', ')}`)
+    if (otherOpen.length > 0) parts.push(`未完成：${otherOpen.join(', ')}`)
+    return `[easydev_todo] 尚有 ${open.length}/${snap.items.length} 项未关闭（${parts.join('；')}）。验收通过或状态变化后请及时调用 easydev_todo(op:"update") 同步，交付前清零已完成项。`
+  }
+
   return {
     handleTodo,
     getSnapshot,
+    markInProgressIfPending,
+    getSyncReminder,
   }
 }
