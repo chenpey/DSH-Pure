@@ -3,8 +3,11 @@
  */
 import React from 'react'
 import type { Notice } from './notice-timing.ts'
+import type { UpdateCheckResult } from './types.ts'
 
 export interface SettingsStatusBannersProps {
+  /** Update reminder from `update/check`; `null` until the Host answers. */
+  update: UpdateCheckResult | null
   error: string | null
   notice: Notice | null
   noticeFading: boolean
@@ -21,6 +24,7 @@ export interface SettingsStatusBannersProps {
 }
 
 export function SettingsStatusBanners({
+  update,
   error,
   notice,
   noticeFading,
@@ -81,6 +85,11 @@ export function SettingsStatusBanners({
       {dshAuthorizedSource === 'catalog_fallback' && (
         <div className="easydev-alert easydev-alert--warn" role="status">
           DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。
+        </div>
+      )}
+      {update && update.hasUpdate && update.latest && (
+        <div className="easydev-alert easydev-alert--warn" role="status">
+          EasyDev 有新版本 {update.latest}（当前 {update.current}）。更新方式不变：在终端运行 <code>dsh plugin --profile desktop exec easydev-update</code>（profile 名按你的安装 profile 替换）。
         </div>
       )}
     </>

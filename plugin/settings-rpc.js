@@ -10,12 +10,17 @@
  * preset-isolated agy runs are read through the shared `lib/agy-feeds.js`
  * registry instead of a root-realm `easydevStateStore` (which never exists here).
  *
+ * `update/check` is the settings card's update REMINDER: it only reports whether
+ * a newer EasyDev exists on GitHub (`lib/update-check.js`). It never updates the
+ * bundle — updating stays a manual `easydev-update` run in a terminal.
+ *
  * Only owner Peers may read or save configuration. All inputs are validated
  * here and again by `easydevConfig` before reaching storage.
  */
 import { listAgyFeeds } from './lib/agy-feeds.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 import { buildRoutingSummary } from './lib/model-router.js'
+import { createUpdateChecker } from './lib/update-check.js'
 import { getService } from './ctx-service.js'
 import { isPlainObject } from './lib/shared.js'
 
@@ -53,9 +58,10 @@ function byteLength(value) {
 }
 
 /**
- * Build the `/easydev` endpoint handler over a EasyDevService-like face.
- * Endpoints: `config/get`, `config/save` `{ config }`, `models/list`,
- * `agy/list` `{ sessionId }`, `agy/cancel` `{ sessionId, runId }`.
+ * Build the `/easydev` endpoint handler over an EasyDevService-like face.
+ * Endpoints: `config/get`, `config/save` `{ config }`, `models/list`
+ * `{ refresh? }`, `update/check` `{ refresh? }`, `agy/list` `{ sessionId }`,
+ * `agy/cancel` `{ sessionId, runId }`.
  */
 export function createSettingsRpcHandler(service) {
   return async (method, payload, signal, peer) => {
@@ -98,6 +104,13 @@ export function createSettingsRpcHandler(service) {
         }
         // `refresh: true` forces a fresh `agy models` probe, bypassing the cache.
         value = await service.listModels({ refresh: payload?.refresh === true })
+      } else if (method === 'update/check') {
+        if (payload?.refresh !== undefined && typeof payload.refresh !== 'boolean') {
+          return failure('easydev/invalid-args', 'update/check payload.refresh must be a boolean')
+        }
+        // Reminder only: `refresh: true` bypasses the in-process 10-minute cache
+        // so a reopened card can re-ask GitHub. Nothing is updated here.
+        value = await service.checkUpdate({ refresh: payload?.refresh === true })
       } else if (method === 'agy/list') {
         if (!isPlainObject(payload) || !isAgyId(payload.sessionId)) {
           return failure('easydev/invalid-args', 'agy/list requires payload.sessionId to be a non-empty string')
@@ -173,7 +186,13 @@ export function apply(ctx) {
   // in `audit-aggregator` or the preset-isolated `easydevStateStore` that a full
   // `easydevService` would require. Default `agy models` reads share the module-level
   // TTL cache in `model-catalog.js` with the preset-scoped `easydevService`.
-  const handler = createSettingsRpcHandler(createModelCatalog(ctx))
+  // One update checker per apply(): its 10-minute cache lives on the instance, so
+  // the `check` method must stay bound to it (never passed unbound).
+  const checker = createUpdateChecker()
+  const handler = createSettingsRpcHandler({
+    ...createModelCatalog(ctx),
+    checkUpdate: options => checker.check(options),
+  })
   // Inject both `connection` and `webServer`: `connection.rpc.handle()`
   // registers a physical route through the caller scope's WebServer service,
   // so a scope with only `connection` fails with "RPC channels require a WebServer".

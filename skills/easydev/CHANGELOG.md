@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.33.2 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.33.1→0.33.2。无破坏性变更（无工具或配置 schema 变更；`/easydev` RPC 新增只读端点 `update/check`，既有端点行为不变）：插件页 EasyDev 配置卡打开时检查 GitHub 上 `package.json` 的版本，有新版本时在配置卡顶部横幅提醒。**只提醒、不更新**——更新方式仍为终端 `dsh plugin --profile <profile> exec easydev-update`。
+
+- **Host 侧版本检查**（`plugin/lib/update-check.js`、`plugin/settings-rpc.js`）：新增 `UPDATE_MANIFEST_URL`（GitHub raw `package.json`）、`compareVersions`（`x.y.z[-pre]`：三段数值比较，预发布低于同号正式版；两预发布之间仅词法排序，以 `shortcut:` 注释留痕）与 `createUpdateChecker({ fetch, now, ttlMs, timeoutMs, manifestUrl, readLocalVersion })`；`check({ refresh })` 返回 `{ current, latest, hasUpdate, checkedAt, error? }`，请求由 5 秒 `AbortSignal.timeout` 限定，成功与失败结果都在实例内缓存 10 分钟（`refresh: true` 绕过并重取）；离线、非 2xx、非 JSON、版本缺失或非法的任一失败都静默降级为 `{ latest: null, hasUpdate: false, error }`，不抛错。`/easydev` 新增 `update/check`（`refresh` 非布尔先返回 `easydev/invalid-args`；仍走 owner-only 鉴权与 64 KiB/512 KiB 限额）；`apply(ctx)` 每次构建一个 checker 并由闭包绑定其 `check`，缓存跨 RPC 生效。
+- **配置卡提醒横幅**（`client/RoleModelSettings.tsx`、`client/SettingsStatusBanners.tsx`、`client/index.tsx`、`client/types.ts`、`client/bundle.js`）：`HostSettingsRpcClient` 增 `checkUpdate(options?)` 与 `UpdateCheckResult`；配置卡挂载时后台调一次 `update/check`（不轮询、不随「重新加载」重复、失败静默、`alive` 守卫防止卸载后 setState），`hasUpdate && latest` 时在顶部横幅末尾以 `easydev-alert--warn` / `role="status"` 提示「EasyDev 有新版本 {latest}（当前 {current}）」并给出更新命令；hero、底部 sticky 操作条摘要与保存/刷新逻辑均未改动。
+- **文档**：根 `README.md` 增「更新提醒」条目；`SpecDesign.md` §3.4 的 RPC 清单加入 `update/check` 与提醒语义（打开检查一次、10 分钟缓存、失败静默、不做更新动作、不写会话日志）。
+- **回归测试**：新增 `tests/update-check.test.mjs` 7 条（版本比较表、有新版本、同/旧版不提示、四类失败降级、TTL 缓存与 `refresh`、RPC 路由与参数校验/非 owner 拒绝、`apply()` 真实端点接线，先红后绿）；`tests/settings-rpc.test.mjs` 与 `tests/client-contract.test.mjs` 各加 1 条（单例 checker 缓存命中、bundle 内 `checkUpdate` 走 `/easydev` `update/check`）。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）一轮通过，findings 0；审查未亲跑测试与构建，也未在真实 Web UI 复核横幅排版。
+- **版本**：`package.json`（0.33.1→0.33.2）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`npm test` 519 项全部通过；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 未运行（本机 python3 无 pytest）。
+
 ## 0.33.1 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.33.0→0.33.1。无代码逻辑、配置 schema、工具或 RPC 契约变更；补齐 0.33.0 分流策略收紧在技能发现入口、常驻 persona 提示词与说明文档中的全部对齐点。

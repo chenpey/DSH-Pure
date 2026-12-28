@@ -3,9 +3,10 @@
  *
  * Rendered from the Plugins page bundle card via `plugins.bundle.config`,
  * backed by the owner-only Host RPC channel `/easydev` (`config/get`,
- * `config/save`, `models/list`). It loads the configuration on mount so the
- * form is visible immediately; the model catalog loads independently and never
- * blocks editing or saving.
+ * `config/save`, `models/list`, plus the reminder-only `update/check`). It loads
+ * the configuration on mount so the form is visible immediately; the model
+ * catalog and the update reminder load independently and never block editing
+ * or saving.
  *
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
  * review), 独立审查 (standaloneReview) — plus the workflow card (review rounds +
@@ -24,7 +25,7 @@
  *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
  */
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
-import type { HostSettingsRpcClient } from './types.ts'
+import type { HostSettingsRpcClient, UpdateCheckResult } from './types.ts'
 
 import { ROLE_META, type RoleMeta } from './role-meta.ts'
 import {
@@ -100,6 +101,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const [loading, setLoading] = useState(true)
   const [modelsLoading, setModelsLoading] = useState(true)
   const [modelsError, setModelsError] = useState<string | null>(null)
+  // Host-reported update reminder (`update/check`); `null` until it answers.
+  const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -186,6 +189,23 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     void loadConfig()
     void loadModels()
   }, [loadConfig, loadModels])
+
+  // Update reminder: one background check per card mount (the Host caches the
+  // answer for 10 minutes, so reopening the card is cheap). Deliberately no
+  // polling and no re-check on 「重新加载」; a failed check stays silent — a
+  // reminder must never become an error banner or block the form. Updating
+  // itself remains the manual `easydev-update` CLI run.
+  useEffect(() => {
+    let alive = true
+    rpc.checkUpdate()
+      .then(result => {
+        if (alive) setUpdate(result ?? null)
+      })
+      .catch(() => {})
+    return () => {
+      alive = false
+    }
+  }, [rpc])
 
   // Transient save notices fade out over the last NOTICE_FADE_MS of their TTL
   // and unmount at the end; persistent save warnings (!persisted or
@@ -519,6 +539,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       </div>
 
       <SettingsStatusBanners
+        update={update}
         error={error}
         notice={notice}
         noticeFading={noticeAutoDismisses(notice) && fadingNotice === notice}

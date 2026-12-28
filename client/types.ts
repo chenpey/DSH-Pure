@@ -14,6 +14,20 @@ export interface HostSettingsRpcClient {
   listModels(options?: { refresh?: boolean }): Promise<any>
   listAgyRuns(sessionId: string): Promise<AgyRunsSnapshot>
   cancelAgyRun(sessionId: string, runId: string): Promise<any>
+  checkUpdate(options?: { refresh?: boolean }): Promise<UpdateCheckResult>
+}
+
+/**
+ * `update/check`: the settings card's update REMINDER. `latest === null` with
+ * `error` means the check itself failed (the card stays silent about it);
+ * `hasUpdate` is only ever true for a strictly newer published version.
+ */
+export interface UpdateCheckResult {
+  current: string
+  latest: string | null
+  hasUpdate: boolean
+  checkedAt: number
+  error?: string
 }
 
 /** One in-flight agy run (`agy/list` → `running[]`). */

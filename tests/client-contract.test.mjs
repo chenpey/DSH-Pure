@@ -303,6 +303,49 @@ test('client bundle registers the Plugins settings card and the session audit se
   )
 })
 
+test('update/check rides the shared host RPC channel with an optional refresh flag', async () => {
+  const loaded = []
+  globalThis.window = { __ModuleLoader__: { load(definition) { loaded.push(definition) } } }
+  // Unique query: the bundle registers itself through `window.__ModuleLoader__`,
+  // which only runs on a fresh module instance.
+  const bundleUrl = `${pathToFileURL(join(ROOT, 'client', 'bundle.js')).href}?update=${Date.now()}`
+  await import(bundleUrl)
+
+  const ReactStub = {
+    createElement() { return null },
+    useState(value) { return [typeof value === 'function' ? value() : value, () => {}] },
+    useCallback(fn) { return fn },
+    useMemo(fn) { return fn() },
+    useEffect() {},
+    useRef(value) { return { current: value } },
+  }
+  const exports = loaded[0].factory(name => {
+    assert.equal(name, 'react')
+    return ReactStub
+  })
+
+  const calls = []
+  const hostRpc = exports.createHostRpcClient({
+    connection: {
+      rpc: {
+        async call(channel, endpoint, payload) {
+          calls.push({ channel, endpoint, payload })
+          return { ok: true, value: { channel, endpoint, payload } }
+        },
+      },
+    },
+  })
+  // The reminder check sends an empty payload unless a refresh was asked for,
+  // exactly like `listModels`.
+  const plain = await hostRpc.checkUpdate()
+  assert.deepEqual(plain, { channel: '/easydev', endpoint: 'update/check', payload: {} })
+  const refreshed = await hostRpc.checkUpdate({ refresh: true })
+  assert.deepEqual(refreshed, { channel: '/easydev', endpoint: 'update/check', payload: { refresh: true } })
+  const noRefresh = await hostRpc.checkUpdate({ refresh: false })
+  assert.deepEqual(noRefresh.payload, {})
+  assert.equal(calls.length, 3)
+})
+
 test('client bundle is generated from the TSX single source and stays in sync', async () => {
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const built = await buildClientBundle()

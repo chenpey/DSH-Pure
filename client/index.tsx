@@ -71,6 +71,7 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
     listModels: (options?: { refresh?: boolean }) => invoke('models/list', options?.refresh ? { refresh: true } : {}),
     listAgyRuns: (sessionId: string) => invoke('agy/list', { sessionId }),
     cancelAgyRun: (sessionId: string, runId: string) => invoke('agy/cancel', { sessionId, runId }),
+    checkUpdate: (options?: { refresh?: boolean }) => invoke('update/check', options?.refresh ? { refresh: true } : {}),
   }
 }
 

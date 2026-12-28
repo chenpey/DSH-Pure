@@ -1248,6 +1248,7 @@ window.__ModuleLoader__.load({
     // client/SettingsStatusBanners.tsx
     var import_react3 = __toESM(require("react"), 1);
     function SettingsStatusBanners({
+      update,
       error,
       notice,
       noticeFading,
@@ -1269,7 +1270,7 @@ window.__ModuleLoader__.load({
           role: "status"
         },
         notice.text
-      ), invalidNumericKeys.length > 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--error", role: "alert" }, "存在未完成或非法的数字输入（", invalidNumericKeys.join("、"), "），请修正后再保存。"), modelsError && (hasConfig || !error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "模型目录加载失败：", modelsError, "。Antigravity (agy) 模型名仍可在卡片中手动填写。"), agyStatus && (agyStatus.available === false || agyStatus.error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "Antigravity（", /* @__PURE__ */ import_react3.default.createElement("code", null, "agy models"), "）不可用：", agyStatus.error ?? "未安装或未登录", "。Antigravity (agy) 角色的模型名可手动填写。"), hasModels && dshSelectionEnabled === false && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。"), hasModels && dshSelectionEnabled !== false && dshAuthorizedSource !== "catalog_fallback" && dshAuthorizedCount === 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。"), dshAuthorizedSource === "catalog_fallback" && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。"));
+      ), invalidNumericKeys.length > 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--error", role: "alert" }, "存在未完成或非法的数字输入（", invalidNumericKeys.join("、"), "），请修正后再保存。"), modelsError && (hasConfig || !error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "模型目录加载失败：", modelsError, "。Antigravity (agy) 模型名仍可在卡片中手动填写。"), agyStatus && (agyStatus.available === false || agyStatus.error) && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "Antigravity（", /* @__PURE__ */ import_react3.default.createElement("code", null, "agy models"), "）不可用：", agyStatus.error ?? "未安装或未登录", "。Antigravity (agy) 角色的模型名可手动填写。"), hasModels && dshSelectionEnabled === false && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "官方「子智能体」设置当前关闭了「允许 Agent 为子智能体选择模型」：DSH 子代理角色只能使用「与父 Agent 相同（inherit）」。到 插件 → 子智能体 开启并勾选模型后保存，再点「重新加载」即可在这里选择。"), hasModels && dshSelectionEnabled !== false && dshAuthorizedSource !== "catalog_fallback" && dshAuthorizedCount === 0 && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "没有读取到已授权的子智能体模型（官方「子智能体」设置未开启或 Host 未提供授权列表）：DSH 子代理角色目前只能使用「与父 Agent 相同（inherit）」。模型目录中未授权的选项在下拉框里显示为不可选。"), dshAuthorizedSource === "catalog_fallback" && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "DSH 模型列表来自通用 modelCatalog，未经过 subagentModelSelection 授权校验，仅作预览；派发时仍会按授权白名单 fail-closed 拒绝，下拉框中全部按未授权处理。"), update && update.hasUpdate && update.latest && /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "EasyDev 有新版本 ", update.latest, "（当前 ", update.current, "）。更新方式不变：在终端运行 ", /* @__PURE__ */ import_react3.default.createElement("code", null, "dsh plugin --profile desktop exec easydev-update"), "（profile 名按你的安装 profile 替换）。"));
     }
 
     // client/notice-timing.ts
@@ -1309,6 +1310,7 @@ window.__ModuleLoader__.load({
       const [loading, setLoading] = (0, import_react4.useState)(true);
       const [modelsLoading, setModelsLoading] = (0, import_react4.useState)(true);
       const [modelsError, setModelsError] = (0, import_react4.useState)(null);
+      const [update, setUpdate] = (0, import_react4.useState)(null);
       const [saving, setSaving] = (0, import_react4.useState)(false);
       const [error, setError] = (0, import_react4.useState)(null);
       const [notice, setNotice] = (0, import_react4.useState)(null);
@@ -1368,6 +1370,16 @@ window.__ModuleLoader__.load({
         void loadConfig();
         void loadModels();
       }, [loadConfig, loadModels]);
+      (0, import_react4.useEffect)(() => {
+        let alive = true;
+        rpc.checkUpdate().then((result) => {
+          if (alive) setUpdate(result ?? null);
+        }).catch(() => {
+        });
+        return () => {
+          alive = false;
+        };
+      }, [rpc]);
       (0, import_react4.useEffect)(() => {
         if (!notice || !noticeAutoDismisses(notice)) {
           setFadingNotice((prev) => prev === null ? prev : null);
@@ -1618,6 +1630,7 @@ window.__ModuleLoader__.load({
       return /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。"))), /* @__PURE__ */ import_react4.default.createElement(
         SettingsStatusBanners,
         {
+          update,
           error,
           notice,
           noticeFading: noticeAutoDismisses(notice) && fadingNotice === notice,
@@ -2629,7 +2642,8 @@ window.__ModuleLoader__.load({
         saveConfig: (config) => invoke("config/save", { config }),
         listModels: (options) => invoke("models/list", options?.refresh ? { refresh: true } : {}),
         listAgyRuns: (sessionId) => invoke("agy/list", { sessionId }),
-        cancelAgyRun: (sessionId, runId) => invoke("agy/cancel", { sessionId, runId })
+        cancelAgyRun: (sessionId, runId) => invoke("agy/cancel", { sessionId, runId }),
+        checkUpdate: (options) => invoke("update/check", options?.refresh ? { refresh: true } : {})
       };
     }
     var SUBAGENT_BUSY_CODE = "session/agent-busy";

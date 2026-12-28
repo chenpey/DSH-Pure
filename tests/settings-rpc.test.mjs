@@ -150,6 +150,63 @@ test('models/list forwards refresh and rejects a non-boolean refresh', async () 
   assert.match(bad.error.message, /refresh must be a boolean/u)
 })
 
+test('update/check routes to the Host update checker and reuses one bound checker per apply', async () => {
+  const seen = []
+  const answer = { current: '0.33.1', latest: '0.34.0', hasUpdate: true, checkedAt: 42 }
+  const handler = createSettingsRpcHandler({
+    async checkUpdate(options) {
+      seen.push(options)
+      return answer
+    },
+  })
+
+  const plain = await handler('update/check', {}, new AbortController().signal, ownerPeer)
+  assert.equal(plain.ok, true)
+  assert.deepEqual(plain.value, answer, 'the reminder value is returned unchanged')
+  const forced = await handler('update/check', { refresh: true }, new AbortController().signal, ownerPeer)
+  assert.equal(forced.ok, true)
+  assert.deepEqual(seen, [{ refresh: false }, { refresh: true }])
+
+  const bad = await handler('update/check', { refresh: 'yes' }, new AbortController().signal, ownerPeer)
+  assert.equal(bad.ok, false)
+  assert.equal(bad.error.code, 'easydev/invalid-args')
+  assert.match(bad.error.message, /refresh must be a boolean/u)
+  assert.equal(seen.length, 2, 'a malformed refresh must be rejected before the checker runs')
+
+  // `apply()` builds exactly one checker and keeps its `check` bound to that
+  // instance, so the 10-minute cache actually holds across RPC calls.
+  const registered = []
+  const services = new Map([
+    ['connection', { rpc: { handle(channel, handler) { registered.push({ channel, handler }); return () => {} } } }],
+  ])
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    inject(names, callback) { callback(ctx) },
+    effect() {},
+    on() {},
+    logger: { warn() {} },
+  }
+  const fetched = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    fetched.push(String(url))
+    return { ok: true, status: 200, async json() { return { name: '@local/easydev', version: '999.0.0' } } }
+  }
+  try {
+    applySettingsRpc(ctx)
+    const applied = registered[0].handler
+    const first = await applied('update/check', {}, new AbortController().signal, ownerPeer)
+    const second = await applied('update/check', {}, new AbortController().signal, ownerPeer)
+    assert.equal(first.ok, true)
+    assert.equal(second.ok, true)
+    assert.equal(second.value.hasUpdate, true)
+    assert.equal(fetched.length, 1, 'the second call inside the TTL is served from the checker cache')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('config/save distinguishes non-object payload, bad config field, and extra keys', async () => {
   const service = fakeService()
   const handler = createSettingsRpcHandler(service)
