@@ -7,9 +7,12 @@
  * count, error code, run id, timestamps and the output summary).
  *
  * Reads the read-only `agy/list` Host RPC and stays off the `/command` channel,
- * so it is neither logged nor blocked by a busy session. Polling is a light
- * 5s tick that only runs while at least one run is still in flight, so a fully
- * settled session stops polling on its own.
+ * so it is neither logged nor blocked by a busy session. There is no push
+ * channel for agy runs, so polling is a light 5s tick that stays on for as long
+ * as the panel is mounted and the page is visible: a run can start at any
+ * moment, including from an empty list, and an idle panel that stopped polling
+ * would never surface it. Ticks pause while the page is hidden and resume with
+ * an immediate refresh once it is visible again.
  */
 import React, { useState, useCallback, useEffect, useRef } from 'react'
 import type { AgyHistoryRow, AgyRunningRow, AgyRunsSnapshot, BlockedQuestion, HostSettingsRpcClient } from './types.ts'
@@ -156,6 +159,9 @@ export function AgyRunsPanel({
   const [cancelingId, setCancelingId] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const mountedRef = useRef(true)
+  const inFlightRef = useRef(false)
+  const requestSeqRef = useRef(0)
+  const appliedSeqRef = useRef(0)
 
   useEffect(() => {
     mountedRef.current = true
@@ -165,17 +171,23 @@ export function AgyRunsPanel({
   // `silent` is the background poll: it must not flip the manual refresh button.
   const refresh = useCallback(async (silent = false) => {
     if (!sessionId) return
+    const seq = ++requestSeqRef.current
+    inFlightRef.current = true
     if (!silent) setBusy(true)
     try {
       const data = await rpc.listAgyRuns(sessionId)
-      if (!mountedRef.current) return
+      // A slower, older response must never overwrite a newer snapshot.
+      if (!mountedRef.current || seq < appliedSeqRef.current) return
+      appliedSeqRef.current = seq
       setSnapshot(data)
       setError(null)
     } catch (err: any) {
       // Keep the previous snapshot on screen; only the alert changes.
-      if (!mountedRef.current) return
+      if (!mountedRef.current || seq < appliedSeqRef.current) return
+      appliedSeqRef.current = seq
       setError(err?.message ?? String(err))
     } finally {
+      if (seq === requestSeqRef.current) inFlightRef.current = false
       if (!silent && mountedRef.current) setBusy(false)
     }
   }, [rpc, sessionId])
@@ -184,13 +196,42 @@ export function AgyRunsPanel({
 
   const running = Array.isArray(snapshot?.running) ? snapshot.running : []
   const history = Array.isArray(snapshot?.history) ? snapshot.history : []
-  const hasRunning = running.length > 0
 
+  // Keep the 5s tick on while the panel is mounted and the page is visible:
+  // a new run can start from an empty list, and nothing pushes it to us.
   useEffect(() => {
-    if (!hasRunning) return
-    const timer = setInterval(() => { refresh(true) }, POLL_INTERVAL_MS)
-    return () => clearInterval(timer)
-  }, [hasRunning, refresh])
+    let timer: ReturnType<typeof setInterval> | null = null
+    // A tick never stacks behind a slower in-flight request; explicit calls
+    // (mount, cancel read-back, becoming visible) always go through.
+    const tick = () => {
+      if (inFlightRef.current) return
+      refresh(true)
+    }
+    const start = () => {
+      if (timer !== null || document.hidden) return
+      timer = setInterval(tick, POLL_INTERVAL_MS)
+    }
+    const stop = () => {
+      if (timer === null) return
+      clearInterval(timer)
+      timer = null
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        stop()
+        return
+      }
+      // Catch up immediately instead of waiting out the first hidden interval.
+      refresh(true)
+      start()
+    }
+    start()
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [refresh])
 
   const handleCancel = useCallback(async (runId: string) => {
     if (!sessionId) return
@@ -220,7 +261,7 @@ export function AgyRunsPanel({
   return (
     <div className="easydev-agy">
       <div className="easydev-audit-toolbar">
-        <span className="easydev-section-hint">会话级 · 有在途运行时每 5 秒刷新，全部结束后自动停止</span>
+        <span className="easydev-section-hint">会话级 · 每 5 秒自动刷新（页面隐藏时暂停）</span>
         <button type="button" className="easydev-btn" disabled={busy} onClick={() => refresh()} aria-busy={busy}>
           {busy && <span className="easydev-spinner" aria-hidden="true" />}
           {busy ? '刷新中...' : '刷新'}

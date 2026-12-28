@@ -172,7 +172,7 @@ test('context audit panel: switching session clears previous audit snapshot', as
   }
 })
 
-test('agy runs panel: cancel button does not toggle <details> and 5s polling stops after settle', async () => {
+test('agy runs panel: cancel button does not toggle <details> and 5s polling survives settle', async () => {
   const harness = await startHarness({
     agyRuns: {
       'session-A': {
@@ -233,8 +233,135 @@ test('agy runs panel: cancel button does not toggle <details> and 5s polling sto
       await page.getByRole('img', { name: '已取消' }).waitFor()
       assert.equal(await page.locator('.easydev-alert--error').count(), 0)
       const callsAfterSettle = harness.getAgyListCalls().length
-      await page.clock.runFor(11000)
-      assert.equal(harness.getAgyListCalls().length, callsAfterSettle, 'polling must stop once no runs are in flight')
+      const idlePoll = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"agy/list"'),
+      )
+      await Promise.all([idlePoll, page.clock.runFor(5100)])
+      await page.clock.runFor(200)
+      assert.equal(harness.getAgyListCalls().length, callsAfterSettle + 1, 'the 5s poll must keep ticking once nothing is in flight')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: idle panel picks up a newly started run on its own within one 5s poll', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      await page.getByText('暂无 Agy 运行').waitFor()
+      const callsBeforeStart = harness.getAgyListCalls().length
+
+      // The lead dispatches an agy subagent after the panel settled on an empty
+      // list: no manual 刷新 click is involved from here on.
+      harness.setAgyRuns('session-A', {
+        running: [
+          {
+            runId: 'run-new-1',
+            role: 'dev',
+            model: 'gemini-2.5-pro-high',
+            effectModel: 'gemini-2.5-pro-high',
+            effectThoughtLevel: 'high',
+            deniedPermissionCount: 0,
+            toolCallCount: 0,
+            startedAt: Date.now() - 1000,
+            elapsedSec: 1,
+          },
+        ],
+        history: [],
+      })
+
+      const pollResponse = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"agy/list"'),
+      )
+      await Promise.all([pollResponse, page.clock.runFor(5100)])
+
+      const row = page.locator('details.easydev-agy-row').first()
+      await row.waitFor()
+      await page.getByRole('img', { name: '运行中' }).waitFor()
+      assert.ok(harness.getAgyListCalls().length > callsBeforeStart, 'the idle panel must poll for newly started runs')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: 5s poll pauses while the page is hidden and refreshes on return', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      await page.getByText('暂无 Agy 运行').waitFor()
+
+      const setHidden = hidden => page.evaluate(value => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => value })
+        document.dispatchEvent(new Event('visibilitychange'))
+      }, hidden)
+
+      await setHidden(true)
+      const callsWhileHidden = harness.getAgyListCalls().length
+      await page.clock.runFor(16000)
+      assert.equal(harness.getAgyListCalls().length, callsWhileHidden, 'no poll may fire while the page is hidden')
+
+      const resume = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"agy/list"'),
+      )
+      await Promise.all([resume, setHidden(false)])
+      await page.clock.runFor(200)
+      assert.equal(harness.getAgyListCalls().length, callsWhileHidden + 1, 'returning to the page refreshes immediately')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: a slow older response never wipes a newer failure alert', async () => {
+  const harness = await startHarness({
+    agyRuns: {
+      'session-A': {
+        running: [
+          {
+            runId: 'run-live-1',
+            role: 'dev',
+            model: 'gemini-2.5-pro-high',
+            effectModel: 'gemini-2.5-pro-high',
+            effectThoughtLevel: 'high',
+            deniedPermissionCount: 0,
+            toolCallCount: 2,
+            startedAt: Date.now() - 4000,
+            elapsedSec: 4,
+          },
+        ],
+        history: [],
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      // Request #1 (mount) is held back; request #2 (page becomes visible) fails fast.
+      let calls = 0
+      harness.setRpcFault(() => {
+        calls += 1
+        if (calls === 1) return { delayMs: 1500 }
+        return { response: { ok: false, error: { code: 'easydev/request-failed', message: 'agy/list exploded' } } }
+      })
+
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => true })
+        document.dispatchEvent(new Event('visibilitychange'))
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => false })
+        document.dispatchEvent(new Event('visibilitychange'))
+      })
+
+      await page.getByText('agy/list exploded').waitFor()
+      // Let the slow mount response land: it must not clear the newer alert.
+      await page.waitForResponse(res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"agy/list"'), { timeout: 10000 })
+      await page.waitForTimeout(300)
+      assert.equal(await page.getByText('agy/list exploded').count(), 1, 'the newer failure alert must survive the stale response')
     })
   } finally {
     await harness.close()

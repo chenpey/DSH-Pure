@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.3 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.34.2→0.34.3。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：修复会话侧栏「Agy 智能体」在空列表或上一批运行刚结束时停止轮询，导致新起的 agy 子智能体不自动出现、必须手动点「刷新」的问题。
+
+- **Agy 侧栏轮询修复**（`client/AgyRunsPanel.tsx`，重生成 `client/bundle.js`）：删除 `hasRunning` 门控——此前仅当快照里存在在途运行才每 5 秒轮询，`running` 一旦为空（空列表，或上一批运行刚全部终态）轮询即永久停止，而 agy 运行没有推送通道，此后新派发的运行只能靠手动刷新发现；现为面板挂载且页面可见时恒定每 5 秒轮询，页面隐藏（`document.hidden`）时暂停定时器，`visibilitychange` 回到可见立即刷新一次并重启；后台 tick 在 `inFlightRef` 有未返回请求时跳过（挂载刷新、取消后回读、切回可见等显式调用不受限）；以请求序号 `appliedSeqRef` 保证慢旧响应不覆盖新快照/新告警（成功与失败分支都推进）。提示文案改为「会话级 · 每 5 秒自动刷新（页面隐藏时暂停）」。服务端未改：`agyProvider` 在 spawn 时即同步注册句柄，`listActiveHandles()` 在 ACP 会话建立前就能读到新运行。
+- **浏览器回归测试**（`tests/browser/harness.mjs`、`tests/browser/ui.test.mjs`）：harness 新增 `setAgyRuns(sessionId, snapshot)`；原 agy 用例断言由「结束后停止轮询」改为「结束后轮询继续（每 5 秒 +1 次）」；新增 3 条用例——空列表面板在新 agy 运行启动后一个 5 秒轮询内自动出现（不点刷新）、`document.hidden` 期间不轮询且切回可见立即刷新一次、慢旧响应不抹掉新失败告警。修复前「空闲面板自动出现」与「旧响应清告警」两条真实失败（超时 / `0 !== 1`），修复后全通过。
+- **契约测试**（`tests/client-contract.test.mjs`）：断言同步为「无 `hasRunning` 门控 + `setInterval(tick, POLL_INTERVAL_MS)` + `visibilitychange`/`document.hidden` + 新提示文案」。
+- **文档**：`README.md`「查看进度与成本审计」与 `SpecDesign.md`（M5c、§3.4 会话审计段）校准为「面板可见时恒定每 5 秒轮询、页面隐藏暂停、切回立即刷新」。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）1 轮，结论 approve，报 1 项 P2——`refresh` 的 catch 分支未推进 `appliedSeqRef`，较慢的旧响应会覆盖新错误并清空告警；已在 catch 守卫后补 `appliedSeqRef.current = seq` 并新增竞态回归用例，审查方判定无需二轮。
+- **测试**：`npm test` 522 项全部通过；`npm run test:browser` 9 项全部通过（本机 Google Chrome 实测）；`npm run check:client` 通过；`skills/easydev/tests/test_ledger.py` 未运行（本次未触及技能 Python 代码）。
+- **版本**：`package.json`（0.34.2→0.34.3）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.2 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.34.1→0.34.2。无代码逻辑、配置 schema、工具或 RPC 契约变更：更新提醒横幅去掉 profile 说明，README 补角色模型示意图并精简其余说明。

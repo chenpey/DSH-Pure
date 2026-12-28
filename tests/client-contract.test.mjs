@@ -513,7 +513,7 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
 
-test('agy session panel lists runs with a running-only 5s poll and keeps the run fields reachable', () => {
+test('agy session panel lists runs with an always-on 5s poll and keeps the run fields reachable', () => {
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
   const panel = readFileSync(join(ROOT, 'client', 'AgyRunsPanel.tsx'), 'utf8')
@@ -540,12 +540,18 @@ test('agy session panel lists runs with a running-only 5s poll and keeps the run
   }
 
   for (const [name, text] of [['AgyRunsPanel.tsx', panel], ['bundle.js', bundle]]) {
-    // Poll only while something is in flight, every 5 seconds (esbuild may
-    // print the literal as `5e3` in the generated bundle).
+    // Poll every 5 seconds while the panel is mounted and the page is visible
+    // (esbuild may print the literal as `5e3` in the generated bundle). The
+    // tick must NOT be gated on anything already running: a run can start from
+    // an empty list, and nothing pushes new runs to the panel.
     assert.match(text, /POLL_INTERVAL_MS = (?:5000|5e3)/u)
-    assert.match(text, /setInterval\(\(\) => \{\s*\n?\s*refresh\(true\)/u)
-    assert.match(text, /if \(!hasRunning\) return/u)
-    assert.match(text, /\[hasRunning, refresh\]/u)
+    assert.match(text, /setInterval\(tick, POLL_INTERVAL_MS\)/u)
+    assert.match(text, /if \(inFlightRef\.current\) return[\s\S]{0,40}refresh\(true\)/u)
+    assert.ok(!text.includes('hasRunning'), `${name} must not gate the poll on an in-flight run`)
+    // Hidden pages pause the tick and refresh right away when visible again.
+    assert.ok(text.includes('visibilitychange'), `${name} must pause polling while the page is hidden`)
+    assert.match(text, /document\.hidden/u)
+    assert.match(text, /\}, \[refresh\]\)/u)
     // Expanded row fields and the states the contract asks for.
     for (const marker of [
       'effectModel',
@@ -560,7 +566,7 @@ test('agy session panel lists runs with a running-only 5s poll and keeps the run
       '摘要已截断',
       '缺少会话 ID，无法读取 Agy 运行。',
       'Agy 运行源不可用（预设未加载或正在重载）。',
-      '会话级 · 有在途运行时每 5 秒刷新，全部结束后自动停止',
+      '会话级 · 每 5 秒自动刷新（页面隐藏时暂停）',
     ]) {
       assert.ok(text.includes(marker), `${name} must carry ${marker}`)
     }

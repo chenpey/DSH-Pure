@@ -1868,6 +1868,9 @@ window.__ModuleLoader__.load({
       const [cancelingId, setCancelingId] = (0, import_react6.useState)(null);
       const [error, setError] = (0, import_react6.useState)(null);
       const mountedRef = (0, import_react6.useRef)(true);
+      const inFlightRef = (0, import_react6.useRef)(false);
+      const requestSeqRef = (0, import_react6.useRef)(0);
+      const appliedSeqRef = (0, import_react6.useRef)(0);
       (0, import_react6.useEffect)(() => {
         mountedRef.current = true;
         return () => {
@@ -1876,16 +1879,21 @@ window.__ModuleLoader__.load({
       }, []);
       const refresh = (0, import_react6.useCallback)(async (silent = false) => {
         if (!sessionId) return;
+        const seq = ++requestSeqRef.current;
+        inFlightRef.current = true;
         if (!silent) setBusy(true);
         try {
           const data = await rpc.listAgyRuns(sessionId);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || seq < appliedSeqRef.current) return;
+          appliedSeqRef.current = seq;
           setSnapshot(data);
           setError(null);
         } catch (err) {
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || seq < appliedSeqRef.current) return;
+          appliedSeqRef.current = seq;
           setError(err?.message ?? String(err));
         } finally {
+          if (seq === requestSeqRef.current) inFlightRef.current = false;
           if (!silent && mountedRef.current) setBusy(false);
         }
       }, [rpc, sessionId]);
@@ -1894,14 +1902,36 @@ window.__ModuleLoader__.load({
       }, [refresh]);
       const running = Array.isArray(snapshot?.running) ? snapshot.running : [];
       const history = Array.isArray(snapshot?.history) ? snapshot.history : [];
-      const hasRunning = running.length > 0;
       (0, import_react6.useEffect)(() => {
-        if (!hasRunning) return;
-        const timer = setInterval(() => {
+        let timer = null;
+        const tick = () => {
+          if (inFlightRef.current) return;
           refresh(true);
-        }, POLL_INTERVAL_MS);
-        return () => clearInterval(timer);
-      }, [hasRunning, refresh]);
+        };
+        const start = () => {
+          if (timer !== null || document.hidden) return;
+          timer = setInterval(tick, POLL_INTERVAL_MS);
+        };
+        const stop = () => {
+          if (timer === null) return;
+          clearInterval(timer);
+          timer = null;
+        };
+        const onVisibilityChange = () => {
+          if (document.hidden) {
+            stop();
+            return;
+          }
+          refresh(true);
+          start();
+        };
+        start();
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        return () => {
+          stop();
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+        };
+      }, [refresh]);
       const handleCancel = (0, import_react6.useCallback)(async (runId) => {
         if (!sessionId) return;
         setCancelingId(runId);
@@ -1920,7 +1950,7 @@ window.__ModuleLoader__.load({
         return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取 Agy 运行。");
       }
       const rows = [...running.map(runningRowView), ...history.map(historyRowView)];
-      return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 有在途运行时每 5 秒刷新，全部结束后自动停止"), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react6.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "Agy 运行源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && rows.length === 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "暂无 Agy 运行"), rows.map((row) => /* @__PURE__ */ import_react6.default.createElement("details", { key: row.key, className: "easydev-agy-row" }, /* @__PURE__ */ import_react6.default.createElement("summary", { className: "easydev-agy-summary" }, /* @__PURE__ */ import_react6.default.createElement(
+      return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react6.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "Agy 运行源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && rows.length === 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "暂无 Agy 运行"), rows.map((row) => /* @__PURE__ */ import_react6.default.createElement("details", { key: row.key, className: "easydev-agy-row" }, /* @__PURE__ */ import_react6.default.createElement("summary", { className: "easydev-agy-summary" }, /* @__PURE__ */ import_react6.default.createElement(
         "span",
         {
           className: `easydev-agy-status easydev-agy-status--${statusKind(row.status)}`,

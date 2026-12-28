@@ -150,6 +150,10 @@ export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS
     url: `${'http:'}//${LOOPBACK}:${port}`,
     getConfig: () => structuredClone(config),
     getAgyListCalls: () => [...agyListCalls],
+    setAgyRuns: (sessionId, snapshot) => {
+      if (snapshot === undefined) agyState.delete(sessionId)
+      else agyState.set(sessionId, structuredClone(snapshot))
+    },
     setRpcFault: fn => { rpcFault = fn },
     async close() { disposeFeed(); await new Promise(r => server.close(r)) },
   }
