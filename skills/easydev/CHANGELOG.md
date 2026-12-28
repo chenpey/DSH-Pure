@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.33.1 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.33.0→0.33.1。无代码逻辑、配置 schema、工具或 RPC 契约变更；补齐 0.33.0 分流策略收紧在技能发现入口、常驻 persona 提示词与说明文档中的全部对齐点。
+
+- **技能发现与常驻提示对齐**（`skills/easydev/SKILL.md`、`cordis.patch.yml`）：`SKILL.md` frontmatter `description` 补充「缺自动回归验证的 UI 交互/视口反馈变更（如跨区域移操作条/改告警与状态渲染条件）」，并明确纯样式微调仍走日常低风险直改，避免主代理在加载技能前即漏触发；`cordis.patch.yml` 的 `persona.prefix` 同步将 `normal`-signal 改动（含缺少 E2E 自动验证的 UI 交互/布局反馈改动）纳入 `delegate_review(stage: "dev")` 必选范围。
+- **说明文档对齐**（`skills/easydev/README.md`、`README.md`）：同步补充 `quick` 的第二视角信号与纯样式微调边界，以及 `normal` 路径对缺自动校验 UI 交互变更的独立审查与局部 P2 条件放行单轮收敛说明。
+- **版本**：`package.json`（0.33.0→0.33.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.33.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.32.0→0.33.0。无破坏性变更（无工具移除、无配置 schema/RPC 契约破坏）：模型与运行配置页的操作条改为底部粘性浮动条，并在条内就近镜像保存/刷新状态；同步收紧内置 easydev 技能的分流判定（UI 交互/视口反馈缺自动检查升 `normal`）。
