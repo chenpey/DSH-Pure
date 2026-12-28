@@ -15,6 +15,16 @@ function numberText(value: unknown): string {
   return Number.isFinite(n) ? n.toLocaleString('en-US') : '0'
 }
 
+function cacheHitRateText(input: unknown, cached: unknown, write: unknown): string {
+  const inc = Number(input ?? 0)
+  const hit = Number(cached ?? 0)
+  const wr = Number(write ?? 0)
+  if (!Number.isFinite(inc) || !Number.isFinite(hit) || !Number.isFinite(wr)) return '—'
+  const total = inc + hit + wr
+  if (total <= 0) return '—'
+  return `${((hit / total) * 100).toFixed(1)}%`
+}
+
 export function ContextAuditPanel({
   rpc,
   onError,
@@ -98,6 +108,16 @@ export function ContextAuditPanel({
             <div className="easydev-stat-value">{numberText(audit.tokenUsage.cacheWriteTokens ?? 0)}</div>
           </div>
           <div className="easydev-stat">
+            <div className="easydev-stat-label">缓存命中率</div>
+            <div className="easydev-stat-value">
+              {cacheHitRateText(
+                audit.tokenUsage.inputTokens,
+                audit.tokenUsage.cachedInputTokens,
+                audit.tokenUsage.cacheWriteTokens,
+              )}
+            </div>
+          </div>
+          <div className="easydev-stat">
             <div className="easydev-stat-label">输出 Token</div>
             <div className="easydev-stat-value">{numberText(audit.tokenUsage.outputTokens)}</div>
           </div>
@@ -163,6 +183,7 @@ export function ContextAuditPanel({
                   <th>工具（错）</th>
                   <th>工具/墙钟 ms</th>
                   <th>Token 入/出</th>
+                  <th>缓存读/命中率</th>
                 </tr>
               </thead>
               <tbody>
@@ -173,6 +194,7 @@ export function ContextAuditPanel({
                     <td>{numberText(stats.toolCalls)}({numberText(stats.toolErrors ?? 0)})</td>
                     <td>{numberText(stats.toolDurationMs ?? 0)}/{numberText(stats.wallDurationMs ?? 0)}</td>
                     <td>{numberText(stats.inputTokens ?? 0)}/{numberText(stats.outputTokens ?? 0)}</td>
+                    <td>{numberText(stats.cachedInputTokens ?? 0)} ({cacheHitRateText(stats.inputTokens, stats.cachedInputTokens, stats.cacheWriteTokens)})</td>
                   </tr>
                 ))}
               </tbody>

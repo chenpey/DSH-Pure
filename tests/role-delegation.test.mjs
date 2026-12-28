@@ -3343,3 +3343,30 @@ test('P1-7: createUnifiedControlContentMiddleware redacts secrets in wait_agent 
   assert.equal(decision.content[0].text.includes(fakeGhToken), false, 'raw secret must be redacted from wait_agent agy content')
   assert.match(decision.content[0].text, /\[REDACTED:GitHub Token\]/u)
 })
+
+test('wait_agent defaults to 180s for active agy runs when timeout_ms is omitted or null and honors explicit timeout_ms', async () => {
+  const { createUnifiedControlMiddleware, DEFAULT_AGY_WAIT_TIMEOUT_MS } = await import('../plugin/lib/unified-control.js')
+  assert.equal(DEFAULT_AGY_WAIT_TIMEOUT_MS, 180_000)
+
+  const seenTimeouts = []
+  const stubDelegation = {
+    hasAgyPendingOrActive: () => true,
+    collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+    countActiveDsh: async () => 0,
+    activeAgySummaries: () => [],
+    async waitAnyAgy({ timeoutMs }) {
+      seenTimeouts.push(timeoutMs)
+      return { timedOut: true, results: [], remaining: 0, running: [] }
+    },
+  }
+  const middleware = createUnifiedControlMiddleware({ delegation: stubDelegation })
+  const parent = { id: 'sess-agy-timeout', session: { id: 'sess-agy-timeout', header: { cwd: process.cwd() }, events: [] } }
+  const noopNext = async () => ({ isError: false, value: { timedOut: true } })
+
+  for (const args of [{}, { timeout_ms: null }, { timeout_ms: 15_000 }]) {
+    const res = await middleware({ name: 'wait_agent', arguments: args, agent: parent }, noopNext)
+    assert.equal(res.isError, false)
+    assert.deepEqual(res.value, { timedOut: true })
+  }
+  assert.deepEqual(seenTimeouts, [180_000, 180_000, 15_000])
+})

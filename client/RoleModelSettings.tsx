@@ -70,7 +70,7 @@ function roleMeta(key: string): RoleMeta {
 const SCENARIOS: readonly ScenarioMeta[] = [
   { key: 'design', title: '设计', hint: '设计模型 + 对应的设计审查模型', roles: [roleMeta('design'), roleMeta('designReview')] },
   { key: 'dev', title: '开发', hint: '开发模型 + 对应的开发审查模型', roles: [roleMeta('dev'), roleMeta('review')] },
-  { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查任务（delegate_review 不带 stage）', roles: [roleMeta('standaloneReview')] },
+  { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查（已有 diff / PR / 存量代码；delegate_review 省略 stage 或 stage="standalone"）', roles: [roleMeta('standaloneReview')] },
 ]
 
 /**

@@ -323,6 +323,8 @@ export function createAuditAggregator(ctx, internals = {}) {
             toolDurationMs: 0,
             wallDurationMs: 0,
             inputTokens: 0,
+            cachedInputTokens: 0,
+            cacheWriteTokens: 0,
             outputTokens: 0,
           }
           bucket.runs++
@@ -340,6 +342,8 @@ export function createAuditAggregator(ctx, internals = {}) {
             bucket.toolErrors += read.tools.totalErrors
             bucket.toolDurationMs += read.tools.totalDurationMs
             bucket.inputTokens += Number(read.tokens.tokenUsage?.inputTokens ?? read.tokens.turnTotals?.inputTokens ?? 0)
+            bucket.cachedInputTokens += Number(read.tokens.tokenUsage?.cachedInputTokens ?? 0)
+            bucket.cacheWriteTokens += Number(read.tokens.tokenUsage?.cacheWriteTokens ?? 0)
             bucket.outputTokens += Number(read.tokens.tokenUsage?.outputTokens ?? read.tokens.turnTotals?.outputTokens ?? 0)
           }
           roleStats[role] = bucket

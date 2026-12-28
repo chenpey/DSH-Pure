@@ -2,6 +2,20 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.31.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.30.4→0.31.0。无破坏性变更（无工具移除、无配置 schema/RPC 契约破坏）：新增会话审计 `byRole` 缓存 token 聚合与面板缓存命中率展示，`wait_agent` 对在途 `agy` 运行的默认等待由 30s 提升至 180s，并按工作流阶段澄清 `delegate_review` 三档路由口径；同步重组根 `README.md`。
+
+- **`wait_agent` 默认等待提升至 180s**（`plugin/lib/unified-control.js`）：新增 `DEFAULT_AGY_WAIT_TIMEOUT_MS = 180_000`，有在途 `agy` 运行且省略 `timeout_ms`（或传 `null`）时默认等待由 30s 提升至 180s，终态到达立即返回；显式 `timeout_ms` 仍按 `[10000, 3600000]` 校验，DSH 子代理路径、`value` 输出 schema 与错误码不变。文档同步：`SpecDesign.md` §3.3、`skills/easydev/references/agy.md`、`cordis.patch.yml` persona（建议长任务显式传 `180000`–`300000`）。
+- **会话审计缓存命中率**（`plugin/lib/audit-aggregator.js`、`client/ContextAuditPanel.tsx`、`client/bundle.js`）：`easydev-audit` 的 `byRole` 每个角色新增 `cachedInputTokens` / `cacheWriteTokens`（缺失归 0，不回退 `turnTotals`）；面板主统计新增「缓存命中率」卡、子代理表新增「缓存读/命中率」列，命中率 = `cached / (input + cached + cacheWrite)`，非有限值或总量 ≤ 0 显示 `—`。口径写入 `SpecDesign.md` §3.4。
+- **`delegate_review` 三场景语义澄清**（`plugin/lib/delegation-boundary.js` 工具描述、`cordis.patch.yml` persona、`skills/easydev/references/roles.md`、`SpecDesign.md` §3.1、`client/role-meta.ts`、`client/RoleModelSettings.tsx`、`client/bundle.js`）：明确按**工作流阶段**而非对象类型路由——`stage: "design"` 设计审；`stage: "dev"` 仅限本会话实施代码改动后的交付前终审；省略或 `"standalone"` 为用户单独发起的独立审查（已有 diff/PR/存量代码、本会话未改动代码，或用户显式要求独立审查）。路由实现（`resolveRoleForArgs`/`REVIEW_STAGE_ROLES`）未改动。
+- **局部修复复用原 `dev` 子代理**（`skills/easydev/references/engineering.md`、`full.md`）：满足 4 项条件（原 `dev` 子代理仍可续聊、修复严格落在原 `writeSet` 内、待修项已过源码反证核查且目标明确、该子代理累计修复追问 ≤ 2 轮）时优先 `send_message` 原地修复以复用前缀缓存，否则新起 `delegate_dev`。
+- **文档**（`README.md`）：重组为「快速安装 / 更新 / 卸载 → 为什么用 EasyDev → 怎么用（切换模式 / 配置角色模型 / 日常使用场景 / 查看进度与成本审计）→ 模型路由配置示例 → 开发 → 推荐搭配」，新增 Magpie 接入指引，推荐搭配中保留 EasyDSH；`delegate_review` 角色表改为按工作流阶段路由，审计面板说明补「缓存命中率」。
+- **回归测试**：`tests/role-delegation.test.mjs`（`wait_agent` 默认 180s / `null` 同默认 / 显式 15s 生效）；`tests/commands-audit.test.mjs`（`byRole` 缓存字段断言、`tokenUsage` 缺失时 input/output 回退 `turnTotals` 且缓存字段为 0、冷子会话带 `projections` 夹具）；`tests/client-contract.test.mjs`（persona 与工具描述新文案断言）。
+- **独立审查**：`standaloneReview` 独立审计未提交变更（代码/技能/规格共 16 文件），P0/P1/P2 = 0，不阻断；`README.md` 重排发生在本次审计之后，仅作静态核对，未纳入独立审查。
+- **版本**：`package.json`（0.30.4→0.31.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+- **测试**：`node --test tests/*.test.mjs` 501 项全部通过；`node scripts/build-client.mjs --check` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 7 项通过（本机未安装 pytest，按 stdlib 直接调用）。
+
 ## 0.30.4 更新说明（2026-12-27）
 
 按小版本（修订）升级：`@local/easydev` 0.30.3→0.30.4。无工具面、RPC 契约或配置键变更；集中修复命令/路径护栏绕过与 fail-open、只读 agy 权限边界、agy 启停生命周期与统一控制面脱敏，并校准配置 schema、路由摘要与文档口径。

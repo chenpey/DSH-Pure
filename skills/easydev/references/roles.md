@@ -7,7 +7,7 @@
 | scout（侦察） | `delegate_scout`（`roles.scout`） | DSH 子代理 / `agy`（默认 DSH） | 本地只读侦察（DSH 路径限 `read`/`glob`/`grep`） |
 | designer（设计） | `delegate_design`（`roles.design`） | `agy` / DSH 子代理（默认 `agy`） | 见下方「设计角色」 |
 | developer（开发） | `delegate_dev`（`roles.dev`） | DSH 子代理 / `agy`（默认 DSH） | 见下方「开发角色」 |
-| reviewer（审查） | `delegate_review`：`stage: "design"` → `roles.designReview`；`stage: "dev"` → `roles.review`（开发/代码终审必填）；省略或 `"standalone"` → `roles.standaloneReview` | `agy` / DSH 子代理（默认 `agy`） | [review-bar.md](review-bar.md) |
+| reviewer（审查） | `delegate_review`（按工作流阶段而非对象类型路由）：`stage: "design"` → `roles.designReview`（设计审）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查：如审已有 diff/PR/存量代码、本会话未改动代码，或用户明确要求走独立审查） | `agy` / DSH 子代理（默认 `agy`） | [review-bar.md](review-bar.md) |
 | researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 DSH；需 `web_search`/`web_fetch` 时用 DSH 路径） | 只读联网调研 |
 
 - DSH 与 `agy` 子代理统一由 `wait_agent`/`send_message`/`interrupt_agent`/`list_agents` 监督：DSH 路径按角色白名单 `tools.restrict` 隔离；`agy` 走 `agy acp` ACP 适配器与 `session/request_permission` 权限策略（只读角色禁写、shell 仅放行可证明只读白名单命令且 macOS 叠加 OS 只读沙箱，`dev` 限工作区与 `writeSet`/命令审核），禁经 `bash` 直启 `agy` CLI，推理深度固定 `inherit`（模型 slug 后缀即档位）。细则见 [agy.md](agy.md)。

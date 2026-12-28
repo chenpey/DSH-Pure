@@ -331,7 +331,7 @@ export function buildDelegationTools(delegation) {
       properties.stage = {
         type: 'string',
         enum: ['design', 'dev', 'standalone'],
-        description: 'Review scenario: "design" for design/architecture, "dev" for implementation/code, omit or "standalone" for a standalone review.',
+        description: 'Review routing by workflow stage: "design" for design/architecture review after design work; "dev" ONLY for pre-delivery code review of changes implemented in THIS session (after delegate_dev or direct edits); omit or pass "standalone" for user-initiated standalone reviews (e.g. reviewing existing diff/PR/commit/codebase when this session did not author the changes, or when the user asks for an independent/standalone review).',
       }
       properties.specRef = {
         type: 'string',
@@ -341,7 +341,7 @@ export function buildDelegationTools(delegation) {
     definitions.push({
       name: toolName,
       description: role === 'review'
-        ? `Delegate a task to the EasyDev "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). stage:"design" for design/architecture review, stage:"dev" for implementation/code review, omit for a standalone review; optional specRef enables out-of-spec counting.`
+        ? `Delegate a read-only review task to the EasyDev "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Route by workflow stage: stage:"design" for design/architecture review; stage:"dev" ONLY for pre-delivery review of edits made in THIS session; omit stage or pass stage:"standalone" for user-initiated standalone reviews (existing diff/PR/codebase or explicit standalone review request); optional specRef enables out-of-spec counting.`
         : role === 'dev'
           ? `Delegate a task to the EasyDev "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file scope (bash writes remain soft-constrained).`
           : `Delegate a task to the EasyDev "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,

@@ -153,6 +153,9 @@ test('easydev-audit aggregates from ctx.tokenMeter + child sessions, marks heuri
   assert.equal(parsed.data.byRole.dev.toolCalls, 1)
   assert.equal(parsed.data.byRole.dev.toolDurationMs, 150)
   assert.equal(parsed.data.byRole.dev.inputTokens, 500)
+  assert.equal(parsed.data.byRole.dev.cachedInputTokens, 100)
+  assert.equal(parsed.data.byRole.dev.cacheWriteTokens, 0)
+  assert.equal(parsed.data.byRole.dev.outputTokens, 150)
   // Delegation summary reports the delegated runner/model and the missing
   // pairing review (the dev child has no completed review sibling). This record
   // was reserved without a model, so it reports null rather than a guess.
@@ -164,6 +167,41 @@ test('easydev-audit aggregates from ctx.tokenMeter + child sessions, marks heuri
     status: 'completed',
   }])
   assert.equal(parsed.data.hasDevWithoutReview, true)
+})
+
+test('easydev-audit child role stats fall back both inputTokens and outputTokens to turnTotals when tokenUsage is absent', async () => {
+  const storage = createMemoryStorage()
+  const childSession = { id: 'child-turn-only', events: [{ type: 'turn/end', turn: 1 }] }
+  const mainSession = { id: 'main-turn-only', events: [] }
+  const tokenMeter = {
+    tokenUsage: () => null,
+    deriveTurnTokenUsage: events => (events.length > 0
+      ? [{ inputTokens: 320, outputTokens: 80 }, { inputTokens: 180, outputTokens: 45 }]
+      : []),
+  }
+  const services = new Map([
+    ['storage', storage],
+    ['tokenMeter', tokenMeter],
+    ['sessions', { get: async id => (id === 'child-turn-only' ? childSession : (id === 'main-turn-only' ? mainSession : null)) }],
+  ])
+  const ctx = {
+    get: k => services.get(k),
+    provide: (k, v) => services.set(k, v),
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('easydevStateStore', store)
+  await store.reserveSubagent({ childId: 'child-turn-only', parentSessionId: 'main-turn-only', role: 'dev', allowedTools: ['edit'] })
+  await store.updateSubagentStatus('child-turn-only', 'completed')
+
+  const audit = await createEasyDevService(ctx).getAudit('main-turn-only')
+  assert.equal(audit.byRole.dev.inputTokens, 500)
+  assert.equal(audit.byRole.dev.outputTokens, 125)
+  assert.equal(audit.byRole.dev.cachedInputTokens, 0)
+  assert.equal(audit.byRole.dev.cacheWriteTokens, 0)
 })
 
 test('easydev-config save rejects null/malformed payloads and surfaces persisted=false without configEditor', async () => {
@@ -834,7 +872,19 @@ test('easydev-audit reads DSH SessionEvent shapes, sessionProjections usage, and
     ['storage', storage],
     ['sessionProjections', projections],
     ['sessions', { get: id => (id === 'main-rc5' ? mainSession : undefined) }],
-    ['sessionQuery', { observeSession: async id => (id === 'cold-child' ? { events: childEvents, header: { id } } : null) }],
+    ['sessionQuery', {
+      observeSession: async id => (id === 'cold-child'
+        ? {
+            events: childEvents,
+            header: { id },
+            projections: {
+              values: {
+                tokenUsage: { uncachedInputTokens: 400, cacheReadTokens: 250, cacheWriteTokens: 50, outputTokens: 100 },
+              },
+            },
+          }
+        : null),
+    }],
     ['commands', { register: def => { registered.set(def.name, def); return () => {} } }],
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
@@ -863,6 +913,10 @@ test('easydev-audit reads DSH SessionEvent shapes, sessionProjections usage, and
   assert.equal(parsed.data.mainTools.totalCalls, 1)
   assert.equal(parsed.data.mainTools.totalDurationMs, 50)
   assert.equal(parsed.data.byRole.dev.toolCalls, 1)
+  assert.equal(parsed.data.byRole.dev.inputTokens, 400)
+  assert.equal(parsed.data.byRole.dev.cachedInputTokens, 250)
+  assert.equal(parsed.data.byRole.dev.cacheWriteTokens, 50)
+  assert.equal(parsed.data.byRole.dev.outputTokens, 100)
   assert.equal(parsed.data.byRole.dev.missingSessions, 0, 'cold child must be read through sessionQuery')
   assert.ok(!res.text.includes('DO_NOT_LEAK'))
 })

@@ -30,6 +30,7 @@ import { isRecord } from './shared.js'
 const CONTROL_TOOLS = new Set(['wait_agent', 'send_message', 'interrupt_agent', 'list_agents'])
 const MIN_WAIT_TIMEOUT_MS = 10_000
 const MAX_WAIT_TIMEOUT_MS = 3_600_000
+export const DEFAULT_AGY_WAIT_TIMEOUT_MS = 180_000
 const LIST_AGENT_RUNNING = 'running'
 const LIST_AGENT_INACTIVE = 'inactive'
 
@@ -152,7 +153,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
 
     // toolName === 'wait_agent'
     const rawTimeout = args.timeout_ms
-    let timeoutMs = 30_000
+    let timeoutMs = DEFAULT_AGY_WAIT_TIMEOUT_MS
     if (rawTimeout !== undefined && rawTimeout !== null) {
       if (!Number.isSafeInteger(rawTimeout) || rawTimeout < MIN_WAIT_TIMEOUT_MS || rawTimeout > MAX_WAIT_TIMEOUT_MS) {
         return makeToolError(
