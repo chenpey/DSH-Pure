@@ -425,7 +425,14 @@ test('agy session panel lists runs with an always-on 5s poll and keeps the run f
   // refreshes once right after the Host accepts the cancel.
   assert.match(panel, /e\.preventDefault\(\)\s*\n\s*e\.stopPropagation\(\)/u)
   assert.match(panel, /await rpc\.cancelAgyRun\(sessionId, runId\)/u)
-  assert.match(panel, /disabled=\{cancelingId === row\.runId\}/u)
+  // Concurrent cancels are tracked per runId so one settled request cannot
+  // re-enable another row that is still canceling.
+  assert.match(panel, /const \[cancelingIds, setCancelingIds\] = useState<Set<string>>\(\(\) => new Set\(\)\)/u)
+  assert.match(panel, /setCancelingIds\(prev => new Set\(prev\)\.add\(runId\)\)/u)
+  assert.match(panel, /const next = new Set\(prev\)\s*\n\s*next\.delete\(runId\)/u)
+  assert.match(panel, /disabled=\{cancelingIds\.has\(row\.runId\)\}/u)
+  assert.match(panel, /cancelingIds\.has\(row\.runId\) \? '取消中\.\.\.' : '取消'/u)
+  assert.equal(panel.includes('cancelingId === row.runId'), false)
   // Errors are announced and keep the last snapshot on screen.
   assert.match(panel, /role="alert" className="easydev-alert easydev-alert--error"/u)
   assert.match(panel, /\.toLocaleString\(\)/u)
@@ -1715,4 +1722,23 @@ test('P0 contracts: runner capabilities, preDevSnapshot, blockedQuestions, frict
     assert.ok(rolesDoc.includes(role), `roles.md should document role ${role}`)
   }
   assert.ok(yaml.includes('delegate_review') && yaml.includes('delegate_dev') && yaml.includes('delegate_design'))
+})
+
+test('RoleCard shows an explicit empty placeholder for a concrete DSH provider with inherit/empty model', () => {
+  const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  // A concrete provider with inherit/empty model must select the placeholder
+  // instead of silently displaying (and pre-selecting) the first catalog model.
+  assert.match(
+    roleCard,
+    /const dshSelectValue = providerValue === 'inherit'\s*\n\s*\? 'inherit'\s*\n\s*: isDshInherit\s*\n\s*\? ''\s*\n\s*: dshCurrentRouteKey/u,
+  )
+  assert.equal(roleCard.includes('encodeDshRoute(String(rc.provider ?? \'\'), fallbackDshModel)'), false)
+  assert.match(
+    roleCard,
+    /\{providerValue !== 'inherit' && isDshInherit && \([\s\S]*?<option value="">[\s\S]*?未选择模型（当前为 inherit\/空，请选择具体模型）[\s\S]*?未选择模型（当前厂商目录为空）[\s\S]*?<\/option>[\s\S]*?\)\}/u,
+  )
+  // The unauthorized-model warning condition stays gated on !isDshInherit.
+  assert.match(roleCard, /!isDshInherit && modelsReady && !dshCurrentRouteAuthorized/u)
+  assert.ok(bundle.includes('未选择模型（当前为 inherit/空，请选择具体模型）'))
 })

@@ -2648,3 +2648,64 @@ test('checkCommand skips closed quoted-delimiter heredoc data bodies while prese
   }
 })
 
+test('pure-JS checkCommand rejects env-pipe options, file:// credential URLs, key=file URLs, and quoted/escaped input redirects', () => {
+  const pack = loadRulePack()
+  const opts = { cwd: ROOT, pack, platform: 'darwin' }
+
+  // env/printenv pipe whitelist: only a bare anchored grep/egrep pattern, no options.
+  for (const cmd of [
+    'env | grep -v "^PATH="',
+    'printenv | grep -v "^PATH="',
+    'env | egrep -v "^DUMMY="',
+    'env | grep -e "^PATH=" -e "^SESSION="',
+    'env | grep -C100 "^PATH="',
+    'env | grep -A5 "^PATH="',
+    'env | grep -f p.txt',
+    'printenv | grep --invert-match "^PATH="',
+  ]) {
+    const reason = checkCommand(cmd, opts)
+    assert.equal(typeof reason, 'string', `env pipe with options must be blocked: ${cmd}`)
+    assert.ok(reason.length > 0)
+  }
+  assert.equal(checkCommand('env | grep "^PATH="', opts), undefined)
+  assert.equal(checkCommand('env 2>/dev/null | grep "^PATH="', opts), undefined)
+  assert.equal(checkCommand('env |& grep "^PATH="', opts), undefined)
+
+  // file:// URLs resolve to local paths before the generic scheme skip.
+  for (const cmd of [
+    'curl -m 10 file:///Users/alice/.ssh/id_rsa',
+    'curl -m 10 file:///Users/alice/.git-credentials',
+    'curl -m 10 -o /tmp/out file:///Users/alice/.aws/credentials',
+    'curl -m 10 "file:///Users/alice/.ssh/id_rsa"',
+    'curl -m 10 file://localhost/Users/alice/.ssh/id_rsa',
+    'curl -m 10 file:///Users/alice/%2Essh/id_rsa',
+    'curl -m 10 --url=file:///Users/alice/.ssh/id_rsa',
+    'curl -m 10 url=file:///Users/alice/.ssh/id_rsa',
+    'curl -m 10 target=file:///app/.env?x=1',
+    'curl -m 10 src=file:///Users/alice/%2Eenv',
+  ]) {
+    const reason = checkCommand(cmd, opts)
+    assert.equal(typeof reason, 'string', `file:// sensitive path must be blocked: ${cmd}`)
+    assert.ok(reason.length > 0)
+  }
+  assert.equal(checkCommand('timeout 30 ssh ssh://user@host', opts), undefined)
+  assert.equal(checkCommand('curl -m 10 https://example.com', opts), undefined)
+  assert.equal(checkCommand('curl -m 10 https://example.com/?next=file:///tmp/ok', opts), undefined)
+
+  // Quote/backslash-aware input redirects: spaces in the target no longer truncate the path.
+  for (const cmd of [
+    'cat < "my project/.env"',
+    'cat <"my project/.env"',
+    'cat < my\\ project/.env',
+    "cat < 'my project/.ssh/id_rsa'",
+    'cat < "my project/.env" > /tmp/out',
+    'cat < "my project/.git-credentials"',
+  ]) {
+    const reason = checkCommand(cmd, opts)
+    assert.equal(typeof reason, 'string', `quoted/escaped input redirect must be blocked: ${cmd}`)
+    assert.ok(reason.length > 0)
+  }
+  assert.equal(checkCommand('cat < .env.example', opts), undefined)
+  assert.equal(checkCommand('cat < /dev/null', opts), undefined)
+})
+

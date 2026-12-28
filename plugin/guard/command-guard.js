@@ -61,7 +61,6 @@ const ENV_SENSITIVE_NAME_RE = /(?:SECRET|TOKEN|PASS(?:WD|WORD)?|KEY|AUTH|CRED(?:
 const ENV_FILTER_ANCHORED_RE = /^\^([A-Za-z_][A-Za-z0-9_]*)=$/u
 const INLINE_ENV_LITERAL_RE = /(?<![\w.])\.env(?!\.(?:example|sample|template|dist)\b)(?![A-Za-z0-9_])/iu
 const STDIN_DEVNULL_RE = /(?<![<>&0-9])0?<\s*\/dev\/null(?=$|[\s;|&)<>])/u
-const ENV_REDIRECT_RE = /(?<![<>&0-9])\d*<(?![<&])\s*['"]?([^\s;|&<>()'"]+)/gu
 // Standalone redirect operators (own token) skip the following target token; `>|` is Bash's
 // noclobber-override redirect and must swallow its target like `>` does. Attached forms
 // (`>.env`, `>|out.txt`) carry the target in the same token and are skipped on their own.
@@ -339,6 +338,86 @@ function extractOutputRedirectTargets(segment) {
     i = j - 1
   }
   return targets
+}
+
+/**
+ * Extract input redirect target paths (`<`, `0<`, `3<`, …) from a single shell segment
+ * outside quotes with the same quote/backslash semantics as the output scanner. Here-doc /
+ * here-string runs (`<<`, `<<<`), fd duplications (`<&`) and read-write redirects (`<>`,
+ * still covered by the output scanner) are not input redirect reads.
+ */
+function extractInputRedirectTargets(segment) {
+  const targets = []
+  let quote = null
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]
+    if (quote === "'") { if (ch === "'") quote = null; continue }
+    if (quote === '"') {
+      if (ch === '\\') { i++; continue }
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === '\\') { i++; continue }
+    if (ch === "'" || ch === '"') { quote = ch; continue }
+    if (ch !== '<') continue
+    if (segment[i + 1] === '<') {
+      while (segment[i + 1] === '<') i++
+      continue
+    }
+    if (segment[i + 1] === '&' || segment[i + 1] === '>') continue
+    let j = i + 1
+    while (j < segment.length && /\s/u.test(segment[j])) j++
+    let target = ''
+    let tq = null
+    while (j < segment.length) {
+      const c = segment[j]
+      if (tq === "'") {
+        if (c === "'") tq = null
+        else target += c
+        j++
+        continue
+      }
+      if (tq === '"') {
+        if (c === '\\' && j + 1 < segment.length) { target += segment[j + 1]; j += 2; continue }
+        if (c === '"') tq = null
+        else target += c
+        j++
+        continue
+      }
+      if (/\s/u.test(c) || ';|&()<>'.includes(c)) break
+      if (c === '\\' && j + 1 < segment.length) { target += segment[j + 1]; j += 2; continue }
+      if (c === "'" || c === '"') { tq = c; j++; continue }
+      target += c
+      j++
+    }
+    if (target.length > 0) targets.push(target)
+    i = j - 1
+  }
+  return targets
+}
+
+/**
+ * Local path candidates of a `file://` URL (protocol header, `localhost` host, query/fragment,
+ * percent-encoding, and the leading `/` of a Windows drive path). Any other spelling yields `[]`.
+ */
+function fileUrlLocalPaths(value) {
+  const raw = String(value)
+  if (raw.slice(0, 7).toLowerCase() !== 'file://') return []
+  let rest = raw.slice(7)
+  if (/^localhost\//iu.test(rest)) rest = rest.slice('localhost'.length)
+  const cut = rest.search(/[?#]/u)
+  if (cut >= 0) rest = rest.slice(0, cut)
+  if (rest.length === 0) return []
+  let decoded = rest
+  try {
+    decoded = decodeURIComponent(rest)
+  } catch { /* keep the raw spelling when the percent-encoding is malformed */ }
+  const paths = []
+  for (const candidate of [decoded, rest]) {
+    const local = /^\/[A-Za-z]:[\\/]/u.test(candidate) ? candidate.slice(1) : candidate
+    if (local.length > 0 && !paths.includes(local)) paths.push(local)
+  }
+  return paths
 }
 
 function unwrapCommand(tokens) {
@@ -658,12 +737,10 @@ function isSafeEnvPipe(stages, segIdx) {
   if (extractOutputRedirectTargets(stages[segIdx]).some(t => !SAFE_DEV_SINKS.has(t))) return false
   if (segIdx + 1 >= stages.length) return false
   const nextTokens = stripRedirects(tokenize(stages[segIdx + 1]))
-  if (nextTokens.length === 0) return false
+  if (nextTokens.length !== 2) return false
   const cmd = basename(nextTokens[0])
   if (cmd !== 'grep' && cmd !== 'egrep') return false
-  const pattern = nextTokens.slice(1).find(t => !t.startsWith('-'))
-  if (!pattern) return false
-  const m = ENV_FILTER_ANCHORED_RE.exec(pattern)
+  const m = ENV_FILTER_ANCHORED_RE.exec(nextTokens[1])
   return m !== null && !ENV_SENSITIVE_NAME_RE.test(m[1])
 }
 
@@ -873,14 +950,14 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
       }
 
       // Check `< .env*` and `< <sensitive-path>` input redirects
-      ENV_REDIRECT_RE.lastIndex = 0
-      let redir
-      while ((redir = ENV_REDIRECT_RE.exec(seg)) !== null) {
-        if (testRegex(activePack.envFile.regex, redir[1].replaceAll('\\', '/'))) {
-          return `拒绝重定向读取环境变量文件 \`${redir[1]}\`。`
-        }
-        if (isSensitivePath(redir[1], cwd, activePack)) {
-          return `拒绝重定向读取敏感凭据路径 \`${redir[1]}\`。`
+      for (const inTarget of extractInputRedirectTargets(seg)) {
+        for (const view of [inTarget, ...fileUrlLocalPaths(inTarget)]) {
+          if (testRegex(activePack.envFile.regex, view.replaceAll('\\', '/'))) {
+            return `拒绝重定向读取环境变量文件 \`${view}\`。`
+          }
+          if (isSensitivePath(view, cwd, activePack)) {
+            return `拒绝重定向读取敏感凭据路径 \`${view}\`。`
+          }
         }
       }
 
@@ -1017,6 +1094,30 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
             for (let k = 1; k < normalized.length; k++) {
               const view = normalized.slice(k)
               if (!view || view.startsWith('-')) continue
+              const eqPos = view.indexOf('=')
+              const fileCandidates = [
+                ...fileUrlLocalPaths(view),
+                ...(eqPos >= 0 && !view.slice(0, eqPos).includes('://') ? fileUrlLocalPaths(view.slice(eqPos + 1)) : []),
+              ]
+              if (fileCandidates.length > 0) {
+                for (const candidate of [view, ...fileCandidates]) {
+                  if (envFileHit(candidate)) return deny(candidate)
+                  if (sensitive(candidate)) return deny(candidate)
+                }
+                continue
+              }
+              if (sensitive(view)) return deny(view)
+            }
+            continue
+          }
+          const eq = rawArg.indexOf('=')
+          const fileCandidates = [
+            ...fileUrlLocalPaths(rawArg),
+            ...(eq >= 0 && !rawArg.slice(0, eq).includes('://') ? fileUrlLocalPaths(rawArg.slice(eq + 1)) : []),
+          ]
+          if (fileCandidates.length > 0) {
+            for (const view of [rawArg, ...fileCandidates]) {
+              if (envFileHit(view)) return deny(view)
               if (sensitive(view)) return deny(view)
             }
             continue
@@ -1027,7 +1128,6 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
           // A non-option token is checked whole *and* after `=`: keeping only the post-`=`
           // part would drop the credential directory of `~/.ssh/key=1`.
           if (sensitive(rawArg)) return deny(rawArg)
-          const eq = rawArg.indexOf('=')
           if (eq >= 0) {
             const tail = rawArg.slice(eq + 1)
             if (tail && sensitive(tail)) return deny(tail)

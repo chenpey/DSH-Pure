@@ -401,6 +401,12 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           ...(agentOptions ? { agentOptions } : {}),
         })
       } catch (error) {
+        // Roll back handle tables the host may have written via `onSubagentStart`
+        // before this failure (idempotent, scoped to this attempt's childId).
+        getHandles().delete(childId)
+        handleParents.delete(childId)
+        handleNames.delete(childId)
+        handleDevShards.delete(childId)
         try { await store.updateSubagentStatus(childId, 'aborted') } catch { /* best-effort rollback */ }
         return makeToolError(
           `Failed to start ${role} subagent: ${error instanceof Error ? error.message : String(error)}`,

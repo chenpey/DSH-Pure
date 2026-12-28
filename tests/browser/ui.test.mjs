@@ -784,3 +784,92 @@ test('todo progress panel: surfaces RPC errors without dropping the snapshot and
     await harness.close()
   }
 })
+
+test('RoleCard: concrete DSH provider with inherit/empty model shows explicit placeholder and saves the picked catalog model', async () => {
+  const harness = await startHarness({
+    initialConfig: {
+      roles: { dev: { provider: 'deepseek-account', model: 'inherit', reasoningEffort: 'inherit' } },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const card = page.locator('article[data-role="dev"]')
+      await card.waitFor()
+      const modelSelect = card
+        .locator('label.easydev-field')
+        .filter({ has: page.locator('span.easydev-label', { hasText: /^模型$/ }) })
+        .locator('select')
+      assert.equal(await modelSelect.inputValue(), '', 'inherit/empty model must show the placeholder, not the first catalog model')
+      assert.equal(
+        (await modelSelect.locator('option[value=""]').innerText()).trim(),
+        '未选择模型（当前为 inherit/空，请选择具体模型）',
+      )
+      const firstRouteKey = await modelSelect.evaluate(el => [...el.options].find(o => o.value !== '')?.value ?? '')
+      assert.ok(firstRouteKey, 'catalog must provide a concrete model option')
+      await modelSelect.selectOption(firstRouteKey)
+      await page.getByRole('button', { name: '保存更改' }).click()
+      await page.getByText('配置已保存并热更新').first().waitFor()
+      const saved = harness.getConfig().roles.dev
+      assert.deepEqual({ provider: saved.provider, model: saved.model }, { provider: 'deepseek-account', model: 'deepseek-flash' })
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: concurrent cancels keep each row disabled until its own request settles', async () => {
+  const runningRow = (runId, role, model) => ({
+    runId,
+    role,
+    model,
+    effectModel: model,
+    effectThoughtLevel: 'high',
+    deniedPermissionCount: 0,
+    toolCallCount: 0,
+    startedAt: Date.now() - 4000,
+    elapsedSec: 4,
+  })
+  const harness = await startHarness({
+    agyRuns: {
+      'session-A': {
+        running: [runningRow('run-c1', 'dev', 'model-a'), runningRow('run-c2', 'review', 'model-b')],
+        history: [],
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      await page.locator('details.easydev-agy-row').first().waitFor()
+      let releaseFirst
+      const firstGate = new Promise(resolve => { releaseFirst = resolve })
+      let releaseSecond
+      const secondGate = new Promise(resolve => { releaseSecond = resolve })
+      const gates = { 'run-c1': firstGate, 'run-c2': secondGate }
+      harness.setRpcFault(async (method, payload) => {
+        if (method !== 'agy/cancel') return null
+        await gates[payload.runId]
+        return null
+      })
+      const rowA = page.locator('details.easydev-agy-row').filter({ hasText: 'model-a' })
+      const rowB = page.locator('details.easydev-agy-row').filter({ hasText: 'model-b' })
+      await rowA.getByRole('button', { name: '取消' }).click()
+      await rowB.getByRole('button', { name: '取消' }).click()
+      assert.equal(await rowA.getByRole('button', { name: '取消中...' }).isDisabled(), true)
+      assert.equal(await rowB.getByRole('button', { name: '取消中...' }).isDisabled(), true)
+
+      // Let run-c1 settle first: its finally must not re-enable the still-canceling run-c2.
+      releaseFirst()
+      await rowA.getByRole('img', { name: '已取消' }).waitFor()
+      const rowBAfter = page.locator('details.easydev-agy-row').filter({ hasText: 'model-b' })
+      const btnB = rowBAfter.getByRole('button', { name: '取消中...' })
+      assert.equal(await btnB.count(), 1, 'run-c2 must still render 取消中... after run-c1 settles')
+      assert.equal(await btnB.isDisabled(), true, 'run-c2 cancel button must stay disabled')
+      releaseSecond()
+      await rowBAfter.getByRole('img', { name: '已取消' }).waitFor()
+    })
+  } finally {
+    await harness.close()
+  }
+})

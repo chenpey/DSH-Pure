@@ -1059,7 +1059,7 @@ export function createAgyProvider(options = {}) {
       progress: {
         elapsedSec: Math.max(0, Math.floor((now() - handle.startedAt) / 1000)),
         lastActivityAt: handle.client?.state?.lastActivityAt ?? handle.startedAt,
-        toolCallCount: handle.client?.state?.toolCallCount ?? 0,
+        toolCallCount: toolCallCountOf(handle),
         lastToolLabel: lastToolLabelOf(handle.client),
       },
     }

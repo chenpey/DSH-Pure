@@ -1719,6 +1719,12 @@ test('O2: 1-shot controlled auto-recovery rescues readonly_shell_allowlist denia
   assert.equal(active[0].autoRecovering, true)
   assert.equal(active[0].autoRecovered, undefined)
 
+  // A wait timeout during the recovery round reports the aggregate tool count
+  // (round 1 finished with 2 calls, the recovery client is at 0), not 0.
+  const midway = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 1 } })
+  assert.equal(midway.value.status, 'running')
+  assert.equal(midway.value.progress.toolCallCount, 2, 'in-flight recovery wait must include priorToolCallCount')
+
   clients[1].finish('```json\n{"verdict":"approve","summary":"ok"}\n```', {
     toolCallCount: 4,
     deniedPermissionCount: 0,

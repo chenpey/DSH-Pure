@@ -197,7 +197,7 @@ export async function capturePreDevSnapshot(cwd, options = {}) {
   try {
     const headRaw = (await runGit(['rev-parse', '--verify', 'HEAD'], cwd, options)).trim()
     if (!GIT_SHA_RE.test(headRaw)) return null
-    const statusRaw = await runGit(['status', '--no-optional-locks', '--porcelain'], cwd, options)
+    const statusRaw = await runGit(['--no-optional-locks', 'status', '--porcelain'], cwd, options)
     const dirty = statusRaw.trim().length > 0
     return {
       kind: 'head',
@@ -306,7 +306,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
   const degradedSteps = []
 
   try {
-    statusShort = (await runGit(['status', '--no-optional-locks', '--short', '--untracked-files=normal'], cwd, { execFile, timeoutMs })).trimEnd()
+    statusShort = (await runGit(['--no-optional-locks', 'status', '--short', '--untracked-files=normal', '--', '.', ...SENSITIVE_DIFF_EXCLUDES], cwd, { execFile, timeoutMs })).trimEnd()
   } catch {
     statusShort = ''
     degradedSteps.push('status')
@@ -526,7 +526,7 @@ export async function executeGitRead(cwd, args = {}, options = {}) {
 
   const gitArgs = []
   if (op === 'status') {
-    gitArgs.push('status', '--no-optional-locks', '--short', '--branch')
+    gitArgs.push('--no-optional-locks', 'status', '--short', '--branch')
     if (relPath && relPath !== '.') gitArgs.push('--', relPath)
   } else if (op === 'diff') {
     gitArgs.push('diff', '--no-ext-diff', '--no-textconv')

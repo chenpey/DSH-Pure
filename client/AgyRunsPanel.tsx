@@ -156,7 +156,7 @@ export function AgyRunsPanel({
 }) {
   const [snapshot, setSnapshot] = useState<AgyRunsSnapshot | null>(null)
   const [busy, setBusy] = useState(false)
-  const [cancelingId, setCancelingId] = useState<string | null>(null)
+  const [cancelingIds, setCancelingIds] = useState<Set<string>>(() => new Set())
   const [error, setError] = useState<string | null>(null)
   const mountedRef = useRef(true)
   const inFlightRef = useRef(false)
@@ -235,7 +235,7 @@ export function AgyRunsPanel({
 
   const handleCancel = useCallback(async (runId: string) => {
     if (!sessionId) return
-    setCancelingId(runId)
+    setCancelingIds(prev => new Set(prev).add(runId))
     try {
       await rpc.cancelAgyRun(sessionId, runId)
       if (!mountedRef.current) return
@@ -246,7 +246,13 @@ export function AgyRunsPanel({
       if (!mountedRef.current) return
       setError(err?.message ?? String(err))
     } finally {
-      if (mountedRef.current) setCancelingId(null)
+      if (mountedRef.current) {
+        setCancelingIds(prev => {
+          const next = new Set(prev)
+          next.delete(runId)
+          return next
+        })
+      }
     }
   }, [rpc, sessionId, refresh])
 
@@ -310,7 +316,7 @@ export function AgyRunsPanel({
               <button
                 type="button"
                 className="easydev-btn"
-                disabled={cancelingId === row.runId}
+                disabled={cancelingIds.has(row.runId)}
                 onClick={(e) => {
                   // The button sits inside <summary>: stop the row from folding.
                   e.preventDefault()
@@ -318,7 +324,7 @@ export function AgyRunsPanel({
                   handleCancel(row.runId)
                 }}
               >
-                {cancelingId === row.runId ? '取消中...' : '取消'}
+                {cancelingIds.has(row.runId) ? '取消中...' : '取消'}
               </button>
             )}
           </summary>

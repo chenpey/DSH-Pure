@@ -2,6 +2,20 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.37.1 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.37.0→0.37.1。无工具移除、无配置 schema / RPC 契约破坏；修复独立审查发现的 7 条缺陷（3 条 P1 安全护栏绕过 + 4 条 P2），并加固子代理启动失败的句柄回滚路径。
+
+- **安全护栏收紧（`plugin/guard/command-guard.js`）**：① `env`/`printenv` 管道白名单仅接受无选项的 `grep`/`egrep '^SAFE_VAR=$'`，拒绝 `-v`/`--invert-match`/`-e`/`--regexp`/`-f`/`--file`/`-A|-B|-C` 等选项；② `file://` URL 先还原为本地路径候选（去 `localhost` 主机、截 `?`/`#`、百分号解码、Windows 盘符去前导 `/`，覆盖裸 URL、`--url=` 与 `url=`/`target=`/`src=` 等带 `=` 形态）再参与 `.env` 与敏感凭据路径检查，非 `file://` 的 `://` 参数维持原放行语义；③ 输入重定向改用引号/反斜杠感知扫描，跳过 `<<`/`<<<`/`<&`/`<>`，含空格或转义空格的 `cat < "my project/.env"`、`cat < 'my project/.ssh/id_rsa'` 不再绕过；`cat < .env.example`、`cat < /dev/null`、`ssh ssh://user@host` 等既有放行保持不变。
+- **审查快照敏感路径（`plugin/lib/git-snapshot.js`）**：`captureReviewDiffSnapshot` 的 `git status --short` 追加 `-- .` 与 `SENSITIVE_DIFF_EXCLUDES` pathspec 排除，未跟踪/已修改的 `.env`、`.ssh/id_rsa` 等敏感文件名不再进入审查 brief，仅存在敏感文件变更时快照正确返回 `empty: true`（`easydev_git_read` 工具参数与返回结构不变）。
+- **真实 git 状态命令修复（`plugin/lib/git-snapshot.js`）**：`--no-optional-locks` 是 git 全局选项，放在子命令之后会被真实 `git status` 拒绝（`unknown option`），导致 `capturePreDevSnapshot` 取不到快照、`captureReviewDiffSnapshot` 恒定降级 `status`、`easydev_git_read(op:"status")` 失败；三处统一改为置于 `status` 子命令前，并由真实 git 临时仓回归验证。
+- **子代理启动失败回滚（`plugin/lib/dsh-subagent-provider.js`）**：`startActivation` 抛错时除把记录标为 `aborted` 外，幂等清理宿主若已提前触发 `subagent/start` 写入的句柄/父会话/名称/开发分片表项，避免失败启动占用并发槽位与写集。
+- **agy 等待进度（`plugin/lib/agy-provider.js`）**：`handleAgyWait` 在自动纠偏续轮在途时返回的 `progress.toolCallCount` 改用 `toolCallCountOf(handle)`，不再漏计 `priorToolCallCount` 而回退或归零。
+- **客户端（`client/RoleCard.tsx`、`client/AgyRunsPanel.tsx`，重建 `client/bundle.js`）**：具体 DSH provider 搭配 `model: "inherit"`/空串时模型下拉显示空选中与显式占位项（`未选择模型（当前为 inherit/空，请选择具体模型）`，目录为空时为 `未选择模型（当前厂商目录为空）`），不再误显首个目录模型且可直接选择保存；侧栏 Agy 面板并发取消按 `runId` 集合追踪「取消中...」禁用态，先返回的取消不再解除另一条运行中任务的禁用态。
+- **测试**（`tests/guard.test.mjs`、`tests/role-delegation.test.mjs`、`tests/agy-provider.test.mjs`、`tests/client-contract.test.mjs`、`tests/browser/ui.test.mjs`）：补 env 管道选项、`file://` 与 `key=file://` 敏感路径、含空格输入重定向、审查快照 `status` 排除与真实 git 敏感文件过滤、`startActivation` 失败回滚、自动纠偏在途等待计数、角色卡占位与并发取消的回归；浏览器回归新增 2 条。
+- **文档**（`SpecDesign.md`）：同步护栏收紧、审查快照 `status` 排除、`startActivation` 回滚、`agy` 等待进度、配置卡占位与并发取消口径。
+- **版本**：`package.json`（0.37.0→0.37.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.37.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.36.5→0.37.0（**含破坏性命令面移除**）。**移除会话「上下文审计 / EasyDev 审计」前后端功能**（含 Session 命令 `easydev-audit` 与侧边栏审计面板）；`plugin/lib/audit-log.js`（`$DSH_HOME/cache/easydev/audit-events.jsonl` 护栏/路由日志）、`easydev-config`、`easydev-models` 与侧边栏「任务进度 / Agy 智能体」两个面板保持不变。

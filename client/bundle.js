@@ -674,7 +674,7 @@ window.__ModuleLoader__.load({
       const isDshInherit = rc.model === "inherit" || rc.model === "";
       const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ""), String(rc.model ?? ""));
       const fallbackDshModel = dshGroups.find((group) => group.provider === providerValue)?.models[0]?.model ?? "";
-      const dshSelectValue = providerValue === "inherit" ? "inherit" : isDshInherit ? fallbackDshModel ? encodeDshRoute(String(rc.provider ?? ""), fallbackDshModel) : "" : dshCurrentRouteKey;
+      const dshSelectValue = providerValue === "inherit" ? "inherit" : isDshInherit ? "" : dshCurrentRouteKey;
       const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey);
       const dshCurrentRouteInGroups = dshGroups.some((group) => group.provider === rc.provider && group.models.some((item) => item.model === rc.model));
       const dshEffortOptions = dshReasoningOptions(dshCatalog, String(rc.provider ?? ""), String(rc.model ?? ""));
@@ -776,7 +776,7 @@ window.__ModuleLoader__.load({
           }
         },
         providerValue === "inherit" && /* @__PURE__ */ import_react.default.createElement("option", { value: "inherit" }, "与父 Agent 相同（inherit，继承主代理）"),
-        providerValue !== "inherit" && isDshInherit && !fallbackDshModel && /* @__PURE__ */ import_react.default.createElement("option", { value: "" }, "未选择模型（当前厂商目录为空）"),
+        providerValue !== "inherit" && isDshInherit && /* @__PURE__ */ import_react.default.createElement("option", { value: "" }, fallbackDshModel ? "未选择模型（当前为 inherit/空，请选择具体模型）" : "未选择模型（当前厂商目录为空）"),
         dshGroups.map((group) => /* @__PURE__ */ import_react.default.createElement("optgroup", { key: group.provider, label: group.providerName }, group.models.map((item) => {
           const routeKey = encodeDshRoute(group.provider, item.model);
           const isCurrent = !isDshInherit && routeKey === dshCurrentRouteKey;
@@ -1817,7 +1817,7 @@ window.__ModuleLoader__.load({
     }) {
       const [snapshot, setSnapshot] = (0, import_react5.useState)(null);
       const [busy, setBusy] = (0, import_react5.useState)(false);
-      const [cancelingId, setCancelingId] = (0, import_react5.useState)(null);
+      const [cancelingIds, setCancelingIds] = (0, import_react5.useState)(() => /* @__PURE__ */ new Set());
       const [error, setError] = (0, import_react5.useState)(null);
       const mountedRef = (0, import_react5.useRef)(true);
       const inFlightRef = (0, import_react5.useRef)(false);
@@ -1886,7 +1886,7 @@ window.__ModuleLoader__.load({
       }, [refresh]);
       const handleCancel = (0, import_react5.useCallback)(async (runId) => {
         if (!sessionId) return;
-        setCancelingId(runId);
+        setCancelingIds((prev) => new Set(prev).add(runId));
         try {
           await rpc.cancelAgyRun(sessionId, runId);
           if (!mountedRef.current) return;
@@ -1895,7 +1895,13 @@ window.__ModuleLoader__.load({
           if (!mountedRef.current) return;
           setError(err?.message ?? String(err));
         } finally {
-          if (mountedRef.current) setCancelingId(null);
+          if (mountedRef.current) {
+            setCancelingIds((prev) => {
+              const next = new Set(prev);
+              next.delete(runId);
+              return next;
+            });
+          }
         }
       }, [rpc, sessionId, refresh]);
       if (!sessionId) {
@@ -1915,14 +1921,14 @@ window.__ModuleLoader__.load({
         {
           type: "button",
           className: "easydev-btn",
-          disabled: cancelingId === row.runId,
+          disabled: cancelingIds.has(row.runId),
           onClick: (e) => {
             e.preventDefault();
             e.stopPropagation();
             handleCancel(row.runId);
           }
         },
-        cancelingId === row.runId ? "取消中..." : "取消"
+        cancelingIds.has(row.runId) ? "取消中..." : "取消"
       )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-details" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "生效模型"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, effectModelText(row))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "拒绝授权"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.deniedPermissionCount)), (row.lastDeniedTarget || row.lastDeniedReason) && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "最近拒绝"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, [row.lastDeniedTarget, row.lastDeniedReason].filter(Boolean).join(" — "))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "错误码"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.errorCode || "—")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "runId"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.runId)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "轮次"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, roundText(row))), row.resumeMethod && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "续聊方式"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.resumeMethod)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "状态"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, statusText(row.status), "（", row.status, "）")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "开始 / 结束"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, timeText(row.startedAt), " → ", timeText(row.endedAt))), row.blockedQuestions.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "待决策问题"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-value" }, /* @__PURE__ */ import_react5.default.createElement("ul", { className: "easydev-agy-questions" }, row.blockedQuestions.map((item, idx) => /* @__PURE__ */ import_react5.default.createElement("li", { key: idx }, /* @__PURE__ */ import_react5.default.createElement("div", null, item.question), Array.isArray(item.options) && item.options.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-sub" }, "选项：", item.options.join(" / ")), item.default && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-sub" }, "默认：", item.default)))))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "输出摘要"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-value" }, row.outputSummary ? /* @__PURE__ */ import_react5.default.createElement(import_react5.default.Fragment, null, /* @__PURE__ */ import_react5.default.createElement("pre", { className: "easydev-agy-output" }, row.outputSummary), row.outputTruncated && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-audit-sub" }, "（摘要已截断）")) : "—"))))));
     }
 

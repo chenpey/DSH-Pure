@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -3481,7 +3482,7 @@ test('Option A: captureReviewDiffSnapshot marks degraded captures instead of rep
   const { reviewDiffBriefHeader } = await import('../plugin/lib/role-prompt.js')
   const fakeSha = 'b'.repeat(40)
   const makeExec = ({ failDiff = false, statusOut = '' } = {}) => async (_cmd, args) => {
-    const sub = args[SAFE_GIT_GLOBAL_ARGS.length]
+    const sub = args.includes('status') ? 'status' : args[SAFE_GIT_GLOBAL_ARGS.length]
     if (sub === 'rev-parse') return { stdout: `${fakeSha}\n` }
     if (sub === 'status') return { stdout: statusOut }
     if (sub === 'diff') {
@@ -3671,7 +3672,7 @@ test('F7: capturePreDevSnapshot returns HEAD + dirty anchor without ever invokin
   const snap = await capturePreDevSnapshot(process.cwd(), {
     execFile: async (_cmd, args) => {
       seen.push(args)
-      const sub = args[SAFE_GIT_GLOBAL_ARGS.length]
+      const sub = args.includes('status') ? 'status' : args[SAFE_GIT_GLOBAL_ARGS.length]
       if (sub === 'rev-parse') return { stdout: `${headSha}\n` }
       if (sub === 'status') return { stdout: ' M src/app.js\n' }
       throw new Error(`unexpected git subcommand: ${sub}`)
@@ -3680,7 +3681,7 @@ test('F7: capturePreDevSnapshot returns HEAD + dirty anchor without ever invokin
   assert.deepEqual(snap, { kind: 'head', ref: headSha, head: headSha, dirty: true })
   assert.equal(seen.length, 2)
   assert.equal(seen.some(args => args.includes('stash')), false, 'must never call git stash create (clean filter RCE vector)')
-  assert.deepEqual(seen[1], [...SAFE_GIT_GLOBAL_ARGS, 'status', '--no-optional-locks', '--porcelain'])
+  assert.deepEqual(seen[1], [...SAFE_GIT_GLOBAL_ARGS, '--no-optional-locks', 'status', '--porcelain'])
 })
 
 test('Option B: executeGitRead and handleGitRead support status/diff/show/log/blame with hardened flags (F1/F5), unconditional rule-derived sensitive excludes + magic/glob rejection (F6), redact output/stderr, and reject unsafe args', async () => {
@@ -3715,7 +3716,7 @@ test('Option B: executeGitRead and handleGitRead support status/diff/show/log/bl
     // Happy paths across all 5 ops with repo-config hardening flags and unconditional sensitive excludes.
     const st = await executeGitRead(wsDir, { op: 'status', path: 'src/a.js' }, { execFile: mockExec })
     assert.equal(st.ok, true)
-    assert.deepEqual(calls[0].args, [...SAFE_GIT_GLOBAL_ARGS, 'status', '--no-optional-locks', '--short', '--branch', '--', 'src/a.js'])
+    assert.deepEqual(calls[0].args, [...SAFE_GIT_GLOBAL_ARGS, '--no-optional-locks', 'status', '--short', '--branch', '--', 'src/a.js'])
     assert.equal(st.output.includes(fakeSecret), false)
     assert.match(st.output, /\[REDACTED:GitHub Token\]/u)
 
@@ -4002,4 +4003,89 @@ test('P1: DSH send_message cold-resume reserves slot/writeSet and subagent/start
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
   }
+})
+
+test('Option A: review diff status excludes sensitive paths and a sensitive-only worktree reports empty', async t => {
+  const { captureReviewDiffSnapshot, SAFE_GIT_GLOBAL_ARGS, SENSITIVE_DIFF_EXCLUDES } = await import('../plugin/lib/git-snapshot.js')
+  const diffDir = mkdtempSync(join(tmpdir(), 'easydev-rev-diff-sensitive-'))
+  const repo = mkdtempSync(join(tmpdir(), 'easydev-rev-diff-repo-'))
+  try {
+    // 1. The status call carries the sensitive-path pathspec excludes (like stat/patch).
+    const fakeSha = 'c'.repeat(40)
+    const seen = []
+    const mockExec = async (_cmd, args) => {
+      seen.push(args)
+      const sub = args.includes('status') ? 'status' : args[SAFE_GIT_GLOBAL_ARGS.length]
+      if (sub === 'rev-parse') return { stdout: `${fakeSha}\n` }
+      if (sub === 'status') return { stdout: '' }
+      return { stdout: '' }
+    }
+    await captureReviewDiffSnapshot(process.cwd(), { diffDir, execFile: mockExec })
+    const statusCall = seen.find(a => a.includes('status'))
+    assert.deepEqual(statusCall.slice(SAFE_GIT_GLOBAL_ARGS.length), [
+      '--no-optional-locks', 'status', '--short', '--untracked-files=normal', '--', '.', ...SENSITIVE_DIFF_EXCLUDES,
+    ])
+
+    // 2. Real git repo: untracked sensitive files alone must not surface or count as changes.
+    try {
+      execFileSync('git', ['--version'], { stdio: 'ignore' })
+    } catch {
+      t.skip('git binary unavailable')
+      return
+    }
+    const git = args => execFileSync('git', ['-c', 'user.email=t@e', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', ...args], { cwd: repo, stdio: 'ignore' })
+    git(['init', '-q'])
+    writeFileSync(join(repo, 'README.md'), 'base\n')
+    git(['add', 'README.md'])
+    git(['commit', '-q', '-m', 'base'])
+    writeFileSync(join(repo, '.env'), 'SECRET=1\n')
+    mkdirSync(join(repo, '.ssh'))
+    writeFileSync(join(repo, '.ssh', 'id_rsa'), 'PRIVATE\n')
+
+    const sensitiveOnly = await captureReviewDiffSnapshot(repo, { diffDir })
+    assert.equal(sensitiveOnly.empty, true, 'a sensitive-only worktree must report empty')
+    assert.equal(sensitiveOnly.statusShort, '')
+    assert.deepEqual(sensitiveOnly.untrackedFiles, [])
+
+    writeFileSync(join(repo, 'README.md'), 'changed\n')
+    const mixed = await captureReviewDiffSnapshot(repo, { diffDir })
+    assert.equal(mixed.empty, false)
+    assert.ok(mixed.statusShort.includes('README.md'))
+    assert.equal(mixed.statusShort.includes('.env'), false, 'statusShort must not list sensitive files')
+    assert.equal(mixed.statusShort.includes('.ssh'), false, 'statusShort must not list sensitive directories')
+  } finally {
+    rmSync(diffDir, { recursive: true, force: true })
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('startActivation failure releases handles registered by an early subagent/start event', async () => {
+  let delegationRef = null
+  let calls = 0
+  const subagents = {
+    listAuthorizedModels: async () => [],
+    startActivation: async opts => {
+      calls++
+      if (calls === 1) {
+        await delegationRef.onSubagentStart({ childId: opts.childId, parentSessionId: 'parent-1' })
+        throw new Error('spawn failed after start event')
+      }
+      return { childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }
+    },
+  }
+  const { delegation, store } = makeHarness({ subagents, maxActiveShards: 1 })
+  delegationRef = delegation
+  const mainAgent = { id: 'parent-1', session: { id: 'parent-1', header: { cwd: '/tmp' }, events: [] } }
+
+  const res = await delegation.dispatchRole(mainAgent, 'scout', { prompt: 'Scan repo' })
+  assert.equal(res.isError, true)
+  assert.match(res.error.message, /spawn failed after start event/)
+
+  const all = await store.listSubagentsByParent('parent-1')
+  assert.equal(all.length, 1)
+  assert.equal(all[0].status, 'aborted')
+  assert.equal(store.activeHandles.has(all[0].childId), false, 'aborted start must not keep a resumed handle')
+
+  const retry = await delegation.dispatchRole(mainAgent, 'scout', { prompt: 'Scan repo again' })
+  assert.equal(retry.isError, false, `slot must be free after the failed start: ${JSON.stringify(retry.error ?? {})}`)
 })

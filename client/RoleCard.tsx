@@ -75,14 +75,14 @@ export function RoleCard({
 
   const isDshInherit = rc.model === 'inherit' || rc.model === ''
   const dshCurrentRouteKey = encodeDshRoute(String(rc.provider ?? ''), String(rc.model ?? ''))
-  // Only a provider of `'inherit'` carries inherit semantics; a concrete DSH
-  // provider with a stale `'inherit'`/`''` model falls back to the provider's
-  // first catalog model for display (never shows the inherit option).
+  // A concrete DSH provider with a stale `'inherit'`/`''` model shows an explicit
+  // empty placeholder instead of falling back to the provider's first catalog
+  // model, so the user can pick (and save) a real model without a phantom selection.
   const fallbackDshModel = dshGroups.find(group => group.provider === providerValue)?.models[0]?.model ?? ''
   const dshSelectValue = providerValue === 'inherit'
     ? 'inherit'
     : isDshInherit
-      ? (fallbackDshModel ? encodeDshRoute(String(rc.provider ?? ''), fallbackDshModel) : '')
+      ? ''
       : dshCurrentRouteKey
   const dshCurrentRouteAuthorized = dshAuthorizedKeys.has(dshCurrentRouteKey)
   const dshCurrentRouteInGroups = dshGroups.some(group => (
@@ -269,8 +269,12 @@ export function RoleCard({
               }}
             >
               {providerValue === 'inherit' && <option value="inherit">与父 Agent 相同（inherit，继承主代理）</option>}
-              {providerValue !== 'inherit' && isDshInherit && !fallbackDshModel && (
-                <option value="">未选择模型（当前厂商目录为空）</option>
+              {providerValue !== 'inherit' && isDshInherit && (
+                <option value="">
+                  {fallbackDshModel
+                    ? '未选择模型（当前为 inherit/空，请选择具体模型）'
+                    : '未选择模型（当前厂商目录为空）'}
+                </option>
               )}
               {dshGroups.map(group => (
                 <optgroup key={group.provider} label={group.providerName}>
