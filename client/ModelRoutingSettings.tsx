@@ -498,7 +498,7 @@ export function ModelRoutingSettings({
       <div className="easydev-section-head">
         <span className="easydev-section-title">模型路由（路由 → 模型 + 可用时间）</span>
         <span className="easydev-section-hint">
-          角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，失败顺次尝试后续可用条目；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。
+          角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，额度或不可用类失败顺次尝试同一路由内的后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。
         </span>
       </div>
 

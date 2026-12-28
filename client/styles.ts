@@ -249,7 +249,8 @@ export const EASYDEV_STYLES = `
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(258px, 1fr));
   gap: 10px;
-  align-items: start;
+  /* Sibling cards in one scenario row share a height so their bottom edges line up. */
+  align-items: stretch;
 }
 
 /* Role cards */
@@ -402,6 +403,10 @@ select.easydev-input { appearance: auto; cursor: pointer; }
 }
 .easydev-card[data-role] .easydev-field > .easydev-label { margin-bottom: 0; }
 .easydev-card[data-role] .easydev-field > :not(.easydev-label) { grid-column: 2; min-width: 0; }
+/* Card-level notes (按模型路由 explanation, agy catalog / DSH authorization
+   warnings) sit below the fields, indented to the control column (label column
+   + gap), so no card's field rows depend on its own note text. */
+.easydev-card[data-role] > .easydev-inline-note { margin: 0 0 0 66px; }
 /* Route card header: 「路由名 [input] … 删除路由」 on one row, no 路由 N title. */
 .easydev-route-head { flex-wrap: wrap; }
 .easydev-route-head > .easydev-btn { margin-left: auto; }

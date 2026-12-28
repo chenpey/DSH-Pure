@@ -156,6 +156,96 @@ test('settings page: 0.33.0 sticky footer stays pinned in viewport while scrolli
   }
 })
 
+test('settings page: card notes stay out of the field grid and sibling cards line up', async () => {
+  const routeEntry = { provider: 'agy', model: 'gemini-2.5-pro-high' }
+  const harness = await startHarness({
+    initialConfig: {
+      roles: {
+        design: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 },
+        designReview: { provider: 'auto', model: 'kimi-k3.2-flash', reasoningEffort: 'high' },
+        dev: { provider: 'auto', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+        review: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 },
+        // Not in the harness's authorized route list, so this card renders the
+        // DSH authorization warning note.
+        scout: { provider: 'magpie', model: 'ghost-model', reasoningEffort: 'inherit' },
+      },
+      models: {
+        'kimi-k3.2-flash': { entries: [routeEntry] },
+        'deepseek-v4.1-flash': { entries: [routeEntry] },
+      },
+    },
+  })
+  try {
+    // 700px is the narrow two-column width where a note wraps to several lines.
+    await withPage(harness, { viewport: { width: 700, height: 900 } }, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      // Wait for the loaded cards and the model catalog, not for 核心场景 (also
+      // rendered by the loading skeleton), so config/get vs models/list order
+      // cannot make the geometry snapshot run against a half-loaded page.
+      await page.locator('.easydev-card[data-role="scout"]').waitFor()
+      await page.getByText('正在加载模型目录…').waitFor({ state: 'hidden' })
+
+      const { groups, notes } = await page.evaluate(() => {
+        const round = n => Math.round(n * 100) / 100
+        const top = el => round(el.getBoundingClientRect().top)
+        const cards = [...document.querySelectorAll('.easydev-card[data-role]')]
+        return {
+          groups: [...document.querySelectorAll('.easydev-grid')]
+            .map(grid => [...grid.querySelectorAll(':scope > .easydev-card[data-role]')]
+              .map(card => ({
+                role: card.dataset.role,
+                bottom: round(card.getBoundingClientRect().bottom),
+                fieldTops: [...card.querySelectorAll('.easydev-field')].map(top),
+              })))
+            .filter(group => group.length > 1),
+          notes: cards
+            .map(card => {
+              const note = card.querySelector('.easydev-inline-note')
+              if (!note) return null
+              const cardRect = card.getBoundingClientRect()
+              const noteRect = note.getBoundingClientRect()
+              const control = card.querySelector('.easydev-field > :not(.easydev-label)')
+              return {
+                role: card.dataset.role,
+                inField: Boolean(note.closest('.easydev-field')),
+                insideCard: noteRect.bottom <= cardRect.bottom && noteRect.left >= cardRect.left,
+                leftDelta: round(noteRect.left - control.getBoundingClientRect().left),
+              }
+            })
+            .filter(Boolean),
+        }
+      })
+
+      const noteRoles = notes.map(note => note.role)
+      for (const role of ['designReview', 'dev', 'scout']) {
+        assert.ok(noteRoles.includes(role), `${role}: card note must render (got ${noteRoles.join(', ')})`)
+      }
+      for (const note of notes) {
+        // Inside a field grid the note would stretch that field's row (shifting
+        // the card's later rows) and leak into the control's accessible name.
+        assert.equal(note.inField, false, `${note.role}: note must sit outside the field grid`)
+        assert.equal(note.insideCard, true, `${note.role}: note must stay inside its card`)
+        assert.ok(Math.abs(note.leftDelta) <= 1, `${note.role}: note must start at the control column (delta ${note.leftDelta})`)
+      }
+
+      // design, dev and the auxiliary roles all render two cards per row.
+      assert.equal(groups.length, 3, `expected 3 two-card rows (got ${groups.length})`)
+      for (const [left, right] of groups) {
+        assert.ok(Math.abs(left.bottom - right.bottom) <= 1,
+          `sibling cards must share a height (${left.role} bottom ${left.bottom} vs ${right.role} bottom ${right.bottom})`)
+        const sharedRows = Math.min(left.fieldTops.length, right.fieldTops.length)
+        assert.ok(sharedRows >= 3, `expected at least 3 shared field rows (${left.role} / ${right.role})`)
+        for (let i = 0; i < sharedRows; i += 1) {
+          assert.ok(Math.abs(left.fieldTops[i] - right.fieldTops[i]) <= 1,
+            `${left.role} / ${right.role}: field row ${i + 1} must align (${left.fieldTops[i]} vs ${right.fieldTops[i]})`)
+        }
+      }
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('settings page: update banner puts the copyable update command on its own line', async () => {
   const harness = await startHarness({
     update: { current: '0.34.5', latest: '0.34.6', hasUpdate: true },

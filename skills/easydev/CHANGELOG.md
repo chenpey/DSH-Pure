@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.35.1 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.35.0→0.35.1。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：配置卡角色卡的说明文字统一外置为卡片级脚注，同场景同排卡片等高、字段行逐行对齐；「按模型路由」规则说明收敛到模型路由区一处并恢复 failover 的错误类别限定。
+
+- **卡片对齐**（`client/RoleCard.tsx`、`client/styles.ts`，重生成 `client/bundle.js`）：`.easydev-grid` 改 `align-items: stretch`（同场景兄弟卡片等高）；三类说明（按模型路由脚注、agy 模型目录告警、DSH 未授权告警）从 `<label class="easydev-field">` 内移到卡片末尾的卡片级脚注（`cardNote`，warn 用 `easydev-inline-note--warn`），新增 `.easydev-card[data-role] > .easydev-inline-note { margin: 0 0 0 66px }`（对齐控件列 = 标签列 58px + gap 8px）。修前 700px 两列下 `设计` 高 206 vs `设计审查` 240.75，且「推理深度」行相差 70.75px；修后两卡等高、前 3 行字段 top 一致。副作用：说明文本不再混入 `<select>/<input>` 的可访问名称。
+- **文案去重**（`client/ModelRoutingSettings.tsx`、`client/RoleModelSettings.tsx`、`client/RoleCard.tsx`）：「按模型路由」机制说明原在卡片脚注、模型路由区 hint、页脚 `Provider 说明` 三处重复；规则全文归到模型路由区 hint，并补回 `plugin/lib/model-router.js` `isFailoverError` 的「额度或不可用类失败」failover 限定（原页脚有此限定，迁移时曾丢失），卡片脚注压缩为「按模型路由：派发时按路由条目解析真实 Provider 与模型；本角色不设超时。」，页脚改为指针「选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。」，其余说明（inherit/agy/DSH、runId 与控制面、推理深度、`delegate_review` stage）逐句保留。
+- **浏览器回归**（`tests/browser/ui.test.mjs`）：新增用例 `card notes stay out of the field grid and sibling cards line up`——断言 designReview / dev / scout 三张卡的脚注均不在 field 网格内、留在卡片内、左缘对齐控件列，并断言设计 / 开发 / 辅助角色三组双卡行同排底边相等、共享字段行 top 逐行相等；就绪等待改为角色卡可见 +「正在加载模型目录…」隐藏，避免骨架屏与 `models/list` 竞态。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）三轮：首轮 approve（卡片对齐，0 findings）；第二轮 approve 附 2 处 P2（模型路由区文案丢失 failover 错误类别限定、新用例等待条件存在骨架屏竞态）；按建议修复后第三轮 approve、findings 0。审查方为只读环境未跑动态命令，由主代理实跑。
+- **测试**：`npm test` 530 项通过；`npm run test:browser` 11 项通过（本机 Google Chrome 实测，新增用例改前红、改后绿，单独连跑 3 次稳定）；`npm run check:client` 通过；`skills/easydev/tests/test_ledger.py` 未运行（本次未触及技能 Python 代码）。
+- **版本**：`package.json`（0.35.0→0.35.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.35.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.34.6→0.35.0。无破坏性变更（无工具移除、无配置 schema / RPC 契约破坏）：`quick` 档「纯文案/标点/注释与纯样式微调免独立审查」写入全局规则、常驻 persona、内置技能与说明文档，四处口径对称收紧；配置卡更新横幅把更新命令放到独立一行，整行复制即可直接执行。

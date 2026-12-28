@@ -99,6 +99,27 @@ export function RoleCard({
 
   const agyModels = agyCatalog.map(item => String(item.model))
 
+  // One card-level footnote instead of notes inside a field: a note placed in
+  // the `<label class="easydev-field">` grid stretches that field's row and
+  // pushes the card's later rows out of line with the sibling card's, and it
+  // also leaks into the control's accessible name. The 按模型路由 rules live
+  // once in the 模型路由 section, so the card keeps only what is local to it.
+  const cardNote = isAuto
+    ? { text: '按模型路由：派发时按路由条目解析真实 Provider 与模型；本角色不设超时。', warn: false }
+    : isAgy && agyModels.length === 0
+      ? {
+          text: agyStatus?.error || agyStatus?.available === false
+            ? '模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。'
+            : '未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。',
+          warn: true,
+        }
+      : !isAgy && !isAuto && !isDshInherit && modelsReady && !dshCurrentRouteAuthorized
+        ? {
+            text: '当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。',
+            warn: true,
+          }
+        : null
+
   return (
     <article className={`easydev-card easydev-role--${meta.key}`} data-role={meta.key}>
       <header className="easydev-card-head">
@@ -158,14 +179,6 @@ export function RoleCard({
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               />
             )}
-            {/* Only meaningful while the free-text fallback is rendered. */}
-            {agyModels.length === 0 && (
-              <span className="easydev-inline-note easydev-inline-note--warn">
-                {agyStatus?.error || agyStatus?.available === false
-                  ? '模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。'
-                  : '未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。'}
-              </span>
-            )}
           </label>
           {agyStatus?.available === false && (
             <div className="easydev-alert easydev-alert--warn" role="status">
@@ -224,9 +237,6 @@ export function RoleCard({
                 onChange={e => onUpdateRoleField(meta.key, { model: e.target.value })}
               />
             )}
-            <span className="easydev-inline-note">
-              按模型路由：派发时按 models 中该路由的可用条目（按配置顺序 = 优先级与 failover）解析真实 Provider 与模型；本角色不设超时（超时随 agy 条目）。
-            </span>
           </label>
           <label className="easydev-field">
             <span className="easydev-label">推理深度</span>
@@ -279,11 +289,6 @@ export function RoleCard({
                 <option value={dshCurrentRouteKey}>{`${rc.provider}/${rc.model}（当前配置）`}</option>
               )}
             </select>
-            {!isDshInherit && modelsReady && !dshCurrentRouteAuthorized && (
-              <span className="easydev-inline-note easydev-inline-note--warn">
-                当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。
-              </span>
-            )}
           </label>
           <label className="easydev-field">
             <span className="easydev-label">推理深度</span>
@@ -300,6 +305,11 @@ export function RoleCard({
             </select>
           </label>
         </>
+      )}
+      {cardNote && (
+        <p className={`easydev-inline-note${cardNote.warn ? ' easydev-inline-note--warn' : ''}`}>
+          {cardNote.text}
+        </p>
       )}
     </article>
   )

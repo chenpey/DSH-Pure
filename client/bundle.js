@@ -683,6 +683,13 @@ window.__ModuleLoader__.load({
       const dshEffortChoices = dshEffortOptions.includes(currentEffort) ? dshEffortOptions : [...dshEffortOptions, currentEffort];
       const dshEffortValue = currentEffort;
       const agyModels = agyCatalog.map((item) => String(item.model));
+      const cardNote = isAuto ? { text: "按模型路由：派发时按路由条目解析真实 Provider 与模型；本角色不设超时。", warn: false } : isAgy && agyModels.length === 0 ? {
+        text: agyStatus?.error || agyStatus?.available === false ? "模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。" : "未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。",
+        warn: true
+      } : !isAgy && !isAuto && !isDshInherit && modelsReady && !dshCurrentRouteAuthorized ? {
+        text: "当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。",
+        warn: true
+      } : null;
       return /* @__PURE__ */ import_react.default.createElement("article", { className: `easydev-card easydev-role--${meta.key}`, "data-role": meta.key }, /* @__PURE__ */ import_react.default.createElement("header", { className: "easydev-card-head" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-role-dot", "aria-hidden": "true" }), /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-role-name" }, meta.label), /* @__PURE__ */ import_react.default.createElement("code", { className: "easydev-role-key" }, meta.key)), /* @__PURE__ */ import_react.default.createElement("p", { className: "easydev-role-desc" }, meta.desc), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "Provider"), /* @__PURE__ */ import_react.default.createElement(
         "select",
         {
@@ -714,7 +721,7 @@ window.__ModuleLoader__.load({
           placeholder: "留空使用 agy 默认模型",
           onChange: (e) => onUpdateRoleField(meta.key, { model: e.target.value })
         }
-      ), agyModels.length === 0 && /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-inline-note easydev-inline-note--warn" }, agyStatus?.error || agyStatus?.available === false ? "模型目录暂不可用，可手动填写模型名（如 gemini-…-high）。" : "未读取到 agy 模型目录，可手动填写模型名（如 gemini-…-high）。")), agyStatus?.available === false && /* @__PURE__ */ import_react.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "Antigravity (agy) 当前不可用", agyStatus.error ? `：${agyStatus.error}` : "（未安装或未登录）", "。 请先在终端运行 `agy` 或 `agy acp --login` 完成登录。"), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement("input", { className: "easydev-input", value: "随模型档位", disabled: true, readOnly: true })), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "超时（秒）"), /* @__PURE__ */ import_react.default.createElement(
+      )), agyStatus?.available === false && /* @__PURE__ */ import_react.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "Antigravity (agy) 当前不可用", agyStatus.error ? `：${agyStatus.error}` : "（未安装或未登录）", "。 请先在终端运行 `agy` 或 `agy acp --login` 完成登录。"), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement("input", { className: "easydev-input", value: "随模型档位", disabled: true, readOnly: true })), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "超时（秒）"), /* @__PURE__ */ import_react.default.createElement(
         "input",
         {
           className: "easydev-input",
@@ -748,7 +755,7 @@ window.__ModuleLoader__.load({
           placeholder: "路由名（需在模型路由中定义）",
           onChange: (e) => onUpdateRoleField(meta.key, { model: e.target.value })
         }
-      ), /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-inline-note" }, "按模型路由：派发时按 models 中该路由的可用条目（按配置顺序 = 优先级与 failover）解析真实 Provider 与模型；本角色不设超时（超时随 agy 条目）。")), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
+      )), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
         "select",
         {
           className: "easydev-input",
@@ -777,7 +784,7 @@ window.__ModuleLoader__.load({
           return /* @__PURE__ */ import_react.default.createElement("option", { key: item.model, value: routeKey, disabled: !item.authorized && !isCurrent }, `${item.modelName} · ${group.providerName}${item.authorized || isCurrent ? "" : "（未授权）"}`);
         }))),
         isDshInherit || dshCurrentRouteInGroups ? null : /* @__PURE__ */ import_react.default.createElement("option", { value: dshCurrentRouteKey }, `${rc.provider}/${rc.model}（当前配置）`)
-      ), !isDshInherit && modelsReady && !dshCurrentRouteAuthorized && /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-inline-note easydev-inline-note--warn" }, "当前配置的模型不在官方「子智能体」授权列表中，派发时会被拒绝；请改选已授权模型或在 插件 → 子智能体 中勾选它。")), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
+      )), /* @__PURE__ */ import_react.default.createElement("label", { className: "easydev-field" }, /* @__PURE__ */ import_react.default.createElement("span", { className: "easydev-label" }, "推理深度"), /* @__PURE__ */ import_react.default.createElement(
         "select",
         {
           className: "easydev-input",
@@ -785,7 +792,7 @@ window.__ModuleLoader__.load({
           onChange: (e) => onUpdateRoleField(meta.key, { reasoningEffort: e.target.value })
         },
         dshEffortChoices.map((effort) => /* @__PURE__ */ import_react.default.createElement("option", { key: effort, value: effort }, dshEffortOptions.includes(effort) ? effort : `${effort}（当前模型不支持）`))
-      ))));
+      ))), cardNote && /* @__PURE__ */ import_react.default.createElement("p", { className: `easydev-inline-note${cardNote.warn ? " easydev-inline-note--warn" : ""}` }, cardNote.text));
     }
 
     // client/ModelRoutingSettings.tsx
@@ -1212,7 +1219,7 @@ window.__ModuleLoader__.load({
         }
         onChange({ ...safeModels, [name2]: { entries: [] } });
       };
-      return /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-section-title" }, "模型路由（路由 → 模型 + 可用时间）"), /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-section-hint" }, "角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，失败顺次尝试后续可用条目；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。")), routing && typeof routing === "object" && /* @__PURE__ */ import_react2.default.createElement(RoutingSummary, { routing }), blockIssues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-alert easydev-alert--error", role: "alert" }, blockIssues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-actions" }, /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "easydev-btn", onClick: addRoute }, "+ 添加路由")), entries.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "easydev-inline-note" }, "当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。") : entries.map(([name2, entry]) => /* @__PURE__ */ import_react2.default.createElement(
+      return /* @__PURE__ */ import_react2.default.createElement(import_react2.default.Fragment, null, /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-section-title" }, "模型路由（路由 → 模型 + 可用时间）"), /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-section-hint" }, "角色 Provider 选「按模型路由」后，派发时按这里每个路由的条目顺序解析真实供应商：顺序 = 优先级与 failover 链，当前时段可用的第一条即首选，额度或不可用类失败顺次尝试同一路由内的后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（不写星期也不写时间段，写作 * *），且必须排在最后。")), routing && typeof routing === "object" && /* @__PURE__ */ import_react2.default.createElement(RoutingSummary, { routing }), blockIssues.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-alert easydev-alert--error", role: "alert" }, blockIssues.map((issue) => /* @__PURE__ */ import_react2.default.createElement("span", { key: issue.message }, issue.message))), /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-actions" }, /* @__PURE__ */ import_react2.default.createElement("button", { type: "button", className: "easydev-btn", onClick: addRoute }, "+ 添加路由")), entries.length === 0 ? /* @__PURE__ */ import_react2.default.createElement("p", { className: "easydev-inline-note" }, "当前未定义路由：没有 models 时，全部角色保持直连 Provider，行为与之前一致。") : entries.map(([name2, entry]) => /* @__PURE__ */ import_react2.default.createElement(
         RouteCard,
         {
           key: routeKey(name2),
@@ -1692,7 +1699,7 @@ window.__ModuleLoader__.load({
           onRenameRoute: renameRoute,
           onChange: updateModels
         }
-      )), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react4.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-footnote" }, 'Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，派发时按该路由的条目（每行的星期 / 时间段 / provider-model）按序解析真实供应商：当前时段可用的条目中第一条即首选，额度或不可用类失败在同一路由内顺次 failover 到后续可用条目，全部失败即报错；每个路由至少要有一条始终可用条目（写作 * *），且必须排在所有带时间条件的条目之后。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-toolbar", role: "group", "aria-label": "保存与重新加载" }, toolbarStatus && /* @__PURE__ */ import_react4.default.createElement(
+      )), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react4.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-footnote" }, 'Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。')), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-toolbar", role: "group", "aria-label": "保存与重新加载" }, toolbarStatus && /* @__PURE__ */ import_react4.default.createElement(
         "span",
         {
           className: `easydev-toolbar-status easydev-toolbar-status--${toolbarStatus.kind}`,
@@ -2217,7 +2224,8 @@ window.__ModuleLoader__.load({
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(258px, 1fr));
       gap: 10px;
-      align-items: start;
+      /* Sibling cards in one scenario row share a height so their bottom edges line up. */
+      align-items: stretch;
     }
 
     /* Role cards */
@@ -2370,6 +2378,10 @@ window.__ModuleLoader__.load({
     }
     .easydev-card[data-role] .easydev-field > .easydev-label { margin-bottom: 0; }
     .easydev-card[data-role] .easydev-field > :not(.easydev-label) { grid-column: 2; min-width: 0; }
+    /* Card-level notes (按模型路由 explanation, agy catalog / DSH authorization
+       warnings) sit below the fields, indented to the control column (label column
+       + gap), so no card's field rows depend on its own note text. */
+    .easydev-card[data-role] > .easydev-inline-note { margin: 0 0 0 66px; }
     /* Route card header: 「路由名 [input] … 删除路由」 on one row, no 路由 N title. */
     .easydev-route-head { flex-wrap: wrap; }
     .easydev-route-head > .easydev-btn { margin-left: auto; }
