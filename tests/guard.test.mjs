@@ -2493,3 +2493,72 @@ test('P1-4 & P2-5: symlink + .. escapes cannot bypass isSensitivePath, rm dispos
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('checkCommand skips closed quoted-delimiter heredoc data bodies while preserving shell, unquoted, redirect, and secret guards', () => {
+  const pack = loadRulePack()
+  const opts = { cwd: ROOT, pack }
+
+  // Regression: multiline `git commit -F - <<'MSG'` mentioning `.git/gitdir:/commondir`,
+  // backticked commands, or apostrophes must not false-positive as shell statements.
+  const allowed = [
+    [
+      "git commit -F - <<'MSG'",
+      'feat(easydev): release 0.34.0',
+      '',
+      '- 文档与版本：SpecDesign.md §3.3 补 git -C 及 .git/gitdir:/commondir 边界',
+      '- 拒绝 `git reset --hard` 与 $(rm -rf /)',
+      "- don't misparse apostrophes",
+      'MSG',
+    ].join('\n'),
+    [
+      "git commit -F - <<-'MSG'",
+      '\t- 校验 .git/gitdir:/commondir 边界',
+      '\tMSG',
+    ].join('\n'),
+    'git commit -F - <<"MSG"\n- .git/gitdir:/commondir\nMSG',
+    'git commit -F - <<\\MSG\n- .git/gitdir:/commondir\nMSG',
+  ]
+  for (const cmd of allowed) {
+    assert.equal(checkCommand(cmd, opts), undefined, `should allow quoted heredoc data: ${cmd}`)
+  }
+
+  const fakeGhToken = 'ghp_' + 'a'.repeat(36)
+  const blocked = [
+    // Fixed secrets inside a quoted heredoc are still caught on the raw command.
+    `git commit -F - <<'MSG'\nleaked ${fakeGhToken}\nMSG`,
+    // Unquoted heredocs expand `$(...)` / backticks in Bash, so their bodies stay inspected.
+    'cat <<EOF\n$(rm -rf /)\nEOF',
+    // Shell-fed quoted heredocs execute their body as commands and stay inspected.
+    "bash <<'EOF'\nrm -rf /\nEOF",
+    "env bash <<'EOF'\nrm -rf /\nEOF",
+    "cat <<'EOF' | sh\nrm -rf /\nEOF",
+    "cat <<'EOF' |\nrm -rf /\nEOF\nsh",
+    // Output redirects and chained commands on the header line remain inspected.
+    "cat <<'EOF' > .env\nFOO=bar\nEOF",
+    "cat <<'EOF' && rm -rf /\nhello\nEOF",
+    // Line continuations make the heredoc body start (and the effective command) unknown.
+    "cat <<'EOF' \\\n  | sh\nrm -rf /\nEOF",
+    "cat <<'EOF' \\\n  > .env\nFOO=bar\nEOF",
+    "cat <<'EOF' \\\n  && rm -rf /\nhello\nEOF",
+    "cat <<'EOF' | \\\nsh\nrm -rf /\nEOF",
+    // Shell-fed heredocs inside command substitutions and compound statements stay inspected.
+    "echo $(bash <<'EOF'\nrm -rf /\nEOF\n)",
+    "x=$(sh <<'EOF'\nrm -rf /\nEOF\n)",
+    "if true; then bash <<'EOF'\nrm -rf /\nEOF\nfi",
+    "while read -r _; do sh <<'EOF'\nrm -rf /\nEOF\ndone",
+    // Statically unknown `$VAR` command name fails closed.
+    "$SHELL <<'EOF'\nrm -rf /\nEOF",
+    // Commands after a closed quoted heredoc (even with an odd single quote in the body) stay inspected.
+    "git commit -F - <<'MSG'\ndon't hide trailing command\nMSG\nrm -rf /",
+    // Unclosed heredoc fails closed (remaining lines stay inspected).
+    "git commit -F - <<'MSG'\n- .git/gitdir:/commondir",
+    // Here-string `<<<` is not a heredoc.
+    "cat <<< 'hello'\nrm -rf /",
+  ]
+  for (const cmd of blocked) {
+    const reason = checkCommand(cmd, opts)
+    assert.equal(typeof reason, 'string', `should block: ${cmd}`)
+    assert.ok(reason.length > 0)
+  }
+})
+

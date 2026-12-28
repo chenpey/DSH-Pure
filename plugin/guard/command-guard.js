@@ -610,6 +610,164 @@ function isSafeEnvPipe(stages, segIdx) {
   return m !== null && !ENV_SENSITIVE_NAME_RE.test(m[1])
 }
 
+function extractLineHeredocs(line, initialQuote) {
+  const heredocs = []
+  let quote = initialQuote
+  let atWordStart = quote === null
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (quote === "'") {
+      if (ch === "'") quote = null
+      continue
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < line.length) {
+        i++
+        continue
+      }
+      if (ch === '"') quote = null
+      continue
+    }
+    if (ch === '\\' && i + 1 < line.length) {
+      i++
+      atWordStart = false
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      atWordStart = false
+      continue
+    }
+    if (atWordStart && ch === '#') break
+    if (ch === '<' && line[i + 1] === '<') {
+      if (line[i + 2] === '<') {
+        i += 2
+        atWordStart = true
+        continue
+      }
+      let j = i + 2
+      let stripTabs = false
+      if (line[j] === '-') {
+        stripTabs = true
+        j++
+      }
+      while (j < line.length && (line[j] === ' ' || line[j] === '\t')) j++
+      let delim = ''
+      let quoted = false
+      let dq = null
+      while (j < line.length) {
+        const c = line[j]
+        if (dq === "'") {
+          if (c === "'") dq = null
+          else delim += c
+          j++
+          continue
+        }
+        if (dq === '"') {
+          if (c === '\\' && j + 1 < line.length && (line[j + 1] === '"' || line[j + 1] === '\\')) {
+            delim += line[j + 1]
+            j += 2
+            continue
+          }
+          if (c === '"') dq = null
+          else delim += c
+          j++
+          continue
+        }
+        if (c === ' ' || c === '\t' || ';|&()<>'.includes(c)) break
+        if (c === '\\' && j + 1 < line.length) {
+          quoted = true
+          delim += line[j + 1]
+          j += 2
+          continue
+        }
+        if (c === "'" || c === '"') {
+          quoted = true
+          dq = c
+          j++
+          continue
+        }
+        delim += c
+        j++
+      }
+      if (dq === null && delim.length > 0) {
+        heredocs.push({ delim, stripTabs, quoted })
+      }
+      i = j - 1
+      atWordStart = true
+      continue
+    }
+    atWordStart = /\s/u.test(ch) || ';|&()<>'.includes(ch)
+  }
+  return { heredocs, endQuote: quote }
+}
+
+/**
+ * Conservative whole-line scan: a heredoc header keeps its body whenever any word on the
+ * line names a shell target, including inside substitutions, compound-statement keywords
+ * (`then bash`, `do sh`), and function headers (`foo() { sh`), or when a plain `$VAR`
+ * expansion (e.g. `$SHELL <<'EOF'`) makes the invoked command statically unknown.
+ */
+function lineInvokesShell(line) {
+  if (/\$(?!\()/u.test(line)) return true
+  for (const token of tokenize(line)) {
+    for (const word of token.split(/[^A-Za-z0-9_./+-]+/u)) {
+      if (word.length > 0 && PIPE_SHELL_TARGETS.has(basename(word))) return true
+    }
+  }
+  return false
+}
+
+/**
+ * Strip closed quoted-delimiter heredoc data bodies (`<<'EOF'`, `<<"EOF"`,
+ * `<<-'EOF'`, `<<\EOF`) before statement/substitution parsing so multiline
+ * literals such as `git commit -F - <<'MSG'` are not misread as shell commands
+ * or paths. Unquoted heredocs, shell-fed heredocs, and unclosed heredocs keep
+ * their bodies (fail-closed), as do header lines that leave a quote string open
+ * or end with a continuation/operator character (`\`, `|`, `|&`, `&&`, `>`, `<`),
+ * where the heredoc body start position is not statically known; `findFixedSecret()`
+ * still scans the raw input.
+ */
+function stripQuotedHeredocBodies(command) {
+  if (!command.includes('<<') || !command.includes('\n')) return command
+  const lines = command.split(/\r?\n/u)
+  const out = []
+  let quote = null
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    const { heredocs, endQuote } = extractLineHeredocs(line, quote)
+    quote = endQuote
+    out.push(line)
+    if (heredocs.length === 0) continue
+    const keepAllBodies = endQuote !== null || lineInvokesShell(line) || /[\\|&<>]\s*$/u.test(line)
+    let cursor = i + 1
+    let aborted = false
+    for (const hd of heredocs) {
+      let closeIdx = -1
+      for (let k = cursor; k < lines.length; k++) {
+        const candidate = hd.stripTabs ? lines[k].replace(/^\t+/u, '') : lines[k]
+        if (candidate === hd.delim) {
+          closeIdx = k
+          break
+        }
+      }
+      if (closeIdx === -1) {
+        for (let k = cursor; k < lines.length; k++) out.push(lines[k])
+        cursor = lines.length
+        aborted = true
+        break
+      }
+      if (!hd.quoted || keepAllBodies) {
+        for (let k = cursor; k <= closeIdx; k++) out.push(lines[k])
+      }
+      cursor = closeIdx + 1
+    }
+    i = cursor - 1
+    if (aborted) break
+  }
+  return out.join('\n')
+}
+
 export function checkCommand(command, { cwd = process.cwd(), pack = undefined, platform = process.platform, depth = 0 } = {}) {
   if (typeof command !== 'string' || command.trim().length === 0) return undefined
   if (depth > MAX_CMD_DEPTH) return '命令嵌套过深，已阻断。'
@@ -628,13 +786,15 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
   const secretHit = findFixedSecret(command, activePack)
   if (secretHit) return `命令行包含疑似敏感凭据（${secretHit}），已阻断。`
 
+  const inspectable = stripQuotedHeredocBodies(command)
+
   // Nested substitutions (`$(...)`, backticks) run as real commands of their own.
-  for (const nested of collectCommandSubstitutions(command)) {
+  for (const nested of collectCommandSubstitutions(inspectable)) {
     const nestedError = checkCommand(nested, { cwd, pack: activePack, platform, depth: depth + 1 })
     if (nestedError) return nestedError
   }
 
-  const statements = splitOutsideQuotes(command, ['&&', '||', ';', '\n', '&'])
+  const statements = splitOutsideQuotes(inspectable, ['&&', '||', ';', '\n', '&'])
   for (const stmt of statements) {
     const stages = splitOutsideQuotes(stmt, ['|&', '|'])
     const stageBases = stages.map(s => unwrapCommand(tokenize(s)).base)

@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.1 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.34.0→0.34.1。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：命令护栏不再把引用定界符 heredoc 正文当作 shell 命令解析，修复 `git commit -F - <<'MSG'` 等误报；规则补充「修 A 致 B 回归、再修 B 致 A 回归」的同一冲突根因暂停口径。
+
+- **命令护栏**（`plugin/guard/command-guard.js`）：`checkCommand()` 在命令替换与语句拆分前，先由 `stripQuotedHeredocBodies()` 剥离闭合且定界符被引用（`<<'EOF'`、`<<"EOF"`、`<<-'EOF'`、`<<\EOF`）的 heredoc 正文，正文里的 `.git/gitdir:/commondir` 一类路径、反引号、`$(...)`、撇号不再被误读为 shell 命令；`findFixedSecret()` 仍扫原始输入。fail-closed 保留正文的情形：未引用定界符（`<<EOF`）与未闭合 heredoc；header 行任何位置出现 shell 目标词（`then bash`、`do sh`、`foo() { sh`、`/bin/sh`、`$(bash <<'EOF'`、`x=$(sh <<'EOF'`、反引号、`<(...)`）或未知 `$VAR` 展开（`$SHELL <<'EOF'`）；header 行以续行/运算符结尾（`\`、`|`、`|&`、`&&`、`>`、`<`）或仍处在未闭合引号串中；header 行上的重定向与链式命令；`<<<` here-string 不视为 heredoc。取舍：整行切词把独立词 `.`（`source` 内建）视为 shell 目标，`git -C . commit -F - <<'MSG'` 等仍保留正文（与 0.34.0 基线一致，fail-closed）；解释器命令（`python3`/`node` 等）与函数定义间接调用按文件头非目标未扩展。
+- **规则**（`rules/base.md`，同步 `rules/AGENTS.md`）：「同一问题累计修复 3 次未解必须暂停」后补充——修 A 致 B 回归、再修 B 致 A 回归计为同一冲突根因，满 2 个来回即暂停并列出冲突不变量。
+- **回归测试**（`tests/guard.test.mjs`）：新增 1 条 test（4 条 allowed + 20 条 blocked），覆盖四种引用定界符正文放行，以及固定凭据、未引用/未闭合 heredoc、shell-fed、行尾重定向与链式命令、4 类行尾续行、命令替换内 shell-fed、`then`/`do` 复合语句、`$SHELL`、闭合后尾随命令、`<<<` 的情形。
+- **文档**：`SpecDesign.md` §3.5 补充多行 heredoc 剥离与 fail-closed 边界及 `.` 取舍。
+- **独立审查**：`delegate_review`（agy `gemini-helium-high`）2 轮。首轮（standalone）报 2 P1 + 1 P2：行尾反斜杠续行、命令替换内 shell-fed heredoc、复合语句关键字/函数定义头导致的 fail-open；修复后复审（stage `dev`，含 HEAD→工作区完整 diff）approve、findings 0，3 项必关项均判定已关闭；审查为静态复核，主代理另行实测各构造（HEAD 全部拦截、修复后全部拦截且原 allowed 用例仍放行）。
+- **测试**：`npm test` 522 项全部通过；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过（`rules/AGENTS.md` 与合成结果一致）；`skills/easydev/tests/test_ledger.py` 7 项通过（本机 python3 无 pytest，按文件内置 stdlib runner 运行）。
+- **版本**：`package.json`（0.34.0→0.34.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.33.3→0.34.0。无破坏性变更（无工具移除、无配置 schema/RPC 契约变更；只读 shell 白名单放宽一项 `git -C <dir>`，同时把 `.git`/`gitdir:`/`commondir` 的仓库边界收紧到 cwd 内）：新增浏览器回归测试套件与 CI `browser-test` job，只读角色可放行 cwd 内的 `git -C <dir>`，规则与技能补充前端页面变更交付前的自动浏览器验证。

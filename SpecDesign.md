@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.34.0`
+- **版本**：`v0.34.1`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
@@ -176,6 +176,7 @@ EasyDev/
 
 - **纯 JS 护栏（`plugin/guard.js` + `plugin/guard/`）**：
   - `tools/pre-execute`：依次执行敏感路径（`.env`/凭据目录）拦截、写回护栏（`checkWritePayload`，阻断 `[REDACTED:<Rule>]` 计数增长、网关占位符与固定前缀密钥写入，始终启用）与 bash 启发式防呆/防卡死护栏（交互命令、无超时网络命令、破坏性操作等，受 `enableChecker` 控制）；不再包含旧 runner 脚本直启拦截。
+  - **多行 heredoc**：`checkCommand()` 在命令替换与语句拆分前剥离**闭合且定界符被引用**（`<<'EOF'`/`<<"EOF"`/`<<-'EOF'`/`<<\EOF`）的 heredoc 正文，避免 `git commit -F - <<'MSG'` 一类提交信息被误读为命令或路径；未引用定界符、header 行任何位置出现 shell 目标词（含 `$(bash <<'EOF'`、`then bash`、`do sh`、`foo() { sh`）、未知 `$VAR` 命令名（`$SHELL <<'EOF'`）、行尾续行/管道/重定向/未闭合引号串、未闭合 heredoc 与 `<<<` here-string 一律保留正文 fail-closed；`findFixedSecret()` 始终扫描原始输入。取舍：整行切词把独立词 `.`（`source` 内建）视为 shell 目标，故 `git -C . commit -F - <<'MSG'` 仍保留正文。
   - `tools/execute` & `tools/post-execute`：基于 `guards/redaction-rules.json` 对工具输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。
 - **Preset 参数（`cordis.patch.yml`）**：`agent-instructions.maxBytes: 65536`；`bash-sandbox`（`timeoutMs: 60000` / `maxTimeoutMs: 600000` / `maxSpillBytes: 1`）；`compaction-basic.thresholdRatio: 0.68`；`tool-result-pruner`（`thresholdChars: 8192` / `headChars: 4096` / `tailChars: 1024`）；`tool-policy.allow` 含官方基础工具、5 个委派工具、`easydev_get_config`、4 个统一 subagent-control 工具（`wait_agent`/`send_message`/`interrupt_agent`/`list_agents`）与 `cua_run_code`。
 
