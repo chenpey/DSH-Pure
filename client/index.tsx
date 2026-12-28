@@ -23,6 +23,7 @@ import type { HostSettingsRpcClient, EasyDevRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { ContextAuditPanel } from './ContextAuditPanel.tsx'
 import { AgyRunsPanel } from './AgyRunsPanel.tsx'
+import { TodoProgressPanel } from './TodoProgressPanel.tsx'
 import { EASYDEV_STYLES } from './styles.ts'
 import { getClientService } from './ctx-helper.ts'
 
@@ -71,6 +72,7 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
     listModels: (options?: { refresh?: boolean }) => invoke('models/list', options?.refresh ? { refresh: true } : {}),
     listAgyRuns: (sessionId: string) => invoke('agy/list', { sessionId }),
     cancelAgyRun: (sessionId: string, runId: string) => invoke('agy/cancel', { sessionId, runId }),
+    getTodo: (sessionId: string) => invoke('todo/get', { sessionId }),
     checkUpdate: (options?: { refresh?: boolean }) => invoke('update/check', options?.refresh ? { refresh: true } : {}),
   }
 }
@@ -189,6 +191,20 @@ function createAuditSection(ctx: any) {
   }
 }
 
+function createTodoSection(ctx: any) {
+  return function EasyDevTodoSection(props: { sessionId?: string }) {
+    const sessionId = props?.sessionId
+    const rpc = useMemo(() => createHostRpcClient(ctx), [ctx])
+
+    return (
+      <div className="easydev-root easydev-audit">
+        <style>{EASYDEV_STYLES}</style>
+        <TodoProgressPanel key={`todo:${sessionId ?? 'none'}`} rpc={rpc} sessionId={sessionId} />
+      </div>
+    )
+  }
+}
+
 function createAgySection(ctx: any) {
   return function EasyDevAgySection(props: { sessionId?: string }) {
     const sessionId = props?.sessionId
@@ -228,6 +244,15 @@ export function apply(ctx: any) {
       name: 'plugins.bundle.config',
       key: BUNDLE_ID,
     }, SettingsSection)
+  })
+  const TodoSection = createTodoSection(ctx)
+  slots.inject('conversation.session.panel.section', () => {
+    return slots.register({
+      name: 'conversation.session.panel.section',
+      id: 'easydev-todo',
+      order: 45,
+      label: () => '任务进度',
+    }, TodoSection)
   })
   const AuditSection = createAuditSection(ctx)
   slots.inject('conversation.session.panel.section', () => {

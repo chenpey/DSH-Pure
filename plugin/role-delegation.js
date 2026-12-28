@@ -4,7 +4,7 @@
  *
  * Three layers, deliberately separated:
  *  - `plugin/lib/delegation-boundary.js` — stateless boundary: role tables,
- *    argument validation, tool result envelopes and the 7 tool definitions;
+ *    argument validation, tool result envelopes and the 8 tool definitions;
  *  - `plugin/lib/dsh-subagent-provider.js` — DSH native subagent provider
  *    (`agent/created` truth table, `subagents.startActivation` dispatch);
  *  - `plugin/lib/agy-subagent-provider.js` — agy provider facade over the
@@ -32,8 +32,10 @@ import {
 import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
 import { createRouteBreaker } from './lib/route-breaker.js'
 import { registerAgyFeed } from './lib/agy-feeds.js'
+import { registerTodoFeed } from './lib/todo-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
+import { createTodoManager } from './lib/todo-manager.js'
 import { capturePreDevSnapshot, captureReviewDiffSnapshot, executeGitRead, isSafeSingleGitRef } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
 
@@ -159,6 +161,16 @@ export function createRoleDelegation(ctx, internals = {}) {
     clientFactory: internals.agyClientFactory,
     roleConfigFor,
     onRunSettled: onAgySettled,
+  })
+
+  const todoManager = createTodoManager({
+    getStore,
+    getActiveDshIds: () => new Set(getHandles().keys()),
+    getStartingDshIds: () => dsh.getStartingChildIds(),
+    getActiveAgyHandles: sessionId => new Map(
+      agy.listActiveHandles(sessionId).map(entry => [entry.runId, entry]),
+    ),
+    now,
   })
 
   const countActiveShards = async parentSessionId => {
@@ -645,6 +657,9 @@ export function createRoleDelegation(ctx, internals = {}) {
     dispatchRole,
     handleGetConfig,
     handleGitRead,
+    handleTodo: todoManager.handleTodo,
+    getTodoSnapshot: sessionId => todoManager.getSnapshot(sessionId),
+    getStartingDshIds: () => dsh.getStartingChildIds(),
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
     handleAgyContinue,
@@ -665,11 +680,14 @@ export function apply(ctx) {
   const delegation = createRoleDelegation(ctx)
   const tools = getService(ctx, 'tools')
   const disposers = []
-  // Preset realm owns the agy runs; the root-realm `/easydev` handler reads
-  // them through the shared `lib/agy-feeds.js` module instance.
+  // Preset realm owns the agy runs and session todos; the root-realm `/easydev`
+  // handler reads them through shared `lib/agy-feeds.js` and `lib/todo-feeds.js`.
   const disposeAgyFeed = registerAgyFeed({
     listRuns: sessionId => delegation.listAgyRuns(sessionId),
     cancelRun: (sessionId, runId) => delegation.cancelAgyRun(sessionId, runId),
+  })
+  const disposeTodoFeed = registerTodoFeed({
+    getSnapshot: sessionId => delegation.getTodoSnapshot(sessionId),
   })
 
   // Reconcile non-terminal agy rows left by a previous Host process (best-effort).
@@ -688,7 +706,7 @@ export function apply(ctx) {
   const disposeUnifiedControlContent = ctx.on('tools/post-execute', createUnifiedControlContentMiddleware())
   if (typeof disposeUnifiedControlContent === 'function') disposers.push(disposeUnifiedControlContent)
 
-  // Register the 7 tools: 5 role delegation tools + easydev_get_config + easydev_git_read
+  // Register the 8 tools: 5 role delegation tools + easydev_get_config + easydev_git_read + easydev_todo
   if (tools && typeof tools.register === 'function') {
     for (const definition of buildDelegationTools(delegation)) {
       disposers.push(tools.register(definition))
@@ -704,6 +722,7 @@ export function apply(ctx) {
   ctx.effect?.(() => () => {
     try { delegation.abortAgyRuns() } catch {}
     try { disposeAgyFeed() } catch {}
+    try { disposeTodoFeed() } catch {}
     for (const dispose of disposers) {
       try { if (typeof dispose === 'function') dispose() } catch {}
     }

@@ -2,6 +2,21 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.36.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.35.4→0.36.0。无破坏性变更（无工具移除、无配置 schema 破坏；`delegate_*` 的 `todoId` 为可选参数，`/easydev` 仅新增只读端点）：新增会话任务进度系统——主会话工具 `easydev_todo`、侧边栏「任务进度」面板与 `/easydev` `todo/get` 读时拼接，子代理运行记录支持可选 `todoId` 显式绑定并在面板实时聚合分片状态。
+
+- **主会话工具 `easydev_todo`**（`plugin/lib/delegation-boundary.js`、`plugin/role-delegation.js`、`plugin/policy.js`、`cordis.patch.yml`）：`init` / `add` / `update`（单条或批量原子）/ `get`；存在未完成任务时 `init` 默认拒绝覆盖（`TODO_REPLACE_REQUIRED`），`replace: true` 重建不重置 `nextSeq`。仅主会话（`OWN_TOOLS` 与 `tool-policy.allow` 加入，`ROLE_TOOL_ALLOWLISTS` 7 角色均不含，子代理不可见）。参数校验含 1..50 条上限、title 240 / note 500 字符、控制字符清洗、`status` 非法（含 `null`）拒绝、重复/未知 id 拒绝（`TODO_LIMIT_EXCEEDED` / `TODO_NOT_FOUND` / `TODO_ITEM_NOT_FOUND`）。
+- **存储与 GC**（`plugin/state-store.js`）：按 `todo-<sessionId>` 存入现有 `STORAGE_DOMAIN` KV 表，`withKeyLock` 内原子读改写并持久化 `version` / `updatedAt` / 单调 `nextSeq`；宿主 `sessionId` 含 `[a-zA-Z0-9_-]` 以外字符时自动编码为 `todo-h-<sha256 前 32 位>`（`todoStorageKey`，读写与 GC 同一映射）。`runLazyGc` 单独遍历 `todo-` 前缀：不设 7 天 TTL，经 24 小时冷启动保护窗（`TODO_GC_GRACE_MS`）后仅在 `isSessionPermanentlyDeleted` 确认会话永久删除时清理（归档可恢复会话永久保留），GC 取记录内 `rec.sessionId` 反推会话。
+- **读时拼接与 `todo/get`**（`plugin/lib/todo-manager.js`、`plugin/lib/todo-feeds.js`、`plugin/settings-rpc.js`）：直接读取 `subagent-` / `agy-` 存储记录，先过滤 `aborted`，再按 `todoId` 聚合 1 对多运行；`active` / `running` 记录结合活体句柄与 `startingChildIds` 核对（失联投影 `interrupted`）；`hasFailedRuns` 与派发顺序无关；`completed` 分片投影 `awaiting_review`（与任务验收 `done` 区分）；`in_progress` 且无在途分片超 10 分钟标 `stale`；标题/备注/错误码经 `guard/rules.js` 脱敏；owner-only 鉴权 + 多 feed 按注册序取首个非空快照，无 feed 时返回 `available:false` 空快照。
+- **`todoId` 显式绑定与生命周期**（`plugin/lib/agy-provider.js`、`plugin/lib/agy-subagent-provider.js`、`plugin/lib/dsh-subagent-provider.js`、`plugin/role-delegation.js`）：5 个 `delegate_*` 新增可选 `todoId`（`^[a-zA-Z0-9_-]{1,64}$`，非法 `INVALID_ARGS`），写入 `subagent-` / `agy-` 持久化记录；agy 续聊（`send_message` → `handleAgyContinue`）自动继承源运行 `todoId`；DSH 启动窗口以 `startingChildIds` + `try/finally` 覆盖 `reserveSubagent` 到 `handlesMap.set`，`CHILD_ID_MISMATCH` 等提前返回零残留；DSH settle 三条路径改为先落终态再 `finally` 删句柄（`handleWriteSets` 同步清理）。
+- **侧边栏「任务进度」面板**（`client/TodoProgressPanel.tsx`、`client/index.tsx`、`client/styles.ts`、`client/types.ts`，重生成 `client/bundle.js`）：注册 `conversation.session.panel.section`（id `easydev-todo`、order 45）；面板可见时每 5 秒轮询（页面隐藏暂停、切回立即刷新、空列表也持续轮询以便新清单自动出现），进度条与状态点带完整 aria，条目显示状态 pill、「含失败分片」/「可能未同步」标记与运行胶囊；RPC 失败单条 `role="alert"` 且保留上次快照，`available:false` 显示源不可用提示，支持手动刷新与切会话整体重置。
+- **规格与文档**（`SpecDesign.md`、`cordis.patch.yml`、`skills/easydev/SKILL.md`、`README.md`、`DETAIL.md`）：新增 §3.6 会话任务进度系统；§1 全景图与 §3.1 主会话工具面补 `easydev_todo`；§3.4 `/easydev` 端点枚举补 `todo/get`；§3.5 `tool-policy.allow` 补 `easydev_todo`；§2 目录树与工具计数 7→8；README/DETAIL 侧栏面板说明更新为三个面板（任务进度 / EasyDev 审计 / Agy 智能体）。
+- **测试**：新增 `tests/todo-progress.test.mjs`（13 项：工具隔离、CRUD 与 replace 守卫、nextSeq 跨重启单调、启动窗口零残留、双顺序 `hasFailedRuns`、aborted/interrupted/stale 投影、agy 续聊继承、RPC 鉴权/脱敏/多 feed 选择、GC 7 天与 24h 宽限、`status:null` 拒绝与哈希键精确公式、上限与非法 id 拒绝）；`tests/browser/ui.test.mjs` 新增 4 条 todo 面板用例（空面板 5s 轮询拾取、隐藏暂停/恢复即刷/切会话重置、running+stale 态与手动刷新、RPC 失败保留快照与 `available:false` 提示）；`tests/role-delegation.test.mjs` 注册工具数 7→8；`tests/client-contract.test.mjs` 同步 3 个 section 与 7 次 host RPC。
+- **独立审查**：`delegate_review`（stage `standalone`）3 轮 × 4 分片共 12 个独立实例；终审 4 分片全通过、无 P0–P2 确定缺陷；上轮残余非阻断项（文档枚举、哈希公式断言、校验分支/多 feed 单测、面板低频分支 E2E、`DETAIL.md`/`README.md` 校准）已在本版补齐；全量 `npm test` 顺带发现并修复既有新增用例一处随机失败（agy 续聊用例固定时钟致两轮 `createdAt` 相同、按随机 runId 排序，改为推进时钟）。
+- **测试结果**：`npm test` 543 项通过（`tests/todo-progress.test.mjs` 连续 5 次全绿）；`npm run test:browser` 15 项通过（本机 Google Chrome 实测）；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过。
+- **版本**：`package.json`（0.35.4→0.36.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.35.4 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.35.3→0.35.4。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：命令护栏在 Anti-hang 区块新增「无 `-F`/超时的 `grep -a` 二进制正则扫描」拦截，把原先要等 DSH 90s 超时（SIGTERM）的卡死命令变成执行前毫秒级拒绝。

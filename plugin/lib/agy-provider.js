@@ -590,9 +590,13 @@ export function createAgyProvider(options = {}) {
     const startedAt = now()
     const round = continueFrom ? (continueFrom.round ?? 1) + 1 : 1
     const continuedFrom = continueFrom ? continueFrom.runId : null
+    const todoId = continueFrom
+      ? (typeof continueFrom.todoId === 'string' && continueFrom.todoId.trim() !== '' ? continueFrom.todoId.trim() : null)
+      : (typeof args?.todoId === 'string' && args.todoId.trim() !== '' ? args.todoId.trim() : null)
     try {
       await store.reserveAgyRun({
         runId, parentSessionId, role, provider: 'agy', model, status: 'running', createdAt: startedAt,
+        ...(todoId ? { todoId } : {}),
         ...(round > 1 ? { round, continuedFrom } : {}),
         ...(preDevSnapshot ? { preDevSnapshot } : {}),
       })
@@ -639,6 +643,7 @@ export function createAgyProvider(options = {}) {
       // Continuation state: `acpSessionId` is what follow-up rounds resume, and
       // `round` / `continuedFrom` record which follow-up round this run is.
       writeSet: writeSet ?? null,
+      todoId,
       acpSessionId: null,
       round,
       continuedFrom,
@@ -1118,6 +1123,7 @@ export function createAgyProvider(options = {}) {
         effectThoughtLevel: handle.effectThoughtLevel,
         cwd: handle.cwd,
         writeSet: handle.writeSet,
+        ...(handle.todoId ? { todoId: handle.todoId } : {}),
         startedAt: handle.startedAt,
         elapsedSec: Math.max(0, Math.floor((nowMs - handle.startedAt) / 1000)),
         ...(handle.round > 1 ? { round: handle.round, continuedFrom: handle.continuedFrom } : {}),

@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.35.4`
+- **版本**：`v0.36.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
@@ -16,7 +16,7 @@ flowchart LR
 
     Root --> M1["唯一模式与零绕过"]
     M1 --> M1a["唯一可见预设 easydev"]
-    M1 --> M1b["5 角色委派 + easydev_get_config + 统一 subagent-control (DSH + agy)"]
+    M1 --> M1b["5 角色委派 + easydev_get_config + easydev_todo + 统一 subagent-control (DSH + agy)"]
     M1 --> M1c["engines.dsh >=0.3.0-rc.5"]
 
     Root --> M2["状态持久化与角色隔离"]
@@ -58,7 +58,7 @@ flowchart LR
     AuditUI <-->|"commands Remote (JSON-in-text)"| Cmds["Session Commands (commands.js, recordInput=false)"]
     Cmds <--> Svc2["easydev-service.js (model-catalog + audit-aggregator)"]
 
-    Dev --> Pure["唯一模式: easydev (5 角色委派 + easydev_get_config + 统一 subagent-control)"]
+    Dev --> Pure["唯一模式: easydev (5 角色委派 + easydev_get_config + easydev_todo + 统一 subagent-control)"]
     Pure -->|"局部单点改动"| Direct["主会话直出 (fs / fs-search / bash + 护栏)"]
     Pure -->|"delegate_scout / dev / design / review / research"| RoleDel["角色委派层 (role-delegation.js + unified-control.js)"]
 
@@ -92,19 +92,21 @@ EasyDev/
 │   ├── easydev-service.js             # Host 共享服务（组合 model-catalog + audit-aggregator）
 │   ├── commands.js                 # 注册 easydev-config / easydev-models / easydev-audit（JSON 信封）
 │   ├── settings-rpc.js             # Plugins 页 owner-only RPC（/easydev）
-│   ├── state-store.js              # 会话角色白名单与 agy 运行摘要存储（agy- 前缀）
-│   ├── role-delegation.js          # 统一路由 + 并发放行锁 + 7 工具注册 + 统一控制面中间件（边界/Provider 见 lib/）
+│   ├── state-store.js              # 会话角色白名单、agy 运行摘要与会话 Todo 存储（subagent- / agy- / todo- 前缀）
+│   ├── role-delegation.js          # 统一路由 + 并发放行锁 + 8 工具注册 + 统一控制面中间件（边界/Provider 见 lib/）
 │   ├── policy.js                   # 主会话工具白名单
 │   ├── guard.js & guard/           # 纯 JS 护栏（rules / path-guard / command-guard / write-guard / readonly-shell / result-guard）
 │   ├── ctx-service.js              # 可选服务访问器（ctx.get）
 │   ├── lib/prompts/                # agy 路径业务提示词模板与 JSON Schema（design / review / common）
-│   ├── lib/                        # shared / session-classifier / model-catalog / audit-aggregator / delegation-boundary / unified-control / dsh-subagent-provider / agy-subagent-provider / agy-provider / agy-acp-client / agy-permission / rules-sync-core / rules-compose
+│   ├── lib/                        # shared / session-classifier / model-catalog / audit-aggregator / delegation-boundary / unified-control / dsh-subagent-provider / agy-subagent-provider / agy-provider / agy-acp-client / agy-permission / agy-feeds / todo-feeds / todo-manager / rules-sync-core / rules-compose
 │   └── preset-locale/easydev/     # 预设中英文文案
 ├── client/                         # Web 客户端原生 React 组件（esbuild 编译生成 client/bundle.js）
-│   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡与会话侧栏审计
+│   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡与会话侧栏（任务进度 / 审计 / Agy 运行）
 │   ├── types.ts                    # RPC 接口类型（仅类型，隔离组件反向依赖）
 │   ├── RoleModelSettings.tsx       # 三场景 7 角色配置与工作流参数表单
 │   ├── RoleCard.tsx / SettingsStatusBanners.tsx / dsh-model-helpers.ts
+│   ├── TodoProgressPanel.tsx       # 会话任务进度只读侧栏面板（读时拼接子代理分片状态）
+│   ├── AgyRunsPanel.tsx            # 会话 Agy 运行侧栏面板
 │   ├── ContextAuditPanel.tsx       # 会话上下文与委派审计视图
 │   └── role-meta.ts / ctx-helper.ts / styles.ts / numeric-drafts.js / bundle.js
 ├── rules/                          # 规则源（base.md + profile-fullstack.md → AGENTS.md）
@@ -120,7 +122,7 @@ EasyDev/
 
 ### 3.1 角色委派、隔离与状态持久化
 
-1. **主会话工具面**：主会话仅暴露官方基础工具、5 个语义角色委派工具、只读配置查询工具 `easydev_get_config` 与统一子代理控制面 `@deepseek-ai/dsh-tool-subagent-control`（`send_message` / `list_agents` / `interrupt_agent` / `wait_agent`，经 `plugin/lib/unified-control.js` 的 `tools/execute` 中间件同时桥接 DSH 子代理与 `agy` 运行；不再单独暴露 `agy_wait` / `agy_cancel` / `agy_continue`）。只读 Git 检视工具 `easydev_git_read` 不在主会话工具面（`plugin/policy.js` 的 `OWN_TOOLS` 与 `cordis.patch.yml` 的 allow 均未包含，宿主策略会拒绝主会话调用），仅授予 `review` / `designReview` / `standaloneReview` 子代理（见下表）。这四个工具的 `value` 是宿主严格校验的输出对象（`additionalProperties: false`），EasyDev 只写入宿主声明字段（`wait_agent` 仅 `{ timedOut }`、`send_message` 仅 `{ messageId }`、`interrupt_agent` 仅 `{ accepted }`、`list_agents` 的 `{ running, limit, agents }` 且 `agents[].status` 取宿主枚举）；EasyDev 的 agy 载荷（`agyResults` / `runningAgy` / `pendingAgyResults`、续聊回执、取消细节）由 `createUnifiedControlContentMiddleware` 经 `tools/post-execute` 写入模型可见的 JSON 文本 `content`，`value` 违约会触发宿主 `ToolOutputError`（`INVALID_TOOL_OUTPUT`）使结果整体丢失。
+1. **主会话工具面**：主会话仅暴露官方基础工具、5 个语义角色委派工具、只读配置查询工具 `easydev_get_config`、会话任务进度工具 `easydev_todo` 与统一子代理控制面 `@deepseek-ai/dsh-tool-subagent-control`（`send_message` / `list_agents` / `interrupt_agent` / `wait_agent`，经 `plugin/lib/unified-control.js` 的 `tools/execute` 中间件同时桥接 DSH 子代理与 `agy` 运行；不再单独暴露 `agy_wait` / `agy_cancel` / `agy_continue`）。只读 Git 检视工具 `easydev_git_read` 不在主会话工具面（`plugin/policy.js` 的 `OWN_TOOLS` 与 `cordis.patch.yml` 的 allow 均未包含，宿主策略会拒绝主会话调用），仅授予 `review` / `designReview` / `standaloneReview` 子代理（见下表）。这四个工具的 `value` 是宿主严格校验的输出对象（`additionalProperties: false`），EasyDev 只写入宿主声明字段（`wait_agent` 仅 `{ timedOut }`、`send_message` 仅 `{ messageId }`、`interrupt_agent` 仅 `{ accepted }`、`list_agents` 的 `{ running, limit, agents }` 且 `agents[].status` 取宿主枚举）；EasyDev 的 agy 载荷（`agyResults` / `runningAgy` / `pendingAgyResults`、续聊回执、取消细节）由 `createUnifiedControlContentMiddleware` 经 `tools/post-execute` 写入模型可见的 JSON 文本 `content`，`value` 违约会触发宿主 `ToolOutputError`（`INVALID_TOOL_OUTPUT`）使结果整体丢失。
 
 下表「工具白名单」适用于 `provider !== 'agy'` 的 DSH 子代理路径（`tools.restrict`）；`provider === 'agy'` 时不走 DSH 子会话，而由 ACP `session/request_permission` 策略施加只读或开发写集/命令边界（见 §3.3）。7 个配置档均允许 `provider: 'agy'` 或 DSH provider（默认 `design`/`designReview`/`review`/`standaloneReview` 为 `'agy'`，其余为 `'inherit'`）。
 
@@ -168,7 +170,7 @@ EasyDev/
   - `provider !== "agy"`（DSH 子代理路径）：`{ provider, model, reasoningEffort }`，不含 `totalTimeoutSec`；`provider` 为 `'inherit'` 或合法 DSH provider id，`model` 为 `'inherit'` 或安全 slug，`reasoningEffort` 支持 `inherit|none|minimal|low|medium|high|xhigh|max`；非 inherit 模型路由在派发前经 Host `subagentModelSelection` 白名单预检。
   - `provider: "agy"`：`{ provider, model, reasoningEffort: "inherit", totalTimeoutSec }`（约束见 §3.3），推理档位随模型 slug 后缀传递。
   - **严格校验边界**：Cordis Loader `Schema.transform` 及所有写入路径（`normalizeEasyDevConfig`、`updateWithMeta`、`/easydev` `config/save`、`/easydev-config save`）统一走 `normalizeEasyDevConfig` 严格校验，遇未知或非法键直接抛 `TypeError` 拒绝；仅当损坏配置绕过 Schema 进入 `apply()` / `loader/volatile-update`（或宿主 `config.get()` 抛错）时，才告警并整体回退 `DEFAULT_CONFIG`。
-- **Plugins 页配置卡（`plugins.bundle.config`）**：通过 `plugin/settings-rpc.js` 在 `connection.rpc.handle('/easydev', ...)` 提供 owner-only RPC（`config/get`、`config/save`、`models/list`、`update/check` 与会话面板用的 `agy/list`、`agy/cancel`，请求上限 64 KiB、响应上限 512 KiB，不写会话日志）；其中 `update/check` 只是更新提醒——配置卡每次打开时调一次（不轮询、不随「重新加载」重复调），Host 进程内缓存 1 分钟（`refresh: true` 可绕过缓存并重取），比对 GitHub 上 `package.json` 的版本与本包版本，有新版本时在设置 tab 最顶部（模型与运行配置卡之上）横幅提示；检查失败静默降级（返回 `{ latest: null, hasUpdate: false, error }`，不弹错误横幅），不做任何更新动作（不调用 `pluginManager.updateBundle`，更新仍靠终端 `easydev-update`），也不写会话日志。`agy models` 只在持久缓存 `$DSH_HOME/cache/easydev/agy-models.json` 不存在/不可用时才执行；该缓存无有效期，唯一续期方式是 `models/list { refresh: true }`（设置卡「刷新模型列表」按钮，重探成功后重写缓存并重新拉取列表），进程内另有 30 秒内存复用仅用于减少重复读盘。`models/list` 并列返回 DSH 授权目录（`dshCatalog` / `dshAuthorized`）与 `agyCatalog`（`{ provider:'agy', providerName:'Antigravity (agy)', model, modelName }`）及 `agyStatus: { available, models, error }`，`agy` 模型不混入 DSH 授权目录；缓存只保存经校验的 slug 及其显示标签（`{ savedAt, models, entries }`，`entries` 为 `{ model, label }`，读取时复校验、去重、上限 500 条、标签最长 120 字符）。配置卡按「设计 / 开发 / 独立审查」三场景与辅助角色分组，Provider 下拉含 `inherit` / `auto` / `agy` / DSH provider；`provider === 'agy'` 时模型下拉取 `agyCatalog`（目录不可用时回退手填），推理档位显示「随模型档位」（`inherit`）并暴露 `totalTimeoutSec`（30..7200）。配置卡自上而下为「更新横幅（仅有新版本时，位于模型与运行配置卡之上）→ 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 独立审查三场景与辅助角色」；页面底部另有一条 `position: sticky` 的浮动操作条（`bottom` 吸附，含「有未保存的更改 / 已与 Host 同步」提示与「刷新模型列表 / 重新加载 / 保存更改」按钮，并以两行截断摘要就近镜像顶部告警——优先级同顶部横幅：错误 > 非法数字草稿 > 模型目录加载失败 > 保存结果提示，完整文案与重试入口仍在顶部 `SettingsStatusBanners`，摘要镜像对辅助技术 `aria-hidden` 以免重复播报；不放在 `.easydev-hero` 内，避免 hero 的 `overflow: hidden` 破坏吸附），改下方角色配置时无需滚回顶部即可保存。
+- **Plugins 页配置卡（`plugins.bundle.config`）**：通过 `plugin/settings-rpc.js` 在 `connection.rpc.handle('/easydev', ...)` 提供 owner-only RPC（`config/get`、`config/save`、`models/list`、`update/check` 与会话面板用的 `agy/list`、`agy/cancel`、任务进度面板用的 `todo/get`，请求上限 64 KiB、响应上限 512 KiB，不写会话日志）；其中 `update/check` 只是更新提醒——配置卡每次打开时调一次（不轮询、不随「重新加载」重复调），Host 进程内缓存 1 分钟（`refresh: true` 可绕过缓存并重取），比对 GitHub 上 `package.json` 的版本与本包版本，有新版本时在设置 tab 最顶部（模型与运行配置卡之上）横幅提示；检查失败静默降级（返回 `{ latest: null, hasUpdate: false, error }`，不弹错误横幅），不做任何更新动作（不调用 `pluginManager.updateBundle`，更新仍靠终端 `easydev-update`），也不写会话日志。`agy models` 只在持久缓存 `$DSH_HOME/cache/easydev/agy-models.json` 不存在/不可用时才执行；该缓存无有效期，唯一续期方式是 `models/list { refresh: true }`（设置卡「刷新模型列表」按钮，重探成功后重写缓存并重新拉取列表），进程内另有 30 秒内存复用仅用于减少重复读盘。`models/list` 并列返回 DSH 授权目录（`dshCatalog` / `dshAuthorized`）与 `agyCatalog`（`{ provider:'agy', providerName:'Antigravity (agy)', model, modelName }`）及 `agyStatus: { available, models, error }`，`agy` 模型不混入 DSH 授权目录；缓存只保存经校验的 slug 及其显示标签（`{ savedAt, models, entries }`，`entries` 为 `{ model, label }`，读取时复校验、去重、上限 500 条、标签最长 120 字符）。配置卡按「设计 / 开发 / 独立审查」三场景与辅助角色分组，Provider 下拉含 `inherit` / `auto` / `agy` / DSH provider；`provider === 'agy'` 时模型下拉取 `agyCatalog`（目录不可用时回退手填），推理档位显示「随模型档位」（`inherit`）并暴露 `totalTimeoutSec`（30..7200）。配置卡自上而下为「更新横幅（仅有新版本时，位于模型与运行配置卡之上）→ 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 独立审查三场景与辅助角色」；页面底部另有一条 `position: sticky` 的浮动操作条（`bottom` 吸附，含「有未保存的更改 / 已与 Host 同步」提示与「刷新模型列表 / 重新加载 / 保存更改」按钮，并以两行截断摘要就近镜像顶部告警——优先级同顶部横幅：错误 > 非法数字草稿 > 模型目录加载失败 > 保存结果提示，完整文案与重试入口仍在顶部 `SettingsStatusBanners`，摘要镜像对辅助技术 `aria-hidden` 以免重复播报；不放在 `.easydev-hero` 内，避免 hero 的 `overflow: hidden` 破坏吸附），改下方角色配置时无需滚回顶部即可保存。
 - **会话审计与命令（`plugin/commands.js`）**：注册 `easydev-config`、`easydev-models`、`easydev-audit`，全部设 `recordInput: false`、采用 `schemaVersion: 1` JSON 输入/输出信封，入参在 `JSON.parse` 前硬限 64 KiB UTF-8 字节、输出硬限 32 KiB（`easydev-models` 信封同 `models/list` 支持 `refresh: true` 强制重探，非布尔值报错）。会话面板仅在手动刷新时调用 `easydev-audit`（目标 ≤4 KiB）：优先读取 `ctx.sessionProjections`（回退 `ctx.tokenMeter`）统计启发式 token/上下文分布，以受限并发（4）读取子 Session 并释放 `SessionObservation` 租约（`byRole` 同步聚合子会话 `cachedInputTokens`/`cacheWriteTokens`，前端按 `cached / (input + cached + cacheWrite)` 展示主会话与子代理缓存命中率），输出最近 ≤12 条 `delegations` 摘要与 `hasDevWithoutReview` 告警；子代理会话返回 `session/agent-busy` 时由客户端映射为父会话查看提示。会话面板另注册只读「Agy 智能体」区块（`conversation.session.panel.section` id `easydev-agy`、order 55）：经同一 `/easydev` 通道的 `agy/list` 读取本会话在途与历史 `agy` 运行（在途取 `agyProvider.listActiveHandles()`，历史取 `easydevStateStore.listAgyRunsByParent`，最多 20 条、输出摘要 ≤400 字符，不外泄完整 `text` / `structured`；追问轮次带 `round` / `continuedFrom`，卡片里以「第 N 轮」徽标与「轮次」明细行展示），`agy/cancel` 复用 `handleAgyCancel` 的归属校验；由于 `easydevStateStore` / `easydevRoleDelegation` 隔离在 preset 域，preset 侧经 `plugin/lib/agy-feeds.js` 的模块级只读 feed 注册表把数据交给 root 域 handler；面板挂载且页面可见时恒定每 5 秒轮询（页面隐藏时暂停，切回可见立即刷新一次；不再以「有在途运行」作为轮询前提，否则空列表时新起的 agy 运行永远刷不出来），不写会话日志、不受子会话 `session/agent-busy` 限制。
 - **Web 客户端构建**：`client/index.tsx` 及兄弟模块经 `scripts/build-client.mjs`（esbuild）生成 `client/bundle.js`，由 `npm run check:client` 与 `npm test` 校验同步。
 
@@ -178,7 +180,20 @@ EasyDev/
   - `tools/pre-execute`：依次执行敏感路径（`.env`/凭据目录）拦截、写回护栏（`checkWritePayload`，阻断 `[REDACTED:<Rule>]` 计数增长、网关占位符与固定前缀密钥写入，始终启用）与 bash 启发式防呆/防卡死护栏（交互命令、无超时网络命令、无 `-F`/超时的 `grep -a` 二进制正则扫描、破坏性操作等，受 `enableChecker` 控制）；不再包含旧 runner 脚本直启拦截。
   - **多行 heredoc**：`checkCommand()` 在命令替换与语句拆分前剥离**闭合且定界符被引用**（`<<'EOF'`/`<<"EOF"`/`<<-'EOF'`/`<<\EOF`）的 heredoc 正文，避免 `git commit -F - <<'MSG'` 一类提交信息被误读为命令或路径；未引用定界符、header 行任何位置出现 shell 目标词（含 `$(bash <<'EOF'`、`then bash`、`do sh`、`foo() { sh`）、未知 `$VAR` 命令名（`$SHELL <<'EOF'`）、行尾续行/管道/重定向/未闭合引号串、未闭合 heredoc 与 `<<<` here-string 一律保留正文 fail-closed；`findFixedSecret()` 始终扫描原始输入。取舍：整行切词把独立词 `.`（`source` 内建）视为 shell 目标，故 `git -C . commit -F - <<'MSG'` 仍保留正文。
   - `tools/execute` & `tools/post-execute`：基于 `guards/redaction-rules.json` 对工具输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。
-- **Preset 参数（`cordis.patch.yml`）**：`agent-instructions.maxBytes: 65536`；`bash-sandbox`（`timeoutMs: 60000` / `maxTimeoutMs: 600000` / `maxSpillBytes: 1`）；`compaction-basic.thresholdRatio: 0.68`；`tool-result-pruner`（`thresholdChars: 8192` / `headChars: 4096` / `tailChars: 1024`）；`tool-policy.allow` 含官方基础工具、5 个委派工具、`easydev_get_config`、4 个统一 subagent-control 工具（`wait_agent`/`send_message`/`interrupt_agent`/`list_agents`）与 `cua_run_code`。
+- **Preset 参数（`cordis.patch.yml`）**：`agent-instructions.maxBytes: 65536`；`bash-sandbox`（`timeoutMs: 60000` / `maxTimeoutMs: 600000` / `maxSpillBytes: 1`）；`compaction-basic.thresholdRatio: 0.68`；`tool-result-pruner`（`thresholdChars: 8192` / `headChars: 4096` / `tailChars: 1024`）；`tool-policy.allow` 含官方基础工具、5 个委派工具、`easydev_get_config`、`easydev_todo`、4 个统一 subagent-control 工具（`wait_agent`/`send_message`/`interrupt_agent`/`list_agents`）与 `cua_run_code`。
+
+### 3.6 会话任务进度系统（`easydev_todo` 与读时拼接）
+
+为解决长上下文/压缩后模型漏更 Todo 及子代理状态与任务进度脱节的问题，EasyDev 在主会话提供轻量增量任务工具 `easydev_todo`，并在侧边栏通过读时拼接呈现实时分片状态（单一真相源，不在子代理回调里反写 Todo）：
+
+- **主会话工具面与白名单**：`easydev_todo` 仅暴露给主会话（同步加入 `cordis.patch.yml` `tool-policy.allow` 与 `plugin/policy.js` `OWN_TOOLS`；子代理经 `ROLE_TOOL_ALLOWLISTS` 隔离不可见），支持 `init` / `add` / `update`（单条或批量）/ `get`（上下文压缩后主动回读任务 ID 与状态）。当会话已存在未完成任务（`pending` / `in_progress` / `blocked`）时，`init` 默认拒绝覆盖（`TODO_REPLACE_REQUIRED`），须显式传入 `replace: true` 才允许重建。
+- **存储、单调 ID 与 GC（`plugin/state-store.js`）**：按 `todo-<sessionId>`（若宿主 `sessionId` 含 `[a-zA-Z0-9_-]` 以外字符则自动编码为 `todo-h-<sha256前32位>` 以满足存储键字符集约束）存入现有 `STORAGE_DOMAIN` KV 表，所有写入与 ID 分配（`t1`, `t2`…）在 `withKeyLock` 内原子完成，持久化 `version`、`updatedAt` 与单调递增的 `nextSeq`。`replace: true` 重建清单时**不重置 `nextSeq`**，防止重启或重建后 ID 回退导致历史分片的 `todoId` 错绑。`runLazyGc` 单独遍历 `todo-` 前缀，不设 7 天过期，经 24 小时冷启动保护窗（`TODO_GC_GRACE_MS`）后，仅在 `isSessionPermanentlyDeleted` 确认会话永久删除时清理（归档可恢复会话永久保留）。
+- **显式 `todoId` 绑定与读时拼接（`plugin/lib/todo-manager.js`）**：
+  - 5 个 `delegate_*` 工具支持可选显式 `todoId`（不做猜测式弱关联），分别写入 `subagent-` 与 `agy-` 持久化记录；`agy` 内存运行句柄同时持有 `todoId`，`handleAgyContinue` 发起续聊时自动继承源运行的 `todoId`。
+  - DSH 路径维护进程内 `startingChildIds`，并以 `try/finally` 覆盖从 `reserveSubagent` 到 `handlesMap.set` 的启动窗口，确保 `CHILD_ID_MISMATCH` 等提前返回路径不会残留「启动中」标记。
+  - `/easydev` 带外 RPC 的 `todo/get`（经 `plugin/lib/todo-feeds.js` 跨 realm 桥接至根域 `plugin/settings-rpc.js`）**直接读取 `subagent-` / `agy-` 存储记录**（不复用面向 Agy 面板的 `listRuns()`），先过滤 `status === 'aborted'`，再按 `todoId` 聚合 1 对多运行记录：DSH `active` 记录结合 `activeHandles` 与 `startingChildIds` 核对活体（均不在列即投影为 `interrupted`，避免 Host 重启后假“运行中”）；`agy` `running` 记录结合内存活跃句柄核对活体（不在列同样投影为 `interrupted`）。
+  - **状态推导与失败显式透出**：区分分片结束（`completed` → `awaiting_review` 待验收）与任务验收完成（`done`）。同一 `todoId` 并行多个分片时，主状态保留按最新 `createdAt` 推导的规则，但只要任意关联的非 `aborted` 分片处于失败态（`failed` / `timed_out` / `interrupted`），无论派发顺序如何，均稳定附带 `hasFailedRuns: true`（「含失败分片」标记）。
+  - **脱敏与侧栏面板（`client/TodoProgressPanel.tsx`）**：`todo/get` 返回的标题、备注与错误码经 `guard/rules.js` 脱敏；侧栏注册 `conversation.session.panel.section`（id `easydev-todo`，`order: 45`），空列表时仍保持页面可见期间每 5 秒轮询（隐藏暂停），对「`in_progress` + 无在途分片 + 超过 10 分钟未更新」标出可能未同步提示。
 
 ---
 

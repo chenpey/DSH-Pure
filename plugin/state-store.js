@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { getService } from './ctx-service.js'
 import { STORAGE_DOMAIN } from './lib/shared.js'
 /**
@@ -30,11 +31,20 @@ export const inject = ['storage']
 // DSH storage `UNIT_NAME_RE` is /^[a-z][a-z0-9_]*$/ — the domain name must use
 // underscores rather than the package-style hyphen (shared constant).
 export const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000
+export const TODO_GC_GRACE_MS = 24 * 60 * 60 * 1000
 
 // DSH per-record storage keys must be path-safe (/^[a-zA-Z0-9_-]+$/);
 // no colon (or other separator outside that set) may appear in the prefix.
 const SUBAGENT_PREFIX = 'subagent-'
 const AGY_PREFIX = 'agy-'
+const TODO_PREFIX = 'todo-'
+const SAFE_RECORD_KEY_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/u
+
+function todoStorageKey(sessionId) {
+  const trimmed = sessionId.trim()
+  if (SAFE_RECORD_KEY_SEGMENT_RE.test(trimmed)) return `${TODO_PREFIX}${trimmed}`
+  return `${TODO_PREFIX}h-${createHash('sha256').update(trimmed).digest('hex').slice(0, 32)}`
+}
 
 export const TERMINAL_AGY_STATUSES = Object.freeze(new Set([
   'completed', 'failed', 'canceled', 'timed_out', 'aborted',
@@ -319,6 +329,9 @@ export function createStateStore(ctx, options = {}) {
           normalizedWriteSetCwd = record.writeSetCwd.trim()
         }
         const ts = now()
+        const normalizedTodoId = typeof record.todoId === 'string' && record.todoId.trim().length > 0
+          ? record.todoId.trim()
+          : null
         const payload = {
           childId: record.childId,
           parentSessionId: record.parentSessionId ?? null,
@@ -329,6 +342,7 @@ export function createStateStore(ctx, options = {}) {
           allowedTools: [...(record.allowedTools ?? [])],
           writeSet: normalizedWriteSet,
           writeSetCwd: normalizedWriteSetCwd,
+          ...(normalizedTodoId ? { todoId: normalizedTodoId } : {}),
           ...(record.preDevSnapshot && typeof record.preDevSnapshot === 'object' ? { preDevSnapshot: record.preDevSnapshot } : {}),
           createdAt: ts,
           updatedAt: ts,
@@ -388,6 +402,9 @@ export function createStateStore(ctx, options = {}) {
         }
         const ts = now()
         const createdAt = Number.isFinite(record.createdAt) ? record.createdAt : ts
+        const normalizedTodoId = typeof record.todoId === 'string' && record.todoId.trim().length > 0
+          ? record.todoId.trim()
+          : null
         const payload = {
           runId: record.runId,
           parentSessionId: record.parentSessionId ?? null,
@@ -398,6 +415,7 @@ export function createStateStore(ctx, options = {}) {
           createdAt,
           updatedAt: ts,
           endedAt: null,
+          ...(normalizedTodoId ? { todoId: normalizedTodoId } : {}),
           ...(Number.isInteger(record.round) && record.round > 1
             ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
             : {}),
@@ -469,13 +487,38 @@ export function createStateStore(ctx, options = {}) {
       return { scanned, aborted }
     },
 
-    // --- Lazy 7-day GC ---
+    // --- Session Todo Records ---
+
+    async getTodoList(sessionId) {
+      if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return undefined
+      return readJson(todoStorageKey(sessionId))
+    },
+
+    async mutateTodoList(sessionId, mutator) {
+      if (typeof sessionId !== 'string' || sessionId.trim().length === 0) {
+        throw new TypeError('mutateTodoList requires a non-empty sessionId')
+      }
+      const key = todoStorageKey(sessionId)
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        const outcome = await mutator(existing)
+        if (!outcome || outcome.write !== true) {
+          return outcome?.result
+        }
+        const finalRecord = { ...outcome.record, updatedAt: outcome.record.updatedAt ?? now() }
+        await writeJson(key, finalRecord)
+        return outcome.result !== undefined ? outcome.result : finalRecord
+      })
+    },
+
+    // --- Lazy GC ---
 
     async runLazyGc({ force = false } = {}) {
       const ts = now()
-      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, agyRemoved: 0 }
+      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, agyRemoved: 0, todosRemoved: 0 }
       let subagentsRemoved = 0
       let agyRemoved = 0
+      let todosRemoved = 0
 
       // 1. Subagent records: NEVER delete active/completed records for live or
       // archived sessions. Only delete `aborted` records, or records whose session
@@ -525,8 +568,36 @@ export function createStateStore(ctx, options = {}) {
         }
       }
 
+      // 3. Todo records: NEVER expire on a 7-day TTL (archived sessions can be
+      // restored via unarchiveSession). Require a minimum 24h grace window so a
+      // freshly created or unpersisted live session is never wiped on a cold
+      // `sessionPersistence.stat` miss, then delete only once
+      // `isSessionPermanentlyDeleted` proves the session is permanently gone.
+      const todoKeys = await listKeys(TODO_PREFIX)
+      for (const key of todoKeys) {
+        try {
+          await withKeyLock(key, async () => {
+            const rec = await readJson(key)
+            if (!rec) return
+            const age = ts - (rec.updatedAt ?? rec.createdAt ?? 0)
+            if (age < TODO_GC_GRACE_MS) return
+            const sessionId = typeof rec.sessionId === 'string' && rec.sessionId.length > 0
+              ? rec.sessionId
+              : key.slice(TODO_PREFIX.length)
+            if (!sessionId) return
+            const isDeleted = await isSessionPermanentlyDeleted(ctx, sessionId)
+            if (isDeleted) {
+              await deleteKey(key)
+              todosRemoved++
+            }
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`easydev state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
       lastGcAt = ts
-      return { subagentsRemoved, agyRemoved }
+      return { subagentsRemoved, agyRemoved, todosRemoved }
     },
 
     /** Release the opened DSH domain (if any). Idempotent. */

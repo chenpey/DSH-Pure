@@ -14,6 +14,7 @@ export interface HostSettingsRpcClient {
   listModels(options?: { refresh?: boolean }): Promise<any>
   listAgyRuns(sessionId: string): Promise<AgyRunsSnapshot>
   cancelAgyRun(sessionId: string, runId: string): Promise<any>
+  getTodo(sessionId: string): Promise<TodoSnapshot>
   checkUpdate(options?: { refresh?: boolean }): Promise<UpdateCheckResult>
 }
 
@@ -92,6 +93,56 @@ export interface AgyRunsSnapshot {
   running: AgyRunningRow[]
   history: AgyHistoryRow[]
   truncated?: boolean
+}
+
+/** One bound subagent/agy run joined at read time for a todo item. */
+export interface TodoRunSummary {
+  id: string
+  provider: 'dsh_subagent' | 'agy' | string
+  role: string
+  status: string
+  round?: number
+  createdAt: number | null
+  endedAt: number | null
+  elapsedSec?: number
+  toolCallCount?: number
+  errorCode?: string | null
+}
+
+/** One todo item with read-time projected shard status. */
+export interface TodoItemView {
+  id: string
+  title: string
+  status: 'pending' | 'in_progress' | 'blocked' | 'done' | 'skipped'
+  note?: string
+  createdAt: number | null
+  updatedAt: number | null
+  displayState: 'pending' | 'in_progress' | 'running' | 'awaiting_review' | 'shard_failed' | 'blocked' | 'done' | 'skipped'
+  activeRunCount: number
+  hasFailedRuns: boolean
+  latestRunStatus: string | null
+  stale: boolean
+  runs: TodoRunSummary[]
+}
+
+/** `todo/get` value for one session; `available: false` means no feed is registered. */
+export interface TodoSnapshot {
+  sessionId: string
+  available: boolean
+  version: number
+  nextSeq: number
+  updatedAt: number | null
+  items: TodoItemView[]
+  summary: {
+    total: number
+    pending: number
+    inProgress: number
+    blocked: number
+    done: number
+    skipped: number
+    activeRuns: number
+    failedItems: number
+  }
 }
 
 /** Session-scoped command RPC face consumed by the Context Audit view. */

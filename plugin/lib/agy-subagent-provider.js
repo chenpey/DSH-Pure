@@ -113,7 +113,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
       agent,
       role,
       roleCfg,
-      args: { ...args, cwd: scope.cwd, specRef: scope.specRef },
+      args: { ...args, cwd: scope.cwd, specRef: scope.specRef, todoId: scope.todoId },
       promptText,
       mode,
       roleSlug: roleSlugFor(role),
@@ -139,6 +139,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     collectSettledRuns: (parentSessionId, maxBytes) => agy.collectSettledRuns(parentSessionId, maxBytes),
     waitAny: options => agy.waitAny(options),
     listRuns: parentSessionId => agy.listRuns(parentSessionId),
+    listActiveHandles: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId),
     cancelRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     countActive: parentSessionId => agy.listActiveHandles().filter(h => h.parentSessionId === parentSessionId).length,
     listActiveWriteSets: parentSessionId => agy.listActiveHandles()

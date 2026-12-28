@@ -504,3 +504,284 @@ test('agy runs panel: a slow older response never wipes a newer failure alert', 
     await harness.close()
   }
 })
+
+test('todo progress panel: idle panel picks up a newly initialized todo list within one 5s poll and renders failure badge', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=todo&session=session-A`)
+      await page.getByText('暂无任务清单').waitFor()
+      const callsBeforeInit = harness.getTodoCalls().length
+
+      harness.setTodoSnapshot('session-A', {
+        version: 1,
+        nextSeq: 3,
+        updatedAt: Date.now(),
+        items: [
+          {
+            id: 't1',
+            title: '完成后端核心实现',
+            status: 'done',
+            displayState: 'done',
+            note: '单测全绿',
+            updatedAt: Date.now(),
+            activeRunCount: 0,
+            latestRunStatus: 'completed',
+            hasFailedRuns: false,
+            stale: false,
+            runs: [],
+          },
+          {
+            id: 't2',
+            title: '并行开发与复审',
+            status: 'in_progress',
+            displayState: 'awaiting_review',
+            note: '',
+            updatedAt: Date.now(),
+            activeRunCount: 0,
+            latestRunStatus: 'completed',
+            hasFailedRuns: true,
+            stale: false,
+            runs: [
+              { id: 'c-fail', provider: 'dsh_subagent', role: 'dev', status: 'failed', createdAt: 1000, updatedAt: 2000, errorCode: 'boom' },
+              { id: 'c-ok', provider: 'agy', role: 'review', status: 'completed', createdAt: 3000, updatedAt: 4000, round: 2 },
+            ],
+          },
+        ],
+        summary: { total: 2, pending: 0, inProgress: 1, blocked: 0, done: 1, skipped: 0, activeRuns: 0, failedItems: 1 },
+      })
+
+      const pollResponse = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([pollResponse, page.clock.runFor(5100)])
+
+      await page.getByText('进度 1/2（50%）').waitFor()
+      const bar = page.getByRole('progressbar', { name: '任务完成进度' })
+      await bar.waitFor()
+      assert.equal(await bar.getAttribute('aria-valuenow'), '50')
+      await page.getByText('并行开发与复审').waitFor()
+      await page.getByText('含失败分片').waitFor()
+      assert.ok(harness.getTodoCalls().length > callsBeforeInit, 'empty todo panel must keep polling for newly initialized lists')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('todo progress panel: pauses polling while hidden, refreshes on return, and switches session cleanly', async () => {
+  const harness = await startHarness({
+    todos: {
+      'session-A': {
+        version: 1,
+        nextSeq: 2,
+        updatedAt: Date.now(),
+        items: [
+          {
+            id: 't1',
+            title: '会话 A 的任务',
+            status: 'in_progress',
+            displayState: 'in_progress',
+            note: '',
+            updatedAt: Date.now(),
+            activeRunCount: 0,
+            latestRunStatus: null,
+            hasFailedRuns: false,
+            stale: false,
+            runs: [],
+          },
+        ],
+        summary: { total: 1, pending: 0, inProgress: 1, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=todo&session=session-A`)
+      await page.getByText('会话 A 的任务').waitFor()
+
+      const setHidden = hidden => page.evaluate(value => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => value })
+        document.dispatchEvent(new Event('visibilitychange'))
+      }, hidden)
+
+      await setHidden(true)
+      const callsWhileHidden = harness.getTodoCalls().length
+      await page.clock.runFor(16000)
+      assert.equal(harness.getTodoCalls().length, callsWhileHidden, 'no todo/get poll may fire while hidden')
+
+      const resume = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([resume, setHidden(false)])
+      await page.clock.runFor(200)
+      assert.equal(harness.getTodoCalls().length, callsWhileHidden + 1, 'returning to the page refreshes todo immediately')
+
+      // Switch to session-B (empty todo list) and verify session-A items disappear.
+      const switchRes = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([switchRes, page.locator('[data-session="session-B"]').click()])
+      await page.getByText('暂无任务清单').waitFor()
+      assert.equal(await page.getByText('会话 A 的任务').count(), 0, 'previous session todo items must not leak after switching sessions')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('todo progress panel: renders running and stale states, and manual refresh re-fetches the snapshot', async () => {
+  const now = Date.now()
+  const harness = await startHarness({
+    todos: {
+      'session-A': {
+        version: 2,
+        nextSeq: 2,
+        updatedAt: now,
+        items: [
+          {
+            id: 't1',
+            title: '等待并行分片',
+            status: 'in_progress',
+            displayState: 'running',
+            note: '',
+            updatedAt: now,
+            activeRunCount: 1,
+            latestRunStatus: 'running',
+            hasFailedRuns: false,
+            stale: true,
+            runs: [
+              { id: 'run-2', provider: 'agy', role: 'dev', status: 'running', createdAt: now, updatedAt: now, round: 2 },
+            ],
+          },
+        ],
+        summary: { total: 1, pending: 0, inProgress: 1, blocked: 0, done: 0, skipped: 0, activeRuns: 1, failedItems: 0 },
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=todo&session=session-A`)
+      await page.getByText('等待并行分片').waitFor()
+      assert.equal(await page.getByRole('img', { name: '分片运行中' }).count(), 1)
+      assert.equal(await page.getByText('可能未同步').count(), 1)
+      assert.equal(await page.getByText('在途分片 1').count(), 1)
+      assert.equal(await page.getByText('开发 · agy · 运行中 · R2').count(), 1)
+      const callsBeforeRefresh = harness.getTodoCalls().length
+
+      harness.setTodoSnapshot('session-A', {
+        version: 3,
+        nextSeq: 2,
+        updatedAt: Date.now(),
+        items: [
+          {
+            id: 't1',
+            title: '分片通过验收',
+            status: 'done',
+            displayState: 'done',
+            note: '',
+            updatedAt: Date.now(),
+            activeRunCount: 0,
+            latestRunStatus: 'completed',
+            hasFailedRuns: false,
+            stale: false,
+            runs: [
+              { id: 'run-2', provider: 'agy', role: 'dev', status: 'completed', createdAt: now, updatedAt: now, round: 2 },
+            ],
+          },
+        ],
+        summary: { total: 1, pending: 0, inProgress: 0, blocked: 0, done: 1, skipped: 0, activeRuns: 0, failedItems: 0 },
+      })
+      const refreshResponse = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([refreshResponse, page.getByRole('button', { name: '刷新' }).click()])
+      await page.getByText('分片通过验收').waitFor()
+      assert.equal(harness.getTodoCalls().length, callsBeforeRefresh + 1, 'manual refresh must trigger exactly one extra todo/get')
+      const bar = page.getByRole('progressbar', { name: '任务完成进度' })
+      assert.equal(await bar.getAttribute('aria-valuenow'), '100')
+      assert.equal(await page.getByText('可能未同步').count(), 0)
+      assert.equal(await page.getByText('无在途分片').count(), 1)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('todo progress panel: surfaces RPC errors without dropping the snapshot and renders the source-unavailable state', async () => {
+  const harness = await startHarness({
+    todos: {
+      'session-A': {
+        version: 1,
+        nextSeq: 2,
+        updatedAt: Date.now(),
+        items: [
+          {
+            id: 't1',
+            title: '保留的任务',
+            status: 'in_progress',
+            displayState: 'in_progress',
+            note: '',
+            updatedAt: Date.now(),
+            activeRunCount: 0,
+            latestRunStatus: null,
+            hasFailedRuns: false,
+            stale: false,
+            runs: [],
+          },
+        ],
+        summary: { total: 1, pending: 0, inProgress: 1, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
+      },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=todo&session=session-A`)
+      await page.getByText('保留的任务').waitFor()
+
+      harness.setRpcFault(async method => {
+        if (method !== 'todo/get') return null
+        return { response: { ok: false, error: { code: 'easydev/request-failed', message: 'todo/get exploded' } } }
+      })
+      const failedCall = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([failedCall, page.getByRole('button', { name: '刷新' }).click()])
+      await page.getByRole('alert').getByText('todo/get exploded').waitFor()
+      assert.equal(await page.getByRole('alert').count(), 1)
+      assert.equal(await page.getByText('保留的任务').count(), 1, 'existing snapshot must stay visible after a failed refresh')
+
+      harness.setRpcFault(async method => {
+        if (method !== 'todo/get') return null
+        return {
+          response: {
+            ok: true,
+            value: {
+              sessionId: 'session-A',
+              available: false,
+              version: 0,
+              nextSeq: 1,
+              updatedAt: null,
+              items: [],
+              summary: { total: 0, pending: 0, inProgress: 0, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
+            },
+          },
+        }
+      })
+      const unavailableCall = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([unavailableCall, page.getByRole('button', { name: '刷新' }).click()])
+      await page.getByText('任务进度源不可用（预设未加载或正在重载）。').waitFor()
+      assert.equal(await page.getByRole('alert').count(), 0, 'a successful refresh clears the previous error alert')
+      assert.equal(await page.getByText('保留的任务').count(), 0)
+      assert.equal(await page.getByText('暂无任务清单').count(), 0, 'unavailable state must not fall through to the empty-list copy')
+    })
+  } finally {
+    await harness.close()
+  }
+})

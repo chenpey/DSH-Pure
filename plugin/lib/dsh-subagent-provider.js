@@ -64,6 +64,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // Child session id -> { id, writeSet, cwd }, cached at dispatch time
   // for O(1) parallel writeSet overlap checks.
   const handleWriteSets = new Map()
+  // Child session ids currently between `reserveSubagent` and `handlesMap.set`.
+  // Always cleared in `finally` so early returns (e.g. CHILD_ID_MISMATCH) never leak.
+  const startingChildIds = new Set()
   // Per-agent disposer for the writeSet pre-execute guard so re-entrant
   // `agent/created` calls replace rather than stack duplicate hooks.
   const writeSetDisposers = new WeakMap()
@@ -350,56 +353,13 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const writeSetCwd = scope.writeSet ? resolveRealWithTail(scope.cwd) : null
 
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
-    try {
-      await store.reserveSubagent({
-        childId,
-        parentSessionId,
-        role,
-        runner: 'dsh_subagent',
-        model,
-        allowedTools,
-        writeSet: scope.writeSet,
-        writeSetCwd,
-        preDevSnapshot: extra?.preDevSnapshot ?? null,
-      })
-    } catch (error) {
-      return makeToolError(
-        `Failed to persist role record before starting subagent: ${error instanceof Error ? error.message : String(error)}`,
-        'STORAGE_ERROR',
-      )
-    }
-
-    // 3. Start activation with delivery: "parent", do NOT await activation.result.
     let activation
+    let effectiveChildId = childId
+    startingChildIds.add(childId)
     try {
-      const agentOptions = buildDshAgentOptions(roleCfg)
-      const activationSignal = signal ?? new AbortController().signal
-      activation = await subagents.startActivation({
-        provider: 'spawn',
-        agentPreset: presetId,
-        childId,
-        name: agentName,
-        label,
-        prompt: [{ type: 'text', text: promptText }],
-        parent: agent,
-        delivery: 'parent',
-        signal: activationSignal,
-        cwd: scope.cwd,
-        ...(agentOptions ? { agentOptions } : {}),
-      })
-    } catch (error) {
-      try { await store.updateSubagentStatus(childId, 'aborted') } catch { /* best-effort rollback */ }
-      return makeToolError(
-        `Failed to start ${role} subagent: ${error instanceof Error ? error.message : String(error)}`,
-        'START_FAILED',
-      )
-    }
-
-    const effectiveChildId = activation?.childId ?? childId
-    if (effectiveChildId !== childId) {
       try {
         await store.reserveSubagent({
-          childId: effectiveChildId,
+          childId,
           parentSessionId,
           role,
           runner: 'dsh_subagent',
@@ -407,24 +367,77 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           allowedTools,
           writeSet: scope.writeSet,
           writeSetCwd,
+          ...(scope.todoId ? { todoId: scope.todoId } : {}),
+          preDevSnapshot: extra?.preDevSnapshot ?? null,
         })
-        await store.updateSubagentStatus(childId, 'aborted')
       } catch (error) {
-        const reason = `failed to reconcile mismatched childId ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`
-        ctx.logger?.warn?.(`easydev role-delegation: ${reason}`)
-        try { await activation?.dispose?.() } catch {}
-        try {
-          const subagentsSvc = getService(ctx, 'subagents')
-          if (subagentsSvc && typeof subagentsSvc.interrupt === 'function') {
-            subagentsSvc.interrupt(effectiveChildId, { kind: 'user' })
-          }
-        } catch {}
-        try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
-        return makeToolError(reason, 'CHILD_ID_MISMATCH')
+        return makeToolError(
+          `Failed to persist role record before starting subagent: ${error instanceof Error ? error.message : String(error)}`,
+          'STORAGE_ERROR',
+        )
       }
+
+      // 3. Start activation with delivery: "parent", do NOT await activation.result.
+      try {
+        const agentOptions = buildDshAgentOptions(roleCfg)
+        const activationSignal = signal ?? new AbortController().signal
+        activation = await subagents.startActivation({
+          provider: 'spawn',
+          agentPreset: presetId,
+          childId,
+          name: agentName,
+          label,
+          prompt: [{ type: 'text', text: promptText }],
+          parent: agent,
+          delivery: 'parent',
+          signal: activationSignal,
+          cwd: scope.cwd,
+          ...(agentOptions ? { agentOptions } : {}),
+        })
+      } catch (error) {
+        try { await store.updateSubagentStatus(childId, 'aborted') } catch { /* best-effort rollback */ }
+        return makeToolError(
+          `Failed to start ${role} subagent: ${error instanceof Error ? error.message : String(error)}`,
+          'START_FAILED',
+        )
+      }
+
+      effectiveChildId = activation?.childId ?? childId
+      if (effectiveChildId !== childId) {
+        startingChildIds.add(effectiveChildId)
+        try {
+          await store.reserveSubagent({
+            childId: effectiveChildId,
+            parentSessionId,
+            role,
+            runner: 'dsh_subagent',
+            model,
+            allowedTools,
+            writeSet: scope.writeSet,
+            writeSetCwd,
+            ...(scope.todoId ? { todoId: scope.todoId } : {}),
+          })
+          await store.updateSubagentStatus(childId, 'aborted')
+        } catch (error) {
+          const reason = `failed to reconcile mismatched childId ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`
+          ctx.logger?.warn?.(`easydev role-delegation: ${reason}`)
+          try { await activation?.dispose?.() } catch {}
+          try {
+            const subagentsSvc = getService(ctx, 'subagents')
+            if (subagentsSvc && typeof subagentsSvc.interrupt === 'function') {
+              subagentsSvc.interrupt(effectiveChildId, { kind: 'user' })
+            }
+          } catch {}
+          try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
+          return makeToolError(reason, 'CHILD_ID_MISMATCH')
+        }
+      }
+      const handlesMap = getHandles()
+      handlesMap.set(effectiveChildId, activation)
+    } finally {
+      startingChildIds.delete(childId)
+      if (effectiveChildId !== childId) startingChildIds.delete(effectiveChildId)
     }
-    const handlesMap = getHandles()
-    handlesMap.set(effectiveChildId, activation)
     if (typeof parentSessionId === 'string' && parentSessionId.length > 0) {
       handleParents.set(effectiveChildId, parentSessionId)
     }
@@ -440,31 +453,38 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     if (activation?.result && typeof activation.result.then === 'function') {
       activation.result.then(
         async childResult => {
-          getHandles().delete(effectiveChildId)
-          handleParents.delete(effectiveChildId)
-          handleWriteSets.delete(effectiveChildId)
           const stopReason = childResult?.stopReason
           const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
           try {
             await store.updateSubagentStatus(effectiveChildId, finalStatus, {
               ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
             })
-          } catch {}
+          } catch {} finally {
+            getHandles().delete(effectiveChildId)
+            handleParents.delete(effectiveChildId)
+            handleWriteSets.delete(effectiveChildId)
+          }
         },
         async () => {
-          getHandles().delete(effectiveChildId)
-          handleParents.delete(effectiveChildId)
-          handleWriteSets.delete(effectiveChildId)
-          try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
+          try {
+            await store.updateSubagentStatus(effectiveChildId, 'failed')
+          } catch {} finally {
+            getHandles().delete(effectiveChildId)
+            handleParents.delete(effectiveChildId)
+            handleWriteSets.delete(effectiveChildId)
+          }
         },
       )
     } else {
       // Without a settlement promise a handle would occupy a shard slot forever.
-      getHandles().delete(effectiveChildId)
-      handleParents.delete(effectiveChildId)
-      handleWriteSets.delete(effectiveChildId)
-      // Settlement unknown: do not count as a completed review in audit views.
-      try { await store.updateSubagentStatus(effectiveChildId, 'failed') } catch {}
+      // Settlement unknown: write failed before releasing handles so concurrent reads never flicker.
+      try {
+        await store.updateSubagentStatus(effectiveChildId, 'failed')
+      } catch {} finally {
+        getHandles().delete(effectiveChildId)
+        handleParents.delete(effectiveChildId)
+        handleWriteSets.delete(effectiveChildId)
+      }
     }
 
     store.runLazyGc().catch(() => {})
@@ -570,5 +590,5 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     return out
   }
 
-  return { onAgentCreated, dispatch, countActive, listActiveWriteSets }
+  return { onAgentCreated, dispatch, countActive, listActiveWriteSets, getStartingChildIds: () => new Set(startingChildIds) }
 }

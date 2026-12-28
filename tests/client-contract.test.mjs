@@ -92,8 +92,11 @@ test('client bundle registers the Plugins settings card and the session audit se
   exports.apply(ctx)
 
   const settingsRegistration = registrations.find(item => item.definition.name === 'plugins.bundle.config')
-  // The session panel slot is registered twice (audit + agy runs), so every
-  // lookup must key on `definition.id` rather than on the slot name.
+  // The session panel slot is registered three times (todo + audit + agy runs),
+  // so every lookup must key on `definition.id` rather than on the slot name.
+  const todoRegistration = registrations.find(
+    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-todo',
+  )
   const auditRegistration = registrations.find(
     item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev',
   )
@@ -103,9 +106,12 @@ test('client bundle registers the Plugins settings card and the session audit se
   assert.equal(settingsRegistration?.definition.key, '@local/easydev')
   assert.equal(
     registrations.filter(item => item.definition.name === 'conversation.session.panel.section').length,
-    2,
-    'the session panel registers exactly the audit and agy sections',
+    3,
+    'the session panel registers exactly the todo, audit, and agy sections',
   )
+  assert.equal(todoRegistration?.definition.id, 'easydev-todo')
+  assert.equal(todoRegistration?.definition.order, 45)
+  assert.equal(todoRegistration?.definition.label(), '任务进度')
   assert.equal(auditRegistration?.definition.id, 'easydev')
   assert.equal(auditRegistration?.definition.order, 50)
   assert.equal(auditRegistration?.definition.label(), 'EasyDev 审计')
@@ -133,7 +139,13 @@ test('client bundle registers the Plugins settings card and the session audit se
     endpoint: 'agy/cancel',
     payload: { sessionId: 'session-A', runId: 'run-1' },
   })
-  assert.equal(calls.filter(item => item.kind === 'host').length, 6)
+  const todo = await hostRpc.getTodo('session-A')
+  assert.deepEqual(todo, {
+    channel: '/easydev',
+    endpoint: 'todo/get',
+    payload: { sessionId: 'session-A' },
+  })
+  assert.equal(calls.filter(item => item.kind === 'host').length, 7)
   assert.equal(calls.filter(item => item.kind === 'command').length, 0)
 
   const failingHost = {

@@ -795,9 +795,10 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   services.set('easydevService', createEasyDevService(ctx))
   applyRoleDelegation(ctx)
 
-  assert.equal(registered.size, 7)
+  assert.equal(registered.size, 8)
   assert.ok(registered.has('easydev_get_config'), 'easydev_get_config must be registered alongside delegation tools')
   assert.ok(registered.has('easydev_git_read'), 'easydev_git_read must be registered alongside delegation tools')
+  assert.ok(registered.has('easydev_todo'), 'easydev_todo must be registered alongside delegation tools')
   for (const removed of ['agy_wait', 'agy_cancel', 'agy_continue']) {
     assert.equal(registered.has(removed), false, `${removed} must not be registered; unified onto DSH subagent-control`)
   }

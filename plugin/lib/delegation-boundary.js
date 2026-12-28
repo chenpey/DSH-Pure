@@ -3,7 +3,7 @@
  *
  * Everything here is pure: role tables, argument validation (workspace `cwd`,
  * `writeSet`, `specRef`), the discriminated role-config → DSH/Host option
- * mapping, tool result envelopes, and the 7 tool definitions. No service
+ * mapping, tool result envelopes, and the 8 tool definitions. No service
  * access, no locks, no handles — so both providers
  * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
@@ -260,13 +260,32 @@ export function findWriteSetConflicts(incomingPaths, incomingCwd, activeEntries)
  * check) at the position its existing contract requires — dsh checks the prompt
  * before this scope, agy checks it after.
  */
+export const TODO_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/u
+
+/**
+ * Validate an optional explicit `todoId` for delegation binding.
+ */
+export function normalizeTodoId(raw) {
+  if (raw === undefined || raw === null) return { ok: true, todoId: null }
+  if (typeof raw !== 'string') {
+    return { ok: false, reason: 'todoId must be a non-empty string matching /^[a-zA-Z0-9_-]{1,64}$/' }
+  }
+  const trimmed = raw.trim()
+  if (!TODO_ID_RE.test(trimmed)) {
+    return { ok: false, reason: 'todoId must be 1..64 characters of letters, digits, "_" or "-"' }
+  }
+  return { ok: true, todoId: trimmed }
+}
+
 export function resolveDelegationScope(agent, role, args) {
   const cwdResolution = resolveWorkspaceCwd(agent, args?.cwd)
   if (!cwdResolution.ok) return { ok: false, code: 'INVALID_CWD', reason: cwdResolution.reason }
   const writeSetResolution = role === 'dev' ? resolveWriteSet(cwdResolution.cwd, args?.writeSet) : { ok: true, paths: null }
   if (!writeSetResolution.ok) return { ok: false, code: 'INVALID_ARGS', reason: writeSetResolution.reason }
+  const todoIdResolution = normalizeTodoId(args?.todoId)
+  if (!todoIdResolution.ok) return { ok: false, code: 'INVALID_ARGS', reason: todoIdResolution.reason }
   const specRef = (REVIEW_ROLES.has(role) || role === 'dev') ? normalizeSpecRef(args?.specRef) : ''
-  return { ok: true, cwd: cwdResolution.cwd, writeSet: writeSetResolution.paths, specRef }
+  return { ok: true, cwd: cwdResolution.cwd, writeSet: writeSetResolution.paths, specRef, todoId: todoIdResolution.todoId }
 }
 
 /**
@@ -314,8 +333,8 @@ export function canonicalToolValue(result) {
 }
 
 /**
- * Build the 7 `tools.register()` definitions (5 role tools + easydev_get_config
- * + easydev_git_read).
+ * Build the 8 `tools.register()` definitions (5 role tools + easydev_get_config
+ * + easydev_git_read + easydev_todo).
  * Subagent lifecycle control (`wait_agent` / `send_message` / `interrupt_agent` /
  * `list_agents`) is unified across DSH and agy via `unified-control.js`.
  * Pure envelope construction: every `execute` forwards to the injected
@@ -332,6 +351,10 @@ export function buildDelegationTools(delegation) {
       name: {
         type: 'string',
         description: 'Optional agent name: 1-32 lower-case letters, digits or hyphens, letter first; "lead" reserved.',
+      },
+      todoId: {
+        type: 'string',
+        description: 'Optional explicit easydev_todo item id (e.g. "t1") to associate this delegated run with in the session progress panel.',
       },
     }
     if (role === 'design' || role === 'review') {
@@ -467,6 +490,65 @@ export function buildDelegationTools(delegation) {
     output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
     execute: async (args, execCtx) => canonicalToolValue(
       await delegation.handleGitRead(execCtx?.agent, args),
+    ),
+  })
+
+  definitions.push({
+    name: 'easydev_todo',
+    description: 'Manage the session-scoped development todo list (init / add / update / get). Use init for >=3-step tasks, update incrementally (single or batch) as work progresses, get after compaction to recover task IDs, and pass todoId to delegate_* tools to link subagent runs.',
+    parameters: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: {
+          type: 'string',
+          enum: ['init', 'add', 'update', 'get'],
+          description: 'Todo operation: init (create/replace list), add (append items), update (batch or single patch), or get (read current list).',
+        },
+        replace: {
+          type: 'boolean',
+          description: 'For init: must be true to replace an existing list that still has open tasks (never resets task ID sequence).',
+        },
+        items: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['title'],
+            properties: {
+              title: { type: 'string', description: 'Concise task title (1..240 chars).' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
+              note: { type: 'string', description: 'Optional 1-line note or evidence (<=500 chars).' },
+            },
+          },
+          description: 'For init / add: list of tasks to create or append.',
+        },
+        updates: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['id'],
+            properties: {
+              id: { type: 'string', description: 'Target task id (e.g. "t1").' },
+              status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
+              title: { type: 'string' },
+              note: { type: 'string' },
+            },
+          },
+          description: 'For update: batch of item patches.',
+        },
+        id: { type: 'string', description: 'Shorthand for single-item update: target task id.' },
+        title: { type: 'string', description: 'Shorthand for single-item add/update: task title.' },
+        status: {
+          type: 'string',
+          enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'],
+          description: 'Shorthand for single-item add/update: task status.',
+        },
+        note: { type: 'string', description: 'Shorthand for single-item add/update: 1-line note/evidence.' },
+      },
+    },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
+    execute: async (args, execCtx) => canonicalToolValue(
+      await delegation.handleTodo(execCtx?.agent, args),
     ),
   })
 

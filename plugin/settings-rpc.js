@@ -18,6 +18,7 @@
  * here and again by `easydevConfig` before reaching storage.
  */
 import { listAgyFeeds } from './lib/agy-feeds.js'
+import { listTodoFeeds } from './lib/todo-feeds.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 import { buildRoutingSummary } from './lib/model-router.js'
 import { createUpdateChecker } from './lib/update-check.js'
@@ -167,6 +168,43 @@ export function createSettingsRpcHandler(service) {
           return failure('easydev/not-found', `未找到 agy 运行：${payload.runId}`)
         }
         value = canceled
+      } else if (method === 'todo/get') {
+        if (!isPlainObject(payload) || !isAgyId(payload.sessionId)) {
+          return failure('easydev/invalid-args', 'todo/get requires payload.sessionId to be a non-empty string')
+        }
+        const sessionId = payload.sessionId
+        const feeds = listTodoFeeds()
+        if (feeds.length === 0) {
+          value = {
+            sessionId,
+            available: false,
+            version: 0,
+            nextSeq: 1,
+            updatedAt: null,
+            items: [],
+            summary: {
+              total: 0,
+              pending: 0,
+              inProgress: 0,
+              blocked: 0,
+              done: 0,
+              skipped: 0,
+              activeRuns: 0,
+              failedItems: 0,
+            },
+          }
+        } else {
+          let chosen = null
+          for (const feed of feeds) {
+            const snapshot = await feed.getSnapshot(sessionId)
+            if (!chosen) chosen = snapshot
+            if ((snapshot?.items?.length ?? 0) > 0 || (snapshot?.version ?? 0) > 0) {
+              chosen = snapshot
+              break
+            }
+          }
+          value = { ...chosen, available: true }
+        }
       } else {
         return failure('easydev/unknown-method', `Unknown EasyDev settings method: ${String(method)}`)
       }

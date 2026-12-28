@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { normalizeEasyDevConfig } from '../../plugin/config.js'
 import { createModelCatalog } from '../../plugin/lib/model-catalog.js'
 import { registerAgyFeed } from '../../plugin/lib/agy-feeds.js'
+import { registerTodoFeed } from '../../plugin/lib/todo-feeds.js'
 import { createSettingsRpcHandler } from '../../plugin/settings-rpc.js'
 
 const BROWSER_DIR = dirname(fileURLToPath(import.meta.url))
@@ -53,7 +54,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 #root{max-width:960px;margin:0 auto;padding:16px}
 </style></head><body>
 <nav class="bar">
-  <button data-panel="settings">设置页</button><button data-panel="audit">上下文审计</button><button data-panel="agy">Agy 运行</button>
+  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="audit">上下文审计</button><button data-panel="agy">Agy 运行</button>
   <span style="margin-left:auto">会话:</span><button data-session="session-A">session-A</button><button data-session="session-B">session-B</button>
 </nav><main id="root"></main>
 <script src="/react-shim.js"></script>
@@ -63,7 +64,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 const React=window.__EASYDEV_REACT__,{createRoot}=window.__EASYDEV_REACT_DOM__,slotsMap=new Map();
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());
 const ctx={
-  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev'?'audit':'agy');slotsMap.set(k,Comp);return()=>slotsMap.delete(k)}},
+  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev-todo'?'todo':(def.id==='easydev'?'audit':'agy'));slotsMap.set(k,Comp);return()=>slotsMap.delete(k)}},
   connection:{rpc:{call:(channel,method,payload)=>post('/rpc',{channel,method,payload})}},
   remote:{commands:{execute:(sessionId,line)=>post('/command',{sessionId,line})}},
 };
@@ -85,11 +86,21 @@ async function readJson(req) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
 }
 
-export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS, agyRuns = {}, update = {} } = {}) {
+const EMPTY_TODO_SNAPSHOT = Object.freeze({
+  version: 0,
+  nextSeq: 1,
+  updatedAt: null,
+  items: [],
+  summary: { total: 0, pending: 0, inProgress: 0, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
+})
+
+export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS, agyRuns = {}, todos = {}, update = {} } = {}) {
   let config = normalizeEasyDevConfig(initialConfig)
   const auditMap = new Map(Object.entries(structuredClone(audits)))
   const agyState = new Map(Object.entries(structuredClone(agyRuns)))
+  const todoState = new Map(Object.entries(structuredClone(todos)))
   const agyListCalls = []
+  const todoGetCalls = []
   let rpcFault = null
 
   const fakeCtx = {
@@ -117,6 +128,12 @@ export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS
       const [row] = entry.running.splice(idx, 1)
       entry.history.unshift({ ...row, status: 'canceled', createdAt: row.startedAt, endedAt: Date.now(), durationMs: 1000, errorCode: null, outputSummary: '' })
       return { runId, status: 'canceled', terminal: true, canceled: true }
+    },
+  })
+  const disposeTodoFeed = registerTodoFeed({
+    async getSnapshot(sessionId) {
+      todoGetCalls.push(sessionId)
+      return structuredClone(todoState.get(sessionId) ?? EMPTY_TODO_SNAPSHOT)
     },
   })
 
@@ -150,12 +167,17 @@ export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS
     url: `${'http:'}//${LOOPBACK}:${port}`,
     getConfig: () => structuredClone(config),
     getAgyListCalls: () => [...agyListCalls],
+    getTodoCalls: () => [...todoGetCalls],
     setAgyRuns: (sessionId, snapshot) => {
       if (snapshot === undefined) agyState.delete(sessionId)
       else agyState.set(sessionId, structuredClone(snapshot))
     },
+    setTodoSnapshot: (sessionId, snapshot) => {
+      if (snapshot === undefined) todoState.delete(sessionId)
+      else todoState.set(sessionId, structuredClone(snapshot))
+    },
     setRpcFault: fn => { rpcFault = fn },
-    async close() { disposeFeed(); await new Promise(r => server.close(r)) },
+    async close() { disposeFeed(); disposeTodoFeed(); await new Promise(r => server.close(r)) },
   }
 }
 
