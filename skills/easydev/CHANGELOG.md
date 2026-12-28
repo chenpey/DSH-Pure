@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.35.4 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.35.3→0.35.4。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：命令护栏在 Anti-hang 区块新增「无 `-F`/超时的 `grep -a` 二进制正则扫描」拦截，把原先要等 DSH 90s 超时（SIGTERM）的卡死命令变成执行前毫秒级拒绝。
+
+- **命令护栏**（`plugin/guard/command-guard.js`）：新增 `checkBinaryRegexGrep(base, args, hasTimeout)`，接在 `checkNetworkTimeout` 之后；`base` 为 `grep`/`egrep`，带 `-a`/`--text`（短簇或长选项）、未带 `-F`/`--fixed-strings` 且 `!hasTimeout` 时拦截，报错文案主推只读/可写两 lane 通用的 `-F` / `--fixed-strings`，并注明写权限侧可加外层 `timeout 15`。扫描先 `stripRedirects`、遇 `--` 停扫；`-e/-f/-A/-B/-C/-m/-d/-D` 与带值长选项（含 `--group-separator`）按值感知跳过，不误拦 `grep -eapple file`、`grep -fa patterns.txt file`、`grep -A2 foo file` 等；`shortcut:` 注释记录残余边界（无 `-a` 的大二进制扫描、无 `-a` 的 `--binary-files=text`、`ggrep`/`gegrep`、`rg -a`、`git grep -a`、`xargs grep -a`、`grep -r`、`sed`/`awk`/`perl` 正则）。
+- **测试**（`tests/guard.test.mjs`）：`pure-JS checkCommand enforces anti-hang rules` 新增 16 条应拦（原报错整条管道、`grep -aoE`、`egrep -a --text`、`grep --text`、`cat bin | grep -a`、`LC_ALL=C`/`env`/`bash -c`、`command grep -a`、`-- -F`、`-e -F`、`-m 12`/`-m12`、`-ra`、`--regexp=foo`、`--group-separator -F`）与 19 条应放行（`-a -F`、`-aF`、`-F -a`、`egrep -F -a`、`--fixed-strings`、`--group-separator=X -F`、`timeout 15`/`gtimeout 15`/`timeout -k 5 15`，以及 `-eapple`、`-fa`、`-A2`、`-dread`、`-e -a`、`--regexp -a`、`-e PAT -F`、`--text -e -a -F`、`-rn`、普通 `grep ERROR` 等防误伤用例）。
+- **文档**（`SpecDesign.md`）：§3.5 护栏能力清单补入「无 `-F`/超时的 `grep -a` 二进制正则扫描」。
+- **独立审查**：`delegate_review`（stage `dev`）结论 approve with findings，无阻断缺陷；建议项（`--group-separator=X` 放行用例、`-m12` 附着值拦截用例）已在本版补齐。
+- **测试**：`node --test tests/guard.test.mjs` 107 项通过；`npm run check:client` 与 `node scripts/compose-rules.mjs --check` 通过；`npm test` 530 项中 529 项通过，唯一失败 `tests/role-delegation.test.mjs:798`（`registered.size` 8 !== 7）由另一会话在途的 todo 工具注册所致，与本次改动无关、未在本提交内修改。
+- **版本**：`package.json`（0.35.3→0.35.4）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.35.3 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.35.2→0.35.3。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：EasyDev 设置 tab 的「有新版本」更新提示移到设置 tab 最顶部（「模型与运行配置」卡之上），其余状态横幅与底部浮动操作条的摘要逻辑不变。

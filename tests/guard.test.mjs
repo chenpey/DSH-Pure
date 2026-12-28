@@ -132,6 +132,59 @@ test('pure-JS checkCommand enforces anti-hang rules', () => {
   // Truncated pipeline stage
   assert.ok(checkCommand('git log | grep fix </dev/null', opts))
   assert.equal(checkCommand('git log </dev/null | grep fix', opts), undefined)
+
+  // Binary-text regex grep (`grep -a` / `egrep -a` without `-F` or outer timeout)
+  const blockedGrep = [
+    'cd /tmp && grep -a -o -E ".{100}var\\(--dsw-alias-link\\).{60}" "/Applications/DeepSeek Harness.app/Contents/Resources/app.asar" 2>/dev/null | head -12',
+    'grep -aoE "foo" app.asar',
+    'egrep -a --text "foo" app.asar',
+    'grep --text "foo" app.asar',
+    'cat bin | grep -a "foo"',
+    'LC_ALL=C grep -a "foo" app.asar',
+    'env grep -a "foo" app.asar',
+    'bash -c "grep -a foo app.asar"',
+    'grep -a -- -F app.asar',
+    'grep -a -e -F app.asar',
+    'grep -a -m 12 "foo" app.asar',
+    'grep -a -m12 "foo" app.asar',
+    'grep -a --regexp=foo app.asar',
+    'grep -ra foo .',
+    'command grep -a foo app.asar',
+    'grep -a --group-separator -F foo app.asar',
+  ]
+  for (const cmd of blockedGrep) {
+    const reason = checkCommand(cmd, opts)
+    assert.equal(typeof reason, 'string', `should block binary regex grep: ${cmd}`)
+    assert.match(reason, /-F/)
+  }
+
+  const allowedGrep = [
+    'grep -a -F "foo" app.asar',
+    'grep -aF "foo" app.asar',
+    'grep -F -a "foo" app.asar',
+    'egrep -F -a "foo" app.asar',
+    'grep -a --fixed-strings "foo" app.asar',
+    // `=` form carries its own value, so `-F` after it is still a real flag
+    'grep -a --group-separator=X -F "foo" app.asar',
+    'timeout 15 grep -a -E "foo" app.asar',
+    'gtimeout 15 grep -a -E "foo" app.asar',
+    'timeout -k 5 15 grep -a -E "foo" app.asar',
+    // Value-aware short-flag & long-flag scanning: must not false-positive
+    'grep -eapple file',
+    'grep -fa patterns.txt file',
+    'grep -A2 foo file',
+    'grep -dread foo dir',
+    // `-e` / `--regexp` swallow the next token, so `-a` there is the pattern, not a flag
+    'grep -e -a file',
+    'grep --regexp -a file',
+    'grep -e PAT -F file',
+    'grep --text -e -a -F file',
+    'grep -rn foo src/',
+    'grep ERROR build.log',
+  ]
+  for (const cmd of allowedGrep) {
+    assert.equal(checkCommand(cmd, opts), undefined, `should allow grep: ${cmd}`)
+  }
 })
 
 test('pure-JS checkCommand blocks dangerous deletions, disk writes, destructive git, and curl|sh', () => {

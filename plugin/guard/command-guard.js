@@ -478,6 +478,58 @@ function checkNetworkTimeout(base, args, hasTimeout) {
   return `网络命令 \`${base}\` 必须显式设置硬超时（如 ${spec.hint} 或外层 \`timeout\`），防止卡死。`
 }
 
+const BINARY_GREP_CMDS = new Set(['grep', 'egrep'])
+const GREP_VALUE_SHORT = new Set(['e', 'f', 'A', 'B', 'C', 'm', 'd', 'D'])
+const GREP_VALUE_LONG = new Set([
+  '--regexp', '--file', '--after-context', '--before-context', '--context',
+  '--max-count', '--directories', '--devices', '--label',
+  '--include', '--exclude', '--exclude-dir', '--exclude-from', '--binary-files',
+  '--group-separator',
+])
+
+// shortcut: only covers `grep`/`egrep` with explicit `-a`/`--text`, raise when
+// another real hang lands outside these forms; leaves out non-`-a` binary scans,
+// `--binary-files=text` without `-a`, `ggrep`/`gegrep`, `rg -a`, `git grep -a`,
+// `xargs grep -a`, `grep -r` directory accumulation, and `sed`/`awk`/`perl` regexes.
+function checkBinaryRegexGrep(base, args, hasTimeout) {
+  if (hasTimeout || !BINARY_GREP_CMDS.has(base)) return undefined
+  const clean = stripRedirects(args)
+  let hasTextFlag = false
+  let hasFixedFlag = false
+  for (let i = 0; i < clean.length; i++) {
+    const a = clean[i]
+    if (a === '--') break
+    if (a === '--text') {
+      hasTextFlag = true
+      continue
+    }
+    if (a === '--fixed-strings') {
+      hasFixedFlag = true
+      continue
+    }
+    if (GREP_VALUE_LONG.has(a)) {
+      i++
+      continue
+    }
+    if (a.startsWith('--')) continue
+    if (a.startsWith('-') && a.length > 1) {
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j]
+        if (GREP_VALUE_SHORT.has(ch)) {
+          if (j === a.length - 1) i++
+          break
+        }
+        if (ch === 'a') hasTextFlag = true
+        else if (ch === 'F') hasFixedFlag = true
+      }
+    }
+  }
+  if (hasTextFlag && !hasFixedFlag) {
+    return `二进制文本搜索 \`${base} -a\` / \`--text\` 默认走正则引擎极易超时卡死，请加 \`-F\` / \`--fixed-strings\` 改用固定字符串搜索（写权限侧也可加外层 \`timeout 15\`）。`
+  }
+  return undefined
+}
+
 function isCriticalTarget(raw, cwd) {
   const stripped = raw.trim().replace(/\/+(?:\*+|\.\*)\/*$/u, '') || (raw.trim().startsWith('/') ? '/' : '.')
   if (stripped === '/' || stripped === '~' || stripped === '$HOME' || stripped === '${HOME}' || stripped === '.' || stripped === '..') {
@@ -873,6 +925,8 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
       }
       const netErr = checkNetworkTimeout(base, args, hasTimeout)
       if (netErr) return netErr
+      const grepErr = checkBinaryRegexGrep(base, args, hasTimeout)
+      if (grepErr) return grepErr
 
       // 2. Dangerous operations
       const diskErr = checkDiskAndPerms(base, args, cwd)
