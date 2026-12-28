@@ -2,6 +2,20 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.35.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.34.6→0.35.0。无破坏性变更（无工具移除、无配置 schema / RPC 契约破坏）：`quick` 档「纯文案/标点/注释与纯样式微调免独立审查」写入全局规则、常驻 persona、内置技能与说明文档，四处口径对称收紧；配置卡更新横幅把更新命令放到独立一行，整行复制即可直接执行。
+
+- **规则与分流口径**（`rules/base.md` → 生成物 `rules/AGENTS.md`、`cordis.patch.yml` L39、`skills/easydev/SKILL.md`、`skills/easydev/references/triage.md`、`README.md`、`skills/easydev/README.md`）：
+  - 免审范围收紧为「低风险局部改动中，纯文案/标点/注释与纯样式微调（仅改配色/字号/间距且不动区域归属与条件渲染）」，去掉「等低风险局部改动」的开放措辞，与 `triage.md` 纯样式微调限定一致；`floorRule` 原文与工具无关措辞不变。
+  - `rules/base.md`、`cordis.patch.yml` persona、`triage.md` 三处统一「伴随常规发版的版本号、CHANGELOG、lockfile 或既定构建产物机械同步不因此升档」；`triage.md` 的「文案/标点/注释」对齐为「纯文案/标点/注释」；persona 同步给出样式微调的英文限定（color/font-size/spacing only, without moving regions or changing conditional rendering）。
+  - `README.md` 与 `skills/easydev/README.md` 的 `quick` 档说明补齐「纯文案/标点/注释」与「机械同步不升档」口径，消除文档残留。
+- **更新横幅**（`client/SettingsStatusBanners.tsx`，重生成 `client/bundle.js`）：横幅改为 `<span>` + `<br />`，文案改为「更新方式不变，在终端运行：」后换行，`<code>dsh plugin --profile desktop exec easydev-update</code>` 独占末行且其后无任何标点或文字，可整行选中直接粘贴到终端执行。
+- **浏览器回归**（`tests/browser/ui.test.mjs`）：用例改为断言横幅 `innerText` 中 `<code>` 命令独占末行且其后无尾随内容（沿用 0.34.6 起可注入的 `startHarness({ update })`）。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）结论 approve、findings 0（核对三处口径对称、`rules/base.md` 工具无关且 `floorRule` 原文保留、`rules/AGENTS.md` 7708 字节合成一致、`cordis.patch.yml` 12776 字节远低于 `maxBytes: 65536` 与 16 空格缩进完好、五处版本镜像齐全）；审查方因只读命令白名单未跑动态命令，由主代理实跑。
+- **测试**：`npm test` 530 项通过；`npm run test:browser` 10 项通过（本机 Google Chrome 实测）；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过（`rules/AGENTS.md` 7708 字节）；`skills/easydev/tests/test_ledger.py` 未运行（本次未触及技能 Python 代码）。
+- **版本**：`package.json`（0.34.6→0.35.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.6 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.34.5→0.34.6。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：配置卡更新横幅去掉命令后的句号，命令行可整行选中直接复制到终端执行。

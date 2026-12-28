@@ -1,7 +1,7 @@
 ---
 name: easydev
 description: >-
-  跨模块或公共契约变更、高风险边界（鉴权/支付与敏感数据/并发与迁移/密码学/CI与IaC/供应链/生产日志）、缺自动回归验证的 UI 交互/视口反馈变更（如跨区域移操作条/改告警与状态渲染条件）、独立代码审查与审计、系统设计与计划、复杂根因排障或并发分片时启用（cross-module, high-risk, ui-interaction, review, design, debug）。日常局部低风险编码（含纯样式微调）直接遵配套全局 AGENTS.md，无需启动本技能（显式点名亦启用）。
+  跨模块或公共契约变更、高风险边界（鉴权/支付与敏感数据/并发与迁移/密码学/CI与IaC/供应链/生产日志）、缺自动回归验证的 UI 交互/视口反馈变更（如跨区域移操作条/改告警与状态渲染条件）、独立代码审查与审计、系统设计与计划、复杂根因排障或并发分片时启用（cross-module, high-risk, ui-interaction, review, design, debug）。日常局部低风险编码（含纯文案/标点/注释/纯样式微调）直接遵配套全局 AGENTS.md，无需启动本技能（显式点名亦启用）。
 license: LicenseRef-MITNC-1.1
 ---
 
@@ -19,7 +19,7 @@ license: LicenseRef-MITNC-1.1
 
 | 路径 | 条件与动作 |
 | --- | --- |
-| quick | 局部低风险、无第二视角信号：实施、验证、自查 |
+| quick | 局部低风险、无第二视角信号：实施、验证、自查（免 `delegate_review`） |
 | normal | 影响有界、具第二视角信号：独立定向审，至多 1 次局部 P2 复审 |
 | [full](references/full.md) | 高风险、重大外部契约/持久数据影响、关键不明或要闭环：门控设计、并发、独立审、有限修 |
 
