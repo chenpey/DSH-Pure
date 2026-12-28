@@ -23,10 +23,11 @@ import { PACKAGE_ROOT } from './shared.js'
 
 export const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/chenpey/easydev/main/package.json'
 
-// The settings card checks once per mount, so the Host-side cache only has to
-// absorb page reloads / reopened cards; ten minutes keeps GitHub traffic tiny
-// while a fresh release still shows up in the same work session.
-const DEFAULT_TTL_MS = 10 * 60 * 1000
+// The reminder should appear soon after a release is published (raw.githubusercontent.com
+// reflects a push immediately), so the Host-side cache is a single minute: one
+// request per card mount at most, and a one-minute TTL costs negligible traffic.
+// To go shorter or longer, this is the only constant to touch.
+const DEFAULT_TTL_MS = 60 * 1000
 // A settings card must render immediately: the reminder is strictly background,
 // so the manifest request is dropped rather than left to hang the response.
 const DEFAULT_TIMEOUT_MS = 5000

@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.33.3 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.33.2→0.33.3。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：仅缩短更新提醒的 Host 侧版本检查缓存，让新版本发布后更快看到横幅。
+
+- **更新提醒缓存缩短**（`plugin/lib/update-check.js`）：`DEFAULT_TTL_MS` 由 10 分钟改为 60 秒，成功与失败结果共用这一 TTL（`refresh: true` 仍绕过并重写）。`raw.githubusercontent.com` 在新提交推送后即时返回新版本，因此发布后最多 1 分钟即可在配置卡顶部看到提醒；单次配置卡挂载最多 1 个请求，1 分钟 TTL 的流量可忽略。其余语义不变：离线/非 2xx/非 JSON/版本非法仍静默降级为 `{ latest: null, hasUpdate: false, error }` 不抛错，5 秒 `AbortSignal.timeout`，`hasUpdate` 仅在远程版本严格大于本包版本时为真。
+- **文档与注释**：`SpecDesign.md` §3.4 的缓存时长改为 1 分钟；`plugin/settings-rpc.js`、`client/RoleModelSettings.tsx`、`tests/settings-rpc.test.mjs` 中的相关注释同步。
+- **回归测试**（`tests/update-check.test.mjs`）：原缓存用例改为不注入 `ttlMs`、直接验证默认 60 秒 TTL（59 秒命中、61 秒重取、`refresh` 绕过）；新增默认 TTL 同样缓存失败结果（manifest 缺 version 与网络失败）的用例。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）一轮 approve，findings 0。
+- **测试**：`npm test` 521 项全部通过；`npm run check:client` 通过（`client/bundle.js` 无需重建）。
+- **版本**：`package.json`（0.33.2→0.33.3）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.33.2 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.33.1→0.33.2。无破坏性变更（无工具或配置 schema 变更；`/easydev` RPC 新增只读端点 `update/check`，既有端点行为不变）：插件页 EasyDev 配置卡打开时检查 GitHub 上 `package.json` 的版本，有新版本时在配置卡顶部横幅提醒。**只提醒、不更新**——更新方式仍为终端 `dsh plugin --profile <profile> exec easydev-update`。

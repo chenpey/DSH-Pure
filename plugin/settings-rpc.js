@@ -108,7 +108,7 @@ export function createSettingsRpcHandler(service) {
         if (payload?.refresh !== undefined && typeof payload.refresh !== 'boolean') {
           return failure('easydev/invalid-args', 'update/check payload.refresh must be a boolean')
         }
-        // Reminder only: `refresh: true` bypasses the in-process 10-minute cache
+        // Reminder only: `refresh: true` bypasses the in-process one-minute cache
         // so a reopened card can re-ask GitHub. Nothing is updated here.
         value = await service.checkUpdate({ refresh: payload?.refresh === true })
       } else if (method === 'agy/list') {
@@ -186,7 +186,7 @@ export function apply(ctx) {
   // in `audit-aggregator` or the preset-isolated `easydevStateStore` that a full
   // `easydevService` would require. Default `agy models` reads share the module-level
   // TTL cache in `model-catalog.js` with the preset-scoped `easydevService`.
-  // One update checker per apply(): its 10-minute cache lives on the instance, so
+  // One update checker per apply(): its one-minute cache lives on the instance, so
   // the `check` method must stay bound to it (never passed unbound).
   const checker = createUpdateChecker()
   const handler = createSettingsRpcHandler({

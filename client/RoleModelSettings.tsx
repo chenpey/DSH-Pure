@@ -191,7 +191,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   }, [loadConfig, loadModels])
 
   // Update reminder: one background check per card mount (the Host caches the
-  // answer for 10 minutes, so reopening the card is cheap). Deliberately no
+  // answer for 1 minute, so reopening the card is cheap). Deliberately no
   // polling and no re-check on 「重新加载」; a failed check stays silent — a
   // reminder must never become an error banner or block the form. Updating
   // itself remains the manual `easydev-update` CLI run.

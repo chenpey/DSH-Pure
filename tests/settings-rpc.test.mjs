@@ -174,7 +174,7 @@ test('update/check routes to the Host update checker and reuses one bound checke
   assert.equal(seen.length, 2, 'a malformed refresh must be rejected before the checker runs')
 
   // `apply()` builds exactly one checker and keeps its `check` bound to that
-  // instance, so the 10-minute cache actually holds across RPC calls.
+  // instance, so the one-minute cache actually holds across RPC calls.
   const registered = []
   const services = new Map([
     ['connection', { rpc: { handle(channel, handler) { registered.push({ channel, handler }); return () => {} } } }],

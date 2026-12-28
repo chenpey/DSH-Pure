@@ -89,19 +89,44 @@ test('a failed or invalid manifest fetch degrades to hasUpdate:false with an err
   }
 })
 
-test('update checks reuse the cached answer inside the TTL and refresh bypasses it', async () => {
+test('update checks reuse the cached answer inside the default 60-second TTL and refresh bypasses it', async () => {
   const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
   let clock = 1_000
   const { calls, fetch } = fakeFetch(() => manifestResponse('999.0.0'))
-  const checker = createUpdateChecker({ fetch, now: () => clock, ttlMs: 60_000 })
+  // No `ttlMs`: this exercises the built-in default, which must be one minute.
+  const checker = createUpdateChecker({ fetch, now: () => clock })
   await checker.check()
+  clock += 59_000
   await checker.check()
-  assert.equal(calls.length, 1, 'a second check inside the TTL must not hit the network')
-  clock += 60_001
+  assert.equal(calls.length, 1, 'a second check 59s later is still inside the one-minute default TTL')
+  clock += 2_001 // t = start + 61s, past the default TTL
   await checker.check()
-  assert.equal(calls.length, 2, 'a check after the TTL must fetch again')
+  assert.equal(calls.length, 2, 'a check after the default one-minute TTL must fetch again')
   await checker.check({ refresh: true })
   assert.equal(calls.length, 3, 'refresh bypasses the cache')
+})
+
+test('the default 60-second TTL also caches failed answers, for both manifest and network failures', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  const failures = [
+    ['manifest', async () => ({ ok: true, status: 200, async json() { return { name: '@local/easydev' } }, async text() { return '{"name":"@local/easydev"}' } })],
+    ['network', async () => { throw new Error('getaddrinfo ENOTFOUND raw.githubusercontent.com') }],
+  ]
+  for (const [label, handler] of failures) {
+    let clock = 1_000
+    const { calls, fetch } = fakeFetch(handler)
+    const checker = createUpdateChecker({ fetch, now: () => clock })
+    const first = await checker.check()
+    assert.equal(first.hasUpdate, false, label)
+    assert.equal(typeof first.error, 'string', label)
+    clock += 59_000
+    const cached = await checker.check()
+    assert.equal(calls.length, 1, `${label}: a failed answer is reused 59s later`)
+    assert.deepEqual(cached, first, `${label}: the cached failure is the same answer`)
+    clock += 2_001 // t = start + 61s, past the default TTL
+    await checker.check()
+    assert.equal(calls.length, 2, `${label}: a check after the default one-minute TTL re-asks`)
+  }
 })
 
 test('settings RPC routes update/check to the Host update checker and validates refresh', async () => {
