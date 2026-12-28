@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.36.3 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.36.2→0.36.3。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：`rm -rf` 护栏的拒绝提示只列真正违规的目标，并告知临时产物的合规落点。
+
+- **护栏提示归因与指引**（`plugin/guard/command-guard.js` `checkRm`）：先按 `isDisposableRmTarget` 过滤出违规目标，提示只列违规项（最多 3 个；`rm -rf` 无目标时仍回退 `rm -r`），同批合规目标（如 `/tmp/...`）不再被算作阻塞原因；放行条件由 `targets.every(...)` 改写为 `blocked.length === 0`，判定等价、未放宽删除护栏。文案补合规落点：临时产物建在 `/tmp`、`scratch/` 或命名为 `.tmp-*` 后可直接 `rm -rf`，已有目录如确需删除仍由用户手工执行。
+- **规则与文档**：`rules/base.md` §1 新增一条——临时探针与中间产物落在 `/tmp`、`scratch/` 或 `.tmp-*` 命名目录，且清理不要与文档写入拼在同一条命令（护栏整条命令先判后跑，一条被拒会连带丢掉同批写入）；`rules/AGENTS.md` 由 `npm run compose-rules` 重生成；`README.md` §3「拦危险操作」补 `rm -rf` 放行范围与拒绝提示口径（`SpecDesign.md` 只泛述护栏，无需改动）。
+- **测试**（`tests/guard.test.mjs`）：新增 `checkRm` 用例——混合目标只列 `.probe`（合规的 `/tmp/easydev-probe` 不出现在提示中）、超 3 个违规目标截断、提示宣称的落点确实放行（`scratch`、`.tmp-probe`、`src/scratch .tmp-probe`），且未放宽（`.probe`、`/outside/scratch`、`../scratch`、`scratch/*` 仍被拦）。
+- **独立审查**：`delegate_review`（stage `dev`）approve，0 findings：确认放行条件与旧逻辑数学等价、三种归因情形正确、文案与 `isDisposableRmTarget` 判定一致、`rules/base.md` 保持 tool-agnostic、`rules/AGENTS.md` 与合成结果一致。
+- **测试结果**：`node --test tests/guard.test.mjs` 108 项通过；`tests/guard.test.mjs` + `rules-sync` + `easydev-sync` + `client-contract` 173 项通过；`node scripts/compose-rules.mjs --check`、`npm run check:client` 通过；`npm test` 549 项 544 通过，5 个失败全在 `tests/role-delegation.test.mjs` 与 `tests/todo-progress.test.mjs`（并行会话在途的 todo/派发改动，与本包改动无关）。
+- **版本**：`package.json`（0.36.2→0.36.3）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.36.2 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.36.1→0.36.2。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：会话侧边栏的「EasyDev 审计」区块从面板中部移到最末，并固定（吸附）在侧边栏滚动面板底部。

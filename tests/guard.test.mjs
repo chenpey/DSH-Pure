@@ -222,6 +222,33 @@ test('pure-JS checkCommand blocks dangerous deletions, disk writes, destructive 
   assert.ok(checkCommand('bash -c "rm -rf /"', opts))
 })
 
+test('pure-JS checkRm reports only the non-disposable targets and states the disposable-placement convention', () => {
+  const pack = loadRulePack()
+  const opts = { cwd: ROOT, pack }
+
+  // A compliant sibling (`/tmp/...`) is allowed on its own and must not be blamed
+  // in the message for a mixed command, otherwise the fix looks like it has to
+  // drop that path too.
+  const mixed = checkCommand('rm -rf .probe /tmp/easydev-probe', opts)
+  assert.match(mixed, /拒绝递归删除非临时\/非可重建目标（\.probe）/u)
+  assert.ok(!mixed.includes('easydev-probe'), 'compliant /tmp target must not be listed as blocking')
+  const many = checkCommand('rm -rf a b c d /tmp/easydev-probe', opts)
+  assert.match(many, /（a、b、c）/u, 'lists at most three offending targets')
+
+  // The convention the message advertises really is accepted by `rm -rf`.
+  assert.ok(mixed.includes('`/tmp`、`scratch/` 或命名为 `.tmp-*` 后直接 `rm -rf`'))
+  assert.equal(checkCommand('rm -rf scratch', opts), undefined)
+  assert.equal(checkCommand('rm -rf .tmp-probe', opts), undefined)
+  assert.equal(checkCommand('rm -rf src/scratch .tmp-probe', opts), undefined)
+
+  // Only the advertised spellings qualify: a probe-named dir, the disposable name
+  // outside the workspace, a parent-relative spelling, or any glob stays blocked.
+  assert.ok(checkCommand('rm -rf .probe', opts))
+  assert.ok(checkCommand('rm -rf /outside/scratch', opts))
+  assert.ok(checkCommand('rm -rf ../scratch', opts))
+  assert.ok(checkCommand('rm -rf scratch/*', opts))
+})
+
 test('pure-JS checkCommand and checkWritePayload block .env, env dumps, credential dirs, and leaked secrets', () => {
   const pack = loadRulePack()
   const opts = { cwd: ROOT, pack }

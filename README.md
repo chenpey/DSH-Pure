@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.36.2`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.36.3`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -64,7 +64,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 ### 3. 运行期安全护栏、误报豁免与审计日志
 
-- **拦危险操作**：挂起命令与高危破坏性操作直接拦截。
+- **拦危险操作**：挂起命令与高危破坏性操作直接拦截；`rm -rf` 只放行临时/可重建目标（`/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 等与 `.tmp-*` 命名），拒绝时只列违规目标并提示临时产物该落哪。
 - **防凭据泄露**：禁止读写 `.env`、`.git/hooks`、`.git/config`、常见凭据目录及 `~/.claude` / `~/.codex` / `~/.gemini`；工具输出中的密钥自动脱敏为 `[REDACTED:<Rule>]`。
 - **防写回污染（不可豁免）**：把脱敏标记或网关占位符写进源码会被硬拦截。
 - **误报豁免（opt-in）**：

@@ -582,8 +582,12 @@ function checkRm(args, cwd, pack) {
       return `拒绝递归删除根目录、家目录、当前工作目录或其上级 \`${t}\`。`
     }
   }
-  if (targets.length > 0 && targets.every(t => isDisposableRmTarget(t, cwd, pack))) return undefined
-  return `拒绝递归删除非临时/非可重建目标（${targets.slice(0, 3).join('、') || 'rm -r'}）；如确需删除请由用户手工执行。`
+  const blocked = targets.filter(t => !isDisposableRmTarget(t, cwd, pack))
+  if (targets.length > 0 && blocked.length === 0) return undefined
+  // Name only the offending targets: a compliant sibling (`/tmp/...`) must not be
+  // reported as blocking, or the fix looks like it has to include that path too.
+  const listed = (blocked.length > 0 ? blocked : targets).slice(0, 3).join('、') || 'rm -r'
+  return `拒绝递归删除非临时/非可重建目标（${listed}）；临时产物请建在 \`/tmp\`、\`scratch/\` 或命名为 \`.tmp-*\` 后直接 \`rm -rf\`，已有目录如确需删除请由用户手工执行。`
 }
 
 function checkDiskAndPerms(base, args, cwd) {
