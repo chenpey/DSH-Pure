@@ -85,7 +85,7 @@ async function readJson(req) {
   return chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}
 }
 
-export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS, agyRuns = {} } = {}) {
+export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS, agyRuns = {}, update = {} } = {}) {
   let config = normalizeEasyDevConfig(initialConfig)
   const auditMap = new Map(Object.entries(structuredClone(audits)))
   const agyState = new Map(Object.entries(structuredClone(agyRuns)))
@@ -105,7 +105,7 @@ export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS
   })
   const rpcHandler = createSettingsRpcHandler({
     ...catalog,
-    checkUpdate: async () => ({ checked: true, current: '0.33.1', latest: '0.33.1', updateAvailable: false }),
+    checkUpdate: async () => ({ current: '0.33.1', latest: '0.33.1', hasUpdate: false, checkedAt: 42, ...update }),
   })
 
   const disposeFeed = registerAgyFeed({

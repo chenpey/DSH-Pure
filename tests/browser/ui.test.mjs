@@ -156,6 +156,25 @@ test('settings page: 0.33.0 sticky footer stays pinned in viewport while scrolli
   }
 })
 
+test('settings page: update banner ends with the copyable update command', async () => {
+  const harness = await startHarness({
+    update: { current: '0.34.5', latest: '0.34.6', hasUpdate: true },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const banner = page.locator('.easydev-alert--warn').filter({ hasText: 'EasyDev 有新版本' })
+      await banner.waitFor()
+      assert.equal(await banner.locator('code').innerText(), 'dsh plugin --profile desktop exec easydev-update')
+      // Nothing may trail the command, so selecting the line copies runnable text.
+      const text = (await banner.evaluate(el => el.textContent)).trimEnd()
+      assert.ok(text.endsWith('exec easydev-update'), `update banner must end with the command, got: ${text}`)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('context audit panel: switching session clears previous audit snapshot', async () => {
   const harness = await startHarness()
   try {

@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.6 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.34.5→0.34.6。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：配置卡更新横幅去掉命令后的句号，命令行可整行选中直接复制到终端执行。
+
+- **更新横幅**（`client/SettingsStatusBanners.tsx`，重生成 `client/bundle.js`）：删除 `easydev-update` 命令 `</code>` 之后的句号，横幅以 `<code>dsh plugin --profile desktop exec easydev-update</code>` 结尾，整行选中即得可直接执行的命令。
+- **浏览器回归**（`tests/browser/ui.test.mjs`、`tests/browser/harness.mjs`）：`startHarness({ update })` 可注入 `update/check` 结果（默认仍为 `hasUpdate: false`，且返回值改为真实契约字段 `current/latest/hasUpdate/checkedAt`）；新增 1 条用例断言横幅 `<code>` 文本为完整命令且整条横幅以 `exec easydev-update` 结尾（改前红：末尾带 `。`；改后绿）。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）结论 approve、findings 0（静态核对 L92 仅删除句号、底部粘性条摘要镜像不含更新横幅无需同步、harness 新默认 `hasUpdate: false` 不影响既有 9 条用例、无旧字段 `updateAvailable` 耦合、版本号各处已同步）；审查方因只读命令白名单未跑动态命令，由主代理实跑。
+- **测试**：`npm run test:browser` 10 项通过（本机 Google Chrome 实测，含新增用例：改前红、改后绿）；`npm test` 530 项通过；`npm run check:client` 通过；`node scripts/compose-rules.mjs --check` 通过；`skills/easydev/tests/test_ledger.py` 未运行（本次未触及技能 Python 代码）。
+- **版本**：`package.json`（0.34.5→0.34.6）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.5 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.34.4→0.34.5。无破坏性变更（无工具、配置 schema、RPC 契约或客户端行为变更）：浏览器回归不再静默漏掉 4xx/5xx 响应，自动页面验证规则补齐临时预览页的 favicon 与失败响应定位口径。
