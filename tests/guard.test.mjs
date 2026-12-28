@@ -147,6 +147,12 @@ test('pure-JS checkCommand blocks dangerous deletions, disk writes, destructive 
   assert.ok(checkCommand('rm -rf src/', opts))
   assert.ok(checkCommand('rm -rf $TARGET_DIR', opts))
   assert.equal(checkCommand('rm -rf dist', opts), undefined)
+  assert.equal(checkCommand('rm -rf test-results playwright-report', opts), undefined)
+  assert.equal(checkCommand('rm -rf packages/app/playwright-report', opts), undefined)
+  // New disposable names stay confined to the workspace and expansion-free.
+  assert.ok(checkCommand('rm -rf test-results/*', opts))
+  assert.ok(checkCommand('rm -rf ../test-results', opts))
+  assert.ok(checkCommand('rm -rf /outside/test-results', opts))
   assert.equal(checkCommand('rm -rf /tmp/easydev-test-dir', opts), undefined)
 
   // Bulk find delete & root chmod

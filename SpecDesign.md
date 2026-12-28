@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.35.1`
+- **版本**：`v0.35.2`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
@@ -132,9 +132,9 @@ EasyDev/
 | `delegate_review` | `inherit` / DSH provider id / `agy` | `read` `read_image` `glob` `grep` `easydev_git_read` | 独立只读审查（按 `stage` 路由；自动附带只读 Git Diff 快照） |
 | `delegate_research` | `inherit` / DSH provider id / `agy` | `read` `read_image` `glob` `grep` `web_search` `web_fetch` | 只读联网调研（DSH 路径） |
 
-2. **`delegate_review` 三场景路由（按工作流阶段而非对象类型）与只读 Diff 能力**：`stage: "design"` → `roles.designReview`（设计审查）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查，如审已有 diff/PR/存量代码、本会话未改动代码或显式要求独立审查）。DSH 子代理对应 childId 前缀分别为 `easydev-design-review-`、`easydev-review-`、`easydev-standalone-review-`。
+2. **`delegate_review` 三场景路由（按工作流阶段而非对象类型）与只读 Diff 能力**：`stage: "design"` → `roles.designReview`（设计审查）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查，如审已有 diff/PR/存量代码、本会话未改动代码或显式要求独立审查）。DSH 子代理对应 childId 前缀分别为 `easydev-design-review-`、`easydev-review-`、`easydev-standalone-review-`。`delegate_review` 支持可选 `cwd`（会话工作区内的相对子目录，经 `resolveWorkspaceCwd` 校验不得越出会话工作区）与 `baseRef`（在 `cwd` 内解析）：当会话根目录为多仓父目录、自身不是 Git 仓库时，须显式传入目标子仓库的 `cwd`，否则自动 Diff 快照在非 Git 目录下按 `BASE_REF_UNRESOLVED` fail-closed（显式 `baseRef` 时拒绝派发），原因文案回显实际检查的目录并提示显式传 `cwd`。
    - **自动只读 Diff 快照（方案 A）**：`delegate_review` 派发非 `design` 审查（或显式传入安全 `baseRef`）时，Host 在不授予 `bash` 的前提下以 `execFile('git', ...)` 配合仓储配置加固标志（`--no-pager -c core.fsmonitor=false -c diff.external= -c core.hooksPath=<null>`、`status --no-optional-locks`、`diff --no-ext-diff --no-textconv`）自动捕获 `status --short`（≤8 KiB）、`diff --stat`（≤8 KiB）、排除构建产物/锁文件与由 `redaction-rules.json` 派生的大小写不敏感敏感路径（`SENSITIVE_DIFF_EXCLUDES`，含 `.env`/`.env.*`、全部 `credentialDirNames`、`.config/gh|gcloud`、`.git`）后的 patch 及过滤敏感名后的未跟踪文件清单，经 `redaction-rules.json` fail-closed 脱敏后注入审查 brief 头部（基线优先级：显式 `baseRef` > 仅限 `stage:"dev"` 的同会话最近成功 `delegate_dev` `preDevSnapshot.ref` > `HEAD`；显式 `baseRef` 无法解析时 fail-closed 返回 `BASE_REF_UNRESOLVED` 拒绝派发）；DSH 路径使用随机 nonce 不可信围栏 + 动态反引号加宽防止提示词注入；`<= 16 KiB` 直接内联，超限时落盘至 `mkdtempSync` 创建的不可预测隔离临时目录（`0700`/`0600`、`lstatSync` 24h 惰性清理）并在 `agy` 路径通过 `extraReadRoots` 仅对该快照文件授予只读权限。
-   - **专用无 Shell 只读工具 `easydev_git_read`（方案 B）**：加入 `REVIEW_ALLOWLIST`，通过参数校验直调 `execFile('git', ...)`（同上全局加固标志，且 `diff`/`show` 追加 `--no-ext-diff --no-textconv`、`blame` 追加 `--no-textconv`、`status` 追加 `--no-optional-locks`）支持 `status | diff | show | log | blame`，严格校验安全 ref、工作区路径（拒绝 pathspec 魔术语法 `:`/`:(` 与通配符 `*?[]`，经 `resolveRealWithTail` + `isSensitivePath` 拦截且固定经 `--` 传参；`diff`/`show`/`log` 无论是否传入 `path` 均无条件附加 `SENSITIVE_DIFF_EXCLUDES`）、输出上限（`1024..65536` 字节）与输出/stderr fail-closed 脱敏。
+   - **专用无 Shell 只读工具 `easydev_git_read`（方案 B）**：加入 `REVIEW_ALLOWLIST`，通过参数校验直调 `execFile('git', ...)`（同上全局加固标志，且 `diff`/`show` 追加 `--no-ext-diff --no-textconv`、`blame` 追加 `--no-textconv`、`status` 追加 `--no-optional-locks`）支持 `status | diff | show | log | blame`，可选 `cwd`（会话工作区内的相对子目录，多仓父目录下须显式传入目标子仓库），严格校验安全 ref、工作区路径（拒绝 pathspec 魔术语法 `:`/`:(` 与通配符 `*?[]`，经 `resolveRealWithTail` + `isSensitivePath` 拦截且固定经 `--` 传参；`diff`/`show`/`log` 无论是否传入 `path` 均无条件附加 `SENSITIVE_DIFF_EXCLUDES`）、输出上限（`1024..65536` 字节）与输出/stderr fail-closed 脱敏。
 3. **只读配置查询 `easydev_get_config`**：仅暴露给主会话，实时返回脱敏的 `{ roles, workflow, models, routing }`，供主代理在委派前核验角色 `provider`/`model`/推理深度、模型路由表与每角色只读路由摘要，并在初始化 `easydev` 账本时读取 `workflow.defaultDesignRounds`、`defaultReviewRounds` 与 `maxActiveShards`。
 4. **`agent/created` 单一真理表**：
    - 无 `subagent/descriptor` → 主会话，按主模式白名单放行；

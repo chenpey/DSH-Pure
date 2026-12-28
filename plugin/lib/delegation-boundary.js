@@ -337,7 +337,9 @@ export function buildDelegationTools(delegation) {
     if (role === 'design' || role === 'review') {
       properties.cwd = {
         type: 'string',
-        description: 'Optional workspace-relative subdirectory inside the session workspace.',
+        description: role === 'review'
+          ? 'Optional workspace-relative subdirectory inside the session workspace. Required when the session workspace is a multi-repo parent directory (not itself a git repo) so auto diff snapshot and easydev_git_read target the intended repository.'
+          : 'Optional workspace-relative subdirectory inside the session workspace.',
       }
     }
     if (role === 'dev') {
@@ -365,7 +367,7 @@ export function buildDelegationTools(delegation) {
       }
       properties.baseRef = {
         type: 'string',
-        description: 'Optional safe git ref (e.g. HEAD, main, commit SHA) used as baseline for the auto-captured read-only diff snapshot. Defaults to the latest delegate_dev preDevSnapshot (for stage:"dev") or HEAD.',
+        description: 'Optional safe git ref (e.g. HEAD, main, commit SHA) used as baseline for the auto-captured read-only diff snapshot (resolved in cwd). Defaults to the latest delegate_dev preDevSnapshot (for stage:"dev") or HEAD.',
       }
     }
     definitions.push({
@@ -428,7 +430,7 @@ export function buildDelegationTools(delegation) {
         },
         cwd: {
           type: 'string',
-          description: 'Optional workspace-relative subdirectory inside the session workspace.',
+          description: 'Optional workspace-relative subdirectory inside the session workspace. Pass it explicitly when the session workspace is a multi-repo parent directory (not itself a git repo) so git reads target the intended repository.',
         },
         staged: {
           type: 'boolean',

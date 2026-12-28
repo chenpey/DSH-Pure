@@ -234,6 +234,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
   const gitOpts = { execFile, timeoutMs, maxBuffer: Math.max(256 * 1024, spillMaxBytes + 128 * 1024) }
 
   let headSha
+  const notGitRepoReason = `当前目录（${cwd}）不是有效的 Git 仓库（无法解析 HEAD），无法基于显式 baseRef 生成 diff 快照；若目标仓库位于子目录中，请显式传入 cwd 参数。`
   try {
     headSha = (await runGit(['rev-parse', '--verify', 'HEAD'], cwd, { execFile, timeoutMs })).trim()
     if (!GIT_SHA_RE.test(headSha)) {
@@ -242,7 +243,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
           unavailable: true,
           code: 'BASE_REF_UNRESOLVED',
           baseRef: typeof baseRef === 'string' ? baseRef.trim() : null,
-          reason: '当前目录不是有效的 Git 仓库（无法解析 HEAD），无法基于显式 baseRef 生成 diff 快照',
+          reason: notGitRepoReason,
         }
       }
       return null
@@ -253,7 +254,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
         unavailable: true,
         code: 'BASE_REF_UNRESOLVED',
         baseRef: typeof baseRef === 'string' ? baseRef.trim() : null,
-        reason: '当前目录不是有效的 Git 仓库（无法解析 HEAD），无法基于显式 baseRef 生成 diff 快照',
+        reason: notGitRepoReason,
       }
     }
     return null

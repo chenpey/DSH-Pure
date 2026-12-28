@@ -49,7 +49,8 @@ const DISKUTIL_DESTRUCTIVE = new Set([
 const RM_DISPOSABLE_DIRS = new Set([
   '__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', '.nox', '.cache',
   '.next', '.nuxt', '.svelte-kit', '.turbo', '.vite', '.parcel-cache', '.output', '.eggs',
-  '.venv', 'venv', 'node_modules', 'dist', 'build', 'target', 'out', 'htmlcov', 'coverage', 'scratch',
+  '.venv', 'venv', 'node_modules', 'dist', 'build', 'target', 'out', 'htmlcov', 'coverage',
+  'test-results', 'playwright-report', 'scratch',
 ])
 const RM_TEMP_ROOTS = ['/tmp', '/var/tmp', '/private/tmp', '/private/var/tmp']
 const RM_MACOS_TMP_RE = /^\/(?:private\/)?var\/folders\/[^/]+\/[^/]+\/T\/.+/u

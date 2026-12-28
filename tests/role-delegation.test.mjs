@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { normalizeEasyDevConfig } from '../plugin/config.js'
@@ -3449,6 +3449,19 @@ test('Option A: captureReviewDiffSnapshot hardens git flags, redacts inline diff
     assert.equal(unresolved.unavailable, true)
     assert.equal(unresolved.code, 'BASE_REF_UNRESOLVED')
 
+    // 3b. Non-git directory with explicit baseRef returns BASE_REF_UNRESOLVED and guides caller to pass cwd.
+    const notGitDir = await captureReviewDiffSnapshot('/workspace/multi-repo-root', {
+      diffDir,
+      baseRef: 'HEAD',
+      baseSource: 'explicit',
+      fallbackToHead: false,
+      execFile: async () => { throw new Error('fatal: not a git repository') },
+    })
+    assert.equal(notGitDir.unavailable, true)
+    assert.equal(notGitDir.code, 'BASE_REF_UNRESOLVED')
+    assert.match(notGitDir.reason, /\/workspace\/multi-repo-root/u)
+    assert.match(notGitDir.reason, /cwd/u)
+
     // 4. Redaction failure fails closed (returns null).
     const failedRedact = await captureReviewDiffSnapshot(process.cwd(), {
       diffDir,
@@ -3539,7 +3552,7 @@ test('Option A: delegate_review resolves baseline from preDevSnapshot, rejects u
       }),
       capturePreDevSnapshot: async () => ({ kind: 'stash_commit', ref: preDevSha, head: 'c'.repeat(40), dirty: true }),
       captureReviewDiffSnapshot: async (_cwd, opts) => {
-        reviewDiffCalls.push(opts)
+        reviewDiffCalls.push({ cwd: _cwd, ...opts })
         if (opts.baseRef === 'missing-ref') {
           return { unavailable: true, code: 'BASE_REF_UNRESOLVED', baseRef: 'missing-ref', reason: '无法解析 missing-ref' }
         }
@@ -3624,6 +3637,26 @@ test('Option A: delegate_review resolves baseline from preDevSnapshot, rejects u
     assert.equal(policy({ kind: 'read', rawInput: { Path: spilledPath } }).action, 'allow')
     assert.equal(policy({ kind: 'read', rawInput: { Path: unrelatedPath } }).action, 'deny')
     assert.equal(policy({ kind: 'edit', rawInput: { Path: spilledPath } }).action, 'deny')
+
+    // 5. delegate_review resolves an explicit workspace-relative cwd and passes it to the diff snapshot,
+    // so a multi-repo parent workspace (not itself a git repo) reviews the intended sub-repository.
+    const wsRoot = mkdtempSync(join(tmpdir(), 'easydev-rev-multi-repo-'))
+    try {
+      mkdirSync(join(wsRoot, 'packages', 'app'), { recursive: true })
+      const multiRepoParent = {
+        id: 'sess-opt-a-multi-repo',
+        session: { id: 'sess-opt-a-multi-repo', header: { cwd: wsRoot }, events: [] },
+      }
+      const subRev = await delegation.dispatchRole(multiRepoParent, 'review', {
+        stage: 'dev',
+        prompt: 'Review sub repo',
+        cwd: 'packages/app',
+      })
+      assert.equal(subRev.isError, false, JSON.stringify(subRev.error ?? {}))
+      assert.equal(reviewDiffCalls.at(-1).cwd, realpathSync(join(wsRoot, 'packages', 'app')))
+    } finally {
+      rmSync(wsRoot, { recursive: true, force: true })
+    }
   } finally {
     rmSync(diffDir, { recursive: true, force: true })
   }

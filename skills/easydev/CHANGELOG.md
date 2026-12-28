@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.35.2 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.35.1→0.35.2。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：命令护栏放行 Playwright 测试产物目录、审查快照在非 Git 目录下的报错带出实际检查目录并提示显式传 `cwd`，同时把 `delegate_review` / `easydev_git_read` 的多仓父目录用法补进参数说明与文档。
+
+- **命令护栏**（`plugin/guard/command-guard.js`）：`RM_DISPOSABLE_DIRS` 增加 `test-results`、`playwright-report`，工作区内 `rm -rf test-results playwright-report`（含 `packages/app/playwright-report` 这类子目录路径）放行，Playwright 产物可自行清理。判定仍走 `isDisposableRmTarget`（无展开符、解析符号链接后不含 `.git`、不命中敏感路径、严格位于工作区或临时根内），未放宽既有拦截：`rm -rf test-results/*`、`rm -rf ../test-results`、`rm -rf /outside/test-results` 与 `src`、任意目录名继续被拒（对照实测：改前 `rm -rf test-results` 被拦、改后放行，`dist` 与其余边界不变）。
+- **审查快照报错**（`plugin/lib/git-snapshot.js`）：非 Git 目录 / HEAD 不可解析两处的 `BASE_REF_UNRESOLVED` 原因文案抽为 `notGitRepoReason`，回显实际检查的 `cwd` 并补充「若目标仓库位于子目录中，请显式传入 cwd 参数」；fail-closed 语义不变（`!fallbackToHead` 返回 `BASE_REF_UNRESOLVED`，`fallbackToHead` 返回 `null`），仓内无旧文案字面量匹配。
+- **委派与只读 Git 参数说明**（`plugin/lib/delegation-boundary.js`、`skills/easydev/references/roles.md`、`SpecDesign.md`）：`delegate_review` 的 `cwd` 描述补充「会话根目录为多仓父目录（自身不是 Git 仓库）时需显式传入，自动 diff 快照与 `easydev_git_read` 才会命中目标子仓库」，`baseRef` 标注 `(resolved in cwd)`；`easydev_git_read` 的 `cwd` 描述同口径补充；`roles.md` 的 reviewer 行与 `SpecDesign.md` §3.1 同步该用法。
+- **测试**（`tests/guard.test.mjs`、`tests/role-delegation.test.mjs`）：新增 `rm -rf test-results playwright-report`、`rm -rf packages/app/playwright-report` 放行断言与 `test-results/*`、`../test-results`、`/outside/test-results` 仍被拦断言；新增非 Git 目录 `BASE_REF_UNRESOLVED` 回显 `cwd` 路径与 `cwd` 指引的断言；`delegate_review` 的 diff 快照 mock 改为记录实际收到的 `cwd`，并断言多仓父目录下显式 `cwd` 已解析为目标子仓库。
+- **独立审查**：`delegate_review`（stage `standalone`，agy `gemini-helium-high`）结论 approve、findings 0；审查提出的 2 项非阻断观察（`easydev_git_read` 的 `cwd` 描述与 `SpecDesign.md` 未同步多仓提示；新增名字的拦截边界与 diff 快照 `cwd` 透传缺断言）已在本版补齐。
+- **测试**：`npm test` 530 项通过；`npm run check:client` 与 `node scripts/compose-rules.mjs --check` 通过；`npm run test:browser` 与 `skills/easydev/tests/test_ledger.py` 未运行（本次未触及浏览器 UI 与技能 Python 代码）。
+- **版本**：`package.json`（0.35.1→0.35.2）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.35.1 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.35.0→0.35.1。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：配置卡角色卡的说明文字统一外置为卡片级脚注，同场景同排卡片等高、字段行逐行对齐；「按模型路由」规则说明收敛到模型路由区一处并恢复 failover 的错误类别限定。
