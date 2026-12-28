@@ -18,11 +18,6 @@ const CATALOG_GROUPS = [
   { id: 'magpie', name: 'Magpie', models: [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash 1214' }, { id: 'opendesign/kimi-k3.2-flash', name: 'Kimi K3.2 Flash' }] },
 ]
 
-const DEFAULT_AUDITS = {
-  'session-A': { tokenSource: 'mock-session-A', turnsCount: 3, tokenUsage: { inputTokens: 12345, cachedInputTokens: 4000, cacheWriteTokens: 0, outputTokens: 890 }, mainTools: { totalCalls: 4, totalErrors: 0, totalDurationMs: 210 }, byRole: {}, delegations: [], agy: { total: 0, running: 0, completed: 0, canceled: 0, failed: 0 } },
-  'session-B': { tokenSource: 'mock-session-B', turnsCount: 1, tokenUsage: { inputTokens: 999, cachedInputTokens: 0, cacheWriteTokens: 0, outputTokens: 111 }, mainTools: { totalCalls: 1, totalErrors: 0, totalDurationMs: 50 }, byRole: {}, delegations: [], agy: { total: 0, running: 0, completed: 0, canceled: 0, failed: 0 } },
-}
-
 export async function loadPlaywright() {
   try { return await import('playwright-core') } catch (err) {
     if (err?.code === 'ERR_MODULE_NOT_FOUND' || /Cannot find package 'playwright-core'/u.test(String(err))) {
@@ -52,27 +47,11 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 .bar{display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid #d0d7de;background:#f6f8fa}
 .bar button{padding:4px 10px;cursor:pointer}.bar button[aria-pressed="true"]{font-weight:700}
 #root{max-width:960px;margin:0 auto;padding:16px}
-/* ?layout=panel mimics the DSH Session panel: one scrolling aside with direct
-   section children (same class-level specificity as the host CSS), so the
-   audit section's sticky rule can be exercised against the real structure. */
-#dsh-panel{display:none}
-body[data-layout="panel"] #root{display:none}
-body[data-layout="panel"] #dsh-panel{display:block;margin:12px}
-.panel{position:relative;box-sizing:border-box;width:320px;height:420px;overflow-y:auto;overscroll-behavior:contain;padding:6px 8px;border-right:2px solid transparent;border-radius:16px;background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 4px 16px rgba(0,0,0,.12)}
-.section{position:relative;padding:4px 0 6px}
-.panel > .section + .section{margin-top:2px;padding-top:8px;border-top:.5px solid rgba(0,0,0,.12)}
-.mock-rows{display:flex;flex-direction:column;gap:6px}
-.mock-row{display:flex;align-items:center;height:36px;padding:0 8px;border:1px solid rgba(0,0,0,.08);border-radius:8px;background:#fafafa;font-size:12px}
 </style></head><body>
 <nav class="bar">
-  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="audit">上下文审计</button><button data-panel="agy">Agy 运行</button>
+  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="agy">Agy 运行</button>
   <span style="margin-left:auto">会话:</span><button data-session="session-A">session-A</button><button data-session="session-B">session-B</button>
 </nav><main id="root"></main>
-<aside class="panel" data-session-panel="docked" id="dsh-panel">
-  <section class="section" data-session-panel-section="easydev-todo"><div class="mock-rows" id="mock-todo-rows"></div></section>
-  <section class="section" data-session-panel-section="easydev-agy"><div class="mock-rows" id="mock-agy-rows"></div></section>
-  <section class="section" data-session-panel-section="easydev"></section>
-</aside>
 <script src="/react-shim.js"></script>
 <script>const loaded=[];window.__ModuleLoader__={load(d){loaded.push(d)}};</script>
 <script src="/bundle.js"></script>
@@ -80,19 +59,11 @@ body[data-layout="panel"] #dsh-panel{display:block;margin:12px}
 const React=window.__EASYDEV_REACT__,{createRoot}=window.__EASYDEV_REACT_DOM__,slotsMap=new Map();
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());
 const ctx={
-  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev-todo'?'todo':(def.id==='easydev'?'audit':'agy'));slotsMap.set(k,Comp);return()=>slotsMap.delete(k)}},
+  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev-todo'?'todo':'agy');slotsMap.set(k,Comp);return()=>slotsMap.delete(k)}},
   connection:{rpc:{call:(channel,method,payload)=>post('/rpc',{channel,method,payload})}},
-  remote:{commands:{execute:(sessionId,line)=>post('/command',{sessionId,line})}},
 };
 loaded[0].factory(n=>{if(n==='react')return React;throw new Error('unexpected require: '+n)}).apply(ctx);
-const qs=new URLSearchParams(location.search),layout=qs.get('layout')==='panel'?'panel':'page',st={panel:qs.get('panel')||(layout==='panel'?'audit':'settings'),sessionId:qs.get('session')||'session-A'},root=createRoot(layout==='panel'?document.querySelector('[data-session-panel-section="easydev"]'):document.getElementById('root'));
-if(layout==='panel'){
-  document.body.dataset.layout='panel';
-  for(const [hostId,prefix] of [['mock-todo-rows','任务行'],['mock-agy-rows','运行行']]){
-    const host=document.getElementById(hostId);
-    for(let i=1;i<=6;i+=1){const row=document.createElement('div');row.className='mock-row';row.textContent=prefix+' '+i;host.appendChild(row)}
-  }
-}
+const qs=new URLSearchParams(location.search),st={panel:qs.get('panel')||'settings',sessionId:qs.get('session')||'session-A'},root=createRoot(document.getElementById('root'));
 function render(){
   document.querySelectorAll('[data-panel]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.panel===st.panel)));
   document.querySelectorAll('[data-session]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.session===st.sessionId)));
@@ -117,9 +88,8 @@ const EMPTY_TODO_SNAPSHOT = Object.freeze({
   summary: { total: 0, pending: 0, inProgress: 0, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
 })
 
-export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS, agyRuns = {}, todos = {}, update = {} } = {}) {
+export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {}, update = {} } = {}) {
   let config = normalizeEasyDevConfig(initialConfig)
-  const auditMap = new Map(Object.entries(structuredClone(audits)))
   const agyState = new Map(Object.entries(structuredClone(agyRuns)))
   const todoState = new Map(Object.entries(structuredClone(todos)))
   const agyListCalls = []
@@ -172,14 +142,6 @@ export async function startHarness({ initialConfig = {}, audits = DEFAULT_AUDITS
       if (fault?.delayMs) await new Promise(r => setTimeout(r, fault.delayMs))
       const result = fault?.response ?? await rpcHandler(body.method, body.payload, undefined, { principal: { kind: 'owner' } })
       return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result))
-    }
-    if (req.method === 'POST' && pathname === '/command') {
-      const { sessionId } = await readJson(req)
-      const data = auditMap.get(sessionId)
-      const env = data
-        ? { ok: true, value: { commandId: 'cmd-1', result: { kind: 'success', text: JSON.stringify({ schemaVersion: 1, ok: true, data }) } } }
-        : { ok: false, error: { code: 'session/agent-busy', message: 'session/agent-busy: busy' } }
-      return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(env))
     }
     res.writeHead(404).end('Not Found')
   })

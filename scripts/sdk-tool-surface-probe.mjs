@@ -154,7 +154,6 @@ export function apply(ctx, config = {}) {
     const runs = [
       ['easydev-config', '/easydev-config {"schemaVersion":1,"op":"get"}'],
       ['easydev-models', '/easydev-models {"schemaVersion":1,"op":"list"}'],
-      ['easydev-audit', '/easydev-audit {"schemaVersion":1,"op":"audit"}'],
     ]
     const commandsOut = {}
     for (const [name, line] of runs) {

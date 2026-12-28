@@ -14,7 +14,7 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('client bundle registers the Plugins settings card and the session audit section with host + command RPC', async () => {
+test('client bundle registers the Plugins settings card and session panels with host RPC', async () => {
   const loaded = []
   globalThis.window = { __ModuleLoader__: { load(definition) { loaded.push(definition) } } }
   const bundleUrl = `${pathToFileURL(join(ROOT, 'client', 'bundle.js')).href}?t=${Date.now()}`
@@ -37,7 +37,7 @@ test('client bundle registers the Plugins settings card and the session audit se
   })
   assert.equal(exports.name, 'easydev-client')
   assert.equal(typeof exports.apply, 'function')
-  assert.deepEqual(exports.inject, ['slots', 'connection', 'remote', 'remote.commands'])
+  assert.deepEqual(exports.inject, ['slots', 'connection'])
   assert.equal(exports.BUNDLE_ID, '@local/easydev')
   assert.equal(exports.SETTINGS_RPC_CHANNEL, '/easydev')
   assert.equal(
@@ -71,34 +71,14 @@ test('client bundle registers the Plugins settings card and the session audit se
         },
       },
     },
-    remote: {
-      commands: {
-        async execute(sessionId, line, attachments) {
-          calls.push({ kind: 'command', sessionId, line, attachments })
-          return {
-            ok: true,
-            value: {
-              commandId: 'cmd-test',
-              result: {
-                kind: 'success',
-                text: JSON.stringify({ schemaVersion: 1, ok: true, data: { line, sessionId } }),
-              },
-            },
-          }
-        },
-      },
-    },
   }
   exports.apply(ctx)
 
   const settingsRegistration = registrations.find(item => item.definition.name === 'plugins.bundle.config')
-  // The session panel slot is registered three times (todo + audit + agy runs),
+  // The session panel slot is registered two times (todo + agy runs),
   // so every lookup must key on `definition.id` rather than on the slot name.
   const todoRegistration = registrations.find(
     item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-todo',
-  )
-  const auditRegistration = registrations.find(
-    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev',
   )
   const agyRegistration = registrations.find(
     item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-agy',
@@ -106,17 +86,12 @@ test('client bundle registers the Plugins settings card and the session audit se
   assert.equal(settingsRegistration?.definition.key, '@local/easydev')
   assert.equal(
     registrations.filter(item => item.definition.name === 'conversation.session.panel.section').length,
-    3,
-    'the session panel registers exactly the todo, audit, and agy sections',
+    2,
+    'the session panel registers exactly the todo and agy sections',
   )
   assert.equal(todoRegistration?.definition.id, 'easydev-todo')
   assert.equal(todoRegistration?.definition.order, 45)
   assert.equal(todoRegistration?.definition.label(), '任务进度')
-  assert.equal(auditRegistration?.definition.id, 'easydev')
-  // Order 500 sorts past every built-in section and activity (≤ 400), so the
-  // audit block renders last and styles.ts can stick it to the panel bottom.
-  assert.equal(auditRegistration?.definition.order, 500)
-  assert.equal(auditRegistration?.definition.label(), 'EasyDev 审计')
   assert.equal(agyRegistration?.definition.id, 'easydev-agy')
   assert.equal(agyRegistration?.definition.order, 55)
   assert.equal(agyRegistration?.definition.label(), 'Agy 智能体')
@@ -161,160 +136,6 @@ test('client bundle registers the Plugins settings card and the session audit se
     /connection/,
   )
 
-  // Session audit keeps the Command Remote with per-session envelopes.
-  const rpc1 = exports.createCommandRpcClient(ctx, 'session-A')
-  const audit = await rpc1.getAudit()
-  assert.equal(audit.sessionId, 'session-A')
-  assert.match(calls.find(item => item.kind === 'command').line, /^\/easydev-audit \{/u)
-  assert.deepEqual(calls.find(item => item.kind === 'command').attachments, [])
-  const rpc2 = exports.createCommandRpcClient(ctx, 'session-B')
-  const auditB = await rpc2.getAudit()
-  assert.equal(auditB.sessionId, 'session-B')
-  const commandCalls = calls.filter(item => item.kind === 'command')
-  assert.equal(commandCalls.length, 2)
-  assert.equal(commandCalls[0].sessionId, 'session-A')
-  assert.equal(commandCalls[1].sessionId, 'session-B')
-
-  // Remote errors surface as thrown errors.
-  const failing = {
-    remote: { commands: { async execute() { return { ok: false, error: { message: 'denied' } } } } },
-  }
-  await assert.rejects(() => exports.createCommandRpcClient(failing, 's').getAudit(), /denied/)
-
-  // Subagent sessions refuse commands on the Host (`session/agent-busy`). The
-  // client maps that single transport error to an actionable Chinese hint
-  // pointing at the parent session, instead of leaking the raw English error.
-  const subagentSession = 'easydev-dev-1b2c3d4e'
-  const assertSubagentHint = error => {
-    assert.match(error.message, /子代理会话.*父会话/u)
-    // The Host is not verified to raise this code only on subagent sessions,
-    // so the hint must also cover a plain busy session.
-    assert.match(error.message, /会话正忙/u)
-    assert.ok(!error.message.includes('session/agent-busy'), 'the raw transport code must be replaced')
-    return true
-  }
-  const subagentByCode = {
-    remote: {
-      commands: {
-        async execute() {
-          return {
-            ok: false,
-            error: {
-              code: 'session/agent-busy',
-              message: 'session/agent-busy: cannot execute command for a subagent session',
-            },
-          }
-        },
-      },
-    },
-  }
-  await assert.rejects(() => exports.createCommandRpcClient(subagentByCode, subagentSession).getAudit(), assertSubagentHint)
-  // Same mapping when only the message carries the code (no `error.code`).
-  const subagentByMessage = {
-    remote: {
-      commands: {
-        async execute() {
-          return { ok: false, error: { message: 'session/agent-busy: busy' } }
-        },
-      },
-    },
-  }
-  await assert.rejects(
-    () => exports.createCommandRpcClient(subagentByMessage, subagentSession).getAudit(),
-    assertSubagentHint,
-  )
-  // `error.code` may arrive as a list; the mapping must not depend on its shape.
-  const subagentByCodeList = {
-    remote: {
-      commands: {
-        async execute() {
-          return { ok: false, error: { code: ['session/agent-busy'], message: 'cannot run' } }
-        },
-      },
-    },
-  }
-  await assert.rejects(
-    () => exports.createCommandRpcClient(subagentByCodeList, subagentSession).getAudit(),
-    assertSubagentHint,
-  )
-  // `error.code` as a record (Object.values) and a bare `message` equal to the
-  // code, or carrying it as a space-separated prefix, map the same way.
-  const subagentByCodeRecord = {
-    remote: {
-      commands: {
-        async execute() {
-          return { ok: false, error: { code: { reason: 'session/agent-busy' }, message: 'cannot run' } }
-        },
-      },
-    },
-  }
-  await assert.rejects(
-    () => exports.createCommandRpcClient(subagentByCodeRecord, subagentSession).getAudit(),
-    assertSubagentHint,
-  )
-  for (const message of ['session/agent-busy', 'session/agent-busy busy']) {
-    const subagentByMessagePrefix = {
-      remote: {
-        commands: {
-          async execute() {
-            return { ok: false, error: { message } }
-          },
-        },
-      },
-    }
-    await assert.rejects(
-      () => exports.createCommandRpcClient(subagentByMessagePrefix, subagentSession).getAudit(),
-      assertSubagentHint,
-    )
-  }
-  // Only an exact code token / bounded message prefix counts: a code or message
-  // that merely contains the text must keep its original wording (no substring
-  // match leaking into the Chinese hint).
-  const assertRawError = expected => error => {
-    assert.match(error.message, expected)
-    assert.ok(!error.message.includes('子代理会话'), 'a non-matching error must not be rewritten to the hint')
-    return true
-  }
-  const codeSubstring = {
-    remote: {
-      commands: {
-        async execute() {
-          return { ok: false, error: { code: 'x/session/agent-busy', message: 'cannot run' } }
-        },
-      },
-    },
-  }
-  await assert.rejects(
-    () => exports.createCommandRpcClient(codeSubstring, subagentSession).getAudit(),
-    assertRawError(/cannot run/u),
-  )
-  const wrappedMessage = {
-    remote: {
-      commands: {
-        async execute() {
-          return { ok: false, error: { message: 'wrapped session/agent-busy text' } }
-        },
-      },
-    },
-  }
-  await assert.rejects(
-    () => exports.createCommandRpcClient(wrappedMessage, subagentSession).getAudit(),
-    assertRawError(/wrapped session\/agent-busy text/u),
-  )
-  // Unrelated command errors keep their original message.
-  const unrelatedCode = {
-    remote: {
-      commands: {
-        async execute() {
-          return { ok: false, error: { code: 'session/not-found', message: 'session/not-found: gone' } }
-        },
-      },
-    },
-  }
-  await assert.rejects(
-    () => exports.createCommandRpcClient(unrelatedCode, 's').getAudit(),
-    /session\/not-found: gone/u,
-  )
 })
 
 test('update/check rides the shared host RPC channel with an optional refresh flag', async () => {
@@ -424,57 +245,14 @@ test('transient save notices auto-dismiss after a TTL while persistent and state
   assert.ok(bundle.includes('is-fading'), 'generated bundle must carry the fade-out class')
 })
 
-test('session panel audit section carries the panel-bottom sticky rule in source and bundle', () => {
-  const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
-  const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
-  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
-  // `:last-child` only sticks the audit section when it really renders last: a
-  // stored drag order can park easydev mid-panel, where sticky would cover the
-  // preceding section instead of pinning to the bottom.
-  const selector = 'aside[data-session-panel] > [data-session-panel-section="easydev"]:last-child'
-  for (const [name, text] of [['client/styles.ts', stylesSource], ['client/bundle.js', bundle]]) {
-    const at = text.indexOf(selector)
-    assert.ok(at >= 0, `${name} must carry the panel-bottom sticky selector`)
-    const close = text.indexOf('}', at)
-    assert.ok(close > at, `${name} must carry a closed rule body for the sticky selector`)
-    const rule = text.slice(at, close + 1)
-    assert.match(rule, /position:\s*sticky;/u, `${name} sticky rule must set position: sticky`)
-    assert.match(rule, /bottom:\s*0;/u, `${name} sticky rule must pin bottom: 0`)
-    assert.match(rule, /box-sizing:\s*border-box;/u, `${name} sticky rule must charge host padding to the cap`)
-    // The cap is variable-driven: the host resets its height vars inside the
-    // panel, so CSS cannot read the panel height and the component measures it.
-    assert.match(
-      rule,
-      /max-height:\s*var\(--easydev-audit-max-h,\s*60dvh\);/u,
-      `${name} sticky rule must cap via --easydev-audit-max-h with a dvh fallback`,
-    )
-  }
-  for (const [name, text] of [['client/index.tsx', source], ['client/bundle.js', bundle]]) {
-    assert.match(text, /new ResizeObserver\(/u, `${name} must measure the panel with a ResizeObserver`)
-    assert.match(text, /setProperty\(\s*['"]--easydev-audit-max-h['"]/u, `${name} must publish --easydev-audit-max-h`)
-    assert.match(text, /removeProperty\(\s*['"]--easydev-audit-max-h['"]/u, `${name} must clear --easydev-audit-max-h on unmount`)
-    // The host panel has only max-height (no height), so clientHeight is
-    // content-driven and depends on the cap itself: the basis must be the
-    // resolved max-height, with clientHeight only as a fixed-height fallback.
-    assert.match(text, /getComputedStyle\(panel\)\.maxHeight/u, `${name} must derive the cap basis from the panel's resolved max-height`)
-  }
-})
-
-test('client source keeps per-session audit RPC, Plugins settings registration, and validated numeric drafts', () => {
+test('client source keeps Plugins settings registration and validated numeric drafts', () => {
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
-  assert.match(source, /useMemo\(\(\) => createCommandRpcClient\(ctx, sessionId\), \[ctx, sessionId\]\)/u)
-  assert.match(source, /key=\{`audit:\$\{sessionId \?\? 'none'\}`\}/u)
   assert.match(source, /slots\.inject\('plugins\.bundle\.config'/u)
   assert.match(source, /key: BUNDLE_ID/u)
-  assert.match(bundle, /createCommandRpcClient\(ctx, sessionId\)/u)
   assert.match(bundle, /createHostRpcClient\(ctx\)/u)
   assert.match(bundle, /isValidNumericText/u)
   assert.match(bundle, /listInvalidNumericDrafts\(numericDrafts, config\)/u)
-  // The audit panel's missing-child footnote is part of the single source and
-  // therefore present in the generated bundle (previously drifted out of it).
-  assert.match(bundle, /部分子会话当前不可读/u)
-
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
   const modelHelpers = readFileSync(join(ROOT, 'client', 'dsh-model-helpers.ts'), 'utf8')
@@ -542,23 +320,13 @@ test('client source keeps per-session audit RPC, Plugins settings registration, 
   assert.ok(!bundle.includes('熔断预算'), 'generated bundle must not contain the budget section')
   assert.ok(bundle.includes('独立审查'), 'generated bundle must carry the standalone review profile')
 
-  // Context audit panel: breaker columns are gone, standaloneReview is labelled,
-  // and the missing-session footnote covers tool calls too.
-  const auditPanel = readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8')
-  for (const [name, text] of [['ContextAuditPanel.tsx', auditPanel], ['bundle.js', bundle]]) {
-    assert.ok(!text.includes('modelSteps'), `${name} must not reference modelSteps`)
-    assert.ok(!text.includes('tripped'), `${name} must not reference tripped`)
+  const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
+  for (const [name, text] of [['styles.ts', stylesSource], ['bundle.js', bundle]]) {
+    assert.ok(text.includes('.easydev-table-wrap'), `${name} must keep .easydev-table-wrap for ModelRoutingSettings`)
+    assert.ok(text.includes('.easydev-table {'), `${name} must keep .easydev-table for ModelRoutingSettings`)
   }
-  assert.ok(!auditPanel.includes('<th>步数</th>'), 'audit table must not keep the 步数 column')
-  assert.ok(!auditPanel.includes('<th>熔断</th>'), 'audit table must not keep the 熔断 column')
-  assert.match(auditPanel, /import \{ roleLabel \} from '\.\/role-meta\.ts'/u)
   assert.match(roleMetaSource, /export function roleLabel\(role: string\): string/u)
   assert.match(roleMetaSource, /key: 'standaloneReview', label: '独立审查'/u)
-  assert.ok(
-    !/if \(role === 'standaloneReview'\) return/u.test(auditPanel),
-    'the audit panel must not keep its own role-label ladder',
-  )
-  assert.match(auditPanel, /部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入/u)
   assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
@@ -749,45 +517,6 @@ test('the per-field invalid flag and the Save gate share one predicate', () => {
   ])
 })
 
-test('audit panel renders delegation records and the missing independent review warning', () => {
-  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
-  const auditPanel = readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8')
-  const warning = '存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。'
-  for (const [name, text] of [['ContextAuditPanel.tsx', auditPanel], ['bundle.js', bundle]]) {
-    assert.ok(text.includes(warning), `${name} must carry the missing-review warning text`)
-    assert.ok(text.includes('hasDevWithoutReview'), `${name} must read audit.hasDevWithoutReview`)
-    assert.ok(text.includes('delegations'), `${name} must render audit.delegations`)
-    assert.ok(text.includes('delegationsTruncated'), `${name} must honour audit.delegationsTruncated`)
-    assert.ok(text.includes('暂无委派记录'), `${name} must render the empty-delegation placeholder`)
-    assert.ok(text.includes('委派明细已截断以控制审计体积'), `${name} must render the truncation note`)
-  }
-  // The warning reuses the existing warn alert chrome and is announced.
-  assert.match(auditPanel, /className="easydev-alert easydev-alert--warn" role="status"/u)
-  assert.match(auditPanel, /audit\.hasDevWithoutReview === true/u)
-  assert.match(auditPanel, /audit\.delegationsTruncated === true/u)
-  // A trimmed-to-empty `delegations` list must not show the empty placeholder:
-  // it only renders when nothing was truncated, otherwise just the truncation note.
-  assert.match(auditPanel, /delegations\.length === 0 && audit\.delegationsTruncated !== true && \(/u)
-  assert.ok(
-    !/delegations\.length === 0 \?/u.test(auditPanel),
-    'the empty placeholder must not be an unconditional ternary on an empty list',
-  )
-  assert.ok(
-    auditPanel.indexOf('暂无委派记录') > auditPanel.indexOf('delegations.length === 0 && audit.delegationsTruncated !== true'),
-    'the empty placeholder must sit under the non-truncated guard',
-  )
-  // Rows show the shared role label, the runner, `model || '—'` (null and empty
-  // string both fall back) and the status.
-  assert.match(auditPanel, /<td>\{roleLabel\(String\(item\?\.role \?\? ''\)\)\}<\/td>/u)
-  assert.match(auditPanel, /<td>\{item\?\.provider \?\? '—'\}<\/td>/u)
-  assert.ok(auditPanel.includes('audit.agy') && auditPanel.includes('Antigravity (agy) 委派'))
-  assert.ok(!auditPanel.includes('audit.pureagy') && !bundle.includes('audit.pureagy'))
-  assert.match(auditPanel, /<td>\{item\?\.model \|\| '—'\}<\/td>/u)
-  assert.match(auditPanel, /<td>\{item\?\.status \?\? '—'\}<\/td>/u)
-  assert.match(auditPanel, /const delegations: any\[\] = Array\.isArray\(audit\.delegations\) \? audit\.delegations : \[\]/u)
-  assert.match(bundle, /暂无委派记录/u)
-})
-
 test('persona, base rules and easydev skill require an independent review before delivery', () => {
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.match(yaml, /`delegate_review` with stage: "dev" is REQUIRED before reporting completion/u)
@@ -895,7 +624,7 @@ test('client service lookups and role labels are single-sourced helpers', () => 
     0,
     'client/index.tsx must not re-inline the context-shape probe',
   )
-  for (const service of ['connection', 'remote', 'slots']) {
+  for (const service of ['connection', 'slots']) {
     assert.ok(index.includes(`getClientService(ctx, '${service}')`), `index.tsx must resolve ${service} via getClientService`)
   }
   assert.match(bundle, /getClientService/u)
@@ -904,10 +633,6 @@ test('client service lookups and role labels are single-sourced helpers', () => 
   for (const key of ['design', 'designReview', 'dev', 'review', 'standaloneReview', 'scout', 'research']) {
     assert.ok(roleMetaSource.includes(`key: '${key}'`), `role-meta.ts must declare ${key}`)
   }
-  assert.ok(
-    !readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8').includes('function roleLabel'),
-    'roleLabel must live only in role-meta.ts',
-  )
 })
 
 test('easydev full.md documents spec-out-of-form freeze gate and evidence/doc calibration rules', () => {
@@ -1973,7 +1698,6 @@ test('P0 contracts: runner capabilities, preDevSnapshot, blockedQuestions, frict
 
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const agyPanel = readFileSync(join(ROOT, 'client', 'AgyRunsPanel.tsx'), 'utf8')
-  const auditPanel = readFileSync(join(ROOT, 'client', 'ContextAuditPanel.tsx'), 'utf8')
   const spec = readFileSync(join(ROOT, 'SpecDesign.md'), 'utf8')
   const rolesDoc = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'roles.md'), 'utf8')
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
@@ -1982,10 +1706,6 @@ test('P0 contracts: runner capabilities, preDevSnapshot, blockedQuestions, frict
     assert.ok(text.includes('可续聊'), `${name} must render 可续聊 badge`)
     assert.ok(text.includes('续聊方式'), `${name} must render 续聊方式 detail`)
     assert.ok(text.includes('待决策问题'), `${name} must render 待决策问题 detail`)
-  }
-  for (const [name, text] of [['ContextAuditPanel.tsx', auditPanel], ['bundle.js', bundle]]) {
-    assert.ok(text.includes('摩擦与异常摘要'), `${name} must render 摩擦与异常摘要 section`)
-    assert.ok(text.includes('路由故障转移'), `${name} must render 路由故障转移 metric`)
   }
   assert.ok(spec.includes('### 4.1 Runner 能力矩阵与 Enforced vs Told 治理清单'))
   assert.ok(spec.includes('不可信数据'))

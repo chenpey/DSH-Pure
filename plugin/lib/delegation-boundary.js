@@ -311,8 +311,7 @@ export function resolveDelegationScope(agent, role, args) {
 
 /**
  * Model descriptor for a role, recorded in `easydevStateStore` and echoed in the
- * delegation tool result so `easydev-audit` can report which models a session
- * actually delegated to (the only authoritative source for that report).
+ * delegation tool result to reflect which model a delegation actually used.
  */
 export function roleModelOf(roleCfg) {
   if (roleCfg?.provider === 'agy') return roleCfg.model || ''

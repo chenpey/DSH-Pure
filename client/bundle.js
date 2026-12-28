@@ -40,13 +40,12 @@ window.__ModuleLoader__.load({
       BUNDLE_ID: () => BUNDLE_ID,
       SETTINGS_RPC_CHANNEL: () => SETTINGS_RPC_CHANNEL,
       apply: () => apply,
-      createCommandRpcClient: () => createCommandRpcClient,
       createHostRpcClient: () => createHostRpcClient,
       inject: () => inject,
       name: () => name
     });
     module.exports = __toCommonJS(index_exports);
-    var import_react8 = __toESM(require("react"), 1);
+    var import_react7 = __toESM(require("react"), 1);
 
     // client/RoleModelSettings.tsx
     var import_react4 = __toESM(require("react"), 1);
@@ -367,7 +366,7 @@ window.__ModuleLoader__.load({
           }
           if (item.windows !== void 0) {
             const windows = item.windows;
-            const windowsValid = Array.isArray(windows) && windows.length > 0 && windows.every((window2) => Array.isArray(window2) && window2.length === 2 && typeof window2[0] === "string" && HH_MM_RE.test(window2[0]) && typeof window2[1] === "string" && HH_MM_RE.test(window2[1]) && window2[0] !== window2[1]);
+            const windowsValid = Array.isArray(windows) && windows.length > 0 && windows.every((window) => Array.isArray(window) && window.length === 2 && typeof window[0] === "string" && HH_MM_RE.test(window[0]) && typeof window[1] === "string" && HH_MM_RE.test(window[1]) && window[0] !== window[1]);
             if (!windowsValid) push(`${label} 的时间窗必须是 [HH:MM, HH:MM] 且起止不同`);
           }
         });
@@ -1724,71 +1723,8 @@ window.__ModuleLoader__.load({
       ), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "easydev-btn", onClick: refreshAll, disabled: loading || saving, "aria-busy": loading }, loading ? /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }) : /* @__PURE__ */ import_react4.default.createElement("span", { "aria-hidden": "true" }, "↻"), "重新加载"), /* @__PURE__ */ import_react4.default.createElement("button", { type: "button", className: "easydev-btn easydev-btn--primary", onClick: handleSave, disabled: saveDisabled, "aria-busy": saving }, saving && /* @__PURE__ */ import_react4.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), "保存更改")));
     }
 
-    // client/ContextAuditPanel.tsx
-    var import_react5 = __toESM(require("react"), 1);
-    function numberText(value) {
-      const n = Number(value ?? 0);
-      return Number.isFinite(n) ? n.toLocaleString("en-US") : "0";
-    }
-    function cacheHitRateText(input, cached, write) {
-      const inc = Number(input ?? 0);
-      const hit = Number(cached ?? 0);
-      const wr = Number(write ?? 0);
-      if (!Number.isFinite(inc) || !Number.isFinite(hit) || !Number.isFinite(wr)) return "—";
-      const total = inc + hit + wr;
-      if (total <= 0) return "—";
-      return `${(hit / total * 100).toFixed(1)}%`;
-    }
-    function ContextAuditPanel({
-      rpc,
-      onError
-    }) {
-      const [audit, setAudit] = (0, import_react5.useState)(null);
-      const [busy, setBusy] = (0, import_react5.useState)(false);
-      const mountedRef = (0, import_react5.useRef)(true);
-      (0, import_react5.useEffect)(() => {
-        mountedRef.current = true;
-        return () => {
-          mountedRef.current = false;
-        };
-      }, []);
-      const refresh = (0, import_react5.useCallback)(async () => {
-        setBusy(true);
-        onError(null);
-        try {
-          const data = await rpc.getAudit();
-          if (!mountedRef.current) return;
-          setAudit(data);
-        } catch (err) {
-          if (!mountedRef.current) return;
-          onError(err?.message ?? String(err));
-        } finally {
-          if (mountedRef.current) setBusy(false);
-        }
-      }, [rpc, onError]);
-      if (!audit) {
-        return /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-toolbar easydev-audit-toolbar--tight" }, /* @__PURE__ */ import_react5.default.createElement(
-          "span",
-          {
-            className: "easydev-section-hint",
-            title: "零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。"
-          },
-          "零上下文开销审计：仅统计 Token 汇总、工具调用与各角色耗时，不导出原文、不自动轮询。"
-        ), /* @__PURE__ */ import_react5.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: refresh, "aria-busy": busy }, busy && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "聚合中..." : "生成审计快照")));
-      }
-      const roles = Object.entries(audit.byRole ?? {});
-      const missingSessions = roles.filter(([, stats]) => (stats?.missingSessions ?? 0) > 0);
-      const agy = audit.agy ?? {};
-      const delegations = Array.isArray(audit.delegations) ? audit.delegations : [];
-      return /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-toolbar easydev-audit-toolbar--tight" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint", title: `数据源：${audit.tokenSource} · 会话级只读快照` }, "数据源：", audit.tokenSource, " · 会话级只读快照"), /* @__PURE__ */ import_react5.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: refresh, "aria-busy": busy }, busy && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), audit.mainSessionMissing && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, "主会话不可读或尚未加载：Token 与主会话工具统计不可用（仅显示已记录的子代理统计）。"), audit.tokenUsage && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-grid" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "输入 Token"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.tokenUsage.inputTokens))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "缓存读取"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.tokenUsage.cachedInputTokens))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "缓存写入"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.tokenUsage.cacheWriteTokens ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "缓存命中率"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, cacheHitRateText(
-        audit.tokenUsage.inputTokens,
-        audit.tokenUsage.cachedInputTokens,
-        audit.tokenUsage.cacheWriteTokens
-      ))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "输出 Token"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.tokenUsage.outputTokens))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "轮次"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.turnsCount)))), audit.contextBreakdown && /* @__PURE__ */ import_react5.default.createElement("section", { className: "easydev-audit-section" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-section-title" }, "上下文组成 ", /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-audit-sub" }, "启发式估算")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-grid" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "System"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.contextBreakdown.systemTokens))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "Tools"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.contextBreakdown.toolsTokens))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "Messages"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.contextBreakdown.messagesTokens)))), audit.contextBreakdown.estimationNote && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, audit.contextBreakdown.estimationNote)), /* @__PURE__ */ import_react5.default.createElement("section", { className: "easydev-audit-section" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-section-title" }, "主会话工具统计"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-grid" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "调用"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.mainTools?.totalCalls ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "错误"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.mainTools?.totalErrors ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "总耗时"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.mainTools?.totalDurationMs ?? 0), " ms")))), /* @__PURE__ */ import_react5.default.createElement("section", { className: "easydev-audit-section" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-section-title" }, "子代理角色统计"), roles.length === 0 ? /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "暂无子代理记录") : /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-table-wrap" }, /* @__PURE__ */ import_react5.default.createElement("table", { className: "easydev-table" }, /* @__PURE__ */ import_react5.default.createElement("thead", null, /* @__PURE__ */ import_react5.default.createElement("tr", null, /* @__PURE__ */ import_react5.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react5.default.createElement("th", null, "次数"), /* @__PURE__ */ import_react5.default.createElement("th", null, "工具（错）"), /* @__PURE__ */ import_react5.default.createElement("th", null, "工具/墙钟 ms"), /* @__PURE__ */ import_react5.default.createElement("th", null, "Token 入/出"), /* @__PURE__ */ import_react5.default.createElement("th", null, "缓存读/命中率"))), /* @__PURE__ */ import_react5.default.createElement("tbody", null, roles.map(([role, stats]) => /* @__PURE__ */ import_react5.default.createElement("tr", { key: role }, /* @__PURE__ */ import_react5.default.createElement("td", null, roleLabel(role), stats.missingSessions > 0 ? " *" : ""), /* @__PURE__ */ import_react5.default.createElement("td", null, numberText(stats.runs)), /* @__PURE__ */ import_react5.default.createElement("td", null, numberText(stats.toolCalls), "(", numberText(stats.toolErrors ?? 0), ")"), /* @__PURE__ */ import_react5.default.createElement("td", null, numberText(stats.toolDurationMs ?? 0), "/", numberText(stats.wallDurationMs ?? 0)), /* @__PURE__ */ import_react5.default.createElement("td", null, numberText(stats.inputTokens ?? 0), "/", numberText(stats.outputTokens ?? 0)), /* @__PURE__ */ import_react5.default.createElement("td", null, numberText(stats.cachedInputTokens ?? 0), " (", cacheHitRateText(stats.inputTokens, stats.cachedInputTokens, stats.cacheWriteTokens), ")")))))), missingSessions.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "* 部分子会话当前不可读，对应工具调用、Token 与工具耗时未计入。")), /* @__PURE__ */ import_react5.default.createElement("section", { className: "easydev-audit-section" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-section-title" }, "委派与审查"), audit.hasDevWithoutReview === true && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, '存在开发/设计委派但尚无已完成的独立审查记录（应使用 delegate_review(stage:"dev" / "design")）。'), delegations.length === 0 && audit.delegationsTruncated !== true && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "暂无委派记录"), delegations.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-table-wrap" }, /* @__PURE__ */ import_react5.default.createElement("table", { className: "easydev-table" }, /* @__PURE__ */ import_react5.default.createElement("thead", null, /* @__PURE__ */ import_react5.default.createElement("tr", null, /* @__PURE__ */ import_react5.default.createElement("th", null, "角色"), /* @__PURE__ */ import_react5.default.createElement("th", null, "Provider"), /* @__PURE__ */ import_react5.default.createElement("th", null, "模型"), /* @__PURE__ */ import_react5.default.createElement("th", null, "状态"))), /* @__PURE__ */ import_react5.default.createElement("tbody", null, delegations.map((item, index) => /* @__PURE__ */ import_react5.default.createElement("tr", { key: item?.id ?? index }, /* @__PURE__ */ import_react5.default.createElement("td", null, roleLabel(String(item?.role ?? ""))), /* @__PURE__ */ import_react5.default.createElement("td", null, item?.provider ?? "—"), /* @__PURE__ */ import_react5.default.createElement("td", null, item?.model || "—"), /* @__PURE__ */ import_react5.default.createElement("td", null, item?.status ?? "—")))))), audit.delegationsTruncated === true && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "（委派明细已截断以控制审计体积）")), /* @__PURE__ */ import_react5.default.createElement("section", { className: "easydev-audit-section" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-section-title" }, "Antigravity (agy) 委派"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-grid" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "总计"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(agy.total ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "运行中"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText((agy.starting ?? 0) + (agy.running ?? 0)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "完成"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(agy.completed ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "取消"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(agy.canceled ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "失败"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(agy.failed ?? 0))))), audit.friction && /* @__PURE__ */ import_react5.default.createElement("section", { className: "easydev-audit-section" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-section-title" }, "摩擦与异常摘要"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-grid" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "agy 权限拒止"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.friction.agyDeniedPermissions ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "agy 工具拒止失败"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.friction.agyToolDenied ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "护栏拦截 / 豁免"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.friction.guardDeny ?? 0), " / ", numberText(audit.friction.guardWaive ?? 0))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-label" }, "路由故障转移"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-stat-value" }, numberText(audit.friction.routingFailovers ?? 0)))), Array.isArray(audit.friction.lowCacheHitRoles) && audit.friction.lowCacheHitRoles.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "低缓存命中角色（<20%）：", audit.friction.lowCacheHitRoles.map((r) => roleLabel(r)).join("、"))));
-    }
-
     // client/AgyRunsPanel.tsx
-    var import_react6 = __toESM(require("react"), 1);
+    var import_react5 = __toESM(require("react"), 1);
     var POLL_INTERVAL_MS = 5e3;
     var STATUS_TEXT = {
       running: "运行中",
@@ -1879,21 +1815,21 @@ window.__ModuleLoader__.load({
       rpc,
       sessionId
     }) {
-      const [snapshot, setSnapshot] = (0, import_react6.useState)(null);
-      const [busy, setBusy] = (0, import_react6.useState)(false);
-      const [cancelingId, setCancelingId] = (0, import_react6.useState)(null);
-      const [error, setError] = (0, import_react6.useState)(null);
-      const mountedRef = (0, import_react6.useRef)(true);
-      const inFlightRef = (0, import_react6.useRef)(false);
-      const requestSeqRef = (0, import_react6.useRef)(0);
-      const appliedSeqRef = (0, import_react6.useRef)(0);
-      (0, import_react6.useEffect)(() => {
+      const [snapshot, setSnapshot] = (0, import_react5.useState)(null);
+      const [busy, setBusy] = (0, import_react5.useState)(false);
+      const [cancelingId, setCancelingId] = (0, import_react5.useState)(null);
+      const [error, setError] = (0, import_react5.useState)(null);
+      const mountedRef = (0, import_react5.useRef)(true);
+      const inFlightRef = (0, import_react5.useRef)(false);
+      const requestSeqRef = (0, import_react5.useRef)(0);
+      const appliedSeqRef = (0, import_react5.useRef)(0);
+      (0, import_react5.useEffect)(() => {
         mountedRef.current = true;
         return () => {
           mountedRef.current = false;
         };
       }, []);
-      const refresh = (0, import_react6.useCallback)(async (silent = false) => {
+      const refresh = (0, import_react5.useCallback)(async (silent = false) => {
         if (!sessionId) return;
         const seq = ++requestSeqRef.current;
         inFlightRef.current = true;
@@ -1913,12 +1849,12 @@ window.__ModuleLoader__.load({
           if (!silent && mountedRef.current) setBusy(false);
         }
       }, [rpc, sessionId]);
-      (0, import_react6.useEffect)(() => {
+      (0, import_react5.useEffect)(() => {
         refresh();
       }, [refresh]);
       const running = Array.isArray(snapshot?.running) ? snapshot.running : [];
       const history = Array.isArray(snapshot?.history) ? snapshot.history : [];
-      (0, import_react6.useEffect)(() => {
+      (0, import_react5.useEffect)(() => {
         let timer = null;
         const tick = () => {
           if (inFlightRef.current) return;
@@ -1948,7 +1884,7 @@ window.__ModuleLoader__.load({
           document.removeEventListener("visibilitychange", onVisibilityChange);
         };
       }, [refresh]);
-      const handleCancel = (0, import_react6.useCallback)(async (runId) => {
+      const handleCancel = (0, import_react5.useCallback)(async (runId) => {
         if (!sessionId) return;
         setCancelingId(runId);
         try {
@@ -1963,10 +1899,10 @@ window.__ModuleLoader__.load({
         }
       }, [rpc, sessionId, refresh]);
       if (!sessionId) {
-        return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取 Agy 运行。");
+        return /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取 Agy 运行。");
       }
       const rows = [...running.map(runningRowView), ...history.map(historyRowView)];
-      return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react6.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "Agy 运行源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && rows.length === 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "暂无 Agy 运行"), rows.map((row) => /* @__PURE__ */ import_react6.default.createElement("details", { key: row.key, className: "easydev-agy-row" }, /* @__PURE__ */ import_react6.default.createElement("summary", { className: "easydev-agy-summary" }, /* @__PURE__ */ import_react6.default.createElement(
+      return /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react5.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react5.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "Agy 运行源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && rows.length === 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-empty" }, "暂无 Agy 运行"), rows.map((row) => /* @__PURE__ */ import_react5.default.createElement("details", { key: row.key, className: "easydev-agy-row" }, /* @__PURE__ */ import_react5.default.createElement("summary", { className: "easydev-agy-summary" }, /* @__PURE__ */ import_react5.default.createElement(
         "span",
         {
           className: `easydev-agy-status easydev-agy-status--${statusKind(row.status)}`,
@@ -1974,7 +1910,7 @@ window.__ModuleLoader__.load({
           "aria-label": statusText(row.status),
           title: statusText(row.status)
         }
-      ), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-role" }, roleLabel(row.role)), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-model" }, row.model || "—"), row.round !== null && row.round > 1 && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-round" }, "第 ", row.round, " 轮"), row.resumable && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-resumable" }, "可续聊"), row.blockedQuestions.length > 0 && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-blocked" }, "待决策 ", row.blockedQuestions.length), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-meta" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-elapsed" }, row.elapsedText), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-tools" }, "工具 ", row.toolCallCount)), row.status === "running" && /* @__PURE__ */ import_react6.default.createElement(
+      ), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-role" }, roleLabel(row.role)), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-model" }, row.model || "—"), row.round !== null && row.round > 1 && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-round" }, "第 ", row.round, " 轮"), row.resumable && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-resumable" }, "可续聊"), row.blockedQuestions.length > 0 && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-blocked" }, "待决策 ", row.blockedQuestions.length), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-meta" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-elapsed" }, row.elapsedText), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-tools" }, "工具 ", row.toolCallCount)), row.status === "running" && /* @__PURE__ */ import_react5.default.createElement(
         "button",
         {
           type: "button",
@@ -1987,11 +1923,11 @@ window.__ModuleLoader__.load({
           }
         },
         cancelingId === row.runId ? "取消中..." : "取消"
-      )), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-details" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "生效模型"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, effectModelText(row))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "拒绝授权"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, row.deniedPermissionCount)), (row.lastDeniedTarget || row.lastDeniedReason) && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "最近拒绝"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, [row.lastDeniedTarget, row.lastDeniedReason].filter(Boolean).join(" — "))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "错误码"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, row.errorCode || "—")), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "runId"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, row.runId)), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "轮次"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, roundText(row))), row.resumeMethod && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "续聊方式"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, row.resumeMethod)), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "状态"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, statusText(row.status), "（", row.status, "）")), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "开始 / 结束"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-value" }, timeText(row.startedAt), " → ", timeText(row.endedAt))), row.blockedQuestions.length > 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "待决策问题"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-value" }, /* @__PURE__ */ import_react6.default.createElement("ul", { className: "easydev-agy-questions" }, row.blockedQuestions.map((item, idx) => /* @__PURE__ */ import_react6.default.createElement("li", { key: idx }, /* @__PURE__ */ import_react6.default.createElement("div", null, item.question), Array.isArray(item.options) && item.options.length > 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-sub" }, "选项：", item.options.join(" / ")), item.default && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-sub" }, "默认：", item.default)))))), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-agy-detail-label" }, "输出摘要"), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-agy-detail-value" }, row.outputSummary ? /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("pre", { className: "easydev-agy-output" }, row.outputSummary), row.outputTruncated && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-audit-sub" }, "（摘要已截断）")) : "—"))))));
+      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-details" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "生效模型"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, effectModelText(row))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "拒绝授权"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.deniedPermissionCount)), (row.lastDeniedTarget || row.lastDeniedReason) && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "最近拒绝"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, [row.lastDeniedTarget, row.lastDeniedReason].filter(Boolean).join(" — "))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "错误码"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.errorCode || "—")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "runId"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.runId)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "轮次"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, roundText(row))), row.resumeMethod && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "续聊方式"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, row.resumeMethod)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "状态"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, statusText(row.status), "（", row.status, "）")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "开始 / 结束"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-value" }, timeText(row.startedAt), " → ", timeText(row.endedAt))), row.blockedQuestions.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "待决策问题"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-value" }, /* @__PURE__ */ import_react5.default.createElement("ul", { className: "easydev-agy-questions" }, row.blockedQuestions.map((item, idx) => /* @__PURE__ */ import_react5.default.createElement("li", { key: idx }, /* @__PURE__ */ import_react5.default.createElement("div", null, item.question), Array.isArray(item.options) && item.options.length > 0 && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-sub" }, "选项：", item.options.join(" / ")), item.default && /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-audit-sub" }, "默认：", item.default)))))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-line" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-agy-detail-label" }, "输出摘要"), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-agy-detail-value" }, row.outputSummary ? /* @__PURE__ */ import_react5.default.createElement(import_react5.default.Fragment, null, /* @__PURE__ */ import_react5.default.createElement("pre", { className: "easydev-agy-output" }, row.outputSummary), row.outputTruncated && /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-audit-sub" }, "（摘要已截断）")) : "—"))))));
     }
 
     // client/TodoProgressPanel.tsx
-    var import_react7 = __toESM(require("react"), 1);
+    var import_react6 = __toESM(require("react"), 1);
     var POLL_INTERVAL_MS2 = 5e3;
     var DISPLAY_STATE_LABEL = {
       pending: "待开始",
@@ -2044,20 +1980,20 @@ window.__ModuleLoader__.load({
       rpc,
       sessionId
     }) {
-      const [snapshot, setSnapshot] = (0, import_react7.useState)(null);
-      const [busy, setBusy] = (0, import_react7.useState)(false);
-      const [error, setError] = (0, import_react7.useState)(null);
-      const mountedRef = (0, import_react7.useRef)(true);
-      const inFlightRef = (0, import_react7.useRef)(false);
-      const requestSeqRef = (0, import_react7.useRef)(0);
-      const appliedSeqRef = (0, import_react7.useRef)(0);
-      (0, import_react7.useEffect)(() => {
+      const [snapshot, setSnapshot] = (0, import_react6.useState)(null);
+      const [busy, setBusy] = (0, import_react6.useState)(false);
+      const [error, setError] = (0, import_react6.useState)(null);
+      const mountedRef = (0, import_react6.useRef)(true);
+      const inFlightRef = (0, import_react6.useRef)(false);
+      const requestSeqRef = (0, import_react6.useRef)(0);
+      const appliedSeqRef = (0, import_react6.useRef)(0);
+      (0, import_react6.useEffect)(() => {
         mountedRef.current = true;
         return () => {
           mountedRef.current = false;
         };
       }, []);
-      const refresh = (0, import_react7.useCallback)(async (silent = false) => {
+      const refresh = (0, import_react6.useCallback)(async (silent = false) => {
         if (!sessionId) return;
         const seq = ++requestSeqRef.current;
         inFlightRef.current = true;
@@ -2077,10 +2013,10 @@ window.__ModuleLoader__.load({
           if (!silent && mountedRef.current) setBusy(false);
         }
       }, [rpc, sessionId]);
-      (0, import_react7.useEffect)(() => {
+      (0, import_react6.useEffect)(() => {
         refresh();
       }, [refresh]);
-      (0, import_react7.useEffect)(() => {
+      (0, import_react6.useEffect)(() => {
         let timer = null;
         const tick = () => {
           if (inFlightRef.current) return;
@@ -2111,13 +2047,13 @@ window.__ModuleLoader__.load({
         };
       }, [refresh]);
       if (!sessionId) {
-        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取任务进度。");
+        return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取任务进度。");
       }
       const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
       const total = snapshot?.summary?.total ?? items.length;
       const completedCount = (snapshot?.summary?.done ?? 0) + (snapshot?.summary?.skipped ?? 0);
       const pct = total > 0 ? Math.round(completedCount / total * 100) : 0;
-      return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react7.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-empty" }, "任务进度源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && items.length === 0 && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-empty" }, "暂无任务清单"), items.length > 0 && /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-progress" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-progress-head" }, /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-progress-count" }, "进度 ", completedCount, "/", total, "（", pct, "%）"), /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-audit-sub" }, snapshot?.summary?.activeRuns ? `在途分片 ${snapshot.summary.activeRuns}` : "无在途分片", snapshot?.summary?.failedItems ? ` · 含失败 ${snapshot.summary.failedItems}` : "")), /* @__PURE__ */ import_react7.default.createElement(
+      return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react6.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "任务进度源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && items.length === 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "暂无任务清单"), items.length > 0 && /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-progress" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-progress-head" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-progress-count" }, "进度 ", completedCount, "/", total, "（", pct, "%）"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-audit-sub" }, snapshot?.summary?.activeRuns ? `在途分片 ${snapshot.summary.activeRuns}` : "无在途分片", snapshot?.summary?.failedItems ? ` · 含失败 ${snapshot.summary.failedItems}` : "")), /* @__PURE__ */ import_react6.default.createElement(
         "div",
         {
           className: "easydev-todo-bar",
@@ -2128,8 +2064,8 @@ window.__ModuleLoader__.load({
           "aria-valuemax": 100,
           "aria-valuetext": `已完成 ${completedCount}/${total}（${pct}%）`
         },
-        /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-bar-fill", style: { width: `${pct}%` } })
-      )), /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-list" }, items.map((item) => /* @__PURE__ */ import_react7.default.createElement("div", { key: item.id, className: "easydev-todo-item", "data-todo-id": item.id }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-item-head" }, /* @__PURE__ */ import_react7.default.createElement(
+        /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-bar-fill", style: { width: `${pct}%` } })
+      )), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-list" }, items.map((item) => /* @__PURE__ */ import_react6.default.createElement("div", { key: item.id, className: "easydev-todo-item", "data-todo-id": item.id }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-item-head" }, /* @__PURE__ */ import_react6.default.createElement(
         "span",
         {
           className: `easydev-todo-dot easydev-todo-dot--${item.displayState}`,
@@ -2137,7 +2073,7 @@ window.__ModuleLoader__.load({
           "aria-label": displayStateLabel(item.displayState),
           title: displayStateLabel(item.displayState)
         }
-      ), /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-id" }, item.id), /* @__PURE__ */ import_react7.default.createElement("span", { className: `easydev-todo-title${item.status === "done" || item.status === "skipped" ? " easydev-todo-title--done" : ""}` }, item.title), /* @__PURE__ */ import_react7.default.createElement("span", { className: `easydev-todo-pill easydev-todo-pill--${item.displayState}` }, displayStateLabel(item.displayState)), item.hasFailedRuns && item.displayState !== "shard_failed" && /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--failed-warn" }, "含失败分片"), item.stale && /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--stale" }, "可能未同步")), item.note && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-note" }, item.note), Array.isArray(item.runs) && item.runs.length > 0 && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-runs" }, item.runs.map((run) => /* @__PURE__ */ import_react7.default.createElement(
+      ), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-id" }, item.id), /* @__PURE__ */ import_react6.default.createElement("span", { className: `easydev-todo-title${item.status === "done" || item.status === "skipped" ? " easydev-todo-title--done" : ""}` }, item.title), /* @__PURE__ */ import_react6.default.createElement("span", { className: `easydev-todo-pill easydev-todo-pill--${item.displayState}` }, displayStateLabel(item.displayState)), item.hasFailedRuns && item.displayState !== "shard_failed" && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--failed-warn" }, "含失败分片"), item.stale && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--stale" }, "可能未同步")), item.note && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-note" }, item.note), Array.isArray(item.runs) && item.runs.length > 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-runs" }, item.runs.map((run) => /* @__PURE__ */ import_react6.default.createElement(
         "span",
         {
           key: `${run.provider}:${run.id}`,
@@ -2610,53 +2546,11 @@ window.__ModuleLoader__.load({
       animation: easydev-pulse 1.4s ease-in-out infinite;
     }
 
-    /* Session audit view */
+    /* Session panel shared layout (easydev-todo / easydev-agy) */
     .easydev-audit { display: flex; flex-direction: column; gap: 10px; }
     .easydev-audit-sub { font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280); }
     .easydev-audit-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .easydev-audit-toolbar .easydev-section-hint { flex: 1 1 160px; }
-    /* Audit-only compaction: one ellipsized hint line + a 28px button. Kept on a
-       modifier so the todo/agy toolbars, which share .easydev-audit-toolbar, keep
-       their wrapping hint (they expose no title tooltip for truncated text). */
-    .easydev-audit-toolbar--tight { flex-wrap: nowrap; }
-    .easydev-audit-toolbar--tight .easydev-section-hint {
-      flex: 1 1 auto;
-      min-width: 0;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-    .easydev-audit-toolbar--tight .easydev-btn { height: 28px; padding: 0 10px; font-size: 12px; }
-    .easydev-audit-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
-      gap: 8px;
-    }
-    .easydev-stat {
-      min-width: 0;
-      padding: 9px 10px;
-      border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-      border-radius: var(--dsw-radius-sm, 8px);
-      background: var(--dsw-alias-card-fill, #fafafa);
-    }
-    .easydev-stat-label { font-size: 10px; color: var(--dsw-alias-label-tertiary, #6b7280); }
-    .easydev-stat-value {
-      margin-top: 2px;
-      font-size: 14px;
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      overflow-wrap: anywhere;
-    }
-    .easydev-audit-section {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      padding: 12px;
-      border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-      border-radius: var(--dsw-radius-sm, 8px);
-      background: var(--dsw-alias-card-fill, #fafafa);
-    }
-    .easydev-audit-section-title { font-size: 12px; font-weight: 600; }
     .easydev-audit-empty { font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280); }
     .easydev-table-wrap { overflow-x: auto; }
     .easydev-table { width: 100%; border-collapse: collapse; font-size: 11px; }
@@ -2806,33 +2700,6 @@ window.__ModuleLoader__.load({
       overflow-wrap: anywhere;
       max-height: 180px;
       overflow: auto;
-    }
-
-    /* Session panel audit section (id easydev, registered at order 500 so it is the
-       last section): DSH's aside[data-session-panel] is the scroll container and
-       every section is its direct child, so a sticky last section with bottom: 0
-       stays visible at the panel bottom while earlier sections scroll under its
-       opaque panel-tinted background.
-       :last-child keeps that off a stored drag order (SectionOrder) or a manual
-       drag that leaves the section mid-panel: sticky there covers the preceding
-       section and detaches mid-scroll, so it degrades to a normal block instead.
-       (A trailing host section hidden with display:none also defeats the selector;
-       the audit section then renders unstuck, an accepted degradation.)
-       max-height bounds an expanded snapshot to a share of the *panel* height: the
-       component publishes --easydev-audit-max-h from the measured panel height
-       because the host resets its height vars inside .panel > .section; the
-       viewport fallback (vh, then dvh) only covers renders outside a panel.
-       border-box charges the host's padding/border to the cap, and inner scroll
-       keeps a long snapshot from pushing the section's own title out of reach. */
-    aside[data-session-panel] > [data-session-panel-section="easydev"]:last-child {
-      position: sticky;
-      bottom: 0;
-      z-index: 1;
-      box-sizing: border-box;
-      max-height: var(--easydev-audit-max-h, 60vh);
-      max-height: var(--easydev-audit-max-h, 60dvh);
-      overflow-y: auto;
-      background: var(--dsw-alias-bg-layer-1, #fff);
     }
 
     /* Session todo progress panel (easydev-todo) */
@@ -3009,19 +2876,8 @@ window.__ModuleLoader__.load({
     }
 
     // client/index.tsx
-    var SCHEMA_VERSION = 1;
     var BUNDLE_ID = "@local/easydev";
     var SETTINGS_RPC_CHANNEL = "/easydev";
-    function parseEnvelopeText(text) {
-      const parsed = JSON.parse(text);
-      if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== SCHEMA_VERSION) {
-        throw new Error(`Invalid EasyDev RPC response schemaVersion (expected ${SCHEMA_VERSION})`);
-      }
-      if (!parsed.ok) {
-        throw new Error(parsed.error || "EasyDev RPC returned an error");
-      }
-      return parsed.data;
-    }
     function createHostRpcClient(ctx) {
       async function invoke(endpoint, payload) {
         const connection = getClientService(ctx, "connection");
@@ -3046,97 +2902,28 @@ window.__ModuleLoader__.load({
         checkUpdate: (options) => invoke("update/check", options?.refresh ? { refresh: true } : {})
       };
     }
-    var SUBAGENT_BUSY_CODE = "session/agent-busy";
-    var SUBAGENT_BUSY_HINT = "子代理会话或会话正忙时无法在此生成审计快照，请在父会话查看上下文审计。";
-    function errorCodeTokens(code) {
-      if (Array.isArray(code)) return code.map(String);
-      if (typeof code === "string") return [code];
-      if (code && typeof code === "object") return Object.values(code).map(String);
-      return [];
-    }
-    function describeCommandError(error) {
-      const rawMessage = typeof error?.message === "string" ? error.message : "";
-      const isBusyCode = errorCodeTokens(error?.code).some((token) => token === SUBAGENT_BUSY_CODE);
-      const isBusyMessage = rawMessage === SUBAGENT_BUSY_CODE || rawMessage.startsWith(`${SUBAGENT_BUSY_CODE}:`) || rawMessage.startsWith(`${SUBAGENT_BUSY_CODE} `);
-      if (isBusyCode || isBusyMessage) return SUBAGENT_BUSY_HINT;
-      return rawMessage || "EasyDev command failed";
-    }
-    function createCommandRpcClient(ctx, sessionId) {
-      async function invoke(cmd, payload) {
-        if (!sessionId) throw new Error("EasyDev requires an active session");
-        const line = `/${cmd} ${JSON.stringify({ schemaVersion: SCHEMA_VERSION, ...payload })}`;
-        const remote = getClientService(ctx, "remote");
-        const commands = remote?.commands;
-        if (!commands || typeof commands.execute !== "function") {
-          throw new Error("EasyDev requires the commands Remote");
-        }
-        const result = await commands.execute(sessionId, line, []);
-        if (!result || result.ok !== true) {
-          throw new Error(describeCommandError(result?.error));
-        }
-        const execution = result.value;
-        const text = execution?.result && typeof execution.result.text === "string" ? execution.result.text : "";
-        return parseEnvelopeText(text);
-      }
-      return { getAudit: () => invoke("easydev-audit", { op: "audit" }) };
-    }
     function createSettingsSection(rpc) {
       return function EasyDevSettingsSection(props) {
         if (props?.view === "summary") return null;
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement(RoleModelSettings, { rpc }));
-      };
-    }
-    function createAuditSection(ctx) {
-      return function EasyDevAuditSection(props) {
-        const sessionId = props?.sessionId;
-        const [error, setError] = (0, import_react8.useState)(null);
-        const rpc = (0, import_react8.useMemo)(() => createCommandRpcClient(ctx, sessionId), [ctx, sessionId]);
-        (0, import_react8.useEffect)(() => {
-          setError(null);
-        }, [sessionId]);
-        const handleError = (0, import_react8.useCallback)((message) => setError(message), []);
-        const rootRef = (0, import_react8.useRef)(null);
-        (0, import_react8.useEffect)(() => {
-          const root = rootRef.current;
-          const panel = root?.closest("aside[data-session-panel]");
-          const section = root?.closest("[data-session-panel-section]");
-          if (!panel || !section) return;
-          const apply2 = () => {
-            const cssMax = parseFloat(getComputedStyle(panel).maxHeight);
-            const basis = Number.isFinite(cssMax) && cssMax > 0 ? cssMax : panel.clientHeight;
-            if (basis <= 0) return;
-            const next = `${Math.max(80, Math.round(basis * 0.6))}px`;
-            if (section.style.getPropertyValue("--easydev-audit-max-h") !== next) section.style.setProperty("--easydev-audit-max-h", next);
-          };
-          apply2();
-          const observer = new ResizeObserver(apply2);
-          observer.observe(panel);
-          window.addEventListener("resize", apply2);
-          return () => {
-            window.removeEventListener("resize", apply2);
-            observer.disconnect();
-            section.style.removeProperty("--easydev-audit-max-h");
-          };
-        }, [sessionId]);
-        return /* @__PURE__ */ import_react8.default.createElement("div", { ref: rootRef, className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), error && /* @__PURE__ */ import_react8.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), /* @__PURE__ */ import_react8.default.createElement(ContextAuditPanel, { key: `audit:${sessionId ?? "none"}`, rpc, onError: handleError }));
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(RoleModelSettings, { rpc }));
       };
     }
     function createTodoSection(ctx) {
       return function EasyDevTodoSection(props) {
         const sessionId = props?.sessionId;
-        const rpc = (0, import_react8.useMemo)(() => createHostRpcClient(ctx), [ctx]);
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement(TodoProgressPanel, { key: `todo:${sessionId ?? "none"}`, rpc, sessionId }));
+        const rpc = (0, import_react7.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(TodoProgressPanel, { key: `todo:${sessionId ?? "none"}`, rpc, sessionId }));
       };
     }
     function createAgySection(ctx) {
       return function EasyDevAgySection(props) {
         const sessionId = props?.sessionId;
-        const rpc = (0, import_react8.useMemo)(() => createHostRpcClient(ctx), [ctx]);
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement(AgyRunsPanel, { key: `agy:${sessionId ?? "none"}`, rpc, sessionId }));
+        const rpc = (0, import_react7.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(AgyRunsPanel, { key: `agy:${sessionId ?? "none"}`, rpc, sessionId }));
       };
     }
     var name = "easydev-client";
-    var inject = ["slots", "connection", "remote", "remote.commands"];
+    var inject = ["slots", "connection"];
     function apply(ctx) {
       const slots = getClientService(ctx, "slots");
       if (!slots || typeof slots.inject !== "function" || typeof slots.register !== "function") {
@@ -3157,18 +2944,6 @@ window.__ModuleLoader__.load({
           order: 45,
           label: () => "任务进度"
         }, TodoSection);
-      });
-      const AuditSection = createAuditSection(ctx);
-      slots.inject("conversation.session.panel.section", () => {
-        return slots.register({
-          name: "conversation.session.panel.section",
-          id: "easydev",
-          // Past every built-in section and activity (Computer use 400, default
-          // 200) so the audit section renders last; `styles.ts` then sticks it to
-          // the bottom of the scrolling panel.
-          order: 500,
-          label: () => "EasyDev 审计"
-        }, AuditSection);
       });
       const AgySection = createAgySection(ctx);
       slots.inject("conversation.session.panel.section", () => {

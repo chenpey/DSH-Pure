@@ -532,7 +532,7 @@ test('F5: settled handles are bounded by SETTLED_MAX_HANDLES and SETTLED_RETENTI
   for (const oldId of ids.slice(0, 3)) {
     const missing = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: oldId } })
     assert.equal(missing.error.info.code, 'AGY_RUN_NOT_FOUND')
-    assert.match(missing.error.message, /运行已终态并回收，结果请从审计视图获取/)
+    assert.match(missing.error.message, /句柄已回收或不属于本进程；历史记录可在侧边栏 Agy 智能体面板查看，或重新派发对应角色工具/)
   }
   for (const keptId of ids.slice(3)) {
     const kept = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: keptId } })

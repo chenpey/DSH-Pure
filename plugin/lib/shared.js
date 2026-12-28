@@ -181,21 +181,6 @@ export function readSessionEventsSync(session) {
   return []
 }
 
-/** Session events from the synchronous accessors, else the async `readEvents()`. */
-export async function readSessionEvents(session) {
-  const sync = syncSessionEvents(session)
-  if (sync !== undefined) return sync
-  if (typeof session?.readEvents === 'function') {
-    try {
-      return (await session.readEvents()) ?? []
-    } catch {
-      return []
-    }
-  }
-  if (typeof session?.ownEvents === 'function') return session.ownEvents() ?? []
-  return []
-}
-
 /**
  * Resolve `$DSH_HOME`.
  *

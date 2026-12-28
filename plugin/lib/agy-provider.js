@@ -498,8 +498,7 @@ export function createAgyProvider(options = {}) {
     }
 
     // Only a COMPLETED design needs a design review; a failed/canceled/timed_out
-    // design produced nothing to review (matches the audit pairing contract in
-    // `audit-aggregator.js`). `dev` keeps the hint unconditionally: partial edits
+    // design produced nothing to review. `dev` keeps the hint unconditionally: partial edits
     // may still have landed on disk, so they must be reviewed.
     if (handle.mode === 'design' && handle.status === 'completed') handle.result.nextRequiredStep = 'delegate_review(stage:"design")'
     else if (handle.mode === 'dev') handle.result.nextRequiredStep = 'delegate_review(stage:"dev")'
@@ -1005,7 +1004,7 @@ export function createAgyProvider(options = {}) {
     pruneSettledHandles()
     const timeoutSec = clampWaitTimeoutSec(args?.timeoutSec)
     const handle = handles.get(runId)
-    if (!handle) return makeToolError(`未找到 agy 运行句柄：${runId}（若运行已终态并回收，结果请从审计视图获取）`, 'AGY_RUN_NOT_FOUND')
+    if (!handle) return makeToolError(`未找到 agy 运行句柄：${runId}（句柄已回收或不属于本进程；历史记录可在侧边栏 Agy 智能体面板查看，或重新派发对应角色工具）`, 'AGY_RUN_NOT_FOUND')
     if (handle.parentSessionId !== parentSessionId) {
       return makeToolError('该 agy 运行不属于当前会话，拒绝访问', 'AGY_OWNERSHIP_DENIED')
     }
@@ -1076,7 +1075,7 @@ export function createAgyProvider(options = {}) {
     }
     pruneSettledHandles()
     const handle = handles.get(runId)
-    if (!handle) return makeToolError(`未找到 agy 运行句柄：${runId}（若运行已终态并回收，结果请从审计视图获取）`, 'AGY_RUN_NOT_FOUND')
+    if (!handle) return makeToolError(`未找到 agy 运行句柄：${runId}（句柄已回收或不属于本进程；历史记录可在侧边栏 Agy 智能体面板查看，或重新派发对应角色工具）`, 'AGY_RUN_NOT_FOUND')
     if (handle.parentSessionId !== parentSessionId) {
       return makeToolError('该 agy 运行不属于当前会话，拒绝取消', 'AGY_OWNERSHIP_DENIED')
     }

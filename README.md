@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.36.5`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.37.0`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -37,7 +37,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 - **分工明确**：5 个权限隔离的角色，小改动由主代理直做，跨模块或高风险任务自动走独立设计与独立审查。
 - **强弱混搭**：设计、开发、审查各配最合适的模型（DSH 各供应商 + `agy`），并可按北京时间切低谷通道、遇限流或报错自动切备选。
 - **安全兜底**：纯 JS 运行期护栏毫秒级拦截危险命令与凭据文件，工具输出实时脱敏，并阻止占位符写回代码库。
-- **即装即用**：内置工程规范（同步 `AGENTS.md`）与深度调研技能；插件页热更新配置，侧边栏看任务进度、上下文审计与 `agy` 进度。
+- **即装即用**：内置工程规范（同步 `AGENTS.md`）与深度调研技能；插件页热更新配置，侧边栏看任务进度与 `agy` 进度。
 
 ## 核心功能
 
@@ -77,7 +77,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 - **全局规范**：自动同步托管版 `$DSH_HOME/AGENTS.md`，统一编码质量与测试纪律。
 - **内置技能（零复制挂载）**：`easydev` 按任务风险分流（`quick` / `normal` / `full`），编排设计、并发开发与独立审查；`easyresearch` 多路并行联网深度调研，输出带一手引用的报告。
-- **配置卡 & 会话审计**：插件页 → EasyDev 详情可热更新工作流预算、模型路由与 7 个角色档位；侧边栏提供上下文审计与 `agy` 任务监控。
+- **配置卡 & 侧边栏监控**：插件页 → EasyDev 详情可热更新工作流并发上限、模型路由与 7 个角色档位；侧边栏提供任务进度与 `agy` 任务监控。
 
 ## 怎么用
 
@@ -110,12 +110,11 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 - **单独审查（`standaloneReview`）**：新会话要求审查已有 diff、PR 或存量代码时，路由到独立审查档位（省略 `stage` 或传 `"standalone"`），与本会话开发终审分开配模型。
 - **深度调研（`easyresearch`）**：说「帮我深入调研一下 …」，只读联网角色并行检索并输出带引用的报告。
 
-### 4. 查看进度与成本审计
+### 4. 查看任务进度与 Agy 运行
 
-会话右侧边栏随时查看三个内置面板：
+会话右侧边栏随时查看两个内置面板：
 
 - **任务进度**：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），面板按读时拼接实时显示每个任务的子代理运行状态（运行中 / 待验收 / 含失败分片）与完成进度；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；面板可见时每 5 秒刷新（页面隐藏时暂停，切回立即刷新），空列表也会持续轮询以便新清单自动出现，`in_progress` 且无在途分片超 10 分钟时提示「可能未同步」。
-- **EasyDev 审计**：查看主会话与各角色的上下文占用、Token 消耗、**缓存命中率**及委派明细；有委派尚未审查时显示黄色提醒。区块排在三个面板最后并固定在侧边栏底部：上方内容滚动时审计入口与结果仍常驻面板底部，未生成快照时只占一行（提示文案单行省略、悬停看全，按钮 28px），快照过长时在区块内滚动（上限约为面板高度 60%，点标题行可折叠成一行）；若在面板里手动把它拖离末位，则按普通区块渲染。
 - **Agy 智能体**：面板可见时每 5 秒刷新状态、生效模型、轮次与拒绝计数（页面隐藏时暂停，切回立即刷新），新起的 `agy` 子智能体即使从空列表也能自动出现，支持一键取消。
 
 ## 模型路由配置示例
@@ -186,7 +185,7 @@ npm run smoke                         # 隔离 SDK 实机冒烟测试
 
 ### 2. EasyDSH（远程访问 DSH）
 
-- **EasyDSH**（[`chenpey/easysuite/easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh)，包名 `easydsh`）：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，手机、平板或其他电脑登录浏览器即可进入自己的 DSH，**无需开放入站端口**；共享隧道随 DSH Desktop 启动自动同步端口。搭配 EasyDev，离开电脑也能接着当前会话、看侧边栏审计与 `agy` 进度。
+- **EasyDSH**（[`chenpey/easysuite/easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh)，包名 `easydsh`）：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，手机、平板或其他电脑登录浏览器即可进入自己的 DSH，**无需开放入站端口**；共享隧道随 DSH Desktop 启动自动同步端口。搭配 EasyDev，离开电脑也能接着当前会话、看侧边栏任务进度与 `agy` 进度。
 - 两者均为独立插件、**互不依赖**（可分别安装、更新与卸载），许可同为 MIT + No Capture License (MITNC-1.1)；EasyDSH 另需 Cloudflare API Token 与本机 `cloudflared`，凭据保存在 DSH Credentials。
 
 ```sh

@@ -3,9 +3,8 @@
  *
  * Single source for the 7 config profiles' labels, descriptions and grouping.
  * All 7 roles support every provider (`inherit` / `auto` / `agy` / DSH provider ids).
- * Both surfaces read it: the Plugins-page settings card (`RoleModelSettings.tsx`)
- * and the session audit table (`ContextAuditPanel.tsx`), so a role is named
- * identically in both.
+ * Read by the Plugins-page settings card (`RoleModelSettings.tsx`) and shared
+ * UI helpers so every role is named consistently.
  */
 
 export interface RoleMeta {

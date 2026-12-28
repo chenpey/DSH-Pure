@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.37.0 更新说明（2026-12-28）
+
+按中版本升级：`@local/easydev` 0.36.5→0.37.0（**含破坏性命令面移除**）。**移除会话「上下文审计 / EasyDev 审计」前后端功能**（含 Session 命令 `easydev-audit` 与侧边栏审计面板）；`plugin/lib/audit-log.js`（`$DSH_HOME/cache/easydev/audit-events.jsonl` 护栏/路由日志）、`easydev-config`、`easydev-models` 与侧边栏「任务进度 / Agy 智能体」两个面板保持不变。
+
+- **后端清理**：删除 `plugin/lib/audit-aggregator.js` 与 `plugin/lib/shared.js` 中不再使用的异步 `readSessionEvents`；`plugin/easydev-service.js` 仅组合模型目录与配置服务；`plugin/commands.js` 移除 `easydev-audit`；`plugin/lib/agy-provider.js` 的 `AGY_RUN_NOT_FOUND` 提示与 `handleAgyContinue` 对齐（不再指向已删审计视图或误导调用 `list_agents` 查历史，改为指引侧边栏 Agy 智能体面板或重新派发）。
+- **前端清理**：删除 `client/ContextAuditPanel.tsx`；`client/index.tsx` 移除 `createCommandRpcClient` / `createAuditSection` / `remote.commands` 注入（`inject` 收敛为 `['slots', 'connection']`）；`client/types.ts` 移除 `EasyDevRpcClient`；`client/styles.ts` 删除审计专用样式与底部吸附规则，保留 `TodoProgressPanel` / `AgyRunsPanel` 共享布局类及 `ModelRoutingSettings` 所需的 `.easydev-table-wrap` / `.easydev-table`，并同步重建 `client/bundle.js`。
+- **测试、冒烟与文档对齐**：清理 `tests/commands-audit.test.mjs`、`tests/client-contract.test.mjs`（新增 `.easydev-table*` 护栏）、`tests/browser/{harness,ui}.test.mjs`、`tests/agy-provider.test.mjs` 与 `scripts/sdk-{smoke,tool-surface-probe}.mjs` 中的 `easydev-audit` 断言；同步更新 `cordis.patch.yml`、`plugin/preset-locale/easydev/{zh,en}.json`、`README.md`、`DETAIL.md`、`SpecDesign.md` 与 `package.json` 描述。
+- **版本**：`package.json`（0.36.5→0.37.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.36.5 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.36.4→0.36.5。无工具移除、无配置 schema / RPC 契约破坏；**一处行为收紧**：未显式声明 `writeSet` 的 `dev` 分片现按占用整个会话工作区参与并行冲突检测，不能再与其它 `dev` 分片并行派发（返回 `WRITESET_CONFLICT`，需显式 `writeSet` 或等待在途分片结束）。

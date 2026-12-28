@@ -1,5 +1,5 @@
 /**
- * Scoped visual system for the EasyDev settings + audit UI.
+ * Scoped visual system for the EasyDev settings + session panel UI.
  *
  * Uses the host's `--dsw-*` design tokens so light/dark themes and user font
  * preferences follow the rest of DeepSeek Harness. Plain CSS text keeps the
@@ -468,53 +468,11 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   animation: easydev-pulse 1.4s ease-in-out infinite;
 }
 
-/* Session audit view */
+/* Session panel shared layout (easydev-todo / easydev-agy) */
 .easydev-audit { display: flex; flex-direction: column; gap: 10px; }
 .easydev-audit-sub { font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280); }
 .easydev-audit-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .easydev-audit-toolbar .easydev-section-hint { flex: 1 1 160px; }
-/* Audit-only compaction: one ellipsized hint line + a 28px button. Kept on a
-   modifier so the todo/agy toolbars, which share .easydev-audit-toolbar, keep
-   their wrapping hint (they expose no title tooltip for truncated text). */
-.easydev-audit-toolbar--tight { flex-wrap: nowrap; }
-.easydev-audit-toolbar--tight .easydev-section-hint {
-  flex: 1 1 auto;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.easydev-audit-toolbar--tight .easydev-btn { height: 28px; padding: 0 10px; font-size: 12px; }
-.easydev-audit-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(108px, 1fr));
-  gap: 8px;
-}
-.easydev-stat {
-  min-width: 0;
-  padding: 9px 10px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: var(--dsw-alias-card-fill, #fafafa);
-}
-.easydev-stat-label { font-size: 10px; color: var(--dsw-alias-label-tertiary, #6b7280); }
-.easydev-stat-value {
-  margin-top: 2px;
-  font-size: 14px;
-  font-weight: 600;
-  font-variant-numeric: tabular-nums;
-  overflow-wrap: anywhere;
-}
-.easydev-audit-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 12px;
-  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-  border-radius: var(--dsw-radius-sm, 8px);
-  background: var(--dsw-alias-card-fill, #fafafa);
-}
-.easydev-audit-section-title { font-size: 12px; font-weight: 600; }
 .easydev-audit-empty { font-size: 11px; color: var(--dsw-alias-label-tertiary, #6b7280); }
 .easydev-table-wrap { overflow-x: auto; }
 .easydev-table { width: 100%; border-collapse: collapse; font-size: 11px; }
@@ -664,33 +622,6 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   overflow-wrap: anywhere;
   max-height: 180px;
   overflow: auto;
-}
-
-/* Session panel audit section (id easydev, registered at order 500 so it is the
-   last section): DSH's aside[data-session-panel] is the scroll container and
-   every section is its direct child, so a sticky last section with bottom: 0
-   stays visible at the panel bottom while earlier sections scroll under its
-   opaque panel-tinted background.
-   :last-child keeps that off a stored drag order (SectionOrder) or a manual
-   drag that leaves the section mid-panel: sticky there covers the preceding
-   section and detaches mid-scroll, so it degrades to a normal block instead.
-   (A trailing host section hidden with display:none also defeats the selector;
-   the audit section then renders unstuck, an accepted degradation.)
-   max-height bounds an expanded snapshot to a share of the *panel* height: the
-   component publishes --easydev-audit-max-h from the measured panel height
-   because the host resets its height vars inside .panel > .section; the
-   viewport fallback (vh, then dvh) only covers renders outside a panel.
-   border-box charges the host's padding/border to the cap, and inner scroll
-   keeps a long snapshot from pushing the section's own title out of reach. */
-aside[data-session-panel] > [data-session-panel-section="easydev"]:last-child {
-  position: sticky;
-  bottom: 0;
-  z-index: 1;
-  box-sizing: border-box;
-  max-height: var(--easydev-audit-max-h, 60vh);
-  max-height: var(--easydev-audit-max-h, 60dvh);
-  overflow-y: auto;
-  background: var(--dsw-alias-bg-layer-1, #fff);
 }
 
 /* Session todo progress panel (easydev-todo) */

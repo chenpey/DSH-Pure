@@ -145,11 +145,6 @@ export interface TodoSnapshot {
   }
 }
 
-/** Session-scoped command RPC face consumed by the Context Audit view. */
-export interface EasyDevRpcClient {
-  getAudit(): Promise<any>
-}
-
 /** `roles.<role>.provider` sentinel: resolve through `config.models` (spec §1). */
 export type AutoProvider = 'auto'
 

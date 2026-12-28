@@ -233,7 +233,7 @@ try {
   if (!cmdProbe || cmdProbe.ok !== true) {
     throw new Error(`live commands probe failed: ${JSON.stringify(cmdProbe)}`)
   }
-  for (const requiredCommand of ['easydev-audit', 'easydev-config', 'easydev-models']) {
+  for (const requiredCommand of ['easydev-config', 'easydev-models']) {
     if (!cmdProbe.names?.includes(requiredCommand)) {
       throw new Error(`live command catalog missing ${requiredCommand}: ${JSON.stringify(cmdProbe.names)}`)
     }
@@ -255,10 +255,6 @@ try {
     throw new Error(`agy provider role config was not validated cleanly: ${JSON.stringify(cmdProbe.configProbe)}`)
   }
   if (cmdProbe.maxDoneBytes > 32768) throw new Error(`command/done result exceeded 32 KiB: ${cmdProbe.maxDoneBytes}`)
-  const auditBytes = cmdProbe.commands?.['easydev-audit']?.dataBytes
-  if (typeof auditBytes !== 'number' || auditBytes > 4096) {
-    throw new Error(`easydev-audit data exceeded 4 KiB target: ${auditBytes}`)
-  }
   const skillProbe = surface.skillProbe
   if (!skillProbe || skillProbe.ok !== true) {
     throw new Error(`live skills probe failed: ${JSON.stringify(skillProbe)}`)
@@ -276,7 +272,7 @@ try {
     }
   }
   console.log(`EasyDev smoke live tool surface ok (${tools.size} tools, no generic subagent; descriptor orphan fail-closed; seeded fork boundary ok)`)
-  console.log(`EasyDev smoke live commands ok (recordInput:false, done.text bounded ${cmdProbe.maxDoneBytes}B, audit data ${auditBytes}B, config persisted)`)
+  console.log(`EasyDev smoke live commands ok (recordInput:false, done.text bounded ${cmdProbe.maxDoneBytes}B, config persisted)`)
   console.log(`EasyDev smoke live bundled skills ok (${skillProbe.names.join(', ')})`)
 
   if (process.env.DSH_SMOKE_REPORT) {

@@ -3,18 +3,16 @@ import { COMMAND_NAME_RE, MAX_PAYLOAD_BYTES, isPlainObject } from './lib/shared.
 /**
  * EasyDev Session Commands Remote interface (`commands.js`).
  *
- * Registers three legal command names matching `/^[a-z][a-z0-9_-]*$/`:
+ * Registers two legal command names matching `/^[a-z][a-z0-9_-]*$/`:
  *  - `easydev-config` (`op: "get" | "save"`)
  *  - `easydev-models` (`op: "list"`, optional)
- *  - `easydev-audit`  (`op: "audit"`, optional)
  *
  * Contract (§4.4):
- *  - ALL three commands set `recordInput: false` (still acknowledging that DSH
+ *  - Both commands set `recordInput: false` (still acknowledging that DSH
  *    logs `command/done` with `result.text`), so outputs are minimized, never
  *    carry secrets/credentials, and are hard-capped at 32 KiB.
  *  - `easydev-config` / `easydev-models` are kept as a Session-command fallback (the
- *    Plugins-page settings card talks to `settings-rpc.js` instead); the
- *    session panel only uses `easydev-audit`.
+ *    Plugins-page settings card talks to `settings-rpc.js` instead).
  *  - Both `rawInput` and `CommandResult.text` use versioned JSON envelopes
  *    (`schemaVersion: 1`).
  *
@@ -32,7 +30,6 @@ export { COMMAND_NAME_RE }
 const COMMAND_NAMES = Object.freeze({
   CONFIG: 'easydev-config',
   MODELS: 'easydev-models',
-  AUDIT: 'easydev-audit',
 })
 
 function encodeEnvelope(envelope) {
@@ -178,23 +175,6 @@ export function apply(ctx) {
       }
       try {
         return okResult(await service.listModels({ refresh: parsed.envelope.refresh === true }))
-      } catch (error) {
-        return errorResult(error instanceof Error ? error.message : String(error))
-      }
-    },
-  })
-
-  register({
-    name: COMMAND_NAMES.AUDIT,
-    description: 'EasyDev zero-context-overhead session audit RPC (JSON envelope)',
-    async run(agent, rawInput) {
-      const parsed = parseCommandEnvelope(rawInput, { allowEmpty: true, defaultOp: 'audit' })
-      if (!parsed.ok) return errorResult(parsed.error)
-      if (parsed.envelope.op !== 'audit') {
-        return errorResult(`Unsupported easydev-audit op: ${parsed.envelope.op}`)
-      }
-      try {
-        return okResult(await service.getAudit(agent))
       } catch (error) {
         return errorResult(error instanceof Error ? error.message : String(error))
       }

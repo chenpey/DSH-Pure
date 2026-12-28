@@ -221,8 +221,8 @@ export function createSettingsRpcHandler(service) {
 
 export function apply(ctx) {
   // Root-scoped: only a `model-catalog` is built here, so this scope never pulls
-  // in `audit-aggregator` or the preset-isolated `easydevStateStore` that a full
-  // `easydevService` would require. Default `agy models` reads share the module-level
+  // in the preset-isolated `easydevStateStore` that a full `easydevService` would
+  // require. Default `agy models` reads share the module-level
   // TTL cache in `model-catalog.js` with the preset-scoped `easydevService`.
   // One update checker per apply(): its one-minute cache lives on the instance, so
   // the `check` method must stay bound to it (never passed unbound).
