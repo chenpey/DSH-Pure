@@ -4280,7 +4280,7 @@ test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut
   assert.deepEqual(afterDoneDecision, { kind: 'accept' })
 })
 
-test('DSH async settlement feeds routeBreaker with 5m cooldown, per-turn dedup, non-breaker stopReason filter, errorCode extraction, and debug probe', async () => {
+test('DSH async settlement feeds routeBreaker with 90s cooldown, per-turn dedup, non-breaker stopReason filter, errorCode extraction, and debug probe', async () => {
   let clock = 1_000_000
   const resolvers = new Map()
   const startedModels = []
@@ -4349,7 +4349,7 @@ test('DSH async settlement feeds routeBreaker with 5m cooldown, per-turn dedup, 
   await new Promise(r => setTimeout(r, 15))
   assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'aborted stopReason must not count toward breaker')
 
-  // 3. Second consecutive runtime failure opens the 5-minute async cooldown and routes the next dispatch to fallback.
+  // 3. Second consecutive runtime failure opens the 90-second async cooldown and routes the next dispatch to fallback.
   const r2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 2', writeSet: ['src/s3.js'] })
   assert.equal(r2.isError, false)
   assert.equal(r2.value.model, 'opencode-go/cand-primary')
@@ -4359,8 +4359,8 @@ test('DSH async settlement feeds routeBreaker with 5m cooldown, per-turn dedup, 
   const rec2 = await store.getSubagent(r2.value.childId)
   assert.equal(rec2.errorCode, 'EMPTY_REPLY')
 
-  // Even 2 minutes later (past the old 30s sync cooldown), primary stays in 5m cooldown and fallback is chosen.
-  clock += 120_000
+  // Even 60s later (past the 30s sync cooldown), primary stays in the 90s async cooldown and fallback is chosen.
+  clock += 60_000
   const r3 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 3', writeSet: ['src/s4.js'] })
   assert.equal(r3.isError, false)
   assert.equal(r3.value.model, 'opendesign/cand-fallback')

@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.39.1 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.39.0→0.39.1。无工具移除、无配置 schema / RPC 契约破坏；**一处行为收紧（参数回撤）**：`agy` 与 DSH 子代理**异步结算**的瞬时故障冷却由 5 分钟下调为 90 秒（同步派发瞬时故障仍为 30 秒）。
+
+- **冷却时长回撤（`plugin/lib/route-breaker.js`）**：`DEFAULT_BREAKER_OPTIONS.asyncTransientCooldownMs` 由 `5 * 60_000`（300 秒）改为 `90_000`（90 秒）；`recordFailure(binding, resultOrError, nowMs, { asyncSettlement: true })` 命中瞬时档且连续 2 次时的冷却随之下调，冷却仍只增不减（`Math.max(nowMs + cooldownMs, prevUntil)`）、到期半开探测、`recordSuccess` 清态不变；`transientCooldownMs`（30 秒）、`authCooldownMs`（30 分钟）、`rateLimitCooldownMs`（60 秒 / `Retry-After` 夹逼 1–300 秒）均未改动。
+- **变更日志补记（0.39.0 记录校正）**：0.39.0 的头条只写了 DSH 异步结算新纳入熔断，遗漏了同期另一处对外行为变化——`agy` 异步结算的瞬时故障冷却由 0.38.0 的 30 秒改为 5 分钟（现为 90 秒）；DSH 异步结算失败在 0.38.0 及之前**完全不进**熔断器（派发成功即记 `recordSuccess`），不存在 30 秒→5 分钟的迁移。三段口径：0.38.0 同步/`agy` 异步均 30 秒 → 0.39.0 异步 5 分钟、同步 30 秒 → 0.39.1 异步 90 秒、同步 30 秒。
+- **测试**（`tests/model-router.test.mjs`、`tests/role-delegation.test.mjs`）：异步结算冷却断言改为 `90_000`（同步仍 `30_000`），到期判定改为 `90s + 1ms` 出冷却；DSH 熔断回归用例的「已过 30 秒同步冷却仍处于异步冷却」取样点由 120 秒改为 60 秒（60s < 90s 仍命中异步冷却，> 30s 已越过同步冷却）。
+- **文档**（`SpecDesign.md` §3.2、根 `README.md` §2）：异步结算瞬时故障冷却统一改为 90 秒。
+- **版本**：`package.json`（0.39.0→0.39.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.39.0 更新说明（2026-12-29）
 
 按中版本升级：`@local/easydev` 0.38.0→0.39.0。无工具移除、无配置 schema / RPC 契约破坏；**一处对外行为变化**：DSH 子代理的异步结算失败现回灌模型路由熔断器（瞬时故障连续 2 次冷却 5 分钟），并把结构化错误码透出到任务进度投影与侧边栏徽标。

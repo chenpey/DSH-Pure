@@ -607,7 +607,7 @@ test('P2-3: nextSwitchAt compares resolved bindings so explicit role effort and 
   )
 })
 
-test('route-breaker: asyncSettlement transient failures use 5-minute cooldown while sync transient stays 30s', () => {
+test('route-breaker: asyncSettlement transient failures use 90s cooldown while sync transient stays 30s', () => {
   let clock = 1_000_000
   const breaker = createRouteBreaker({ now: () => clock })
   const asyncCand = { backend: 'dsh', provider: 'magpie', model: 'async-cand' }
@@ -617,13 +617,13 @@ test('route-breaker: asyncSettlement transient failures use 5-minute cooldown wh
   assert.equal(breaker.recordFailure(syncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 0)
   assert.equal(breaker.recordFailure(syncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 30_000)
 
-  // Async settlement transient: 1st failure does not trip; 2nd consecutive opens 5-minute (300_000ms) cooldown.
+  // Async settlement transient: 1st failure does not trip; 2nd consecutive opens 90s (90_000ms) cooldown.
   const first = breaker.recordFailure(asyncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }, clock, { asyncSettlement: true })
   assert.equal(first.cooldownMs, 0)
   assert.equal(breaker.isCoolingDown(asyncCand), false)
 
   const second = breaker.recordFailure(asyncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }, clock, { asyncSettlement: true })
-  assert.equal(second.cooldownMs, 5 * 60_000)
+  assert.equal(second.cooldownMs, 90_000)
   assert.equal(breaker.isCoolingDown(asyncCand), true)
 
   // After 60s, sync candidate has exited cooldown, while async candidate is still cooling down.
@@ -631,8 +631,8 @@ test('route-breaker: asyncSettlement transient failures use 5-minute cooldown wh
   assert.equal(breaker.isCoolingDown(syncCand), false)
   assert.equal(breaker.isCoolingDown(asyncCand), true)
 
-  // After 5m + 1ms, async candidate exits cooldown and a subsequent success clears its breaker state.
-  clock += 4 * 60_000 + 1
+  // After 90s + 1ms, async candidate exits cooldown and a subsequent success clears its breaker state.
+  clock += 30_000 + 1
   assert.equal(breaker.isCoolingDown(asyncCand), false)
   breaker.recordSuccess(asyncCand)
   assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(asyncCand)), false)

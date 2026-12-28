@@ -19,7 +19,7 @@ export const DEFAULT_BREAKER_OPTIONS = Object.freeze({
   authCooldownMs: 30 * 60_000,
   rateLimitCooldownMs: 60_000,
   transientCooldownMs: 30_000,
-  asyncTransientCooldownMs: 5 * 60_000,
+  asyncTransientCooldownMs: 90_000,
   transientThreshold: 2,
   minRetryAfterMs: 1_000,
   maxRetryAfterMs: 300_000,

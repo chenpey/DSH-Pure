@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.39.0`
+- **版本**：`v0.39.1`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话侧栏面板（任务进度 / Agy 智能体）。
 
@@ -146,7 +146,7 @@ EasyDev/
 - 开发、审查与全部委派角色共享该在途槽位（统计活跃 DSH 子代理 handle、活跃 `agy` 内存句柄及派发中占位，`countActiveShards` 合并计数）；终态结算或取消后立即释放槽位。
 - 缺失 `parentSessionId` 返回 `MISSING_PARENT_SESSION`（fail-closed）；超限返回 `CONCURRENCY_LIMIT_REACHED`（主代理须先等待现有分片完成或合并分片再续派）。
 - **并行写集互斥（`findWriteSetConflicts`）**：同会话在途/派发中的 `dev` 分片按规范化写集判重（相同或互为父子目录即冲突，返回 `WRITESET_CONFLICT`）；**未显式声明 `writeSet` 的 `dev` 分片按占用整个会话工作区建模（`writeSet === null`）**，因此不能再与其它 `dev` 分片并行派发（不相交的 git worktree 不误报）。冲突检测覆盖 DSH 在途句柄、`agy` 在途句柄与待派发占位三处。
-- **`send_message` 冷恢复预留与生命周期钩子**：`send_message` 指向已结算 DSH 子代理（冷恢复）时先走同一槽位预检（并发上限与继承/在途 `writeSet` 冲突），占位在 `next()` 返回后释放；宿主 `subagent/start` / `subagent/end` 钩子把冷恢复分片重新计入在途计数与冲突表，并在结束时幂等清理；`startActivation` 抛错时除把记录标为 `aborted` 外，同时幂等清理宿主若已提前触发 `subagent/start` 写入的句柄/父会话/名称/开发分片表项，避免失败启动占用并发槽位与写集。DSH 子代理结算异步回灌路由熔断器：每轮结算只上报 1 次（进程内 `activeTurns` 先删后回调，同轮 `activation.result` 与 `subagent/end` 双信号去重；冷续轮由 `subagent/start` 重新登记、`subagent/end` 结算），派发成功不再即刻记 `recordSuccess`；结算为 `completed` 记成功清态，失败先排除 `aborted`/`interrupted`/`canceled`/`cancelled`/`user`/`max_turns`，再经 `isFailoverError` 门控（`FAILOVER_PATTERNS` 含 `pi_ai_error` / `empty_reply` / `empty reply`）后以 `{ asyncSettlement: true }` 回灌 `routeBreaker.recordFailure`——瞬时故障连续 2 次冷却 5 分钟（同步派发瞬时故障仍 30 秒），业务/上下文类失败（如 `max_tokens`）不计数；熔断仅作用于 `provider: "auto"` 候选池，直配单一模型的角色不受影响。失败结算另输出 1 条 debug 探测日志（仅 `childId` / `source` / `status` / `stopReason` / `errorCode` / `payloadKeys`，不含 prompt 与错误正文）。
+- **`send_message` 冷恢复预留与生命周期钩子**：`send_message` 指向已结算 DSH 子代理（冷恢复）时先走同一槽位预检（并发上限与继承/在途 `writeSet` 冲突），占位在 `next()` 返回后释放；宿主 `subagent/start` / `subagent/end` 钩子把冷恢复分片重新计入在途计数与冲突表，并在结束时幂等清理；`startActivation` 抛错时除把记录标为 `aborted` 外，同时幂等清理宿主若已提前触发 `subagent/start` 写入的句柄/父会话/名称/开发分片表项，避免失败启动占用并发槽位与写集。DSH 子代理结算异步回灌路由熔断器：每轮结算只上报 1 次（进程内 `activeTurns` 先删后回调，同轮 `activation.result` 与 `subagent/end` 双信号去重；冷续轮由 `subagent/start` 重新登记、`subagent/end` 结算），派发成功不再即刻记 `recordSuccess`；结算为 `completed` 记成功清态，失败先排除 `aborted`/`interrupted`/`canceled`/`cancelled`/`user`/`max_turns`，再经 `isFailoverError` 门控（`FAILOVER_PATTERNS` 含 `pi_ai_error` / `empty_reply` / `empty reply`）后以 `{ asyncSettlement: true }` 回灌 `routeBreaker.recordFailure`——瞬时故障连续 2 次冷却 90 秒（同步派发瞬时故障仍 30 秒），业务/上下文类失败（如 `max_tokens`）不计数；熔断仅作用于 `provider: "auto"` 候选池，直配单一模型的角色不受影响。失败结算另输出 1 条 debug 探测日志（仅 `childId` / `source` / `status` / `stopReason` / `errorCode` / `payloadKeys`，不含 prompt 与错误正文）。
 - 失控子代理（无论 DSH 或 `agy`）均由主代理统一调用 `interrupt_agent` 终止。工作流审查轮次遵循 `workflow.defaultDesignRounds` / `defaultReviewRounds`（默认 2 轮）软约定。
 
 ### 3.3 `agy acp` 适配器契约
