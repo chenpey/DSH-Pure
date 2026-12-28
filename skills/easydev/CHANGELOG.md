@@ -2,6 +2,19 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.36.1 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.36.0→0.36.1。无破坏性变更（无工具移除、无配置 schema / RPC 契约变化）：7 个角色档位默认 Provider 由「`design` / `designReview` / `review` / `standaloneReview` 走 `agy`」改为全部 `inherit`（跟随主代理），默认配置不再依赖本机安装 agy；已保存过 agy 配置的用户不受影响（`DEFAULT_CONFIG` 仅在字段缺省时兜底，不回写）。
+
+- **默认值**（`plugin/config.js`）：`DEFAULT_CONFIG.roles` 7 档（`scout` / `design` / `designReview` / `dev` / `review` / `standaloneReview` / `research`）全部指向 `DSH_DEFAULT_ROLE`（`provider`/`model`/`reasoningEffort` 均为 `inherit`），删除已无引用的 `AGY_DEFAULT_ROLE`。`AGY_DEFAULT_TIMEOUT_SEC` 保留（`validateProviderBinding` 仍用作 agy 绑定的缺省超时）；agy 派发路径、模型路由、`provider` 校验、RPC 契约零改动，agy 在默认值与推荐位上不做任何特殊对待。
+- **设置页文案**（`client/RoleModelSettings.tsx`，重生成 `client/bundle.js`）：Provider 说明脚注补「默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。」，其余文字与交互未动。
+- **示意图**（`docs/role-models.svg`）：两卡统一为「默认跟随主代理（inherit）」——右卡标题改「默认跟随主代理（inherit）· 设计与审查类」、副标改「默认同 inherit；推荐换成独立模型做评审」，4 个角色徽标由 `agy` 改 `inherit`，卡内描边/竖条/强调条与左卡同色；底部 inherit 卡改「（全部 7 个角色默认）」，auto / agy / DSH 三卡一字未动（agy 不加推荐角标）；脚注补「审查类推荐改配成与主代理不同的模型」；`<desc>` 与副标题同步。
+- **文档**（`README.md`、`SpecDesign.md`、`skills/easydev/references/{roles,agy,design,environment}.md`）：默认值口径统一为「7 档全部 `inherit`，审查类推荐改配成与主代理不同的模型（任意已授权 DSH 供应商模型，或已装 agy 时选 `agy`）」。
+- **测试**：`tests/presets-config.test.mjs`（默认值用例改 inherit 并新增「无角色默认 `agy`」回归护栏）、`tests/settings-scenarios.test.mjs`、`tests/settings-rpc.test.mjs`（4 行默认值断言）同步新默认；agy 校验规则与 `reasoningEffort` 固定 `inherit` 的用例原样保留。
+- **独立审查**：`delegate_review`（stage `dev`）结论 approve，P0–P2 为 0、无规格外项（静态核查零行为漂移、文案口径、SVG 坐标与版本同步；只读审查未自行复跑测试与截图，测试/截图证据来自主代理实跑）。
+- **测试结果**：`node --test tests/*.test.mjs` 543 项全部通过；`npm run check:client`、`node scripts/compose-rules.mjs --check` 通过；`docs/role-models.svg` 经本机 Chrome 无头渲染 980×756 目视核对无溢出/重叠。
+- **版本**：`package.json`（0.36.0→0.36.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.36.0 更新说明（2026-12-28）
 
 按中版本升级：`@local/easydev` 0.35.4→0.36.0。无破坏性变更（无工具移除、无配置 schema 破坏；`delegate_*` 的 `todoId` 为可选参数，`/easydev` 仅新增只读端点）：新增会话任务进度系统——主会话工具 `easydev_todo`、侧边栏「任务进度」面板与 `/easydev` `todo/get` 读时拼接，子代理运行记录支持可选 `todoId` 显式绑定并在面板实时聚合分片状态。

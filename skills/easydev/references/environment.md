@@ -6,6 +6,7 @@
 
 角色配置由 `plugin/config.js`（`.volatile()` 热更新）统一管理，入口为 **DSH 插件页 → EasyDev 详情 → 模型与运行配置**（`plugins.bundle.config`）或 `easydev-config` 命令：
 
+- 默认值：7 个角色档位全部 `{ provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' }`（跟随主会话模型，无需额外安装或授权）；审查类推荐改配成与主代理不同的模型以获得独立评审。
 - DSH 子代理路径（`provider: 'inherit'` 或 DSH provider id）：`{ provider, model, reasoningEffort }`，不含 `totalTimeoutSec`；非 inherit 模型路由在派发前自动预检 Host `subagentModelSelection` 白名单。
 - `agy` 路径（`provider: 'agy'`）：`{ provider, model, reasoningEffort, totalTimeoutSec }`（`model` 为 `''` 或安全 slug，不能为 `'inherit'`；`reasoningEffort` 固定 `inherit`，模型 slug 后缀即档位；`totalTimeoutSec` 为 `30..7200` 整数、默认 `1200`）。走 `agy acp` ACP 适配器，不走 DSH `subagentModelSelection` allowlist，权限由 ACP `session/request_permission` 策略裁决（详见 [agy.md](agy.md)）。
 - 无步数硬熔断；失控子代理（无论 DSH 或 `agy`）均由主代理统一调用 `interrupt_agent(agent)` 终止。

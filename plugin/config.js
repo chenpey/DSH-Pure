@@ -55,26 +55,24 @@ function assertOnlyKeys(obj, allowed, label) {
   }
 }
 
+// Every role profile defaults to `inherit` (follow the parent session model), so
+// the package works out of the box without an extra agy login or per-model
+// authorization. Review profiles are meant to be re-pointed at a model that
+// differs from the main agent's for an independent verdict.
 const DSH_DEFAULT_ROLE = Object.freeze({
   provider: 'inherit',
   model: 'inherit',
   reasoningEffort: 'inherit',
 })
-const AGY_DEFAULT_ROLE = Object.freeze({
-  provider: AGY_PROVIDER,
-  model: '',
-  reasoningEffort: 'inherit',
-  totalTimeoutSec: AGY_DEFAULT_TIMEOUT_SEC,
-})
 
 export const DEFAULT_CONFIG = Object.freeze({
   roles: Object.freeze({
     scout: DSH_DEFAULT_ROLE,
-    design: AGY_DEFAULT_ROLE,
-    designReview: AGY_DEFAULT_ROLE,
+    design: DSH_DEFAULT_ROLE,
+    designReview: DSH_DEFAULT_ROLE,
     dev: DSH_DEFAULT_ROLE,
-    review: AGY_DEFAULT_ROLE,
-    standaloneReview: AGY_DEFAULT_ROLE,
+    review: DSH_DEFAULT_ROLE,
+    standaloneReview: DSH_DEFAULT_ROLE,
     research: DSH_DEFAULT_ROLE,
   }),
   workflow: Object.freeze({

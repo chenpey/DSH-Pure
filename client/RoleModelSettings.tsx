@@ -660,7 +660,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <div className="easydev-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
           <p className="easydev-footnote">
-            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
           </p>
         </>
       )}

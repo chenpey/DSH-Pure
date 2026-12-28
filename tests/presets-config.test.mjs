@@ -43,15 +43,16 @@ test('cordis.patch.yml exposes only 1 visible preset easydev, mounts easydev-bun
   assert.ok(!/^\s*-\s+subagent\s*$/mu.test(yaml), 'policy allowlist must not include generic subagent')
 })
 
-test('unified provider role config enforces agy and DSH provider rules and new defaults', () => {
+test('unified provider role config defaults all 7 roles to inherit and enforces agy and DSH provider rules', () => {
   const defaults = normalizeEasyDevConfig({})
-  assert.deepEqual(DEFAULT_CONFIG.roles.design, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
-  for (const role of ['design', 'designReview', 'review', 'standaloneReview']) {
-    assert.deepEqual(defaults.roles[role], { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
-    assert.equal(Object.hasOwn(defaults.roles[role], 'runner'), false)
-  }
-  for (const role of ['scout', 'dev', 'research']) {
+  // Regression guard: no role profile may fall back to agy (or any concrete
+  // provider). Every profile starts as `inherit` so the package works out of
+  // the box without an agy login or per-model authorization.
+  for (const role of ['design', 'designReview', 'review', 'standaloneReview', 'dev', 'scout', 'research']) {
+    assert.deepEqual(DEFAULT_CONFIG.roles[role], { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
     assert.deepEqual(defaults.roles[role], { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
+    assert.equal(Object.hasOwn(defaults.roles[role], 'runner'), false)
+    assert.notEqual(defaults.roles[role].provider, 'agy', `${role} must not default to agy`)
   }
   assert.equal(DEFAULT_ROLE_EFFORT, 'high')
   assert.equal(EFFORTS.includes('off'), false)
@@ -635,7 +636,7 @@ test('provider "auto" roles validate syntax in validateRoleConfig and the model 
 test('config without a models block keeps the pre-routing behavior 1:1', () => {
   const defaults = normalizeEasyDevConfig({})
   assert.deepEqual(defaults.models, {})
-  assert.deepEqual({ ...defaults.roles.standaloneReview }, { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 1200 })
+  assert.deepEqual({ ...defaults.roles.standaloneReview }, { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
   assert.deepEqual({ ...defaults.roles.dev }, { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' })
   assert.deepEqual({ ...defaults.workflow }, { defaultReviewRounds: 2, defaultDesignRounds: 2, maxActiveShards: DEFAULT_MAX_ACTIVE_SHARDS })
   assert.deepEqual(DEFAULT_CONFIG.models, {})

@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.36.0`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.36.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -89,11 +89,11 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 打开 **DSH 插件页 → EasyDev 详情 → 模型与运行配置**，保存即热更新，无需重启。5 个委派角色对应 **7 个模型档位**——`delegate_review` 按 `stage` 再分 `designReview` / `review` / `standaloneReview` 三档，每档独立指定 Provider 与模型：
 
-![EasyDev 角色模型路由：主代理派发给 7 个角色档位，设计与审查默认走 agy，开发、侦察、调研默认 inherit；每个角色都可改配为 inherit / auto / agy / DSH 供应商模型](docs/role-models.svg)
+![EasyDev 角色模型路由：主代理派发给 7 个角色档位，默认全部 inherit 跟随主代理；每个角色都可改配为 inherit / auto / agy / DSH 供应商模型](docs/role-models.svg)
 
 - **默认开箱可用**：
-  - `design` / `designReview` / `review` / `standaloneReview` 默认走 `agy`（Antigravity）。
-  - `dev` / `scout` / `research` 默认 `inherit`，跟随主会话。
+  - 默认 7 个角色档位全部 `inherit`，跟随主会话当前模型，无需额外授权或安装。
+  - 审查类（`designReview` / `review` / `standaloneReview`）推荐改配成与主代理不同的模型以获得独立评审：任意已授权的 DSH 供应商模型，或已装 `agy` 时选 `agy`。
 - **四种 Provider 任选**（逐角色独立设置）：
   - `inherit`：跟随主会话当前模型，无需额外授权。
   - `auto`：走自定义分时路由——按北京时间选首选、失败自动切备选（规则见下文）。

@@ -2,7 +2,7 @@
 
 目录：[配置与模型](#配置与模型) · [权限与执行边界](#权限与执行边界) · [等待、取消与追问](#等待取消与追问) · [16 KiB 预算与溢出落盘](#16-kib-预算与溢出落盘) · [产物映射与审查对接](#产物映射与审查对接)
 
-角色配置 `provider: "agy"` 时走 Host 内嵌 `agy acp` 适配器（ACP v1），**必须**经语义角色工具调用（[roles.md](roles.md)），严禁主/子代理通过 `bash` 直接启动 `agy` CLI 或 `agy acp`。`design` / `designReview` / `review` / `standaloneReview` 默认 `provider: "agy"`；7 个配置档均支持 `'agy'`（含 `dev`）。Host 内部实现细节见 `SpecDesign.md` §3.3。
+角色配置 `provider: "agy"` 时走 Host 内嵌 `agy acp` 适配器（ACP v1），**必须**经语义角色工具调用（[roles.md](roles.md)），严禁主/子代理通过 `bash` 直接启动 `agy` CLI 或 `agy acp`。7 个配置档均支持 `provider: "agy"`（含 `dev`）；默认全部 `inherit`，需要独立模型时按角色改配。Host 内部实现细节见 `SpecDesign.md` §3.3。
 
 ## 配置与模型
 

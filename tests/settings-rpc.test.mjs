@@ -44,8 +44,8 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
 
   const got = await handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
-  assert.equal(got.value.roles.designReview.provider, 'agy')
-  assert.equal(got.value.roles.review.provider, 'agy')
+  assert.equal(got.value.roles.designReview.provider, 'inherit')
+  assert.equal(got.value.roles.review.provider, 'inherit')
 
   // `routing` is a read-only Host summary in the `config/get` response so the
   // settings card can show what is live now. `config/save` still rejects
@@ -68,7 +68,7 @@ test('settings RPC is owner-only and serves config get/save plus model listing',
   assert.equal(saved.value.persisted, true)
   assert.notEqual(saved.value.roles.designReview.model, saved.value.roles.review.model)
   assert.equal(Object.hasOwn(saved.value, 'budgets'), false)
-  assert.equal(saved.value.roles.standaloneReview.provider, 'agy')
+  assert.equal(saved.value.roles.standaloneReview.provider, 'inherit')
   assert.equal(saved.value.roles.standaloneReview.reasoningEffort, 'inherit')
 
   // Retired `budgets` payloads and non-inherit agy effort are rejected on write.
@@ -266,7 +266,7 @@ test('settings RPC plugin registers the authenticated channel on connection.rpc.
   assert.equal(SETTINGS_RPC_CHANNEL, '/easydev')
   const got = await registered[0].handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
-  assert.equal(got.value.roles.designReview.provider, 'agy')
+  assert.equal(got.value.roles.designReview.provider, 'inherit')
 })
 
 const agySignal = () => new AbortController().signal

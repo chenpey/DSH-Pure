@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.36.0`
+- **版本**：`v0.36.1`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话审计面板。
 
@@ -124,7 +124,7 @@ EasyDev/
 
 1. **主会话工具面**：主会话仅暴露官方基础工具、5 个语义角色委派工具、只读配置查询工具 `easydev_get_config`、会话任务进度工具 `easydev_todo` 与统一子代理控制面 `@deepseek-ai/dsh-tool-subagent-control`（`send_message` / `list_agents` / `interrupt_agent` / `wait_agent`，经 `plugin/lib/unified-control.js` 的 `tools/execute` 中间件同时桥接 DSH 子代理与 `agy` 运行；不再单独暴露 `agy_wait` / `agy_cancel` / `agy_continue`）。只读 Git 检视工具 `easydev_git_read` 不在主会话工具面（`plugin/policy.js` 的 `OWN_TOOLS` 与 `cordis.patch.yml` 的 allow 均未包含，宿主策略会拒绝主会话调用），仅授予 `review` / `designReview` / `standaloneReview` 子代理（见下表）。这四个工具的 `value` 是宿主严格校验的输出对象（`additionalProperties: false`），EasyDev 只写入宿主声明字段（`wait_agent` 仅 `{ timedOut }`、`send_message` 仅 `{ messageId }`、`interrupt_agent` 仅 `{ accepted }`、`list_agents` 的 `{ running, limit, agents }` 且 `agents[].status` 取宿主枚举）；EasyDev 的 agy 载荷（`agyResults` / `runningAgy` / `pendingAgyResults`、续聊回执、取消细节）由 `createUnifiedControlContentMiddleware` 经 `tools/post-execute` 写入模型可见的 JSON 文本 `content`，`value` 违约会触发宿主 `ToolOutputError`（`INVALID_TOOL_OUTPUT`）使结果整体丢失。
 
-下表「工具白名单」适用于 `provider !== 'agy'` 的 DSH 子代理路径（`tools.restrict`）；`provider === 'agy'` 时不走 DSH 子会话，而由 ACP `session/request_permission` 策略施加只读或开发写集/命令边界（见 §3.3）。7 个配置档均允许 `provider: 'agy'` 或 DSH provider（默认 `design`/`designReview`/`review`/`standaloneReview` 为 `'agy'`，其余为 `'inherit'`）。
+下表「工具白名单」适用于 `provider !== 'agy'` 的 DSH 子代理路径（`tools.restrict`）；`provider === 'agy'` 时不走 DSH 子会话，而由 ACP `session/request_permission` 策略施加只读或开发写集/命令边界（见 §3.3）。7 个配置档均允许 `provider: 'agy'` 或 DSH provider（默认全部 `'inherit'`，跟随主会话；审查类推荐改配成与主代理不同的模型以获得独立评审）。
 
 | 角色委派工具 | 支持 provider | DSH 子代理 `tools.restrict` 白名单 | 用途 |
 | --- | --- | --- | --- |

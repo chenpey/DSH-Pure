@@ -35,21 +35,22 @@ function createMemoryStorage() {
   }
 }
 
-test('three scenario profiles: standaloneReview exists, budgets are gone, agy effort is inherit', () => {
+test('three scenario profiles: standaloneReview exists, budgets are gone, all 7 roles default to inherit', () => {
   const defaults = normalizeEasyDevConfig({})
   assert.deepEqual(
     Object.keys(defaults.roles).sort(),
     ['design', 'designReview', 'dev', 'research', 'review', 'scout', 'standaloneReview'],
   )
   assert.deepEqual({ ...defaults.roles.standaloneReview }, {
-    provider: 'agy',
-    model: '',
+    provider: 'inherit',
+    model: 'inherit',
     reasoningEffort: 'inherit',
-    totalTimeoutSec: 1200,
   })
-  for (const role of ['design', 'designReview', 'review', 'standaloneReview']) {
-    assert.equal(defaults.roles[role].provider, 'agy')
-    assert.equal(defaults.roles[role].reasoningEffort, 'inherit', `${role} must pin agy effort to inherit`)
+  // No profile (review profiles included) defaults to agy any more.
+  for (const role of ['design', 'designReview', 'review', 'standaloneReview', 'dev', 'scout', 'research']) {
+    assert.equal(defaults.roles[role].provider, 'inherit', `${role} must default to inherit`)
+    assert.equal(defaults.roles[role].model, 'inherit')
+    assert.equal(defaults.roles[role].reasoningEffort, 'inherit')
   }
   assert.equal(Object.hasOwn(defaults, 'budgets'), false)
   assert.equal(defaults.workflow.defaultDesignRounds, 2)
@@ -84,7 +85,7 @@ test('invalid config with retired fields falls back to defaults on load; writes 
   const svc = services.get('easydevConfig')
   assert.equal(warnings.length, 1)
   assert.equal(Object.hasOwn(svc.get(), 'budgets'), false)
-  assert.equal(svc.getRole('design').provider, 'agy')
+  assert.equal(svc.getRole('design').provider, 'inherit')
   assert.equal(svc.getRole('design').reasoningEffort, 'inherit')
   assert.equal(svc.getBudget, undefined)
   await assert.rejects(() => svc.update({ ...svc.get(), budgets: {} }), /unknown top-level field "budgets"/u)
