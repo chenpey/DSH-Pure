@@ -89,7 +89,7 @@ export function SettingsStatusBanners({
       )}
       {update && update.hasUpdate && update.latest && (
         <div className="easydev-alert easydev-alert--warn" role="status">
-          EasyDev 有新版本 {update.latest}（当前 {update.current}）。更新方式不变：在终端运行 <code>dsh plugin --profile desktop exec easydev-update</code>（profile 名按你的安装 profile 替换）。
+          EasyDev 有新版本 {update.latest}（当前 {update.current}）。更新方式不变：在终端运行 <code>dsh plugin --profile desktop exec easydev-update</code>。
         </div>
       )}
     </>

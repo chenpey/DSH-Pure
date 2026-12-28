@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.34.2 更新说明（2026-12-28）
+
+按小版本（修订）升级：`@local/easydev` 0.34.1→0.34.2。无代码逻辑、配置 schema、工具或 RPC 契约变更：更新提醒横幅去掉 profile 说明，README 补角色模型示意图并精简其余说明。
+
+- **更新提醒横幅**（`client/SettingsStatusBanners.tsx`，重生成 `client/bundle.js`）：有新版本时提示「…在终端运行 `dsh plugin --profile desktop exec easydev-update`。」，删除句末「（profile 名按你的安装 profile 替换）」这句说明；其余告警横幅与文案未改动。
+- **README 角色模型示意图**（`README.md`、`docs/role-models.svg`、`package.json`）：「怎么用 → 配置角色模型」一节加详并内嵌示意图——主代理派发给 7 个角色档位（`design` / `designReview` / `review` / `standaloneReview` 默认 `agy`，`dev` / `scout` / `research` 默认 `inherit`），以及可逐角色改配的 4 种 Provider（`inherit` / `auto` 分时路由 / `agy` / DSH 已授权供应商模型）；正文补充 5 个委派角色对应 7 个模型档位（`delegate_review` 按 `stage` 分三档）、`agy` 需先 `agy acp --login` 并刷新目录、推理档位随模型名自带与 `totalTimeoutSec` 30–7200、DSH 子智能体模型需先授权、保存即热更新且不打断在途子代理。示意图为纯静态 SVG（无脚本），`package.json` 的 `files` 增加 `docs/role-models.svg`。
+- **README 精简**：保持原有章节与顺序不变，压缩「快速安装」「为什么用 EasyDev」「核心功能」「怎么用」「模型路由配置示例」「推荐搭配」等处的长句与重复限定语（9.1k→8.5k 字符，且已含新增的角色模型说明与图片行）；命令、错误码、环境变量、路径与行为约束全部保留。
+- **独立审查**：`delegate_review`（stage `dev`，agy `gemini-helium-high`）一轮：结论 approve 但报 1 项 P2——精简时把 `SPDX-License-Identifier: LicenseRef-MITNC-1.1` 误写成 `MITNC-1.1`（与 `LICENSE` 冲突）；已改回 `LicenseRef-MITNC-1.1`，复跑 `tests/settings-scenarios.test.mjs` 8 项通过。
+- **测试**：`npm test` 522 项全部通过；`npm run test:browser` 6 项全部通过（本机 Google Chrome 实测）；`npm run check:client` 通过；`docs/role-models.svg` 经 Chrome 实际渲染核对；`skills/easydev/tests/test_ledger.py` 未运行（本次未触及技能 Python 代码，本机 python3 无 pytest）。
+- **版本**：`package.json`（0.34.1→0.34.2）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.34.1 更新说明（2026-12-28）
 
 按小版本（修订）升级：`@local/easydev` 0.34.0→0.34.1。无破坏性变更（无工具、配置 schema 或 RPC 契约变更）：命令护栏不再把引用定界符 heredoc 正文当作 shell 命令解析，修复 `git commit -F - <<'MSG'` 等误报；规则补充「修 A 致 B 回归、再修 B 致 A 回归」的同一冲突根因暂停口径。
