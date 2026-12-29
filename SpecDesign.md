@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.41.0`
+- **版本**：`v0.41.1`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话侧栏面板（任务进度 / Agy 智能体）。
 
@@ -97,13 +97,12 @@ EasyDev/
 │   ├── lib/                        # shared / session-classifier / model-catalog / delegation-boundary / unified-control / dsh-subagent-provider / agy-subagent-provider / agy-provider / agy-acp-client / agy-permission / agy-feeds / todo-feeds / todo-manager / rules-sync-core / rules-compose
 │   └── preset-locale/easydev/     # 预设中英文文案
 ├── client/                         # Web 客户端原生 React 组件（esbuild 编译生成 client/bundle.js）
-│   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡、会话侧栏（任务进度 / Agy 运行）与输入框换行按钮
+│   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡与会话侧栏（任务进度 / Agy 运行）
 │   ├── types.ts                    # RPC 接口类型（仅类型，隔离组件反向依赖）
 │   ├── RoleModelSettings.tsx       # 三场景 7 角色配置与工作流参数表单
 │   ├── RoleCard.tsx / SettingsStatusBanners.tsx / dsh-model-helpers.ts
 │   ├── TodoProgressPanel.tsx       # 会话任务进度只读侧栏面板（读时拼接子代理分片状态）
 │   ├── AgyRunsPanel.tsx            # 会话 Agy 运行侧栏面板
-│   ├── NewlineButton.tsx           # Web 端输入框右侧「插入换行」按钮（conversation.input.right，桌面端不渲染）
 │   └── role-meta.ts / ctx-helper.ts / styles.ts / numeric-drafts.js / bundle.js
 ├── rules/                          # 规则源（base.md + profile-fullstack.md → AGENTS.md）
 ├── guards/                         # codebase-map.mjs 与 redaction-rules.json (+ sha256 / golden)
@@ -171,7 +170,6 @@ EasyDev/
   - **严格校验边界**：Cordis Loader `Schema.transform` 及所有写入路径（`normalizeEasyDevConfig`、`updateWithMeta`、`/easydev` `config/save`、`/easydev-config save`）统一走 `normalizeEasyDevConfig` 严格校验，遇未知或非法键直接抛 `TypeError` 拒绝；仅当损坏配置绕过 Schema 进入 `apply()` / `loader/volatile-update`（或宿主 `config.get()` 抛错）时，才告警并整体回退 `DEFAULT_CONFIG`。
 - **Plugins 页配置卡（`plugins.bundle.config`）**：通过 `plugin/settings-rpc.js` 在 `connection.rpc.handle('/easydev', ...)` 提供 owner-only RPC（`config/get`、`config/save`、`models/list`、`update/check` 与会话面板用的 `agy/list`、`agy/cancel`、任务进度面板用的 `todo/get`，请求上限 64 KiB、响应上限 512 KiB，不写会话日志）；其中 `update/check` 只是更新提醒——配置卡每次打开时调一次（不轮询、不随「重新加载」重复调），Host 进程内缓存 1 分钟（`refresh: true` 可绕过缓存并重取），比对 GitHub 上 `package.json` 的版本与本包版本，有新版本时在设置 tab 最顶部（模型与运行配置卡之上）横幅提示；检查失败静默降级（返回 `{ latest: null, hasUpdate: false, error }`，不弹错误横幅），不做任何更新动作（不调用 `pluginManager.updateBundle`，更新仍靠终端 `easydev-update`），也不写会话日志。`agy models` 只在持久缓存 `$DSH_HOME/cache/easydev/agy-models.json` 不存在/不可用时才执行；该缓存无有效期，唯一续期方式是 `models/list { refresh: true }`（设置卡「刷新模型列表」按钮，重探成功后重写缓存并重新拉取列表），进程内另有 30 秒内存复用仅用于减少重复读盘。`models/list` 并列返回 DSH 授权目录（`dshCatalog` / `dshAuthorized`）与 `agyCatalog`（`{ provider:'agy', providerName:'Antigravity (agy)', model, modelName }`）及 `agyStatus: { available, models, error }`，`agy` 模型不混入 DSH 授权目录；缓存只保存经校验的 slug 及其显示标签（`{ savedAt, models, entries }`，`entries` 为 `{ model, label }`，读取时复校验、去重、上限 500 条、标签最长 120 字符）。配置卡按「设计 / 开发 / 独立审查」三场景与辅助角色分组，Provider 下拉含 `inherit` / `auto` / `agy` / DSH provider；`provider === 'agy'` 时模型下拉取 `agyCatalog`（目录不可用时回退手填），推理档位显示「随模型档位」（`inherit`）并暴露 `totalTimeoutSec`（30..7200）；具体 DSH provider 搭配 `model: "inherit"` 或空串时，模型下拉以空选中显示并始终渲染显式占位项（`未选择模型（当前为 inherit/空，请选择具体模型）` / 目录为空时为 `未选择模型（当前厂商目录为空）`），不回退预选首个目录模型，直接选择首个目录模型即可触发保存。配置卡自上而下为「更新横幅（仅有新版本时，位于模型与运行配置卡之上）→ 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 独立审查三场景与辅助角色」；页面底部另有一条 `position: sticky` 的浮动操作条（`bottom` 吸附，含「有未保存的更改 / 已与 Host 同步」提示与「刷新模型列表 / 重新加载 / 保存更改」按钮，并以两行截断摘要就近镜像顶部告警——优先级同顶部横幅：错误 > 非法数字草稿 > 模型目录加载失败 > 保存结果提示，完整文案与重试入口仍在顶部 `SettingsStatusBanners`，摘要镜像对辅助技术 `aria-hidden` 以免重复播报；不放在 `.easydev-hero` 内，避免 hero 的 `overflow: hidden` 破坏吸附），改下方角色配置时无需滚回顶部即可保存。
 - **会话命令与侧栏面板（`plugin/commands.js`）**：注册 `easydev-config`、`easydev-models`，全部设 `recordInput: false`、采用 `schemaVersion: 1` JSON 输入/输出信封，入参在 `JSON.parse` 前硬限 64 KiB UTF-8 字节、输出硬限 32 KiB（`easydev-models` 信封同 `models/list` 支持 `refresh: true` 强制重探，非布尔值报错）。会话面板注册只读「Agy 智能体」区块（`conversation.session.panel.section` id `easydev-agy`、order 55）：经同一 `/easydev` 通道的 `agy/list` 读取本会话在途与历史 `agy` 运行（在途取 `agyProvider.listActiveHandles()`，历史取 `easydevStateStore.listAgyRunsByParent`，最多 20 条、输出摘要 ≤400 字符，不外泄完整 `text` / `structured`；追问轮次带 `round` / `continuedFrom`，卡片里以「第 N 轮」徽标与「轮次」明细行展示），`agy/cancel` 复用 `handleAgyCancel` 的归属校验，客户端并发取消按 `runId` 集合独立追踪「取消中...」禁用态（一条请求结算不会解除另一条运行中的禁用态）；由于 `easydevStateStore` / `easydevRoleDelegation` 隔离在 preset 域，preset 侧经 `plugin/lib/agy-feeds.js` 的模块级只读 feed 注册表把数据交给 root 域 handler；面板挂载且页面可见时恒定每 5 秒轮询（页面隐藏时暂停，切回可见立即刷新一次；不再以「有在途运行」作为轮询前提，否则空列表时新起的 agy 运行永远刷不出来），不写会话日志、不受子会话 `session/agent-busy` 限制。
-- **输入框换行按钮（`conversation.input.right` id `easydev-newline`，仅 Web 端）**：DSH Web 端把 Enter 硬绑定为发送（`fixed.send`，固定快捷键不可改键；仅 Shift+Enter 换行），手机软键盘的「换行」发出一律是普通 Enter 因而直接发送。`client/NewlineButton.tsx` 注册进 session 级 list slot `conversation.input.right`（`order: 90`）：该 slot 在 `InputBar` 里渲染于 `.model`（模型入口）之前，按钮以 flex `order: 1` 排到模型入口之后、蓝色发送键之前（视觉位置同方案 B；DOM/Tab 顺序仍是「换行 → 模型」），按钮本身 32px 圆钮与发送键同尺寸，经注册项 `inject(sessionId)` 在点击时才解析 `sessions.scope(sessionId)` → `conversation.input.for(actx)` 的 composer shell，调用 `shell.paste('\n')` 在草稿光标处插入恰好 1 个换行（与粘贴多行文本同一路径，编辑器 `white-space: pre-wrap` 正常折行），随后 `shell.focus()` 归还焦点继续输入；**从不调用 `submit`**。`draftInitializationBlocked()`（只读/发送中，即 phase 为 `adjudicating`/`submitting`/`sending`；代理运行中仍可排队时 phase 为 `plain`，不受阻）或 `sessionAcceptsInsertion() === false`（会话已移除或不可续聊子代理）时不粘贴并经 `shell.notify('error', …)` 提示；宿主 shell 缺 `paste` 方法时同样提示「宿主版本不支持」而非静默无反应。**仅 Web 端**：DSH Desktop（Electron）预加载桥暴露 `globalThis.dshDesktop`，组件据此返回 `null`，桌面端不出现该按钮。按钮为 32px 圆钮（淡蓝底 + `--dsw-alias-state-business-primary` 描边与图标，`aria-label`/`title` 为「插入换行」，`onMouseDown` 阻止默认以保住编辑器焦点）。
 - **Web 客户端构建**：`client/index.tsx` 及兄弟模块经 `scripts/build-client.mjs`（esbuild）生成 `client/bundle.js`，由 `npm run check:client` 与 `npm test` 校验同步。
 
 ### 3.5 运行期护栏与 Preset 参数

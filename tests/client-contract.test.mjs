@@ -48,30 +48,11 @@ test('client bundle registers the Plugins settings card and session panels with 
 
   const calls = []
   const registrations = []
-  const newlineCalls = { paste: [], focus: 0, notify: [] }
-  const newlineShell = {
-    paste(text) { newlineCalls.paste.push(text) },
-    focus() { newlineCalls.focus += 1 },
-    notify(level, text) { newlineCalls.notify.push([level, text]) },
-    draftInitializationBlocked() { return newlineState.blocked },
-    sessionAcceptsInsertion() { return newlineState.accepts },
-  }
-  const newlineState = { blocked: false, accepts: true }
-  const newlineActx = {
-    get(name) {
-      return name === 'conversation'
-        ? { input: { for: target => (target === newlineActx ? newlineShell : undefined) } }
-        : undefined
-    },
-  }
   const ctx = {
-    sessions: { scope: sessionId => (sessionId === 'session-A' ? newlineActx : undefined) },
     slots: {
       inject(name, callback) {
         assert.ok(
-          name === 'plugins.bundle.config'
-            || name === 'conversation.session.panel.section'
-            || name === 'conversation.input.right',
+          name === 'plugins.bundle.config' || name === 'conversation.session.panel.section',
           `unexpected slot ${name}`,
         )
         return callback()
@@ -114,31 +95,6 @@ test('client bundle registers the Plugins settings card and session panels with 
   assert.equal(agyRegistration?.definition.id, 'easydev-agy')
   assert.equal(agyRegistration?.definition.order, 55)
   assert.equal(agyRegistration?.definition.label(), 'Agy 智能体')
-
-  // Composer newline button: session-scoped list slot on the right group.
-  const newlineRegistration = registrations.find(item => item.definition.name === 'conversation.input.right')
-  assert.equal(newlineRegistration?.definition.id, 'easydev-newline')
-  assert.equal(newlineRegistration?.definition.order, 90)
-  assert.equal(
-    registrations.filter(item => item.definition.name === 'conversation.input.right').length,
-    1,
-    'the composer registers exactly one newline button',
-  )
-  const injected = newlineRegistration.definition.inject('session-A')
-  assert.equal(injected.insertNewline(), true)
-  assert.deepEqual(newlineCalls.paste, ['\n'], 'the button inserts exactly one newline at the caret')
-  assert.equal(newlineCalls.focus, 1, 'the composer is refocused so typing can continue')
-  assert.deepEqual(newlineCalls.notify, [], 'a successful insertion stays silent')
-  // Unknown sessions and read-only / non-insertable composers never paste.
-  assert.equal(newlineRegistration.definition.inject('session-missing').insertNewline(), false)
-  newlineState.blocked = true
-  assert.equal(injected.insertNewline(), false)
-  assert.deepEqual(newlineCalls.paste, ['\n'], 'a blocked composer must not receive a paste')
-  assert.deepEqual(newlineCalls.notify.at(-1), ['error', '当前无法插入换行：输入框只读或正在发送'])
-  newlineState.blocked = false
-  newlineState.accepts = false
-  assert.equal(injected.insertNewline(), false)
-  assert.deepEqual(newlineCalls.notify.at(-1), ['error', '当前无法插入换行：会话不可编辑'])
 
   // Global settings use the authenticated Host Connection channel, not session commands.
   const hostRpc = exports.createHostRpcClient(ctx)
@@ -293,14 +249,6 @@ test('client source keeps Plugins settings registration and validated numeric dr
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
   assert.match(source, /slots\.inject\('plugins\.bundle\.config'/u)
-  assert.match(source, /slots\.inject\('conversation\.input\.right'/u)
-  assert.match(source, /id: 'easydev-newline'/u)
-  const newline = readFileSync(join(ROOT, 'client', 'NewlineButton.tsx'), 'utf8')
-  assert.match(newline, /!\(\s*'dshDesktop'\s+in\s+globalThis\s*\)/u, 'the newline button must stay Web-only (hidden on DSH Desktop)')
-  assert.match(newline, /shell\.paste\('\\n'\)/u, 'the button inserts one newline through the composer paste path')
-  assert.ok(!/shell\.submit|submit\(/.test(newline), 'the newline button must never submit the draft')
-  assert.match(bundle, /easydev-composer-newline/u)
-  assert.match(bundle, /dshDesktop/u)
   assert.match(source, /key: BUNDLE_ID/u)
   assert.match(bundle, /createHostRpcClient\(ctx\)/u)
   assert.match(bundle, /isValidNumericText/u)

@@ -16,17 +16,12 @@
  *  - `conversation.session.panel.section` `easydev-agy`: the session-scoped Agy
  *    run list, read over the same `/easydev` Host channel (`agy/list`) so it
  *    stays off the command log and is not blocked by a busy session.
- *  - `conversation.input.right` `easydev-newline`: the Web-only composer
- *    「插入换行」 button (left of the model seat and send button); the DSH
- *    Desktop Electron app renders nothing because `globalThis.dshDesktop` is
- *    present there.
  */
 import React, { useMemo } from 'react'
 import type { HostSettingsRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { AgyRunsPanel } from './AgyRunsPanel.tsx'
 import { TodoProgressPanel } from './TodoProgressPanel.tsx'
-import { NewlineButton, insertComposerNewline } from './NewlineButton.tsx'
 import { EASYDEV_STYLES } from './styles.ts'
 import { getClientService } from './ctx-helper.ts'
 
@@ -153,19 +148,5 @@ export function apply(ctx: any) {
       order: 55,
       label: () => 'Agy 智能体',
     }, AgySection)
-  })
-  // Web-only composer newline button: `conversation.input.right` is a
-  // session-scoped list slot; `inject(sessionId)` resolves the session's
-  // composer shell lazily on click (insert at caret, never submit). The
-  // component itself returns null on DSH Desktop (`dshDesktop` present).
-  slots.inject('conversation.input.right', () => {
-    return slots.register({
-      name: 'conversation.input.right',
-      id: 'easydev-newline',
-      order: 90,
-      inject: (sessionId: string) => ({
-        insertNewline: () => insertComposerNewline(ctx, sessionId),
-      }),
-    }, NewlineButton)
   })
 }

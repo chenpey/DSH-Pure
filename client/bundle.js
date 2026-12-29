@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
       name: () => name
     });
     module.exports = __toCommonJS(index_exports);
-    var import_react8 = __toESM(require("react"), 1);
+    var import_react7 = __toESM(require("react"), 1);
 
     // client/RoleModelSettings.tsx
     var import_react4 = __toESM(require("react"), 1);
@@ -2090,123 +2090,6 @@ window.__ModuleLoader__.load({
       ))))))));
     }
 
-    // client/NewlineButton.tsx
-    var import_react7 = __toESM(require("react"), 1);
-
-    // client/ctx-helper.ts
-    function getClientService(ctx, name2) {
-      return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
-    }
-
-    // client/NewlineButton.tsx
-    var NEWLINE_BUTTON_STYLES = `
-    /* .standardControls is the flex row holding [conversation.input.right entries]
-       + .model (display: contents), and the blue send button is its next sibling
-       in .trailing. We render inside the right slot (DOM-first); order: 1 moves
-       the button visually after the model seat so it sits right before send, as
-       approved (DOM/tab order stays newline -> model). */
-    .easydev-composer-newline {
-      order: 1;
-      flex: none;
-      display: inline-grid;
-      place-items: center;
-      width: 32px;
-      height: 32px;
-      min-width: 32px;
-      padding: 0;
-      margin: 0;
-      border-radius: 999px;
-      border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 28%, transparent);
-      background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 10%, transparent);
-      color: var(--dsw-alias-state-business-primary, #2f5fd0);
-      cursor: pointer;
-      -webkit-tap-highlight-color: transparent;
-      touch-action: manipulation;
-      transition: background-color 120ms ease, transform 80ms ease;
-    }
-    .easydev-composer-newline svg { display: block; }
-    .easydev-composer-newline:hover {
-      background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 16%, transparent);
-    }
-    .easydev-composer-newline:active { transform: scale(0.94); }
-    .easydev-composer-newline:focus-visible {
-      outline: none;
-      box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-business-primary, #4176e6) 22%, transparent);
-    }
-    `;
-    function isWebComposerShell() {
-      return typeof globalThis !== "undefined" && !("dshDesktop" in globalThis);
-    }
-    function composerShellOf(ctx, sessionId) {
-      if (typeof sessionId !== "string" || sessionId === "") return void 0;
-      const sessions = getClientService(ctx, "sessions");
-      const actx = typeof sessions?.scope === "function" ? sessions.scope(sessionId) : void 0;
-      if (!actx) return void 0;
-      const conversation = typeof actx.get === "function" ? actx.get("conversation") : void 0;
-      const input = conversation?.input ?? getClientService(ctx, "conversation")?.input;
-      return typeof input?.for === "function" ? input.for(actx) : void 0;
-    }
-    function insertComposerNewline(ctx, sessionId) {
-      const shell = composerShellOf(ctx, sessionId);
-      if (!shell) return false;
-      if (typeof shell.paste !== "function") {
-        shell.notify?.("error", "当前无法插入换行：宿主版本不支持");
-        return false;
-      }
-      if (typeof shell.draftInitializationBlocked === "function" && shell.draftInitializationBlocked()) {
-        shell.notify?.("error", "当前无法插入换行：输入框只读或正在发送");
-        return false;
-      }
-      if (typeof shell.sessionAcceptsInsertion === "function" && shell.sessionAcceptsInsertion() === false) {
-        shell.notify?.("error", "当前无法插入换行：会话不可编辑");
-        return false;
-      }
-      shell.paste("\n");
-      shell.focus?.();
-      return true;
-    }
-    function NewlineButton(props) {
-      const insertNewline = props?.insertNewline;
-      if (typeof insertNewline !== "function" || !isWebComposerShell()) return null;
-      const keepFocus = (event) => {
-        event?.preventDefault?.();
-      };
-      return /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("style", null, NEWLINE_BUTTON_STYLES), /* @__PURE__ */ import_react7.default.createElement(
-        "button",
-        {
-          type: "button",
-          className: "easydev-composer-newline",
-          "data-easydev-newline": "",
-          "aria-label": "插入换行",
-          title: "插入换行",
-          onMouseDown: keepFocus,
-          onClick: (event) => {
-            event?.preventDefault?.();
-            insertNewline();
-          }
-        },
-        /* @__PURE__ */ import_react7.default.createElement("svg", { width: "16", height: "16", viewBox: "0 0 18 18", fill: "none", "aria-hidden": "true" }, /* @__PURE__ */ import_react7.default.createElement(
-          "path",
-          {
-            d: "M13.5 4.5v5a3 3 0 0 1-3 3H4.8",
-            stroke: "currentColor",
-            strokeWidth: "1.7",
-            strokeLinecap: "round",
-            strokeLinejoin: "round"
-          }
-        ), /* @__PURE__ */ import_react7.default.createElement(
-          "path",
-          {
-            d: "m7.4 9.6-2.8 2.9 2.8 2.9",
-            stroke: "currentColor",
-            strokeWidth: "1.7",
-            strokeLinecap: "round",
-            strokeLinejoin: "round"
-          }
-        ))
-      ));
-    }
-
     // client/styles.ts
     var EASYDEV_STYLES = `
     .easydev-root {
@@ -2993,6 +2876,11 @@ window.__ModuleLoader__.load({
     }
     `;
 
+    // client/ctx-helper.ts
+    function getClientService(ctx, name2) {
+      return typeof ctx?.get === "function" ? ctx.get(name2) : ctx?.[name2];
+    }
+
     // client/index.tsx
     var BUNDLE_ID = "@local/easydev";
     var SETTINGS_RPC_CHANNEL = "/easydev";
@@ -3023,21 +2911,21 @@ window.__ModuleLoader__.load({
     function createSettingsSection(rpc) {
       return function EasyDevSettingsSection(props) {
         if (props?.view === "summary") return null;
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement(RoleModelSettings, { rpc }));
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(RoleModelSettings, { rpc }));
       };
     }
     function createTodoSection(ctx) {
       return function EasyDevTodoSection(props) {
         const sessionId = props?.sessionId;
-        const rpc = (0, import_react8.useMemo)(() => createHostRpcClient(ctx), [ctx]);
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement(TodoProgressPanel, { key: `todo:${sessionId ?? "none"}`, rpc, sessionId }));
+        const rpc = (0, import_react7.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(TodoProgressPanel, { key: `todo:${sessionId ?? "none"}`, rpc, sessionId }));
       };
     }
     function createAgySection(ctx) {
       return function EasyDevAgySection(props) {
         const sessionId = props?.sessionId;
-        const rpc = (0, import_react8.useMemo)(() => createHostRpcClient(ctx), [ctx]);
-        return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react8.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react8.default.createElement(AgyRunsPanel, { key: `agy:${sessionId ?? "none"}`, rpc, sessionId }));
+        const rpc = (0, import_react7.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(AgyRunsPanel, { key: `agy:${sessionId ?? "none"}`, rpc, sessionId }));
       };
     }
     var name = "easydev-client";
@@ -3071,16 +2959,6 @@ window.__ModuleLoader__.load({
           order: 55,
           label: () => "Agy 智能体"
         }, AgySection);
-      });
-      slots.inject("conversation.input.right", () => {
-        return slots.register({
-          name: "conversation.input.right",
-          id: "easydev-newline",
-          order: 90,
-          inject: (sessionId) => ({
-            insertNewline: () => insertComposerNewline(ctx, sessionId)
-          })
-        }, NewlineButton);
       });
     }
     return module.exports

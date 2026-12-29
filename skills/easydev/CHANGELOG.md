@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.41.1 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.41.0→0.41.1。无工具移除、无配置 schema / RPC 契约变更；**撤除 Web 端输入框「插入换行」按钮，迁移到 EasyDSH 插件**（`easydsh` 0.11.11 起注册 `conversation.input.right`、`id: easydsh-newline`）。该按钮与 easydev 的开发工作流职责无关，受众是经手机/平板浏览器远程访问 DSH 的用户，归入远程访问插件更合适。
+
+- **移除（删除 `client/NewlineButton.tsx`，`client/index.tsx` 去掉 import 与注册，重建 `client/bundle.js`）**：不再注册 `conversation.input.right`（`id: easydev-newline`），easydev 不再向 DSH 输入框注入任何界面；`client/bundle.js` 回到 164124 字节。
+- **测试（`tests/client-contract.test.mjs`、`tests/browser/harness.mjs`、`tests/browser/ui.test.mjs`）**：移除换行按钮的契约 mock/断言、浏览器 harness `newline` 面板与 390×844 用例（浏览器回归回到 16 条）；0.40.1 规则断言与 0.41.0 空回复恢复闭环用例保持不变。
+- **文档**（`README.md`、`SpecDesign.md`）：删除特性条目、`client/NewlineButton.tsx` 目录项、`client/index.tsx` 注释与 §3.4 实现条目。
+- **版本**：`package.json`（0.41.0→0.41.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.41.0 更新说明（2026-12-29）
 
 按中版本升级：`@local/easydev` 0.40.1→0.41.0。无工具移除、无配置 schema / RPC 破坏；**新增 DSH 子代理空回复（`PI_AI_ERROR` / `EMPTY_REPLY`）失败的控制面恢复闭环**，把原先只能靠主代理临场拆片重派的瞬时故障，收敛为「至多 1 次 `send_message` 续聊/催收」的有界恢复。起因：DSH 宿主对模型空回复不在 turn 内自动重试（同批另一分片遇 tool-call 入参 JSON 非法却被宿主步内重试 9 次后成功），而宿主注入父会话的失败通知不带错误码，主代理只能人工拆片重派。
