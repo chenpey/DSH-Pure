@@ -609,6 +609,9 @@ test('persona, base rules and easydev skill require an independent review before
   const floorRule = '改动前按需求难易与风险走正常分派/分流流程（跨模块、共享契约或高风险走加强档）；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查。'
   assert.ok(base.includes(floorRule), 'rules/base.md must carry the review floor rule')
   assert.ok(base.includes('「自查（非独立）」'), 'rules/base.md must keep the self-check marking rule')
+  const writeToolRule = '**写文件走专用文件工具**'
+  assert.ok(base.includes(writeToolRule), 'rules/base.md must carry the write-tool discipline rule')
+  assert.ok(composed.includes(writeToolRule), 'rules/AGENTS.md must carry the write-tool discipline rule')
   assert.ok(composed.includes(floorRule), 'rules/AGENTS.md must be regenerated with `npm run compose-rules`')
   assert.equal(composed, composeRulesText(), 'rules/AGENTS.md must match the composed rules')
   for (const toolName of ['delegate_review', 'delegate_dev', 'delegate_design']) {

@@ -61,7 +61,14 @@ test('specRefBriefHeader renders review, dev (with writeSet), and plain modes ve
   const dev = specRefBriefHeader('SPEC.md', 'dev', ['src/a.js', 'src/b.js'])
   assert.match(dev, /冻结规格（specRef）：SPEC\.md\n施工硬约束：/u)
   assert.match(dev, /授权写集（writeSet）：src\/a\.js, src\/b\.js\n写集硬约束：/u)
+  assert.match(dev, /写集硬约束：[^\n]*\n写文件工具纪律：/u)
+  assert.match(dev, /写文件工具纪律：.*`write`.*`edit`/u)
+  assert.ok(dev.endsWith('\n\n'))
 
+  // dev-only guidance is unconditional (fires without specRef/writeSet too);
+  // read-only roles never carry write-tool guidance.
+  assert.match(specRefBriefHeader('', 'dev'), /^写文件工具纪律：/u)
+  assert.equal(review.includes('写文件工具纪律'), false)
   assert.equal(specRefBriefHeader('', 'review'), '')
   assert.equal(specRefBriefHeader('SPEC.md', 'design'), `冻结规格（specRef）：SPEC.md\n\n`)
 })
@@ -113,6 +120,7 @@ test('composeAgyPrompt for dev/scout/research skips templates and prepends specR
   const dev = composeAgyPrompt({ role: 'dev', promptText: 'Implement it', specRef: 'SPEC.md', writeSet: ['src/a.js'] })
   assert.ok(dev.startsWith('冻结规格（specRef）：SPEC.md\n施工硬约束：'))
   assert.ok(dev.includes('授权写集（writeSet）：src/a.js'))
+  assert.ok(dev.includes('写文件工具纪律：'))
   assert.ok(dev.endsWith('\n\nImplement it'))
   assert.ok(!dev.includes('agy:brief:begin'))
 

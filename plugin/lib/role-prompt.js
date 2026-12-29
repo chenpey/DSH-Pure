@@ -104,6 +104,12 @@ export function specRefBriefHeader(specRef, mode, writeSet = null) {
     lines.push(`授权写集（writeSet）：${writeSet.join(', ')}`)
     lines.push('写集硬约束：仅允许创建或修改上述 writeSet 内的路径；未列入文件（含前置只读锁定的红测文件与相邻模块）一律只读禁改，确需越界时停写回报主代理。')
   }
+  // dev is the only writing role (`ROLE_TOOL_ALLOWLISTS.dev` holds write/edit/bash);
+  // read-only roles get no write-tool guidance. Unconditional on specRef/writeSet so
+  // every dev shard hears it, and appended last so existing header lines stay put.
+  if (mode === 'dev') {
+    lines.push('写文件工具纪律：新建或整文件重写用文件写入工具（DSH 为 `write`），局部替换用 `edit`；不要把工作区文件写/改塞进 shell heredoc 或内嵌解释器脚本（`cat > f <<EOF`、`python3 - <<EOF`、`sed -i`）——多层转义易碎，且 bash 写入不在 writeSet 强约束内；确需多行脚本时先用文件工具落盘再执行。')
+  }
   return lines.length > 0 ? `${lines.join('\n')}\n\n` : ''
 }
 

@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.40.1 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.40.0→0.40.1。无工具移除、无配置 schema / RPC 契约变更；**只改规则与委派简报文案**：把「写文件走专用文件工具（`write`/`edit`），不要用 shell heredoc / 内嵌脚本改仓库文件」写成全局规则并对每个 `dev` 分片注入委派头。起因：近 92 个会话统计里 `write` 仅 33 次，同期 bash 落盘 220 次（python/node heredoc 补丁 149、`cat > f <<EOF` 49、重定向 19、`sed -i`/`tee` 3，命令长度中位 1220 字符、p90 4383、最长 22708），一次 2.3 KB 单行 heredoc 参数因 JSON 收尾转义出错被宿主 `JSON.parse` 拒绝。
+
+- **全局规则（`rules/base.md` §2，重新合成 `rules/AGENTS.md`）**：新增「**写文件走专用文件工具**」条目——新建或整文件重写用文件写入工具（如 `write`）、局部替换用编辑工具（如 `edit`）；不要把仓库文件写/改塞进 shell 命令（`cat > f <<EOF`、`python3 - <<EOF` 内嵌脚本、`sed -i`）；确需多行脚本时先用文件工具落盘再执行；`/tmp`、`scratch/` 下的临时探针不受此限。措辞不含 `delegate_*` 工具名，保持 `rules/base.md` 的 tool-agnostic 约束；由既有 `rules-sync` 同步到 `$DSH_HOME/AGENTS.md`，主代理与各子代理（含 `dev`/review/scout/research）均生效。
+- **dev 委派头（`plugin/lib/role-prompt.js` `specRefBriefHeader`）**：`mode === 'dev'` 时在写集硬约束之后无条件追加一行「写文件工具纪律」（DSH `write` / `edit`，禁用 shell heredoc 与内嵌解释器脚本，注明 bash 写入不在 writeSet 强约束内）；`review`/`design` 等只读角色（`ROLE_TOOL_ALLOWLISTS` 无 `write`/`edit`）不注入。DSH 子代理与 `agy` 两条路径共用该头，既有「冻结规格 → 施工硬约束 → 授权写集 → 写集硬约束」的行序与锚定断言不变。
+- **测试**（`tests/role-prompt.test.mjs`、`tests/client-contract.test.mjs`）：`specRefBriefHeader` 断言 dev 头在写集块后含「写文件工具纪律」且 `write`/`edit` 齐备、`specRef === ''` 时仍输出该行、review/design 头不受影响；`composeAgyPrompt` dev 路径断言含该行；契约测试断言 `rules/base.md` 与 `rules/AGENTS.md` 均含「**写文件走专用文件工具**」。
+- **文档**（`SpecDesign.md` 与根 `README.md` 的版本镜像）：同步 `0.40.1`；规则与委派头正文无对外契约变化，其余文档无需校准。
+- **版本**：`package.json`（0.40.0→0.40.1）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.40.0 更新说明（2026-12-29）
 
 按中版本升级：`@local/easydev` 0.39.1→0.40.0。无工具移除、无配置 schema / RPC 契约破坏；**新增 Web 端输入框「插入换行」按钮**（仅在浏览器 Web 端渲染，DSH Desktop 桌面客户端不显示也没有首帧闪现），解决手机软键盘「换行」被 DSH 输入框的 Enter=发送硬绑定直接发出去的问题。
