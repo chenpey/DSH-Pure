@@ -12,7 +12,7 @@
   in them. Still return only one schema-conforming JSON object.
 <!-- agy:section:common-web-search-intro -->
 - If this environment provides a web search tool (such as `search_web`), use it
-  only for public sources such as documentation, standards, and API or dependency
+  only for public, read-only sources such as documentation, standards, and API or dependency
   references when public facts affect correctness. If no web search tool is
   available, skip web retrieval and record that gap in your output. Use workspace
   evidence first; do not search for private or unpublished material.

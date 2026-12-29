@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.42.3 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.42.2→0.42.3。无工具移除、无工具 JSON schema 结构 / 配置 schema / RPC 契约 / 运行时代码变更；**压缩每轮常驻注入的规则与工具说明文本并收敛到单一来源**（主会话常驻 EasyDev 注入 18,526 B → 9,852 B，约 −47%；DSH 子代理每轮同省 persona 的 6.0 KB；每次 `agy` 设计/审查派发再省 180 B），消除 persona ↔ 工具 schema ↔ 全局 `AGENTS.md` ↔ 运行时提示之间的互相复述。
+
+- **persona（`cordis.patch.yml` `prefix`）8,738 B → 2,705 B**：只保留不加载 `easydev` 技能也须生效的硬约束与工具桥接句——子代理抑制（DSH 子代理以同一 `agentPreset: easydev` 启动，同享此段）、通用 `subagent` 缺席与五个 `delegate_*` 角色工具 + 禁经 `bash` 直启 `agy` CLI、四个控制工具统一驱动 DSH 与 `agy`（`wait_agent` 收至 `terminal:true`、`AGY_RUN_NOT_FOUND` 先查 `list_agents`、`nextRequiredStep` 必做）、`[easydev_recovery]`/`emptyReply=` 原样遵照且禁重派失败 `dev` 分片、`workflow.maxActiveShards` 为上限而非目标与 `W>=2` 并行 `dev` 分片在 `wait_agent` 前同轮派齐、`Follow easydev triage` 的 stage 三值路由与外部转贴复核不可替代（低风险豁免改引全局 `AGENTS.md` §1）、`Research-before-design` 与 `delegate_research` 唯一联网渠道（脱敏边界引全局 `AGENTS.md` §1 & §4）；删除 5 条 delegate 子项、4 条控制工具用法与宿主 `value` 字段说明、空回复分角色决策树、`easydev_get_config` 与 `easydev_todo` 整段（分别改由工具 schema 与运行时 `[easydev_recovery]`/`nextRequiredStep`/`todoReminder`/`CONCURRENCY_LIMIT_REACHED` 承载）、沙箱尾句。
+- **工具定义文本收敛（`plugin/lib/delegation-boundary.js`，结构零改动）**：主会话 7 工具 9,788 B → 7,147 B（全 8 工具 11,628 B → 8,795 B，`easydev_todo` 3,173 B → 2,477 B，`delegate_*.todoId` 237 B → 59 B ×5）。`writeSet` 完整契约单一来源收敛到 `delegate_dev.writeSet`（`easydev_todo` 三处指向它并指向 `skills/easydev/references/roles.md`）；`stage` 路由收敛到 `delegate_review.stage`（两条锁定短语逐字保留）；`easydev_todo` 顶层 description 承接生命周期纪律（`init` ≥3 步、并行非 dev 独立 `todoId`、验收/审查通过后才标 `done`、交付前批量 `update` 清零）；各 `delegate_*` 顶层补齐角色职责 + `tools:` 清单；`easydev_git_read` 顶层与 `cwd` 精简。JSON schema 的 `name`/`required`/`properties` 键集合/`type`/`enum`/`minItems`/`maxItems`/`maxLength`/`minimum`/`maximum`/`output` 与 `execute` 转发全部未变。
+- **`agy` 只读模板去重（`plugin/lib/role-prompt.js`、`plugin/lib/prompts/common-prompt.md`）**：删除 `READONLY_ACCESS_RULE` 中与 `common-web-search-intro` 重复的 `search_web` 可用性单句（−191 B），`common-web-search-intro` 首句改为 `for public, read-only sources`（+11 B）作为唯一 web 搜索权威；`browser/URL`、`download`、`MCP`、`orchestration/subagent` 禁令、非 shell 工具缺口句与 `read`/`search` 工作区边界句均原样保留。
+- **测试（`tests/client-contract.test.mjs`、`tests/role-prompt.test.mjs`）**：新增 1 条常驻字节预算与单一来源守卫（persona ≤3,000 B、主会话 7 工具 ≤7,400 B、全 8 工具 ≤9,200 B、`easydev_todo` ≤2,500 B、`delegate_*.todoId` ≤80 B，并断言 persona 不再复述 `{ timedOut }`/`agyResults`/`easydev_get_config`/`PI_AI_ERROR`、`easydev_todo` 三处 `writeSet` 指向 `delegate_dev.writeSet`）；`role-prompt` 断言改为 `# Rules` / `# Web search` 分段校验（`# Rules` 不含 `search_web`、保留 5 条只读边界子句，`# Web search` 含 `public, read-only`），覆盖 design 与 3 个 review profile。
+- **文档 / 版本**：`rules/**`（含生成物 `rules/AGENTS.md`）、`skills/easydev/references/**`、`review-bar.md`、运行时提示文本、`client/**` 均未改动（本次无对外行为、配置、RPC 或 schema 结构变化）；`package.json`（0.42.2→0.42.3）、`package-lock.json`、根 `README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.42.2 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.42.1→0.42.2。无工具移除、无配置 schema / RPC 契约变更（`easydev_todo` 与 `todo/get` 数据面不变）；**移除右侧会话面板的任务进度分区（`easydev-todo`），任务进度只在输入框上方 `conversation.input.dock` 的 Todo Dock 呈现**，消除同一清单在两处同时显示；`Agy 智能体` 侧栏分区与 DSH 原生「子智能体」面板保持不变。

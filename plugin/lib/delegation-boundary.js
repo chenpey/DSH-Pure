@@ -462,56 +462,60 @@ export function buildDelegationTools(delegation) {
       description: { type: 'string', description: 'Short label for this delegation.' },
       name: {
         type: 'string',
-        description: 'Optional agent name: 1-32 lower-case letters, digits or hyphens, letter first; "lead" reserved.',
+        description: 'Optional alias (1-32 [a-z0-9-], letter first; "lead" reserved).',
       },
       todoId: {
         type: 'string',
-        description: 'Optional explicit easydev_todo item id (e.g. "t1") to associate this delegated run with in the session progress panel; use separate todoIds for parallel non-dev shards (e.g. multi-shard review/scout) when tracking them independently.',
+        description: 'Optional easydev_todo item id (e.g. "t1") to link this run.',
       },
     }
     if (role === 'design' || role === 'review') {
       properties.cwd = {
         type: 'string',
         description: role === 'review'
-          ? 'Optional workspace-relative subdirectory inside the session workspace. Required when the session workspace is a multi-repo parent directory (not itself a git repo) so auto diff snapshot and easydev_git_read target the intended repository.'
-          : 'Optional workspace-relative subdirectory inside the session workspace.',
+          ? 'Optional workspace-relative subdir; required when the session workspace is a multi-repo parent (not itself a git repo).'
+          : 'Optional workspace-relative subdir.',
       }
     }
     if (role === 'dev') {
       properties.specRef = {
         type: 'string',
-        description: 'Optional frozen-spec path/identifier: prepended as a hard anti-drift implementation header to the dev prompt.',
+        description: 'Optional frozen-spec path: prepended as a hard anti-drift implementation header.',
       }
       properties.writeSet = {
         type: 'array',
         minItems: 1,
         maxItems: WRITE_SET_MAX_ITEMS,
         items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-        description: 'Optional list of 1..64 authorized workspace-relative writable file or directory paths. A directory entry authorizes its entire subtree (including files created later). Enforced as the hard write/edit boundary on both DSH and agy and injected into the prompt header; bash/shell writes remain a soft constraint verified via git diff after completion.',
+        description: 'Optional 1..64 workspace-relative file or directory paths; a directory entry covers its whole subtree (including new files). Hard-blocks write/edit outside it on DSH and agy and is injected into the prompt header; bash writes stay a soft constraint. Contract: skills/easydev/references/roles.md.',
       }
     }
     if (role === 'review') {
       properties.stage = {
         type: 'string',
         enum: ['design', 'dev', 'standalone'],
-        description: 'Review routing by workflow stage: "design" for design/architecture review after design work; "dev" ONLY for pre-delivery code review of changes implemented in THIS session (after delegate_dev or direct edits); omit or pass "standalone" for user-initiated standalone reviews (e.g. reviewing existing diff/PR/commit/codebase when this session did not author the changes, or when the user asks for an independent/standalone review).',
+        description: 'Review routing by workflow stage: "design" for design/architecture review; "dev" ONLY for pre-delivery code review of changes implemented in THIS session; omit or pass "standalone" for user-initiated standalone reviews (existing diff/PR/codebase, or an explicit user request).',
       }
       properties.specRef = {
         type: 'string',
-        description: 'Optional frozen-spec path/identifier: prepended to the review prompt; agy reviews also report machine-counted outOfSpecCount.',
+        description: 'Optional frozen-spec path; agy reviews also report outOfSpecCount.',
       }
       properties.baseRef = {
         type: 'string',
-        description: 'Optional safe git ref (e.g. HEAD, main, commit SHA) used as baseline for the auto-captured read-only diff snapshot (resolved in cwd). Defaults to the latest delegate_dev preDevSnapshot (for stage:"dev") or HEAD.',
+        description: 'Optional safe git ref baseline for the read-only diff snapshot; defaults to preDevSnapshot for stage:"dev" else HEAD.',
       }
     }
     definitions.push({
       name: toolName,
       description: role === 'review'
-        ? `Delegate a read-only review task to the EasyDev "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Route by workflow stage: stage:"design" for design/architecture review; stage:"dev" ONLY for pre-delivery review of edits made in THIS session; omit stage or pass stage:"standalone" for user-initiated standalone reviews (existing diff/PR/codebase or explicit standalone review request); optional specRef enables out-of-spec counting.`
+        ? `Delegate a read-only review to the EasyDev "review" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Route via stage ("design" | "dev" | "standalone"); optional specRef/baseRef/cwd.`
         : role === 'dev'
-          ? `Delegate a task to the EasyDev "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file-or-directory-subtree scope (bash writes remain soft-constrained).`
-          : `Delegate a task to the EasyDev "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
+          ? `Delegate write-capable implementation and testing to the EasyDev "dev" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
+          : role === 'design'
+            ? `Delegate a read-only architecture/design proposal to the EasyDev "design" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
+            : role === 'research'
+              ? `Delegate read-only web research to the EasyDev "research" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
+              : `Delegate read-only local reconnaissance to the EasyDev "${role}" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
       parameters: {
         type: 'object',
         required: ['prompt'],
@@ -526,7 +530,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'easydev_get_config',
-    description: 'Read active sanitized EasyDev config ({ roles, workflow, models, routing }): role routes/effort, round/shard limits, model routing table, and per-role routing summary.',
+    description: 'Read active sanitized EasyDev config ({ roles, workflow, models, routing }): role routes/effort, round and shard limits, model routing.',
     parameters: {
       type: 'object',
       properties: {},
@@ -537,7 +541,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'easydev_git_read',
-    description: 'Read-only, shell-free git inspection (status, diff, show, log, blame) for review and verification. Paths are strictly confined to the active workspace, refs are validated against flag injection, and all output is redacted and size-bounded.',
+    description: 'Read-only, shell-free git inspection (status, diff, show, log, blame) confined to the workspace; refs validated, output redacted and size-bounded.',
     parameters: {
       type: 'object',
       required: ['op'],
@@ -565,7 +569,7 @@ export function buildDelegationTools(delegation) {
         },
         cwd: {
           type: 'string',
-          description: 'Optional workspace-relative subdirectory inside the session workspace. Pass it explicitly when the session workspace is a multi-repo parent directory (not itself a git repo) so git reads target the intended repository.',
+          description: 'Optional workspace-relative subdir; required when the session workspace is a multi-repo parent (not itself a git repo).',
         },
         staged: {
           type: 'boolean',
@@ -607,7 +611,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'easydev_todo',
-    description: 'Manage the session-scoped development todo list (init / add / update / get). Use init for >=3-step tasks, update incrementally (single or batch) as work progresses, get after compaction to recover task IDs, and pass todoId to delegate_* tools to link subagent runs.',
+    description: 'Session-scoped todo list: init for >=3-step tasks, update incrementally, get after compaction. Pass todoId to delegate_*; separate todoIds for parallel non-dev shards. Mark an item done only after verification or review passes; ALWAYS batch-update remaining completed items via op:"update" before reporting completion.',
     parameters: {
       type: 'object',
       required: ['op'],
@@ -615,11 +619,11 @@ export function buildDelegationTools(delegation) {
         op: {
           type: 'string',
           enum: ['init', 'add', 'update', 'get'],
-          description: 'Todo operation: init (create/replace list), add (append items), update (batch or single patch), or get (read current list).',
+          description: 'init (create/replace), add, update, or get.',
         },
         replace: {
           type: 'boolean',
-          description: 'For init: must be true to replace an existing list that still has open tasks (never resets task ID sequence).',
+          description: 'For init: required to replace a list with open tasks.',
         },
         items: {
           type: 'array',
@@ -627,25 +631,25 @@ export function buildDelegationTools(delegation) {
             type: 'object',
             required: ['title'],
             properties: {
-              title: { type: 'string', description: 'Concise task title (1..240 chars).' },
+              title: { type: 'string', description: 'Task title (1..240).' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
-              note: { type: 'string', description: 'Optional 1-line note or evidence (<=500 chars).' },
+              note: { type: 'string', description: 'Optional 1-line note (<=500).' },
               writeSet: {
                 type: 'array',
                 minItems: 1,
                 maxItems: WRITE_SET_MAX_ITEMS,
                 items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-                description: 'Optional workspace-relative writable file or directory paths for this task (a directory entry authorizes its entire subtree); automatically inherited by delegate_dev(todoId) when writeSet is omitted.',
+                description: 'See delegate_dev.writeSet (inherited via todoId).',
               },
               dependsOn: {
                 type: 'array',
                 maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
                 items: { type: 'string' },
-                description: 'Optional list of prerequisite todoIds (e.g. ["t1"]) that must finish before this task is ready.',
+                description: 'Optional prerequisite todoIds.',
               },
             },
           },
-          description: 'For init / add: list of tasks to create or append.',
+          description: 'For init/add: new tasks.',
         },
         updates: {
           type: 'array',
@@ -660,36 +664,36 @@ export function buildDelegationTools(delegation) {
               writeSet: {
                 type: ['array', 'null'],
                 items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-                description: 'Optional updated writeSet (file or directory paths; directory entries cover their subtree; pass null to clear).',
+                description: 'Updated paths (see delegate_dev.writeSet; null clears).',
               },
               dependsOn: {
                 type: ['array', 'null'],
                 maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
                 items: { type: 'string' },
-                description: 'Optional updated prerequisite todoIds (pass null or [] to clear).',
+                description: 'Updated prerequisite todoIds (null or [] clears).',
               },
             },
           },
-          description: 'For update: batch of item patches.',
+          description: 'For update: item patches.',
         },
-        id: { type: 'string', description: 'Shorthand for single-item update: target task id.' },
-        title: { type: 'string', description: 'Shorthand for single-item add/update: task title.' },
+        id: { type: 'string', description: 'Single-item id.' },
+        title: { type: 'string', description: 'Single-item title.' },
         status: {
           type: 'string',
           enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'],
-          description: 'Shorthand for single-item add/update: task status.',
+          description: 'Single-item status.',
         },
-        note: { type: 'string', description: 'Shorthand for single-item add/update: 1-line note/evidence.' },
+        note: { type: 'string', description: 'Single-item note (<=500).' },
         writeSet: {
           type: ['array', 'null'],
           items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-          description: 'Shorthand for single-item add/update: optional workspace-relative writeSet (file or directory paths; directory entries cover their subtree).',
+          description: 'Single-item; see delegate_dev.writeSet (null clears).',
         },
         dependsOn: {
           type: ['array', 'null'],
           maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
           items: { type: 'string' },
-          description: 'Shorthand for single-item add/update: optional prerequisite todoIds.',
+          description: 'Single-item prerequisites.',
         },
       },
     },

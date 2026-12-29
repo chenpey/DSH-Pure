@@ -617,6 +617,78 @@ test('persona, base rules and easydev skill require an independent review before
   assert.ok(skill.includes('仅要 `debug` 诊断时只读'), 'debug must be diagnostic-only when no repair is requested')
 })
 
+test('always-on persona and delegation tool schema byte budgets and single-source contracts', async () => {
+  const { buildDelegationTools } = await import('../plugin/lib/delegation-boundary.js')
+  const bytes = text => Buffer.byteLength(text, 'utf8')
+
+  // Decode the persona `prefix: |-` block the same way the Host loads it.
+  const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  const lines = yaml.split('\n')
+  const prefixStart = lines.findIndex(line => line.trimEnd() === '              prefix: |-')
+  const prefixEnd = lines.findIndex((line, index) => index > prefixStart && line.trim() === 'complete: true')
+  assert.ok(prefixStart >= 0 && prefixEnd > prefixStart, 'persona prefix block must stay closed by complete: true')
+  const persona = lines
+    .slice(prefixStart + 1, prefixEnd)
+    .map(line => (line.trim() === '' ? '' : line.slice(16)))
+    .join('\n')
+
+  // Budget + anchors: the always-on persona keeps hard constraints and tool
+  // bridges only, and must not re-absorb tool-schema payload detail.
+  assert.ok(bytes(persona) <= 3000, `decoded persona must stay <= 3000 B, got ${bytes(persona)}`)
+  for (const anchor of [
+    /delegated subagent/,
+    /`\[easydev_recovery\]`/,
+    /`emptyReply=`/,
+    /`workflow\.maxActiveShards` is an upper bound/,
+    /`W>=2` parallel `dev` shards/,
+    /BEFORE calling `wait_agent`/,
+    /`delegate_review` with stage: "dev" is REQUIRED before reporting completion/,
+  ]) {
+    assert.match(persona, anchor, `persona must keep the anchor ${anchor}`)
+  }
+  for (const restated of ['{ timedOut }', 'agyResults', 'easydev_get_config', 'PI_AI_ERROR']) {
+    assert.equal(persona.includes(restated), false, `persona must not restate ${restated}`)
+  }
+
+  const delegation = {
+    dispatchRole: async () => ({}),
+    handleGetConfig: () => ({}),
+    handleGitRead: async () => ({}),
+    handleTodo: async () => ({}),
+  }
+  const tools = buildDelegationTools(delegation)
+  const sizeOf = tool => bytes(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }))
+  const sizes = new Map(tools.map(tool => [tool.name, sizeOf(tool)]))
+  const sevenToolBytes = [...sizes].filter(([name]) => name !== 'easydev_git_read').reduce((sum, [, size]) => sum + size, 0)
+  const eightToolBytes = [...sizes.values()].reduce((sum, size) => sum + size, 0)
+  assert.ok(sevenToolBytes <= 7400, `main-session 7 tool schemas must stay <= 7400 B, got ${sevenToolBytes}`)
+  assert.ok(eightToolBytes <= 9200, `all 8 tool schemas must stay <= 9200 B, got ${eightToolBytes}`)
+  assert.ok(sizes.get('easydev_todo') <= 2500, `easydev_todo schema must stay <= 2500 B, got ${sizes.get('easydev_todo')}`)
+  for (const tool of tools.filter(item => item.name.startsWith('delegate_'))) {
+    const todoIdBytes = bytes(tool.parameters.properties.todoId.description)
+    assert.ok(todoIdBytes <= 80, `${tool.name}.todoId.description must stay <= 80 B, got ${todoIdBytes}`)
+  }
+
+  // writeSet single source: the full contract lives on delegate_dev.writeSet,
+  // the three easydev_todo copies only point at it.
+  const writeSet = tools.find(tool => tool.name === 'delegate_dev').parameters.properties.writeSet.description
+  assert.match(writeSet, /1\.\.64/u)
+  assert.match(writeSet, /subtree/u)
+  assert.match(writeSet, /bash/u)
+  assert.match(writeSet, /skills\/easydev\/references\/roles\.md/u)
+  const todo = tools.find(tool => tool.name === 'easydev_todo')
+  const todoProps = todo.parameters.properties
+  for (const [label, description] of [
+    ['items[].writeSet', todoProps.items.items.properties.writeSet.description],
+    ['updates[].writeSet', todoProps.updates.items.properties.writeSet.description],
+    ['writeSet', todoProps.writeSet.description],
+  ]) {
+    assert.ok(description.includes('delegate_dev.writeSet'), `${label} must point at delegate_dev.writeSet`)
+  }
+  assert.match(todo.description, /done only after verification or review passes/u)
+  assert.match(todo.description, /batch-update .* via op:"update" before reporting completion/u)
+})
+
 test('persona, rules, easydev references and allowlists enforce research-before-design and web tool containment', async () => {
   const { ROLE_TOOL_ALLOWLISTS } = await import('../plugin/role-delegation.js')
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')

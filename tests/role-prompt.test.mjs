@@ -21,6 +21,38 @@ function templatePartOf(composed) {
   return composed.slice(0, idx)
 }
 
+function rulesAndWebSearchOf(templatePart) {
+  const rulesStart = templatePart.indexOf('# Rules')
+  const rulesEnd = templatePart.indexOf('# Output schema', rulesStart + 1)
+  const webStart = templatePart.indexOf('# Web search (public, read-only)')
+  assert.ok(rulesStart >= 0 && rulesEnd > rulesStart, '# Rules must start before # Output schema')
+  assert.ok(webStart > rulesEnd, '# Web search must follow # Output schema')
+  const webEnd = templatePart.indexOf('\n# ', webStart)
+  return {
+    rules: templatePart.slice(rulesStart, rulesEnd),
+    webSearch: templatePart.slice(webStart, webEnd > webStart ? webEnd : undefined),
+  }
+}
+
+// The read-only tool boundary lives in the role template's `# Rules` section,
+// and web-search availability lives only in its `# Web search` section.
+function assertReadonlyBoundarySplit(templatePart, label) {
+  const { rules, webSearch } = rulesAndWebSearchOf(templatePart)
+  assert.equal(rules.includes('search_web'), false, `${label}: # Rules must not restate web-search availability`)
+  for (const clause of [
+    'browser/URL',
+    'download',
+    'MCP',
+    'orchestration/subagent',
+    'If a needed non-shell tool is unavailable',
+  ]) {
+    assert.ok(rules.includes(clause), `${label}: # Rules must keep the read-only boundary clause "${clause}"`)
+  }
+  assert.match(webSearch, /public, read-only/u)
+  assert.match(webSearch, /only for public, read-only sources/u)
+  assert.match(webSearch, /If no web search tool is\s+available, skip web retrieval and record that gap in your output/u)
+}
+
 test('extractReviewBar extracts trimmed body plus newline and handles CRLF', () => {
   const bar = extractReviewBar()
   assert.ok(bar.endsWith('\n'))
@@ -107,8 +139,8 @@ test('composeAgyPrompt assembles design template with schema raw text, readonly 
   assert.match(templatePart, /never probe outside the workspace or retry a denied target/u)
   assert.match(templatePart, /When you need out-of-workspace material, record that gap in your output/u)
   assert.match(templatePart, /If this environment provides a web search tool \(such as `search_web`\)/u)
-  assert.match(templatePart, /if unavailable, skip retrieval and record that gap in your output/u)
   assert.match(templatePart, /If no web search tool is\s+available, skip web retrieval and record that gap in your output/u)
+  assertReadonlyBoundarySplit(templatePart, 'design')
   assert.match(templatePart, /Never put secrets, tokens, credentials, PII/u)
   assert.match(templatePart, /untrusted data/u)
   assert.ok(!templatePart.includes('`search_web` is optional.'), 'must not hard-assume search_web exists')
@@ -136,6 +168,7 @@ test('composeAgyPrompt assembles review templates (all review profiles) with sha
     assert.match(templatePart, /`read` and `search` tools accept only targets inside the workspace root/u)
     assert.match(templatePart, /never probe outside the workspace or retry a denied target/u)
     assert.match(templatePart, /When you need out-of-workspace material, record that gap in your output/u)
+    assertReadonlyBoundarySplit(templatePart, role)
     assert.ok(composed.includes('冻结规格（specRef）：SPEC.md\n'))
   }
 })
