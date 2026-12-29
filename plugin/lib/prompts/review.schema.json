@@ -26,7 +26,10 @@
         ],
         "properties": {
           "severity": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
-          "category": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": ["functional", "data", "reliability", "security", "performance", "architecture", "compatibility", "safeguard", "simplification"]
+          },
           "title": { "type": "string" },
           "evidence": { "type": "string" },
           "impact": { "type": "string" },
@@ -35,7 +38,16 @@
           "specScope": { "type": "string", "enum": ["in-spec", "out-of-spec"] },
           "reachability": { "type": "string", "enum": ["common", "plausible", "edge"] },
           "e2eImpact": { "type": "string" }
-        }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "severity": { "enum": ["P0", "P1", "P2"] } },
+              "required": ["severity"]
+            },
+            "then": { "required": ["reachability", "e2eImpact"] }
+          }
+        ]
       }
     },
     "coverage": {

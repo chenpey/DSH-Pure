@@ -2,6 +2,20 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.42.1 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.42.0→0.42.1。无工具移除、无配置 schema / RPC 契约变更；**清理存量规则体系的 8 处口径冲突/缺口与 6 组重复，纳入“因本次改动而失效的导入/变量随改动清理”，并收紧审查输出契约（仅 P0–P2 条件必填 `reachability`/`e2eImpact`、`category` 枚举）与空回复耗尽角色提示**。
+
+- **全局规则与最小完整改动（`rules/base.md`、`rules/profile-fullstack.md`、`rules/AGENTS.md` 生成，8734 B）**：profile §5 补“因本次改动而失效的导入/变量随改动清理”；base §1 将前端页面验证的“有既有回归入口必跑并附结果、隔离端口、不得以纯单测替代”上移为全局强制项，并明确“仅要 debug 诊断结论”同属只读；base §4 补调研查询脱敏边界（仅通用技术问题，禁夹带私有代码、内部路径、业务机密或凭据）；调研触发句保持工具无关。
+- **debug 与任务分流（`skills/easydev/SKILL.md`、`skills/easydev/README.md`、`skills/easydev/references/debug.md`、`triage.md`、`roles.md`、`SpecDesign.md`）**：debug 仅诊断时只读、只交根因/证据/修复建议，需修复或重构按实现任务走 quick/normal/full；`stage:"dev"` 统一为“本会话改动后的交付前审，含初审、阶段增量与终审”；同步根因排障与修复回归分段。
+- **审查标准唯一来源（`skills/easydev/references/review-bar.md`、`design.md`、`review.md`、`audit.md`、`full.md`）**：设计阶段反膨胀例外纳入唯一来源 §1/§2/§3/§4/§5 闭环，按 P3 `category:"simplification"` 输出（不升 P0–P2、不阻断）；返回/输出/处置/报告口径同步，修正纯 P3 在 verdict 与输出侧被丢弃；P2 条件放行条件统一（含不改数据/状态语义、不引入新依赖、无未排除潜在 P0/P1）；历史问题静默只约束增量审，`standalone`/`audit` 被审存量即本次范围，P3 行同步限定；lean 审计不再单独“允许翻历史债”。
+- **审查 schema 与提示词（`plugin/lib/prompts/review-prompt.md`、`review.schema.json`、`tests/review-bar.test.mjs`）**：删除模板内与 review-bar 重复的英文严重度/静默 rubric 与 verdict 条件清单，模板只保留证据、格式、`specScope`、unknowns 与字段/Verdict 映射；verdict `approve` 承接纯非阻断 P3（含设计反膨胀），`revise` 显式不因 P3-only 触发；schema `category` 增 8 类 + `simplification` 枚举，P0–P2 通过条件 `required` 强制 `reachability`/`e2eImpact`（P3 保留宽松）；新增设计反膨胀输出契约断言。
+- **空回复耗尽角色分流（`plugin/lib/dsh-subagent-provider.js`、`cordis.patch.yml` persona、`skills/easydev/references/engineering.md`、`SpecDesign.md`）**：`1/1` 耗尽提示不再统一允许“主代理直接完成”；`dev` 保留核 diff/测试与 `delegate_review`，`scout` 可由主代理只读核对，审查/设计类至多再新起 1 次同角色独立分片、仍失败暂停交用户授权自查并标「自查（非独立）」，`research` 至多再新起 1 次 `delegate_research`、仍失败暂停；`tests/role-delegation.test.mjs` 新增中间件级回归覆盖。
+- **去重与契约单一来源（`skills/easydev/references/{roles,engineering,full,parallel,agy,environment,design,debug}.md`、`review.md`、`SKILL.md`）**：writeSet/红测/写集粒度契约收敛至 `roles.md#开发角色`（含 `change_manifest` 全量纳入、红测排除与同目录逐文件、bash 软约束核 diff、临时探针），其余文件只留阶段增量并链接；源码反证核查唯一判据收敛至 `engineering.md#处理审查反馈`；前端自动验证 base 为强制规范、engineering 只留入口样例/工具/`console.error`+`pageerror` 增量；agy 配置形状与环境控制面收敛至 `environment.md`/`agy.md` 各单一来源；docs 清理外部复核、低风险豁免、联网调研触发与脱敏的重复复述。
+- **账本预算参数（`skills/easydev/references/full.md`、`triage.md`、`environment.md`）**：full 与 triage 建账命令补 `--d-max <defaultDesignRounds>` / `--r-max <defaultReviewRounds>`，与非默认 workflow 预算一致（`ledger.py` 默认值不变）。
+- **测试**：`npm test` 564/564 通过；Python ledger 测试 7/7 通过（隔离 `uv --with pytest`；系统 `python3` 未安装 pytest）；`node scripts/compose-rules.mjs --check`、`npm run check:client`、`git diff --check` 通过。新增空回复耗尽角色提示回归与设计反膨胀/verdict 静态契约断言。
+- **版本**：`package.json`（0.42.0→0.42.1）、`package-lock.json`、根 `README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.42.0 更新说明（2026-12-29）
 
 按中版本升级：`@local/easydev` 0.41.2→0.42.0。**新增对话输入框上方任务 Todo Dock（复用 DSH 官方 `conversation.input.dock` 位置与外观），最低 DSH 版本提升至 `>=0.4.0-rc.1`**；无工具移除、无配置 schema / RPC 契约破坏（继续以既有 KV 账本 + `/easydev` `todo/get` 为唯一真相源，不接入官方 `todo_write` / `todos` 投影）。

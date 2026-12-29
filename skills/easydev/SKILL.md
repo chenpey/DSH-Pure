@@ -13,7 +13,7 @@ license: LicenseRef-MITNC-1.1
 
 ## 入口与任务分流
 
-默认 auto。仅要 `design`/`plan`/`debug`/`review`/`audit`（只读）或 `demo`（`throwaway`）只交产物，不改代码、不跑全量检查：`design`/`plan`/`demo` 读 [design](references/design.md)，`review`/`audit` 读 [review](references/review.md)（审计加读 [audit](references/audit.md)），`debug` 读 [debug](references/debug.md#根因排障)。
+默认 auto。仅要 `design`/`plan`/`review`/`audit`（只读）或 `demo`（`throwaway`）只交产物，不改代码、不跑全量检查：`design`/`plan`/`demo` 读 [design](references/design.md)，`review`/`audit` 读 [review](references/review.md)（审计加读 [audit](references/audit.md)）。仅要 `debug` 诊断时只读、只交根因/证据/修复建议，读 [debug](references/debug.md#根因排障)；需要修复或重构则按实现任务走 quick/normal/full。
 
 自问四项：**① ≥2 调用方？② 改共享契约且有未改方？③ 缺覆盖该风险面的自动检查（含 UI 交互/视口反馈）？④ 要求独立审查？** 任一成立或涉 [高风险边界](references/triage.md#高风险边界) 读 [分流判定](references/triage.md#分流判定)。涉 ≥2 互斥写模块、≥2 只读调查面或 `normal`/`full` 改 ≥6 文件必读 [并行执行](references/parallel.md#并行执行)；单模块单调查面 `quick` 直走下方核心。
 
@@ -38,6 +38,6 @@ license: LicenseRef-MITNC-1.1
 - 仅主代理控流程；预算与停止条件禁靠改名/换号绕过。
 - 凡委派先核 [模型配置](references/environment.md#模型与运行配置)，未核实不假定 `inherit`。
 - 区分自查/独立审查/受阻；无委派能力按 [能力降级](references/workspace.md#能力降级与审查包) 暂停确认，不虚称闭环。
-- 外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。
+- 外部或用户转贴的复核、审计边界见 `AGENTS.md` §1（不能替代独立审查 `delegate_review`）。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`/`extend`）；到顶退出 `3` 即停报用户。
 - 任务达到 ≥3 步且可用 `easydev_todo` 时建会话任务清单，委派分片时显式传 `todoId`（派发时自动推进 `pending → in_progress`；并行非 `dev` 分片如多片审查/探查独立跟踪时各自使用独立 `todoId`），验收通过后再标 `done`；**汇报最终交付前须先批量 `easydev_todo(op:"update")` 清零全部已完成项**。

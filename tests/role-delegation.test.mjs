@@ -4791,6 +4791,67 @@ test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, 
   assert.match(row.description, /exhausted/u)
 })
 
+test('DSH empty-reply exhaustion guidance keeps independent roles from self-substitution and bounds fresh shards', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const failPayload = { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' }
+
+  async function exhaustedNotice(role, opts, name) {
+    const resolvers = new Map()
+    const subagents = {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    }
+    const { delegation, store } = makeHarness({ subagents })
+    const middleware = createUnifiedControlMiddleware({ delegation })
+    const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+    const parent = { id: `sess-exhaust-${name}`, session: { id: `sess-exhaust-${name}`, header: { cwd: process.cwd() }, events: [] } }
+    const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+    const dispatched = await delegation.dispatchRole(parent, role, { prompt: 'Task', name, ...opts })
+    assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+    resolvers.get(dispatched.value.childId)(failPayload)
+    await delegation.onSubagentEnd({ childId: dispatched.value.childId, ...failPayload })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const waitOnce = async () => {
+      const waitRes = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'failed notice' }] }))
+      const decision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+      return decision.content?.find(part => part.text?.includes('[easydev_recovery]')) ?? null
+    }
+    const first = await waitOnce()
+    assert.ok(first, `${name}: first recovery notice`)
+    assert.match(first.text, /继续完成原任务/u)
+    const sendRes = await middleware(
+      { name: 'send_message', arguments: { agent: name, message: '继续' }, agent: parent },
+      async () => ({ isError: false, value: { messageId: `msg-${name}` } }),
+    )
+    assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+    assert.equal((await store.getSubagent(dispatched.value.childId)).emptyReplyRecoveries, 1)
+    await delegation.onSubagentStart({ childId: dispatched.value.childId, parentSessionId: parent.id })
+    await delegation.onSubagentEnd({ childId: dispatched.value.childId, stopReason: 'error', errorMessage: 'an empty reply' })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const exhausted = await waitOnce()
+    assert.ok(exhausted, `${name}: exhausted notice`)
+    return exhausted.text
+  }
+
+  const scoutText = await exhaustedNotice('scout', {}, 'scout-ex')
+  assert.match(scoutText, /主代理在只读范围核对或至多新起 1 次 scout 分片/u)
+  const reviewText = await exhaustedNotice('review', { stage: 'dev' }, 'review-ex')
+  assert.match(reviewText, /至多再新起 1 次同角色独立分片/u)
+  assert.match(reviewText, /获授权自查须标「自查（非独立）」/u)
+  assert.doesNotMatch(reviewText, /由主代理直接完成/u)
+  const designReviewText = await exhaustedNotice('review', { stage: 'design' }, 'design-review-ex')
+  assert.match(designReviewText, /至多再新起 1 次同角色独立分片/u)
+  const designText = await exhaustedNotice('design', {}, 'design-ex')
+  assert.match(designText, /至多再新起 1 次同角色独立分片/u)
+  const researchText = await exhaustedNotice('research', {}, 'research-ex')
+  assert.match(researchText, /至多再新起 1 次 delegate_research 分片/u)
+  assert.match(researchText, /禁止主代理自行联网替代/u)
+})
+
 test('DSH empty-reply recovery boundaries: non-recoverable stop reasons, blocked reservations, host rejection and mid-recovery interrupt', async () => {
   const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const resolvers = new Map()

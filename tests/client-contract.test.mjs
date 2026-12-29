@@ -582,6 +582,7 @@ test('persona, base rules and easydev skill require an independent review before
   // through `npm run compose-rules`.
   const base = readFileSync(join(ROOT, 'rules', 'base.md'), 'utf8')
   const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
+  const profile = readFileSync(join(ROOT, 'rules', 'profile-fullstack.md'), 'utf8')
   const floorRule = '改动前按需求难易与风险走正常分派/分流流程（跨模块、共享契约或高风险走加强档）；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查。'
   assert.ok(base.includes(floorRule), 'rules/base.md must carry the review floor rule')
   assert.ok(base.includes('「自查（非独立）」'), 'rules/base.md must keep the self-check marking rule')
@@ -589,6 +590,10 @@ test('persona, base rules and easydev skill require an independent review before
   assert.ok(base.includes(writeToolRule), 'rules/base.md must carry the write-tool discipline rule')
   assert.ok(composed.includes(writeToolRule), 'rules/AGENTS.md must carry the write-tool discipline rule')
   assert.ok(composed.includes(floorRule), 'rules/AGENTS.md must be regenerated with `npm run compose-rules`')
+  assert.ok(profile.includes('因本次改动而失效的导入/变量随改动清理'))
+  assert.ok(composed.includes('因本次改动而失效的导入/变量随改动清理'))
+  assert.ok(base.includes('目标仓库有既有浏览器回归入口则必跑并附结果'))
+  assert.ok(base.includes('调研查询仅用通用技术问题'))
   assert.equal(composed, composeRulesText(), 'rules/AGENTS.md must match the composed rules')
   for (const toolName of ['delegate_review', 'delegate_dev', 'delegate_design']) {
     assert.ok(!base.includes(toolName), `rules/base.md must stay tool-agnostic (found ${toolName})`)
@@ -596,9 +601,11 @@ test('persona, base rules and easydev skill require an independent review before
 
   const skill = readFileSync(join(ROOT, 'skills', 'easydev', 'SKILL.md'), 'utf8')
   assert.ok(
-    skill.includes('外部或用户转贴的复核、审计只作参考，不能替代独立审查（`delegate_review`）。'),
-    'skills/easydev/SKILL.md must state that pasted reviews never replace delegate_review',
+    skill.includes('外部或用户转贴的复核、审计边界见 `AGENTS.md` §1') &&
+      skill.includes('不能替代独立审查 `delegate_review`'),
+    'skills/easydev/SKILL.md must point to the global pasted-review rule and keep delegate_review mandatory',
   )
+  assert.ok(skill.includes('仅要 `debug` 诊断时只读'), 'debug must be diagnostic-only when no repair is requested')
 })
 
 test('persona, rules, easydev references and allowlists enforce research-before-design and web tool containment', async () => {
@@ -643,7 +650,7 @@ test('persona, rules, easydev references and allowlists enforce research-before-
   assert.ok(designRef.includes('delegate_research'))
 
   const debugRef = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'debug.md'), 'utf8')
-  assert.ok(debugRef.includes('不必等到累计修复 3 次失败才触发'))
+  assert.ok(debugRef.includes('仅诊断时只读') && debugRef.includes('外部事实核验按 `AGENTS.md` §1'))
   assert.ok(debugRef.includes('delegate_research'))
 })
 

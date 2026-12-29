@@ -142,9 +142,16 @@ function formatEmptyReplyNotice({ name, role, errorCode, recoveryAttempts }) {
   const target = `DSH 子代理 ${name}（role=${role}）因模型空回复（${errorCode || 'EMPTY_REPLY'}）失败`
   const budget = `${recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}`
   if (recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES) {
-    return role === 'dev'
-      ? `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续并禁止重派新分片；转主代理直接核对 git diff 与测试结果后按规程降级收尾，后续 delegate_review(stage:"dev") 照常执行。`
-      : `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message 或直接拆片重派；按规程降级处理（切换模型或压缩上下文后重派，或由主代理直接完成该工作）。`
+    if (role === 'dev') {
+      return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续并禁止重派新分片；转主代理直接核对 git diff 与测试结果后按规程降级收尾，后续 delegate_review(stage:"dev") 照常执行。`
+    }
+    if (role === 'scout') {
+      return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；可由主代理在只读范围核对或至多新起 1 次 scout 分片。`
+    }
+    if (role === 'research') {
+      return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；至多再新起 1 次 delegate_research 分片，仍失败/无外网则暂停报用户，禁止主代理自行联网替代。`
+    }
+    return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；至多再新起 1 次同角色独立分片；该分片仍失败或无法派发则暂停并按 AGENTS.md §1 交用户决定，获授权自查须标「自查（非独立）」，禁止未授权由主代理直接替代。`
   }
   return role === 'dev'
     ? `[easydev_recovery] ${target}；恢复预算 ${budget}。禁止重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"仅汇总已完成改动、验证结果与未竟事项，禁止再修改文件或重跑全套命令。") 催收汇总；若宿主拒绝续聊或续轮再次空回复，立即停续并转主代理核对工作区与测试结果，后续 delegate_review(stage:"dev") 照常执行。`

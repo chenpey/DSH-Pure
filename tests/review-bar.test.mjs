@@ -60,7 +60,14 @@ test('review template injects the shared standard into composed agy prompts inst
   const item = schema.properties.findings.items
   assert.deepEqual(item.properties.reachability.enum, ['common', 'plausible', 'edge'])
   assert.equal(item.properties.e2eImpact.type, 'string')
-  assert.ok(!item.required.includes('reachability') && !item.required.includes('e2eImpact'))
+  assert.deepEqual(item.properties.category.enum, [...CATEGORIES, 'simplification'])
+  const conditional = item.allOf?.find(rule => Array.isArray(rule.if?.properties?.severity?.enum))
+  assert.ok(conditional, 'P0–P2 path/impact fields must be required conditionally')
+  assert.deepEqual(conditional.if.properties.severity.enum, ['P0', 'P1', 'P2'])
+  assert.deepEqual(conditional.then.required, ['reachability', 'e2eImpact'])
+  assert.equal(item.additionalProperties, false)
+  assert.ok(prompt.includes('sole source for severity'))
+  assert.ok(!prompt.includes('>=80/100') && !prompt.includes('High-confidence gate'))
 })
 
 test('role-review.md is merged into review-bar.md and no reference is left dangling', () => {
@@ -77,7 +84,9 @@ test('review convergence bar enforces high-confidence (>=80) blocking, silent no
   const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
   const prompt = readFileSync(join(PROMPTS_DIR, 'review-prompt.md'), 'utf8')
   assert.ok(bar.includes('≥80/100') && bar.includes('默认静默不报') && bar.includes('条件放行') && bar.includes('不受 P3 静默约束'))
-  assert.ok(prompt.includes('>=80/100') && prompt.includes('[条件放行]') && prompt.includes('silently') && prompt.includes('outOfSpecCount'))
+  assert.ok(bar.includes('设计阶段反膨胀例外') && bar.includes('被审存量对象为本次范围'))
+  assert.ok(prompt.includes('[条件放行]') && prompt.includes('review standard §3'))
+  assert.ok(!prompt.includes('>=80/100') && !prompt.includes('silently'), 'review template must defer severity policy to the injected bar')
 
   for (const file of readdirSync(REFS).map(name => join(REFS, name))) {
     assert.doesNotMatch(readFileSync(file, 'utf8'), /#终审两阶段/u, `${file} must not link to retired #终审两阶段 anchor`)
@@ -86,4 +95,16 @@ test('review convergence bar enforces high-confidence (>=80) blocking, silent no
   const fullFlow = readFileSync(join(REFS, 'full.md'), 'utf8')
   assert.ok(reviewFlow.includes('### 单次合并终审与条件放行'))
   assert.ok(fullFlow.includes('源码反证核查'))
+})
+
+test('design-stage anti-bloat findings survive reporting, output mapping, and verdict selection', () => {
+  for (const file of ['review-bar.md', 'agy.md', 'engineering.md', 'full.md', 'design.md']) {
+    const text = readFileSync(join(REFS, file), 'utf8')
+    assert.ok(text.includes('设计阶段反膨胀例外'), `${file} must carry the design-stage anti-bloat exception`)
+  }
+  const prompt = readFileSync(join(PROMPTS_DIR, 'review-prompt.md'), 'utf8')
+  assert.ok(prompt.includes('non-blocking `P3` findings permitted by the standard'))
+  assert.ok(prompt.includes('design-stage anti-bloat `simplification` items'))
+  assert.ok(prompt.includes('non-blocking `P3`-only findings do not trigger `revise`'))
+  assert.ok(prompt.includes('a non-blocking `P3`-only result does not need the\n  prefix'))
 })

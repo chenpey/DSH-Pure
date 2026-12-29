@@ -1,16 +1,16 @@
 # 子代理角色（EasyDev）
 
-主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具。无论 DSH 子代理路径还是 `agy` 路径均立即返回派发回执（含统一标识 `agentId`），并统一通过 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 控制生命周期；对已终态的 `agy` 运行调 `send_message(agent, message)` 会在同一会话发起下一轮追问（返回新的 `runId` / `messageId`，再用 `wait_agent` 收取）：
+主会话不挂载通用 `subagent`，按语义角色调用 5 个专用委派工具。派发立即返回回执（含统一标识 `agentId`）；统一通过 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 控制生命周期（通用语义与载荷边界见 [environment.md](environment.md#分派与监督)，`agy` 续聊与状态见 [agy.md](agy.md#等待取消与追问)）：
 
 | 语义角色 | 委派工具与配置档 | 支持 provider 路径 | 角色规范 |
 | --- | --- | --- | --- |
 | scout（侦察） | `delegate_scout`（`roles.scout`） | DSH 子代理 / `agy`（默认 `inherit`） | 本地只读侦察（DSH 路径限 `read`/`glob`/`grep`） |
 | designer（设计） | `delegate_design`（`roles.design`） | `agy` / DSH 子代理（默认 `inherit`） | 见下方「设计角色」 |
 | developer（开发） | `delegate_dev`（`roles.dev`） | DSH 子代理 / `agy`（默认 `inherit`） | 见下方「开发角色」 |
-| reviewer（审查） | `delegate_review`（按工作流阶段而非对象类型路由，支持可选 `cwd`/`baseRef`；若会话根目录为多仓父目录而非 Git 仓库，需显式传 `cwd` 指定目标子仓库）：`stage: "design"` → `roles.designReview`（设计审）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查：如审已有 diff/PR/存量代码、本会话未改动代码，或用户明确要求走独立审查） | `agy` / DSH 子代理（默认 `inherit`） | [review-bar.md](review-bar.md)（DSH 路径含只读无 shell 工具 `easydev_git_read`；非设计审自动附带脱敏 Git Diff 快照） |
+| reviewer（审查） | `delegate_review`（按工作流阶段而非对象类型路由，支持可选 `cwd`/`baseRef`；若会话根目录为多仓父目录而非 Git 仓库，需显式传 `cwd` 指定目标子仓库）：`stage: "design"` → `roles.designReview`（设计审）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前审，含初审、阶段增量与终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查：如审已有 diff/PR/存量代码、本会话未改动代码，或用户明确要求走独立审查） | `agy` / DSH 子代理（默认 `inherit`） | [review-bar.md](review-bar.md)（DSH 路径含只读无 shell 工具 `easydev_git_read`；非设计审自动附带脱敏 Git Diff 快照） |
 | researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 `inherit`；需 `web_search`/`web_fetch` 时用 DSH 路径） | 只读联网调研 |
 
-- DSH 与 `agy` 子代理统一由 `wait_agent`/`send_message`/`interrupt_agent`/`list_agents` 监督：DSH 路径按角色白名单 `tools.restrict` 隔离；`agy` 走 `agy acp` ACP 适配器与 `session/request_permission` 权限策略（只读角色禁写、shell 仅放行可证明只读白名单命令且 macOS 叠加 OS 只读沙箱，`dev` 限工作区与 `writeSet`/命令审核），禁经 `bash` 直启 `agy` CLI，推理深度固定 `inherit`（模型 slug 后缀即档位）。细则见 [agy.md](agy.md)。
+- DSH 与 `agy` 子代理均由宿主权限策略隔离：DSH 走角色白名单 `tools.restrict`，`agy` 走 ACP `session/request_permission`（只读角色禁写、shell 仅放行可证明只读白名单命令且 macOS 叠加 OS 只读沙箱，`dev` 限工作区与 `writeSet`/命令审核）；`agy` 推理深度固定 `inherit`（档位见模型 slug）。禁经 `bash` 直启 `agy` CLI；权限与配置细节见 [agy.md](agy.md) 与 [environment.md](environment.md#模型与运行配置)。
 - 7 个配置档与工作流软预算（默认 `defaultDesignRounds: 2` / `defaultReviewRounds: 2`）在插件页配置卡实时热更新，详见 [environment.md](environment.md#模型与运行配置)。
 
 ## 角色共性约束
@@ -28,11 +28,12 @@
 
 ## 开发角色
 
-- 先读约定、目标、直接调用方、测试与冻结设计顶部《冻结施工规格》（忽略文末「已排除备选方案」附录），核 Git 基线/改动；读/测/范围遵 `AGENTS.md` §1/§2/§6。有冻结设计或限定写集时，主代理应向 `delegate_dev` 传入 `specRef` 与 `writeSet`（条目为工作区相对的文件或目录路径；目录条目按子树生效，授权其下全部文件含新建文件，两个强制点一致）。
+- 先读约定、目标、直接调用方、测试与冻结设计顶部《冻结施工规格》（忽略文末「已排除备选方案」附录），核 Git 基线/改动；读/测/范围遵 `AGENTS.md` §1/§2/§6。有冻结设计或限定写集时，主代理应向 `delegate_dev` 传入 `specRef` 与 `writeSet`。
 - 按冻结设计 `change_manifest`（精确路径、必复用符号与签名）、`non_goals` 与 `AGENTS.md` §5 做最小完整改动，同步调用方与文档；刻意简化留 `shortcut: <上限>, <升级条件>` 注释。
+- **写集契约（单一来源）**：`writeSet` 条目为工作区相对的文件或目录路径；目录条目按子树生效（DSH 与 `agy` 两强制点一致），授权其下全部文件含新建文件。仅 `writeSet` 内路径可由 `write`/`edit`（及 `agy` 编辑类工具）创建、修改或删除；未列入路径（含前置只读锁定的红测文件与相邻模块）只读禁改。`change_manifest` 所述新增/修改文件（含需修改的测试文件）须全部纳入；前置红测排除在外，若红测与可写文件同目录，`writeSet` 必须逐文件列出而非目录条目；红测依赖未创建导出符号时可再将该测试文件纳入，并受 `test_plan.budget` 与 `do_not_test` 约束。`bash` 写入仍是提示词软约束，停写后由主代理核 `git diff` 兜底。限定写集下 `write`/`edit` 写不了 `/tmp` 与未列入路径——一次性临时探针走 `bash` 并清理，或请主代理把工作区内 `.tmp-*`/`scratch/` 路径纳入 `writeSet`。
 - **严守单一校验边界（`validation_boundary`）与闭合 E2E 测试计划（`test_plan`）**：`0/负/limit±1` 与常见错误分支**仅在上游未校验的真实外部输入/用户配置入口核验**；内部已校验信任区信任上游不变量，**严禁叠加重复类型/空值防御、吞错 `try/catch` 及配套白盒防御单测**。前置红测文件未入 `writeSet` 时严禁修改红测断言；自行写测时严格遵守 `test_plan.budget` 配额、真实公开/集成入口与 `do_not_test` 禁测清单。
 - 用仓库脚本验证，阻塞设硬超时，记命令、退出码、关键输出与版本；建树片仅报片内验证（轻量隔离禁构建/测试），[整仓检查](engineering.md#验证调度与证据)由主代理停写后协调。
-- 权限被拒不绕过；不提交/推送/改索引、不触生产数据；严守 `writeSet` / `change_manifest` 写集；限定写集下 `write`/`edit` 写不了 `/tmp` 与未列入路径，一次性临时探针走 `bash` 并清理（或请主代理把工作区内 `.tmp-*`/`scratch/` 纳入 `writeSet`）；修复上限遵 `AGENTS.md` §1，到限即停。
+- 权限被拒不绕过；不提交/推送/改索引、不触生产数据；写集按上方契约，越界立即停写回报；修复上限遵 `AGENTS.md` §1，到限即停。
 - 范围外不动，不擅改设计；遇规格未定义输入形态或仓库现状与设计前提冲突立即停写报主代理。送审前核未改调用方（`verify_only`）、真实外部边界、对外入口 E2E 测试与文档校准，成组修完一次送审。
 
 **返回**：实际写入文件清单（核 `writeSet` / `change_manifest` 零越界）、改动与路径、验证证据、失败尝试/剩余问题、范围/契约变化；有冻结设计时必附 **规格逐项核销（`change_manifest` 与 `test_plan.e2e_cases` 对应结果）** 与 **零偏离声明**（未触禁改文件、未实现 `non_goals`/已排除备选方案、未对规格外形态扩写分支）；完成后停写供审。
