@@ -47,9 +47,13 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 .bar{display:flex;gap:8px;align-items:center;padding:10px 16px;border-bottom:1px solid #d0d7de;background:#f6f8fa}
 .bar button{padding:4px 10px;cursor:pointer}.bar button[aria-pressed="true"]{font-weight:700}
 #root{max-width:960px;margin:0 auto;padding:16px}
+.mock-composer{max-width:390px;margin:0 auto;border:1px solid #e1e4e8;border-radius:24px;padding:15px 14px 11px}
+.mock-draft{font-size:15px;line-height:1.6;min-height:40px;white-space:pre-wrap}
+.mock-toolbar{display:flex;align-items:center;justify-content:flex-end;gap:9px;margin-top:8px}
+.mock-send{width:38px;height:38px;border-radius:50%;border:0;background:#3b7cf7;color:#fff}
 </style></head><body>
 <nav class="bar">
-  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="agy">Agy 运行</button>
+  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="agy">Agy 运行</button><button data-panel="newline">输入框换行</button>
   <span style="margin-left:auto">会话:</span><button data-session="session-A">session-A</button><button data-session="session-B">session-B</button>
 </nav><main id="root"></main>
 <script src="/react-shim.js"></script>
@@ -58,17 +62,37 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 <script>
 const React=window.__EASYDEV_REACT__,{createRoot}=window.__EASYDEV_REACT_DOM__,slotsMap=new Map();
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());
+const newlineCalls={paste:[],focus:0,notify:[]},newlineState={blocked:false,accepts:true};
+window.__easydevNewline={calls:newlineCalls,state:newlineState,reset(){newlineCalls.paste.length=0;newlineCalls.focus=0;newlineCalls.notify.length=0;newlineState.blocked=false;newlineState.accepts=true}};
+const composerShell={
+  paste:text=>{newlineCalls.paste.push(text)},
+  focus:()=>{newlineCalls.focus+=1},
+  submit:()=>{newlineCalls.notify.push(['submit','unexpected submit'])},
+  notify:(level,text)=>{newlineCalls.notify.push([level,text])},
+  draftInitializationBlocked:()=>newlineState.blocked,
+  sessionAcceptsInsertion:()=>newlineState.accepts,
+};
+const sessionActx={get:name=>name==='conversation'?{input:{for:target=>target===sessionActx?composerShell:undefined}}:undefined};
 const ctx={
-  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev-todo'?'todo':'agy');slotsMap.set(k,Comp);return()=>slotsMap.delete(k)}},
+  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev-todo'?'todo':(def.id==='easydev-agy'?'agy':(def.id==='easydev-newline'?'newline':String(def.id))));slotsMap.set(k,{def,Comp});return()=>slotsMap.delete(k)}},
+  sessions:{scope:id=>typeof id==='string'&&id!==''?sessionActx:undefined},
   connection:{rpc:{call:(channel,method,payload)=>post('/rpc',{channel,method,payload})}},
 };
 loaded[0].factory(n=>{if(n==='react')return React;throw new Error('unexpected require: '+n)}).apply(ctx);
 const qs=new URLSearchParams(location.search),st={panel:qs.get('panel')||'settings',sessionId:qs.get('session')||'session-A'},root=createRoot(document.getElementById('root'));
+function renderComposer(){
+  const reg=slotsMap.get('newline');
+  if(!reg){root.render(null);return}
+  const props=reg.def.inject?reg.def.inject(st.sessionId):{};
+  root.render(React.createElement('div',{className:'mock-composer'},React.createElement('div',{className:'mock-draft'},'草稿第一行'),React.createElement('div',{className:'mock-toolbar'},React.createElement(reg.Comp,Object.assign({key:st.sessionId},props)),React.createElement('button',{type:'button',className:'mock-send','data-mock-send':''},'发送'))));
+}
 function render(){
   document.querySelectorAll('[data-panel]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.panel===st.panel)));
   document.querySelectorAll('[data-session]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.session===st.sessionId)));
-  const C=slotsMap.get(st.panel);root.render(C?React.createElement(C,{sessionId:st.sessionId}):null);
+  if(st.panel==='newline'){renderComposer();return}
+  const reg=slotsMap.get(st.panel);root.render(reg?React.createElement(reg.Comp,{sessionId:st.sessionId}):null);
 }
+window.__easydevRender=render;
 document.querySelectorAll('[data-panel]').forEach(b=>b.addEventListener('click',()=>{st.panel=b.dataset.panel;render()}));
 document.querySelectorAll('[data-session]').forEach(b=>b.addEventListener('click',()=>{st.sessionId=b.dataset.session;render()}));
 render();

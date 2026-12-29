@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.40.0 更新说明（2026-12-29）
+
+按中版本升级：`@local/easydev` 0.39.1→0.40.0。无工具移除、无配置 schema / RPC 契约破坏；**新增 Web 端输入框「插入换行」按钮**（仅在浏览器 Web 端渲染，DSH Desktop 桌面客户端不显示也没有首帧闪现），解决手机软键盘「换行」被 DSH 输入框的 Enter=发送硬绑定直接发出去的问题。
+
+- **输入框换行按钮（`client/NewlineButton.tsx`、`client/index.tsx`，重建 `client/bundle.js`）**：注册进 session 级 list slot `conversation.input.right`（`id: 'easydev-newline'`、`order: 90`），位于右侧工具组——DSH 的该 slot 实际渲染在模型入口之前，按钮以 flex `order: 1` 排到模型入口之后、蓝色发送键之前（视觉位置同方案 B；DOM/Tab 顺序仍为「换行 → 模型」）；32px 圆钮（`--dsw-alias-state-business-primary` 淡蓝底 + 描边 + `↵` 图标，`aria-label`/`title`「插入换行」，`onMouseDown` 阻止默认以保住编辑器焦点）。点击时经注册项 `inject(sessionId)` 解析 `sessions.scope(sessionId)` → `conversation.input.for(actx)` 的 composer shell，调用 `shell.paste('\n')` 在草稿光标处插入恰好 1 个换行（与粘贴多行文本同一路径，草稿 `white-space: pre-wrap` 正常折行），随后 `shell.focus()` 归还焦点继续输入；**从不调用 `submit`**，软键盘的 Enter=发送语义不变。`draftInitializationBlocked()`（`adjudicating` / `submitting` / `sending`；代理运行中仍可排队时 phase 为 `plain` 不受阻）或 `sessionAcceptsInsertion() === false`（会话已移除或不可续聊子代理）时不粘贴并经 `shell.notify('error', …)` 提示；宿主旧版 shell 缺 `paste` 方法时提示「宿主版本不支持」而非静默无反应。**仅 Web 端**：以 DSH 自身的桌面探测 `!('dshDesktop' in globalThis)` 判定，DSH Desktop（Electron）由 `lib/preload-app.cjs` 在 preload 顶层同步注入 `dshDesktop`，首帧即可判定为桌面端并返回 `null`（list slot 条目包在 `display: contents` 锚点里，空渲染不占 flex 间距），Web 浏览器不跑 preload 故按钮正常出现。
+- **独立审查**：两轮 `delegate_review(stage:"dev")`——首轮 `insufficient_evidence`（审查者被沙箱挡住无法读取解包 DSH 源码，无 findings），主代理补齐解包源码证据（slot 声明/渲染顺序、`SlotOutlet` 列表锚点、`runInject` 首参、`slots.inject` 声明订阅、`SessionInputShell.paste` 与 `$composerLayout`、`frozen(phase)` 三态、`preload-app.cjs` 的 `exposeInMainWorld("dshDesktop")`）后第 2 轮 **approve，0 findings**；据此补了 flex `order` 定位、宿主缺 `paste` 的提示与 `order === 90` 断言。
+- **测试**（`tests/client-contract.test.mjs`、`tests/browser/harness.mjs`、`tests/browser/ui.test.mjs`）：契约测试扩 mock `slots.inject` 白名单与 `sessions` / `conversation` / fake shell，断言换行按钮注册 `id` / `order: 90` / 唯一、`insertNewline()` 调 `paste(['\n'])` + `focus=1` + 无 notify、未知 session 返回 false、blocked 与 `accepts=false` 不粘贴且给出对应 `notify('error', …)`，源码级断言 slot 名、`id`、`dshDesktop` 守卫、`shell.paste('\n')`、无 `submit` 与 bundle 含新样式类；浏览器 harness 新增 `newline` 面板（mock 输入框工具条 + 记录 paste/focus/notify 与 `submit` 探针），新增 1 条 390×844 视口用例覆盖按钮可访问名/尺寸 32×32/位于发送键左侧/点击插入 1 个换行且无 submit/两种错误提示/`window.dshDesktop={}` 后按钮消失并可恢复（浏览器回归共 17 条）。
+- **文档**（`README.md`、`SpecDesign.md`）：根 `README.md` §4 新增「输入框换行按钮（仅 Web 端）」条目；`SpecDesign.md` 目录结构补 `client/NewlineButton.tsx` 并更新 `client/index.tsx` 注释，§3.4 新增实现条目（slot / order / flex order 取舍 / 插入路径 / 守卫与提示 / 仅 Web 端判定）。
+- **版本**：`package.json`（0.39.1→0.40.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.39.1 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.39.0→0.39.1。无工具移除、无配置 schema / RPC 契约破坏；**一处行为收紧（参数回撤）**：`agy` 与 DSH 子代理**异步结算**的瞬时故障冷却由 5 分钟下调为 90 秒（同步派发瞬时故障仍为 30 秒）。
