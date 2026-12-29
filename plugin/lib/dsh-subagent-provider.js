@@ -26,9 +26,11 @@ import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
   buildDshAgentOptions,
+  isPathInWriteSet,
   makeJsonToolResult,
   makeToolError,
   resolveDelegationScope,
+  resolveWriteSetTargets,
   roleModelOf,
   roleSlugFor,
   roleToolLabel,
@@ -68,7 +70,7 @@ function normalizeStoredWriteSet(raw) {
 
 function formatWriteSetDenyReason(attempted, writeSet) {
   return `writeSet 硬拦截：禁止写入白名单外路径（${attempted}）。`
-    + `允许写入的路径：${writeSet.join(', ')}。`
+    + `允许写入的路径（目录条目覆盖其下全部文件）：${writeSet.join(', ')}。`
     + '严禁使用 bash（如 sed -i、重定向或脚本）绕过写入；若确需越界改动，请立即停写并在终态汇报给主代理。'
 }
 
@@ -422,6 +424,31 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         try { prevDisposer() } catch {}
       }
       const warnedEscapedEntries = new Set()
+      const warnEscapedEntry = entry => {
+        if (warnedEscapedEntries.has(entry)) return
+        warnedEscapedEntries.add(entry)
+        ctx.logger?.warn?.(`easydev role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
+      }
+      // Pin the writeSet base cwd and its compiled targets once at guard creation:
+      // a post-dispatch symlink swap can then no longer widen the grant, and each
+      // write/edit no longer re-resolves up to WRITE_SET_MAX_ITEMS entries.
+      let pinnedBaseCwdReal = null
+      let pinnedAllowedReals = null
+      if (storedWriteSetCwd) {
+        let baseCwdResolved
+        try {
+          baseCwdResolved = resolveRealWithTail(storedWriteSetCwd)
+        } catch {
+          baseCwdResolved = undefined
+        }
+        if (typeof baseCwdResolved !== 'string' || baseCwdResolved === '') {
+          const reason = `cannot resolve stored writeSetCwd for dev subagent ${childId}`
+          lockDownSubagent(agent, reason)
+          throw new Error(`easydev fail-closed: ${reason}`)
+        }
+        pinnedBaseCwdReal = baseCwdResolved
+        pinnedAllowedReals = resolveWriteSetTargets(pinnedBaseCwdReal, writeSet, { onIgnored: warnEscapedEntry })
+      }
       let disposer
       try {
         disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {
@@ -438,22 +465,13 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             const execCwd = exec?.agent?.session?.header?.cwd
             const runtimeCwd = typeof execCwd === 'string' && execCwd.length > 0 ? execCwd : cwdOf({ agent })
             const execCwdReal = resolveRealWithTail(runtimeCwd)
-            const baseCwdReal = storedWriteSetCwd ? resolveRealWithTail(storedWriteSetCwd) : execCwdReal
-            const allowedReal = new Set()
-            for (const entry of writeSet) {
-              const entryReal = resolveRealWithTail(entry, { baseDir: baseCwdReal })
-              if (entryReal && isStrictlyInside(baseCwdReal, entryReal, { allowSame: false })) {
-                allowedReal.add(entryReal)
-              } else if (!warnedEscapedEntries.has(entry)) {
-                warnedEscapedEntries.add(entry)
-                ctx.logger?.warn?.(`easydev role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
-              }
-            }
+            const baseCwdReal = pinnedBaseCwdReal ?? execCwdReal
+            const allowedReals = pinnedAllowedReals ?? resolveWriteSetTargets(baseCwdReal, writeSet, { onIgnored: warnEscapedEntry })
             const targetReal = resolveRealWithTail(rawPath.trim(), { baseDir: execCwdReal })
             if (!targetReal || !isStrictlyInside(baseCwdReal, targetReal, { allowSame: false })) {
               return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
             }
-            if (!allowedReal.has(targetReal)) {
+            if (!isPathInWriteSet(allowedReals, targetReal)) {
               const relPosix = relative(baseCwdReal, targetReal).split(sep).join('/')
               return { kind: 'deny', reason: formatWriteSetDenyReason(relPosix, writeSet) }
             }

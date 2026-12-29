@@ -85,6 +85,67 @@ test('edit / delete / move readonly, writeSet whitelist, and path normalization'
   assert.equal(whitelisted({ kind: 'edit' }).action, 'deny')
 })
 
+test('writeSet directory entries authorize their subtree and reject adversarial targets (E2E-3)', t => {
+  const { ws } = makeSandbox(t)
+  mkdirSync(join(ws, 'tests'), { recursive: true })
+  writeFileSync(join(ws, 'tests', 'other.js'), 'export const other = 1\n')
+  symlinkSync(join(ws, 'tests'), join(ws, 'src', 'inner-link'))
+
+  const policy = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['src', 'new-pkg', 'src/a.js'],
+  })
+
+  // Subtree hits: exact file, new nested file under an existing directory, and a not-yet-created directory.
+  for (const [kind, Path] of [
+    ['edit', 'src/a.js'],
+    ['edit', 'src/nested/new.js'],
+    ['move', 'src/b.js'],
+    ['delete', 'src/nested/new.js'],
+    ['edit', 'new-pkg/index.js'],
+    ['delete', 'new-pkg/sub/deep.js'],
+    ['edit', join(ws, 'src', 'nested', 'new.js')],
+  ]) {
+    assert.equal(policy({ kind, rawInput: { Path } }).action, 'allow', `${kind} ${Path} must be allowed`)
+  }
+
+  // Adversarial / outside targets stay denied with the contract category.
+  for (const [kind, Path, category] of [
+    ['edit', 'src2/x.js', 'write_outside_writeset'],
+    ['move', 'src/inner-link/other.js', 'write_outside_writeset'],
+    ['edit', 'escape-link/pwn.js', 'write_outside_workspace'],
+    ['edit', '/tmp/probe.mjs', 'write_outside_workspace'],
+  ]) {
+    const res = policy({ kind, rawInput: { Path } })
+    assert.equal(res.action, 'deny', `${kind} ${Path} must be denied`)
+    assert.equal(res.category, category, `${kind} ${Path} category`)
+  }
+
+  const denied = policy({ kind: 'edit', rawInput: { Path: 'src2/x.js' } })
+  assert.match(denied.reason, /src, new-pkg, src\/a\.js/u, 'deny reason must echo the allowed writeSet entries')
+  assert.match(denied.reason, /目录条目覆盖其下全部文件/u, 'deny reason must state directory-subtree semantics')
+
+  // A plain file entry authorizes neither prefix neighbours nor a descendant path
+  // (file-as-directory); both are only reachable once no directory entry covers them.
+  const fileOnly = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, writeSet: ['src/a.js'] })
+  assert.equal(fileOnly({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'allow')
+  for (const Path of ['src/a.js2', 'src/a.js/x']) {
+    const res = fileOnly({ kind: 'edit', rawInput: { Path } })
+    assert.equal(res.action, 'deny', `${Path} must be denied for a plain file entry`)
+    assert.equal(res.category, 'write_outside_writeset')
+  }
+
+  // Direct callers passing the workspace root or escaping entries fail closed for every write.
+  for (const writeSet of [['.', '../outside'], ['.'], ['../outside/secret.txt']]) {
+    const closed = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, writeSet })
+    const res = closed({ kind: 'edit', rawInput: { Path: 'src/a.js' } })
+    assert.equal(res.action, 'deny', `writeSet ${JSON.stringify(writeSet)} must fail closed`)
+    assert.equal(res.category, 'write_outside_writeset')
+  }
+})
+
 test('execute policy: readonly shell allowlist, CommandLine source, commandCheck verdict and missing dependencies', t => {
   const { ws } = makeSandbox(t)
   const noShell = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: false, commandCheck: () => undefined })

@@ -17,7 +17,7 @@
 
 ## 任务目录与恢复
 
-- 非敏感记录优先宿主 scratch/产物目录，否则系统临时目录 `easydev/<repo-id>/<task-id>/`；**但当规格文件需作为 `specRef` 传给 `agy` 角色（`delegate_review` / `delegate_dev`）时，须落在当前工作区内**（如 `scratch/<task-id>/design.md`，交付前清理或 `.gitignore` 忽略），`agy` 边界会前置拒绝工作区外 `specRef` 路径。产物含 `ledger.json`、`plan.md`、`baseline/`、`design.md`/`design.vN.md`、`findings.md`、`review_pack.md`；`demo/` 标 `throwaway`。
+- 非敏感记录优先宿主 scratch/产物目录，否则系统临时目录 `easydev/<repo-id>/<task-id>/`；**但任何交给 `agy` 只读角色的材料**（`specRef`、审查证据、diff 材料等）**都须落在当前工作区内**（如 `scratch/<task-id>/`，交付前清理或 `.gitignore` 忽略）——工作区外路径会被只读围栏拒绝并终止本轮（`AGY_TOOL_DENIED`，不可续聊）；`agy` 边界还会前置拒绝工作区外 `specRef` 路径。产物含 `ledger.json`、`plan.md`、`baseline/`、`design.md`/`design.vN.md`、`findings.md`、`review_pack.md`；`demo/` 标 `throwaway`。
 - **分节落盘**：长产物完一节即追加，中断续写，未完不送审。恢复须凭账本与 `findings.md` 路径；缺失或无法核基线/预算时暂停报受阻，不默认新任务。
 
 ## 工作区隔离与分支收尾

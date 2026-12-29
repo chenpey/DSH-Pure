@@ -11,6 +11,7 @@
  */
 import { relative, resolve, sep } from 'node:path'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
+import { isPathInWriteSet, resolveWriteSetTargets } from './delegation-boundary.js'
 import { isReadOnlyShellCommand } from '../guard/readonly-shell.js'
 
 export { isReadOnlyShellCommand }
@@ -72,16 +73,9 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
     }
   }
   const hasWriteSet = Array.isArray(writeSet) && writeSet.length > 0
-  const writeSetRel = new Set()
-  if (hasWriteSet) {
-    for (const entry of writeSet) {
-      if (typeof entry !== 'string' || entry.trim() === '') continue
-      const targetReal = resolveRealWithTail(entry, { baseDir: cwdReal })
-      if (typeof targetReal === 'string' && targetReal !== '') {
-        writeSetRel.add(relative(cwdReal, targetReal).split(sep).join('/'))
-      }
-    }
-  }
+  // Compiled once per policy (also the fence for direct callers passing the
+  // workspace root or escaping entries: nothing compiles -> every write is denied).
+  const allowedReals = hasWriteSet ? resolveWriteSetTargets(cwdReal, writeSet) : []
 
   // `allowSame` is on for READ paths only: `read`/`search` may target the
   // workspace root itself (`Path: "."`), while every write kind must resolve to
@@ -137,9 +131,12 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
       if (rawPath === null) return deny(`${kind} 缺少目标路径，拒绝写入`, 'path_missing')
       const resolved = insideCwd(rawPath)
       if (!resolved.ok) return deny(`禁止写入工作区外路径：${rawPath}`, 'write_outside_workspace')
-      if (hasWriteSet) {
+      if (hasWriteSet && !isPathInWriteSet(allowedReals, resolved.targetReal)) {
         const relPosix = relative(cwdReal, resolved.targetReal).split(sep).join('/')
-        if (!writeSetRel.has(relPosix)) return deny(`目标路径不在授权 writeSet 白名单内：${relPosix}`, 'write_outside_writeset')
+        return deny(
+          `目标路径不在授权 writeSet 白名单内：${relPosix}（允许写入路径，目录条目覆盖其下全部文件：${writeSet.join(', ')}）`,
+          'write_outside_writeset',
+        )
       }
       return allow('工作区内写操作符合权限与白名单约束')
     }

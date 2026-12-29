@@ -37,7 +37,7 @@ const TERMINAL_STATUSES = new Set(['completed', 'failed', 'canceled', 'timed_out
 // the turn right after a denied `session/request_permission`, with no chance for
 // the model to retry.
 const EMPTY_OUTPUT_WARNINGS = Object.freeze({
-  AGY_TOOL_DENIED: 'agy 权限请求被拒后直接结束了本轮，未产出任何文本（模型无法重试）；请改用白名单内的只读命令或内置读/搜工具后重跑。',
+  AGY_TOOL_DENIED: 'agy 权限请求被拒后直接结束了本轮，未产出任何文本（模型无法重试）；请改用白名单内的只读命令或内置读/搜工具后重跑。若最近被拒的目标位于工作区之外，请由主代理把该材料放到工作区内（如 `scratch/<task-id>/`）后重跑，不要原样重试。',
   AGY_EMPTY_OUTPUT: 'agy 本轮未产出任何文本，请收窄 brief 或重跑。',
 })
 const STRUCTURED_SHAPE_ROLES = new Set(['design', 'review', 'designReview', 'standaloneReview'])
@@ -428,7 +428,7 @@ export function createAgyProvider(options = {}) {
         const detail = [lastDenied.target ? `${prefix}${lastDenied.target}` : prefix.trim(), lastDenied.reason]
           .filter(Boolean)
           .join(' — ')
-        warnings.push(`agy 权限请求被拒后直接结束了本轮，未产出任何文本（模型无法重试）：${detail}；请改用白名单内的只读命令或内置读/搜工具后重跑。`)
+        warnings.push(`agy 权限请求被拒后直接结束了本轮，未产出任何文本（模型无法重试）：${detail}；请改用白名单内的只读命令或内置读/搜工具后重跑。若最近被拒的目标位于工作区之外，请由主代理把该材料放到工作区内（如 \`scratch/<task-id>/\`）后重跑，不要原样重试。`)
       } else {
         warnings.push(EMPTY_OUTPUT_WARNINGS.AGY_TOOL_DENIED)
       }

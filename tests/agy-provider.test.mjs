@@ -731,6 +731,7 @@ test('S2: a completed run with no text at all is settled as failed, with AGY_TOO
   assert.equal(w.value.terminal, true)
   assert.equal(Object.hasOwn(w.value, 'nextRequiredStep'), false, 'a failed design run has nothing to review')
   assert.ok(w.value.warnings.some(warning => warning.includes('权限请求被拒')))
+  assert.match(w.value.warnings.join(' '), /若最近被拒的目标位于工作区之外，请由主代理把该材料放到工作区内（如 `scratch\/<task-id>\/`）后重跑，不要原样重试/u)
   assert.equal(w.value.warnings.some(warning => warning.includes('结构化输出字段缺失')), false, 'empty-output failure must not emit misleading shape-mismatch warning')
   assert.equal(store.records.get(denied.value.runId).status, 'failed')
   assert.equal(store.records.get(denied.value.runId).errorCode, 'AGY_TOOL_DENIED')
@@ -1645,6 +1646,7 @@ test('O1: settle persists effectModel/counts/lastDenied to store, listRuns prese
     reason: '只读角色不允许执行该命令',
   })
   assert.ok(waited.value.warnings.some(w => w.includes('git commit -m x')))
+  assert.match(waited.value.warnings.join(' '), /若最近被拒的目标位于工作区之外，请由主代理把该材料放到工作区内（如 `scratch\/<task-id>\/`）后重跑，不要原样重试/u)
 
   const rec = store.records.get(res.value.runId)
   assert.equal(rec.effectModel, 'gemini-helium-high')

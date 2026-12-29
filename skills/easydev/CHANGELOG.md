@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.41.2 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.41.1→0.41.2。无工具移除、无配置 schema / RPC 契约变更；**修复 `delegate_dev` 的 `writeSet` 目录条目在两个强制点上按精确集合相等判定、目录条目永不命中文件导致白名单整片静默全拒的缺陷**，改为统一子树语义（精确文件 + 已存在/新建目录子树），安全不变量（工作区围栏、`/tmp` 拒绝、`bash` 软约束）一律不放宽。
+
+- **共享编译与匹配 helper（`plugin/lib/delegation-boundary.js`）**：新增导出 `resolveWriteSetTargets(baseCwdReal, entries, { onIgnored })`（唯一运行时围栏：逐条 `resolveRealWithTail` 解析，仅接受严格位于 `baseCwdReal` 内的目标，按插入序去重，越界/根/不可解析条目经 `onIgnored` 上报并 fail-closed 丢弃）与 `isPathInWriteSet(allowedReals, targetReal)`（步 1 `allowSame: true` 跳过前缀近邻与父目录；步 2 精确命中零文件系统调用直接放行；步 3 严格后代仅当 `lstatSync(entryReal)` 为已存在目录或 `ENOENT` 放行，普通文件/软链/`ENOTDIR`/其他 errno 一律跳过 fail-closed——`src/a.js` 永不授权 `src/a.js/x`）。`resolveWriteSet` 的 `INVALID_ARGS` 文案与 `delegate_dev` / `easydev_todo` 的 schema 描述同步为「文件或目录路径 + 目录条目授权整棵子树」。
+- **DSH 强制点（`plugin/lib/dsh-subagent-provider.js`）**：`onAgentCreated` 在 `storedWriteSetCwd` 存在时一次性钉死 `baseCwdReal` 与编译后的 `allowedReals`（`storedWriteSetCwd` 不可解析经 `lockDownSubagent` fail-closed 抛错；越界存储条目仍只告警一次），堵住派发后用 `bash` 把尚未创建的 writeSet 条目替换成软链扩权，并省掉每次 `write`/`edit` 重跑最多 64 次 `resolveRealWithTail`；`storedWriteSetCwd === null` 保留调用期解析路径。守卫由 `allowedReal.has(targetReal)` 改为 `isPathInWriteSet(allowedReals, targetReal)`，deny 文案补「（目录条目覆盖其下全部文件）」（保留写集清单原样回显、`bash` 与终态汇报子句）。
+- **agy 强制点（`plugin/lib/agy-permission.js`）**：`buildAgyPermissionPolicy` 的 `writeSetRel` Set 与逐字相对路径比对改为 `allowedReals = hasWriteSet ? resolveWriteSetTargets(cwdReal, writeSet) : []` + `isPathInWriteSet(allowedReals, resolved.targetReal)`，`write_outside_writeset` 的 deny 文案补允许路径与子树说明（category 不变）；直接调用方传入工作区根或越界条目时 `allowedReals = []`，一切写入 fail-closed。
+- **指引层校准（`plugin/lib/role-prompt.js`、提示词与技能文档）**：dev 提示词头 `写集硬约束` 行保持单行并写明「目录条目授权其整棵子树」「未列入路径只读」「限定写集下 `write`/`edit` 写不了 `/tmp` 与未列入路径——一次性临时探针走 `bash` 并清理，或请主代理把工作区内 `.tmp-*`/`scratch/` 纳入 writeSet」；`cordis.patch.yml` 主代理人格、`SpecDesign.md`、`README.md` 与 `skills/easydev/references/{full,roles,engineering,parallel,agy}.md` 同步子树语义与写集粒度约定（小范围/固定范围或目录内含前置只读红测时列逐文件，独占整模块子树时才用目录条目）；`engineering.md`「验证调度与证据」新增「证据抽取/校验脚本先落盘再执行」纪律。
+- **测试（`tests/role-delegation.test.mjs`、`tests/agy-permission.test.mjs`、`tests/role-prompt.test.mjs`）**：新增 4 条 E2E / 公开契约用例（0 个新测试文件）——DSH 目录子树正常路径、DSH 对抗围栏（前缀近邻、文件当目录、工作区外逃逸软链、工作区内软链改道、派发后植入软链）、agy 目录子树放行与表驱动拒绝（含直接传根/越界 writeSet 的 fail-closed）、dev 提示词头行序与单行格式；既有断言零删改。
+- **agy 只读角色材料路径边界加固（`plugin/lib/role-prompt.js`、`plugin/lib/agy-provider.js`）**：只读角色模板 `READONLY_ACCESS_RULE` 末尾追加一句路径边界提示——`read`/`search` 只接受工作区根（`cwd`）内的目标，外加宿主显式放行的内置只读技能目录与本次审查随简报提供的 diff 补丁；工作区外路径（`/tmp`、`$TMPDIR` 其它目录等）会被宿主权限策略拒绝，且与 shell 一样单次被拒即结束本轮、无法重试，需要工作区外材料时记为 gap 并基于可读证据继续；`EMPTY_OUTPUT_WARNINGS.AGY_TOOL_DENIED` 与结算里带 `lastDenied` 的 warning 同口径补「若最近被拒的目标位于工作区之外，请由主代理把该材料放到工作区内（如 `scratch/<task-id>/`）后重跑，不要原样重试」。**未改动 `reviewDiffBriefHeader`**（其「优先用 `read` 分段读取该补丁文件」属既有正确行为：`reviewDiff.patch` 已由宿主经 `extraReadRoots` 放行）；`skills/easydev/references/{agy,full,workspace}.md` 与 `SpecDesign.md` §3.3 同步「交给 `agy` 只读角色的材料须落在工作区内」口径，并写明 `read`/`search` 白名单 = `cwd` + 内置只读技能目录 + 本次审查 spill diff 补丁，工作区外路径被拒并直接结束本轮（`AGY_TOOL_DENIED`，不可续聊）；测试在既有 `composeAgyPrompt` 与 `AGY_TOOL_DENIED` 用例内追加断言（0 个新文件），既有断言零删改。
+- **版本**：`package.json`（0.41.1→0.41.2）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.41.1 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.41.0→0.41.1。无工具移除、无配置 schema / RPC 契约变更；**撤除 Web 端输入框「插入换行」按钮，迁移到 EasyDSH 插件**（`easydsh` 0.11.11 起注册 `conversation.input.right`、`id: easydsh-newline`）。该按钮与 easydev 的开发工作流职责无关，受众是经手机/平板浏览器远程访问 DSH 的用户，归入远程访问插件更合适。

@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.41.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.41.2`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -47,7 +47,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 | --- | --- | --- |
 | 侦察 | `delegate_scout` | 只读探索代码库与依赖关系，不改文件 |
 | 设计 | `delegate_design` | 只读产出架构方案与冻结规格（支持 DSH / `agy`） |
-| 开发 | `delegate_dev` | 编码与测试，可按 `writeSet` 划定可写范围 |
+| 开发 | `delegate_dev` | 编码与测试，可按 `writeSet`（工作区相对的文件或目录子树）划定可写范围 |
 | 审查 | `delegate_review` | 只读审查，按工作流阶段路由至 `design` / `dev` / `standalone` 三档 |
 | 调研 | `delegate_research` | 唯一开放联网检索的角色，统一走脱敏与审计路径 |
 
@@ -60,7 +60,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 - **首选 + 备选**：匹配当前星期与时间段的第一条为首选，其余可用条目顺位备选；429、配额不足、5xx 或超时自动切下一条（单次派发最多 4 个候选）。进程内熔断：`MODEL_NOT_AUTHORIZED` 冷却 30 分钟、限流 60 秒（解析 `Retry-After`，夹逼 1–300 秒）、瞬时故障连续 2 次冷却 30 秒（`agy` 与 DSH 子代理的**异步结算**瞬时故障冷却 90 秒；仅供应商级故障计数，用户取消、中断、`max_turns` 与业务/上下文类失败不计入），冷却期取 `max` 不被后续失败缩短、到期半开探测、成功即清态；全部冷却时 fail-open 放行，被外部策略全否决返回 `ROUTING_ALL_CANDIDATES_VETOED`。
 - **一键带入优惠时段**：添加条目时自动识别常见供应商的低谷时段。
-- **派发即锁定**：在途子代理沿用派发时的模型，跨时段不打断；并行 `delegate_dev` 的 `writeSet` 重叠（含续聊）返回 `WRITESET_CONFLICT`，未显式声明 `writeSet` 的 `dev` 分片按占用整个会话工作区建模，不能再与其它 `dev` 分片并行。
+- **派发即锁定**：在途子代理沿用派发时的模型，跨时段不打断；并行 `delegate_dev` 的 `writeSet` 重叠（含续聊，目录条目与其祖先/后代条目同样判冲突）返回 `WRITESET_CONFLICT`，未显式声明 `writeSet` 的 `dev` 分片按占用整个会话工作区建模，不能再与其它 `dev` 分片并行。
 
 ### 3. 运行期安全护栏、误报豁免与审计日志
 

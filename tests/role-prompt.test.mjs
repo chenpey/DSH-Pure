@@ -73,6 +73,23 @@ test('specRefBriefHeader renders review, dev (with writeSet), and plain modes ve
   assert.equal(specRefBriefHeader('SPEC.md', 'design'), `冻结规格（specRef）：SPEC.md\n\n`)
 })
 
+test('specRefBriefHeader dev writeSet header keeps anchor order, stays single-line, and states directory-subtree + /tmp probe guidance', () => {
+  const header = specRefBriefHeader('SPEC.md', 'dev', ['src', 'tests/a.test.js'])
+  const lines = header.split('\n')
+  const anchors = ['冻结规格（specRef）：', '施工硬约束：', '授权写集（writeSet）：', '写集硬约束：', '写文件工具纪律：']
+  const positions = anchors.map(prefix => lines.findIndex(line => line.startsWith(prefix)))
+  positions.forEach((pos, i) => assert.notEqual(pos, -1, `missing header line ${anchors[i]}`))
+  assert.deepEqual(positions, [...positions].sort((a, b) => a - b), 'header anchors must keep 冻结规格 → 施工硬约束 → 授权写集 → 写集硬约束 → 写文件工具纪律 order')
+  assert.equal(positions[3] + 1, positions[4], 'writetool discipline line must directly follow the single-line 写集硬约束 line')
+
+  const writeSetLine = lines[positions[3]]
+  assert.match(writeSetLine, /目录条目授权其整棵子树/u)
+  assert.match(writeSetLine, /\/tmp/u)
+  assert.match(writeSetLine, /bash/u)
+  assert.match(writeSetLine, /\.tmp-\*|scratch\//u)
+  assert.ok(header.endsWith('\n\n'))
+})
+
 test('composeAgyPrompt assembles design template with schema raw text, readonly rule, and brief fence after template', () => {
   const schemaRaw = readFileSync(join(PROMPTS_DIR, 'design.schema.json'), 'utf8').trim()
   const composed = composeAgyPrompt({
@@ -85,6 +102,10 @@ test('composeAgyPrompt assembles design template with schema raw text, readonly 
   assert.ok(!templatePart.includes('{{'), 'template part must have no unreplaced placeholders')
   assert.ok(templatePart.includes('never create, edit, or delete files'))
   assert.ok(templatePart.includes('search_web'))
+  assert.match(templatePart, /`read` and `search` tools accept only targets inside the workspace root/u)
+  assert.match(templatePart, /denied by the host permission policy/u)
+  assert.match(templatePart, /never probe outside the workspace or retry a denied target/u)
+  assert.match(templatePart, /When you need out-of-workspace material, record that gap in your output/u)
   assert.match(templatePart, /If this environment provides a web search tool \(such as `search_web`\)/u)
   assert.match(templatePart, /if unavailable, skip retrieval and record that gap in your output/u)
   assert.match(templatePart, /If no web search tool is\s+available, skip web retrieval and record that gap in your output/u)
@@ -112,6 +133,9 @@ test('composeAgyPrompt assembles review templates (all review profiles) with sha
     assert.ok(templatePart.includes(reviewBar.trim()), `${role} must inject review-bar body`)
     assert.ok(templatePart.includes(schemaRaw))
     assert.ok(!templatePart.includes('{{'))
+    assert.match(templatePart, /`read` and `search` tools accept only targets inside the workspace root/u)
+    assert.match(templatePart, /never probe outside the workspace or retry a denied target/u)
+    assert.match(templatePart, /When you need out-of-workspace material, record that gap in your output/u)
     assert.ok(composed.includes('冻结规格（specRef）：SPEC.md\n'))
   }
 })
@@ -123,11 +147,14 @@ test('composeAgyPrompt for dev/scout/research skips templates and prepends specR
   assert.ok(dev.includes('写文件工具纪律：'))
   assert.ok(dev.endsWith('\n\nImplement it'))
   assert.ok(!dev.includes('agy:brief:begin'))
+  assert.equal(dev.includes('out-of-workspace material'), false, 'dev does not use the read-only template')
 
   const scout = composeAgyPrompt({ role: 'scout', promptText: 'Scan repo' })
   assert.equal(scout, 'Scan repo')
+  assert.equal(scout.includes('out-of-workspace material'), false, 'scout does not use the read-only template')
   const research = composeAgyPrompt({ role: 'research', promptText: 'Find facts' })
   assert.equal(research, 'Find facts')
+  assert.equal(research.includes('out-of-workspace material'), false, 'research does not use the read-only template')
 })
 
 test('composeAgyPrompt never template-substitutes inside brief content (injection safe)', () => {

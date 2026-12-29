@@ -3097,6 +3097,153 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
   }
 })
 
+test('DSH dev writeSet directory entries authorize their subtree on write/edit (E2E-1)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'easydev-dsh-wsdir-'))
+  const wsDir = join(root, 'ws')
+  try {
+    mkdirSync(join(wsDir, 'src', 'sub'), { recursive: true })
+    mkdirSync(join(wsDir, 'tests'), { recursive: true })
+    writeFileSync(join(wsDir, 'src', 'sub', 'a.js'), 'export const a = 1\n')
+    writeFileSync(join(wsDir, 'tests', 'x.js'), 'export const x = 1\n')
+
+    const subagents = {
+      listAuthorizedModels: async () => [],
+      startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+    }
+    const { delegation } = makeHarness({ subagents })
+    const parent = { id: 'parent-wsdir', session: { id: 'parent-wsdir', header: { cwd: wsDir }, events: [] } }
+
+    // Trailing-slash directory entry plus a not-yet-created directory entry.
+    const res = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Write only inside src/ and new-pkg/',
+      writeSet: ['src/', 'new-pkg'],
+    })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    const childId = res.value.childId
+    const hooks = []
+    const childAgent = {
+      id: childId,
+      session: {
+        id: childId,
+        header: { cwd: wsDir },
+        events: [{ type: 'subagent/descriptor', descriptor: { childId } }],
+      },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) { if (ev === 'tools/pre-execute') hooks.push(fn) },
+        effect() {},
+      },
+    }
+    const created = await delegation.onAgentCreated({ agent: childAgent })
+    assert.equal(created.action, 'restricted')
+    assert.equal(hooks.length, 1, 'dev subagent with writeSet must register exactly one tools/pre-execute hook')
+    const guard = hooks[hooks.length - 1]
+    const pass = async () => ({ kind: 'allow' })
+
+    // Existing nested file, new nested file inside an existing directory, new file under a not-yet-created directory.
+    for (const [tool, filePath] of [
+      ['write', 'src/sub/a.js'],
+      ['write', 'src/new-dir/b.js'],
+      ['edit', 'new-pkg/index.js'],
+      ['edit', join(wsDir, 'src', 'sub', 'a.js')],
+    ]) {
+      assert.deepEqual(
+        await guard({ name: tool, arguments: { file_path: filePath }, agent: childAgent }, pass),
+        { kind: 'allow' },
+        `${tool} ${filePath} must be allowed by the directory-subtree writeSet`,
+      )
+    }
+
+    // Prefix neighbour, unlisted file, and workspace-outside path stay denied with the canonical writeSet list.
+    for (const filePath of ['src2/a.js', 'tests/x.js', '/tmp/probe.mjs']) {
+      const denied = await guard({ name: 'write', arguments: { file_path: filePath }, agent: childAgent }, pass)
+      assert.equal(denied.kind, 'deny', `${filePath} must be denied`)
+      assert.match(denied.reason, /src, new-pkg/u, 'deny reason must echo the canonical writeSet entries')
+      assert.match(denied.reason, /目录条目覆盖其下全部文件/u, 'deny reason must state directory-subtree semantics')
+      assert.match(denied.reason, /bash/u)
+      assert.match(denied.reason, /终态汇报/u)
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('DSH dev writeSet directory entries reject adversarial escapes (E2E-2)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'easydev-dsh-wsdir-adv-'))
+  const wsDir = join(root, 'ws')
+  const otherDir = join(root, 'other')
+  const outsideDir = join(root, 'outside')
+  try {
+    mkdirSync(join(wsDir, 'src', 'sub'), { recursive: true })
+    mkdirSync(join(wsDir, 'tests'), { recursive: true })
+    mkdirSync(otherDir, { recursive: true })
+    mkdirSync(outsideDir, { recursive: true })
+    writeFileSync(join(wsDir, 'src', 'allowed.js'), 'export const a = 1\n')
+    writeFileSync(join(wsDir, 'src', 'sub', 'ok.js'), 'export const ok = 1\n')
+    writeFileSync(join(wsDir, 'tests', 'other.js'), 'export const other = 1\n')
+    symlinkSync(outsideDir, join(wsDir, 'src', 'sub', 'escape-link'))
+    symlinkSync(join(wsDir, 'tests'), join(wsDir, 'src', 'sub', 'inner-link'))
+
+    const subagents = {
+      listAuthorizedModels: async () => [],
+      startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+    }
+    const { delegation } = makeHarness({ subagents })
+    const parent = { id: 'parent-wsdir-adv', session: { id: 'parent-wsdir-adv', header: { cwd: wsDir }, events: [] } }
+
+    const res = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Edit only the authorized file and directories',
+      writeSet: ['src/allowed.js', 'src/sub', 'new-dir'],
+    })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    const childId = res.value.childId
+    const hooks = []
+    const childAgent = {
+      id: childId,
+      session: {
+        id: childId,
+        header: { cwd: wsDir },
+        events: [{ type: 'subagent/descriptor', descriptor: { childId } }],
+      },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) { if (ev === 'tools/pre-execute') hooks.push(fn) },
+        effect() {},
+      },
+    }
+    const created = await delegation.onAgentCreated({ agent: childAgent })
+    assert.equal(created.action, 'restricted')
+    assert.equal(hooks.length, 1)
+    const guard = hooks[hooks.length - 1]
+    const pass = async () => ({ kind: 'allow' })
+
+    // Exact file entry and a real file under a directory entry stay allowed.
+    assert.deepEqual(await guard({ name: 'write', arguments: { file_path: 'src/allowed.js' }, agent: childAgent }, pass), { kind: 'allow' })
+    assert.deepEqual(await guard({ name: 'write', arguments: { file_path: 'src/sub/ok.js' }, agent: childAgent }, pass), { kind: 'allow' })
+
+    // Table-driven adversarial escapes: prefix neighbour, file-as-directory, symlink escape, in-workspace symlink redirect.
+    for (const filePath of [
+      'src/allowed.js2',
+      'src/allowed.js/x',
+      'src/sub/escape-link/pwn.js',
+      'src/sub/inner-link/other.js',
+    ]) {
+      const denied = await guard({ name: 'write', arguments: { file_path: filePath }, agent: childAgent }, pass)
+      assert.equal(denied.kind, 'deny', `${filePath} must be denied`)
+    }
+
+    // Post-dispatch symlink planting: `new-dir` did not exist when the guard was created, so its compiled
+    // target is pinned; both an outside-workspace redirect and an in-workspace redirect stay denied.
+    symlinkSync('../other', join(wsDir, 'new-dir'))
+    assert.equal((await guard({ name: 'write', arguments: { file_path: 'new-dir/pwn.js' }, agent: childAgent }, pass)).kind, 'deny')
+    rmSync(join(wsDir, 'new-dir'), { force: true })
+    symlinkSync('src', join(wsDir, 'new-dir'))
+    assert.equal((await guard({ name: 'write', arguments: { file_path: 'new-dir/pwn.js' }, agent: childAgent }, pass)).kind, 'deny')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('parallel dev writeSet overlap detection rejects exact match, parent/child containment, Promise.all races, and cross-provider overlaps', async t => {
   const wsDir = mkdtempSync(join(tmpdir(), 'easydev-writeset-conflict-'))
   try {

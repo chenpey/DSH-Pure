@@ -8,6 +8,7 @@
  * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
  */
+import { lstatSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import { REVIEW_STAGE_ROLES, ROLES } from '../config.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
@@ -152,7 +153,7 @@ export function resolveWriteSet(workspaceCwd, rawWriteSet) {
     return { ok: true, paths: null }
   }
   if (!Array.isArray(rawWriteSet) || rawWriteSet.length === 0 || rawWriteSet.length > WRITE_SET_MAX_ITEMS) {
-    return { ok: false, reason: `writeSet must be a non-empty array of 1..${WRITE_SET_MAX_ITEMS} workspace-relative file paths` }
+    return { ok: false, reason: `writeSet must be a non-empty array of 1..${WRITE_SET_MAX_ITEMS} workspace-relative file or directory paths` }
   }
   let workspaceReal
   try {
@@ -189,6 +190,61 @@ export function resolveWriteSet(workspaceCwd, rawWriteSet) {
     }
   }
   return { ok: true, paths }
+}
+
+/**
+ * Compile writeSet entries into runtime-enforced absolute targets.
+ *
+ * This is the single runtime fence invariant for both enforcement points (DSH
+ * `tools/pre-execute` and agy `permissionPolicy`): every compiled target is
+ * strictly inside `baseCwdReal`, so tampered, escaping or unresolvable entries
+ * are dropped (fail-closed) and reported through `onIgnored`. `entries` are
+ * canonical paths already validated by `resolveWriteSet`.
+ */
+export function resolveWriteSetTargets(baseCwdReal, entries, { onIgnored } = {}) {
+  const targets = []
+  const seen = new Set()
+  for (const entry of entries) {
+    let entryReal
+    try {
+      entryReal = resolveRealWithTail(entry, { baseDir: baseCwdReal })
+    } catch {
+      entryReal = undefined
+    }
+    if (typeof entryReal !== 'string' || entryReal === '' || !isStrictlyInside(baseCwdReal, entryReal, { allowSame: false })) {
+      onIgnored?.(entry)
+      continue
+    }
+    if (seen.has(entryReal)) continue
+    seen.add(entryReal)
+    targets.push(entryReal)
+  }
+  return targets
+}
+
+/**
+ * Subtree-aware writeSet membership for a canonical `targetReal` that the caller
+ * already verified as strictly inside the writeSet base cwd.
+ *
+ * Per entry, in this order: (1) skip anything that is not the entry itself or a
+ * descendant (`src/a.js2`, `src2/x`, parent directories); (2) accept an exact
+ * hit with zero filesystem calls; (3) accept a strict descendant only when the
+ * entry is an existing directory or does not exist yet (`ENOENT`) — a regular
+ * file, symlink, `ENOTDIR` or any other errno (EACCES/ELOOP/EPERM) fails closed,
+ * so an authorized file never covers `src/a.js/x` and a post-dispatch symlink
+ * swap cannot widen the grant.
+ */
+export function isPathInWriteSet(allowedReals, targetReal) {
+  for (const entryReal of allowedReals) {
+    if (!isStrictlyInside(entryReal, targetReal, { allowSame: true })) continue
+    if (!isStrictlyInside(entryReal, targetReal, { allowSame: false })) return true
+    try {
+      if (lstatSync(entryReal).isDirectory()) return true
+    } catch (error) {
+      if (error?.code === 'ENOENT') return true
+    }
+  }
+  return false
 }
 
 /**
@@ -431,7 +487,7 @@ export function buildDelegationTools(delegation) {
         minItems: 1,
         maxItems: WRITE_SET_MAX_ITEMS,
         items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-        description: 'Optional list of 1..64 authorized workspace-relative writable paths: enforced on write/edit tools (both DSH and agy) and injected into the prompt header; bash/shell writes remain a soft constraint verified via git diff after completion.',
+        description: 'Optional list of 1..64 authorized workspace-relative writable file or directory paths. A directory entry authorizes its entire subtree (including files created later). Enforced as the hard write/edit boundary on both DSH and agy and injected into the prompt header; bash/shell writes remain a soft constraint verified via git diff after completion.',
       }
     }
     if (role === 'review') {
@@ -454,7 +510,7 @@ export function buildDelegationTools(delegation) {
       description: role === 'review'
         ? `Delegate a read-only review task to the EasyDev "review" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Route by workflow stage: stage:"design" for design/architecture review; stage:"dev" ONLY for pre-delivery review of edits made in THIS session; omit stage or pass stage:"standalone" for user-initiated standalone reviews (existing diff/PR/codebase or explicit standalone review request); optional specRef enables out-of-spec counting.`
         : role === 'dev'
-          ? `Delegate a task to the EasyDev "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file scope (bash writes remain soft-constrained).`
+          ? `Delegate a task to the EasyDev "dev" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}); optional specRef and writeSet inject frozen-spec headers and enforce write/edit file-or-directory-subtree scope (bash writes remain soft-constrained).`
           : `Delegate a task to the EasyDev "${role}" role (allowed tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
       parameters: {
         type: 'object',
@@ -579,7 +635,7 @@ export function buildDelegationTools(delegation) {
                 minItems: 1,
                 maxItems: WRITE_SET_MAX_ITEMS,
                 items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-                description: 'Optional workspace-relative writable paths for this task; automatically inherited by delegate_dev(todoId) when writeSet is omitted.',
+                description: 'Optional workspace-relative writable file or directory paths for this task (a directory entry authorizes its entire subtree); automatically inherited by delegate_dev(todoId) when writeSet is omitted.',
               },
               dependsOn: {
                 type: 'array',
@@ -604,7 +660,7 @@ export function buildDelegationTools(delegation) {
               writeSet: {
                 type: ['array', 'null'],
                 items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-                description: 'Optional updated writeSet (pass null to clear).',
+                description: 'Optional updated writeSet (file or directory paths; directory entries cover their subtree; pass null to clear).',
               },
               dependsOn: {
                 type: ['array', 'null'],
@@ -627,7 +683,7 @@ export function buildDelegationTools(delegation) {
         writeSet: {
           type: ['array', 'null'],
           items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-          description: 'Shorthand for single-item add/update: optional workspace-relative writeSet.',
+          description: 'Shorthand for single-item add/update: optional workspace-relative writeSet (file or directory paths; directory entries cover their subtree).',
         },
         dependsOn: {
           type: ['array', 'null'],
