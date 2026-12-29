@@ -3,14 +3,20 @@
  *
  * Entry point of the Web client; `scripts/build-client.mjs` compiles this file
  * with its sibling modules (`RoleModelSettings.tsx`, `TodoProgressPanel.tsx`,
- * `AgyRunsPanel.tsx`, `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`,
- * `styles.ts`, `types.ts`) into `client/bundle.js`.
+ * `TodoDock.tsx`, `todo-snapshot.ts`, `AgyRunsPanel.tsx`, `role-meta.ts`,
+ * `ctx-helper.ts`, `numeric-drafts.js`, `styles.ts`, `types.ts`) into
+ * `client/bundle.js`.
  *
  * Surfaces:
  *  - `plugins.bundle.config` keyed by `@local/easydev`: the global role/model
  *    settings page inside the Plugins bundle detail. It talks to the Host over
  *    the authenticated generic Connection channel `/easydev` (`plugin/settings-rpc.js`),
  *    so it needs no Session and writes no `command/run` log records.
+ *  - `conversation.input.dock` `easydev-todo-dock`: the compact session Todo
+ *    card above the composer, in the public dock slot DSH's own `TodoPanel`
+ *    occupies (`id: 'todo'`, `order: 0`). It reads the same `/easydev`
+ *    `todo/get` ledger and never touches DSH's `todo_write` / `todos`
+ *    projection.
  *  - `conversation.session.panel.section` `easydev-todo`: the session-scoped
  *    Todo progress view, read over `/easydev` (`todo/get`).
  *  - `conversation.session.panel.section` `easydev-agy`: the session-scoped Agy
@@ -22,6 +28,7 @@ import type { HostSettingsRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { AgyRunsPanel } from './AgyRunsPanel.tsx'
 import { TodoProgressPanel } from './TodoProgressPanel.tsx'
+import { TodoDock } from './TodoDock.tsx'
 import { EASYDEV_STYLES } from './styles.ts'
 import { getClientService } from './ctx-helper.ts'
 
@@ -91,6 +98,24 @@ function createTodoSection(ctx: any) {
   }
 }
 
+function createTodoDockSection(ctx: any) {
+  return function EasyDevTodoDockSection(props: { sessionId?: string }) {
+    const sessionId = props?.sessionId
+    const rpc = useMemo(() => createHostRpcClient(ctx), [ctx])
+
+    // No wrapper element here: the dock owns its `.easydev-root` wrapper and
+    // renders nothing without tasks, so no empty box lands in the host composer
+    // stack (`display: flex` with a 6px gap). The `<style>` element generates no
+    // box in that stack either, so it can stay mounted for every session.
+    return (
+      <>
+        <style>{EASYDEV_STYLES}</style>
+        <TodoDock key={`todo-dock:${sessionId ?? 'none'}`} rpc={rpc} sessionId={sessionId} />
+      </>
+    )
+  }
+}
+
 function createAgySection(ctx: any) {
   return function EasyDevAgySection(props: { sessionId?: string }) {
     const sessionId = props?.sessionId
@@ -131,6 +156,12 @@ export function apply(ctx: any) {
       key: BUNDLE_ID,
     }, SettingsSection)
   })
+  const TodoDockSection = createTodoDockSection(ctx)
+  slots.inject('conversation.input.dock', () => slots.register({
+    name: 'conversation.input.dock',
+    id: 'easydev-todo-dock',
+    order: 10,
+  }, TodoDockSection))
   const TodoSection = createTodoSection(ctx)
   slots.inject('conversation.session.panel.section', () => {
     return slots.register({

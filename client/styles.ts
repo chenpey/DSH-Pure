@@ -777,10 +777,180 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   color: var(--dsw-alias-state-business-primary, #2563eb);
 }
 
+/* Composer dock compact todo card (easydev-todo-dock).
+   Mirrors DSH's own TodoPanel: same slot (conversation.input.dock), same
+   geometry and surface. Every token carries a fallback so the card also renders
+   in a standalone page without the host theme. */
+.easydev-todo-dock {
+  box-sizing: border-box;
+  flex: none;
+  overflow: hidden;
+  margin: 0 auto;
+  width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  max-width: calc(var(--dsh-composer-card-max-width, 912px) - 4 * var(--dsh-composer-dock-inset, 8px));
+  border: 0;
+  border-radius: var(--dsw-radius-lg, 16px);
+  background: var(--dsw-specific-menu, #ffffff);
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+  backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+  /* The elevation token paints its hairline from this variable; like DSH's
+     own TodoPanel, bind it locally so the stroke matches the official card. */
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.08));
+  box-shadow: var(--dsw-elevation-panel, 0 2px 12px rgba(0, 0, 0, 0.12));
+  color: var(--dsw-alias-label-primary, #111827);
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+  /* The card surface and the scrolling list use the l2 scrollbar colors. */
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+}
+.easydev-todo-dock * { box-sizing: border-box; }
+.easydev-todo-dock-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 12px;
+}
+.easydev-todo-dock-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+  color: inherit;
+}
+.easydev-todo-dock-header:focus-visible {
+  outline: 2px solid var(--dsw-alias-state-business-primary, #2563eb);
+  outline-offset: 2px;
+  border-radius: var(--dsw-radius-xs, 6px);
+}
+.easydev-todo-dock-lead {
+  width: 16px;
+  height: 16px;
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+.easydev-todo-dock-title {
+  flex: none;
+  font-size: 13px;
+  line-height: 24px;
+  font-weight: 500;
+  color: var(--dsw-alias-label-primary, #111827);
+}
+.easydev-todo-dock-progress {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.easydev-todo-dock-chevron {
+  display: grid;
+  flex: none;
+  place-items: center;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+.easydev-todo-dock-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 180px;
+  overflow-y: auto;
+}
+.easydev-todo-dock-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-secondary, #4b5563);
+}
+.easydev-todo-dock-glyph {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+}
+/* Solid states keep the 10px layout slot but paint one 6px currentColor core. */
+.easydev-todo-dock-dot {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  width: 10px;
+  height: 10px;
+  color: var(--dsw-alias-state-idle-primary, #9ca3af);
+}
+.easydev-todo-dock-dot::after {
+  content: '';
+  position: absolute;
+  inset: 20%;
+  border-radius: 50%;
+  background: currentColor;
+}
+.easydev-todo-dock-dot--done { color: var(--dsw-alias-state-success-primary, #16a34a); }
+.easydev-todo-dock-dot--error { color: var(--dsw-alias-state-error-primary, #dc2626); }
+.easydev-todo-dock-dot--idle { color: var(--dsw-alias-state-idle-primary, #9ca3af); }
+/* Rings are the sole non-dot states: a quiet track behind one arc that turns
+   once per 1.5s, or a static warn ring for a finished shard awaiting review. */
+.easydev-todo-dock-dot--ongoing,
+.easydev-todo-dock-dot--awaiting {
+  width: 14px;
+  height: 14px;
+  border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 50%;
+}
+.easydev-todo-dock-dot--ongoing {
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+/* Only the arc turns; the 14px box stays unrotated like the official spinner. */
+.easydev-todo-dock-dot--ongoing::after {
+  inset: -1.5px;
+  box-sizing: border-box;
+  border: 1.5px solid transparent;
+  border-top-color: currentColor;
+  border-right-color: currentColor;
+  border-radius: 50%;
+  background: transparent;
+  animation: easydev-todo-dock-spin 1.5s linear infinite;
+  will-change: transform;
+}
+.easydev-todo-dock-dot--awaiting {
+  color: var(--dsw-alias-state-warn-primary, #d97706);
+  border-color: currentColor;
+}
+.easydev-todo-dock-dot--awaiting::after { content: none; }
+/* Figma strip is single-line; long items ellipsize with no inline expand. */
+.easydev-todo-dock-content {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@keyframes easydev-todo-dock-spin { to { transform: rotate(360deg); } }
+
 @keyframes easydev-spin { to { transform: rotate(360deg); } }
 @keyframes easydev-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
 @media (prefers-reduced-motion: reduce) {
   .easydev-spinner, .easydev-skeleton { animation: none; }
+  /* No spinning status ring without motion: the static arc stays readable. */
+  .easydev-todo-dock-dot--ongoing::after { animation: none; will-change: auto; }
   .easydev-card, .easydev-btn, .easydev-input, .easydev-seg, .easydev-alert--notice { transition: none; }
   /* No fade without motion: keep the notice readable until it unmounts. */
   .easydev-alert--notice.is-fading { opacity: 1; }

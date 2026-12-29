@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.42.0 更新说明（2026-12-29）
+
+按中版本升级：`@local/easydev` 0.41.2→0.42.0。**新增对话输入框上方任务 Todo Dock（复用 DSH 官方 `conversation.input.dock` 位置与外观），最低 DSH 版本提升至 `>=0.4.0-rc.1`**；无工具移除、无配置 schema / RPC 契约破坏（继续以既有 KV 账本 + `/easydev` `todo/get` 为唯一真相源，不接入官方 `todo_write` / `todos` 投影）。
+
+- **输入框上方紧凑 Dock（`client/TodoDock.tsx`，新文件）**：向 DSH 公开 list slot `conversation.input.dock` 注册 `easydev-todo-dock`（`order: 10`；官方 `TodoPanel` 为 `todo`/0、队列为 `queue`/20），位于输入框卡片上方；默认折叠，标题「任务」+ 清单图标 + 折叠箭头（`aria-expanded`），进度摘要 `已完成 / 进行中 / 已阻塞 / 待处理`（零计数省略、`\u2002·\u2002` 连接），展开后逐项一行只显示标题与状态标记（`displayState` 映射官方状态点/运行环：done 绿点、in_progress/running 旋转环、awaiting_review 琥珀环、blocked/shard_failed 红点、pending/skipped 灰点，`role="img"` 播报中文状态）；无 `sessionId`、快照未到、`available: false` 或清单为空时返回 `null`（不在输入框上方留空卡片或多余 flex 间距）。
+- **共享轮询 hook（`client/todo-snapshot.ts`，新文件）**：把原 `TodoProgressPanel.tsx` 内联的可见性感知 5 秒轮询逻辑迁出为 `useTodoSnapshot(rpc, sessionId)` 并迁出 `displayStateLabel`；`TodoProgressPanel.tsx` 改为消费该 hook，DOM/class/文案/aria/轮询语义零变化。两个 surface 读同一份 `/easydev` `todo/get` 快照，但各自独立定时器（同时挂载时每 5 秒各发一次本地 RPC）。
+- **样式与依赖（`client/styles.ts`、`client/index.tsx`、`package.json`）**：新增 `.easydev-todo-dock*` 样式逐项对照官方 `TodoPanel.module.css` 复刻几何/表面（`--dsh-composer-*` 宽度/居中 token、`--dsw-*` 圆角/菜单表面/阴影/描边/滚动条 token，全部带 fallback；body `6px 12px`、header `gap: 10px`、列表 `max-height: 180px` 滚动、单行 ellipsis、focus-visible、`prefers-reduced-motion` 停旋转）；`client/index.tsx` 新增 `createTodoDockSection` 与 `slots.inject('conversation.input.dock', ...)` 注册，原侧栏两条 `conversation.session.panel.section` 不变；`package.json` `dsh.client.inject` 增补 `@deepseek-ai/dsh-client-ui-conversation`；`client/bundle.js` 重建（176608 字节）。
+- **DSH 最低版本提升**：`engines.dsh`、`package-lock.json`、根 `README.md`、`SpecDesign.md` 与 `scripts/sdk-smoke.mjs` 提示统一为 `>=0.4.0-rc.1`（新 dock 依赖该版本存在的 `conversation.input.dock` slot 契约与官方 token；`tests/presets-config.test.mjs` 下限断言同步）。
+- **测试（`tests/browser/ui.test.mjs`、`tests/browser/harness.mjs`、`tests/client-contract.test.mjs`、`tests/presets-config.test.mjs`）**：新增 2 条浏览器回归（空态隐藏/5s 轮询出现/`available:false` 隐藏；默认折叠+展开、7 种状态点/环标签、宽度随 `--dsh-composer-*` token 公式（含改 token 与窄屏）、左右居中、距 composer 6px、列表 180px 可滚动、reduced-motion、chevron 方向）与 harness `todo-dock` 面板（按 slot+id 精确映射，避免覆盖 sibling；模拟 `.composerStack` 6px gap 与 composer 卡片）；契约测试补 dock 注册（该 slot 恰 1 条、id/order）、客户端源码无 `useProjection(`/`todo_write` 代码级调用、两 surface 共用 `useTodoSnapshot` 等断言；既有断言零删改。
+- **文档**（`SpecDesign.md`、`README.md`、`DETAIL.md`）：同步 `0.42.0`、输入框上方 Dock 说明（位置/外观/状态点/空态/轮询）与运行底座 `>=0.4.0-rc.1`。
+- **版本**：`package.json`（0.41.2→0.42.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.41.2 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.41.1→0.41.2。无工具移除、无配置 schema / RPC 契约变更；**修复 `delegate_dev` 的 `writeSet` 目录条目在两个强制点上按精确集合相等判定、目录条目永不命中文件导致白名单整片静默全拒的缺陷**，改为统一子树语义（精确文件 + 已存在/新建目录子树），安全不变量（工作区围栏、`/tmp` 拒绝、`bash` 软约束）一律不放宽。

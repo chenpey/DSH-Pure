@@ -52,7 +52,9 @@ test('client bundle registers the Plugins settings card and session panels with 
     slots: {
       inject(name, callback) {
         assert.ok(
-          name === 'plugins.bundle.config' || name === 'conversation.session.panel.section',
+          name === 'plugins.bundle.config'
+            || name === 'conversation.session.panel.section'
+            || name === 'conversation.input.dock',
           `unexpected slot ${name}`,
         )
         return callback()
@@ -83,6 +85,9 @@ test('client bundle registers the Plugins settings card and session panels with 
   const agyRegistration = registrations.find(
     item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-agy',
   )
+  // The compact composer dock registers into the public `conversation.input.dock`
+  // list slot that DSH's own TodoPanel occupies (`id: 'todo'`, order 0).
+  const dockRegistrations = registrations.filter(item => item.definition.name === 'conversation.input.dock')
   assert.equal(settingsRegistration?.definition.key, '@local/easydev')
   assert.equal(
     registrations.filter(item => item.definition.name === 'conversation.session.panel.section').length,
@@ -95,6 +100,10 @@ test('client bundle registers the Plugins settings card and session panels with 
   assert.equal(agyRegistration?.definition.id, 'easydev-agy')
   assert.equal(agyRegistration?.definition.order, 55)
   assert.equal(agyRegistration?.definition.label(), 'Agy 智能体')
+  assert.equal(dockRegistrations.length, 1, 'the input dock registers exactly the compact todo dock')
+  assert.equal(dockRegistrations[0].definition.id, 'easydev-todo-dock')
+  assert.equal(dockRegistrations[0].definition.order, 10)
+  assert.equal(registrations.length, 4, 'the client registers settings, the todo dock and the two panels')
 
   // Global settings use the authenticated Host Connection channel, not session commands.
   const hostRpc = exports.createHostRpcClient(ctx)
@@ -250,6 +259,25 @@ test('client source keeps Plugins settings registration and validated numeric dr
   const source = readFileSync(join(ROOT, 'client', 'index.tsx'), 'utf8')
   assert.match(source, /slots\.inject\('plugins\.bundle\.config'/u)
   assert.match(source, /key: BUNDLE_ID/u)
+  // The compact todo dock joins the same composer dock slot DSH's own TodoPanel
+  // uses, and reads the EasyDev ledger instead of the host `todos` projection.
+  assert.match(source, /slots\.inject\('conversation\.input\.dock'/u)
+  assert.match(source, /id: 'easydev-todo-dock'/u)
+  assert.match(source, /order: 10/u)
+  assert.ok(bundle.includes('conversation.input.dock'), 'generated bundle must carry the input dock registration')
+  assert.ok(bundle.includes('easydev-todo-dock'), 'generated bundle must carry the dock card markup')
+  const dock = readFileSync(join(ROOT, 'client', 'TodoDock.tsx'), 'utf8')
+  const snapshotHook = readFileSync(join(ROOT, 'client', 'todo-snapshot.ts'), 'utf8')
+  const panel = readFileSync(join(ROOT, 'client', 'TodoProgressPanel.tsx'), 'utf8')
+  for (const text of [dock, snapshotHook, panel]) {
+    // The doc comments above name both host APIs to record the decision; only
+    // real calls would defect, so the assertions stay on code-level patterns.
+    assert.ok(!/useProjection\s*\(/u.test(text), 'EasyDev must read its own ledger, not the host todos projection')
+    assert.ok(!/['"]todo_write['"]/u.test(text), 'EasyDev must not drive the host todo_write tool')
+  }
+  assert.match(dock, /useTodoSnapshot\(rpc, sessionId\)/u)
+  assert.match(panel, /useTodoSnapshot\(rpc, sessionId\)/u)
+  assert.match(snapshotHook, /POLL_INTERVAL_MS = 5000/u)
   assert.match(bundle, /createHostRpcClient\(ctx\)/u)
   assert.match(bundle, /isValidNumericText/u)
   assert.match(bundle, /listInvalidNumericDrafts\(numericDrafts, config\)/u)

@@ -1,10 +1,10 @@
 # EasyDev 设计规格（`SpecDesign.md`）
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
-- **运行底座**：DeepSeek Harness `>=0.3.0-rc.5`，Node `>=22.19.0`
-- **版本**：`v0.41.2`
+- **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
+- **版本**：`v0.42.0`
 
-EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡与会话侧栏面板（任务进度 / Agy 智能体）。
+EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中仅暴露唯一预设 `easydev`，提供 5 角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、纯 JS 运行期护栏、内置规则与技能，以及 Plugins 页配置卡、输入框上方任务 Dock 与会话侧栏面板（任务进度 / Agy 智能体）。
 
 ---
 
@@ -17,7 +17,7 @@ flowchart LR
     Root --> M1["唯一模式与零绕过"]
     M1 --> M1a["唯一可见预设 easydev"]
     M1 --> M1b["5 角色委派 + easydev_get_config + easydev_todo + 统一 subagent-control (DSH + agy)"]
-    M1 --> M1c["engines.dsh >=0.3.0-rc.5"]
+    M1 --> M1c["engines.dsh >=0.4.0-rc.1"]
 
     Root --> M2["状态持久化与角色隔离"]
     M2 --> M2a["DSH storage/storage-domain 持久化"]
@@ -38,6 +38,7 @@ flowchart LR
     Root --> M5["原生 UI 与通信"]
     M5 --> M5a["Plugins 页配置卡: /easydev owner-only RPC (512 KiB)"]
     M5 --> M5c["Agy 智能体侧栏: /easydev agy/list + agy/cancel (可见时每 5s 轮询，隐藏暂停)"]
+    M5 --> M5d["任务 Dock (conversation.input.dock) + 任务进度侧栏: /easydev todo/get (可见时每 5s 轮询，隐藏暂停)"]
 
     Root --> M6["护栏、规则与技能"]
     M6 --> M6a["纯 JS 启发式防呆/防卡死护栏 + 写回护栏 + redaction-rules.json"]
@@ -76,7 +77,7 @@ flowchart LR
 ```text
 EasyDev/
 ├── cordis.patch.yml                # 声明唯一可见预设 easydev、tool-policy 白名单与 easydev-bundled-skills
-├── package.json                    # @local/easydev，engines.dsh: ">=0.3.0-rc.5"
+├── package.json                    # @local/easydev，engines.dsh: ">=0.4.0-rc.1"
 ├── index.js / icon.svg / locale/   # 包入口、图标与中英文文案
 ├── README.md / DETAIL.md           # 使用说明与 DSH 插件详情页简介
 ├── SpecDesign.md                   # 本文档（架构与契约规格）
@@ -97,11 +98,13 @@ EasyDev/
 │   ├── lib/                        # shared / session-classifier / model-catalog / delegation-boundary / unified-control / dsh-subagent-provider / agy-subagent-provider / agy-provider / agy-acp-client / agy-permission / agy-feeds / todo-feeds / todo-manager / rules-sync-core / rules-compose
 │   └── preset-locale/easydev/     # 预设中英文文案
 ├── client/                         # Web 客户端原生 React 组件（esbuild 编译生成 client/bundle.js）
-│   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡与会话侧栏（任务进度 / Agy 运行）
+│   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡、输入框上方任务 dock 与会话侧栏（任务进度 / Agy 运行）
 │   ├── types.ts                    # RPC 接口类型（仅类型，隔离组件反向依赖）
 │   ├── RoleModelSettings.tsx       # 三场景 7 角色配置与工作流参数表单
 │   ├── RoleCard.tsx / SettingsStatusBanners.tsx / dsh-model-helpers.ts
+│   ├── TodoDock.tsx                # conversation.input.dock 紧凑任务卡（与官方 TodoPanel 同位置同几何/外观，默认折叠）
 │   ├── TodoProgressPanel.tsx       # 会话任务进度只读侧栏面板（读时拼接子代理分片状态）
+│   ├── todo-snapshot.ts            # 两条 surface 共享的 /easydev todo/get 轮询 hook（5s、隐藏暂停、空列表仍轮询）与 displayState 文案
 │   ├── AgyRunsPanel.tsx            # 会话 Agy 运行侧栏面板
 │   └── role-meta.ts / ctx-helper.ts / styles.ts / numeric-drafts.js / bundle.js
 ├── rules/                          # 规则源（base.md + profile-fullstack.md → AGENTS.md）
@@ -194,6 +197,7 @@ EasyDev/
   - `/easydev` 带外 RPC 的 `todo/get`（经 `plugin/lib/todo-feeds.js` 跨 realm 桥接至根域 `plugin/settings-rpc.js`）**直接读取 `subagent-` / `agy-` 存储记录**（不复用面向 Agy 面板的 `listRuns()`），先过滤 `status === 'aborted'`，再按 `todoId` 聚合 1 对多运行记录：DSH `active` 记录结合 `activeHandles` 与 `startingChildIds` 核对活体（均不在列即投影为 `interrupted`，避免 Host 重启后假“运行中”）；`agy` `running` 记录结合内存活跃句柄核对活体（不在列同样投影为 `interrupted`）。投影 run 的 `errorCode` 优先取记录的结构化 `errorCode`，缺省回退到非 `completed` 的 `stopReason`，两者皆无时省略该字段（DSH 与 `agy` 投影一致）。
   - **状态推导、自动推进与失败收敛**：`delegate_*` 带 `todoId` 派发成功时自动将 `pending` 项推进为 `in_progress`（绝不自动标 `done`）；`wait_agent` 在非错误、非 `timedOut` 且会话仍有未关闭 todo 时经 `tools/post-execute` 附带 1 行 `todoReminder` 提醒同步。区分分片结束（`completed` → `awaiting_review` 待验收）与任务验收完成（`done`）。非终态任务下，主状态按最新 `createdAt` 推导，只要存在未被覆盖的非 `aborted` 失败分片（`failed` / `timed_out` / `interrupted`）即附带 `hasFailedRuns: true`（「含失败分片」标记）并计入 `summary.failedItems`——并行 `dev` 分片、`interrupted` 分片（无 `endedAt`）及时间重叠的并行非 `dev` 分片永不被静默覆盖；仅当非 `dev` 角色在失败结束之后发起严格串行重试并完成（`other.createdAt > failedRun.endedAt`）时视为已覆盖；任务进入终态（`done` / `skipped`）后 `hasFailedRuns` 归零并移出 `summary.failedItems`，历史失败记录仍保留在 `runs[]` 供审计。
   - **脱敏与侧栏面板（`client/TodoProgressPanel.tsx`）**：`todo/get` 返回的标题、备注与错误码经 `guard/rules.js` 脱敏；侧栏注册 `conversation.session.panel.section`（id `easydev-todo`，`order: 45`），空列表时仍保持页面可见期间每 5 秒轮询（隐藏暂停），对终态项隐藏「含失败分片」徽标，对「`in_progress` + 无在途分片 + 超过 10 分钟未更新」标出可能未同步提示。
+  - **输入框上方紧凑 Dock（`client/TodoDock.tsx`）**：向 DSH 公开 list slot `conversation.input.dock` 注册 `easydev-todo-dock`（`order: 10`），与官方 `TodoPanel`（该 slot 的 `todo`，`order: 0`）同位置、同几何与同外观（`--dsh-composer-*` 宽度/居中 token、`--dsw-*` 圆角/表面/阴影 token），共用 `client/todo-snapshot.ts` 的 5 秒轮询 hook（两个 surface 各自独立定时器，同时挂载时各发一次本地 `todo/get`）；默认折叠，标题「任务」+ `已完成 / 进行中 / 已阻塞 / 待处理` 分段计数（零计数省略、`\u2002·\u2002` 连接），展开后逐项一行只显示标题与状态标记（`displayState` 映射官方状态点/环，`role="img"` 播报中文状态）；无 sessionId、快照未到、`available: false` 或 `items` 为空时返回 `null`（不在输入框上方留空卡片），不引入官方 `todo_write` / `todos` 投影链路，备注/分片/在途运行等详细信息仍只在 `conversation.session.panel.section` 面板呈现。
 
 ---
 

@@ -17,10 +17,10 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('package.json pins engines.dsh to a >=0.3.0-rc.5 lower bound and names @local/easydev', () => {
+test('package.json pins engines.dsh to a >=0.4.0-rc.1 lower bound and names @local/easydev', () => {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
   assert.equal(pkg.name, '@local/easydev')
-  assert.equal(pkg.engines.dsh, '>=0.3.0-rc.5')
+  assert.equal(pkg.engines.dsh, '>=0.4.0-rc.1')
   assert.equal(pkg.engines.node, '>=22.19.0')
   assert.equal(pkg.dsh?.bundle?.patch, './cordis.patch.yml')
   assert.equal(pkg.exports['./settings-rpc'], './plugin/settings-rpc.js')
@@ -429,6 +429,9 @@ test('preset pure services are isolated from the root realm and plugin inject de
   assert.equal(pkg.exports['./client'], './client/bundle.js')
   assert.equal(pkg.dsh?.client?.platform, 'web')
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-api-remotes'))
+  // The compact todo dock registers into `conversation.input.dock`, which the
+  // conversation client package declares, so the client graph must wait on it.
+  assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-conversation'))
   assert.ok(pkg.dsh?.client?.inject?.includes('@deepseek-ai/dsh-client-ui-session-panel'))
   const modules = [
     '../plugin/config.js',

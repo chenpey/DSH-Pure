@@ -785,6 +785,296 @@ test('todo progress panel: surfaces RPC errors without dropping the snapshot and
   }
 })
 
+const todoItem = (overrides) => ({
+  note: '',
+  createdAt: 1000,
+  updatedAt: 2000,
+  activeRunCount: 0,
+  latestRunStatus: null,
+  hasFailedRuns: false,
+  stale: false,
+  runs: [],
+  ...overrides,
+})
+
+const todoSummary = (items) => ({
+  total: items.length,
+  pending: items.filter(item => item.status === 'pending').length,
+  inProgress: items.filter(item => item.status === 'in_progress').length,
+  blocked: items.filter(item => item.status === 'blocked').length,
+  done: items.filter(item => item.status === 'done').length,
+  skipped: items.filter(item => item.status === 'skipped').length,
+  activeRuns: items.filter(item => item.displayState === 'running').length,
+  failedItems: items.filter(item => item.hasFailedRuns).length,
+})
+
+test('todo dock: stays hidden while empty, appears within one 5s poll, and hides when the source is unavailable', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      const initialCall = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await page.goto(`${harness.url}/?panel=todo-dock&session=session-A`)
+      await initialCall
+      await page.locator('.fake-composer-card').waitFor()
+      const dock = page.locator('[data-testid="easydev-todo-dock"]')
+      assert.equal(await dock.count(), 0, 'an empty todo list must not leave a card above the composer')
+      // Nothing at all may land in the composer stack: an empty wrapper would
+      // still eat one 6px flex gap above the composer card.
+      const hiddenStack = await page.evaluate(() => {
+        const stack = document.querySelector('.fake-composer-stack')
+        const card = document.querySelector('.fake-composer-card')
+        return {
+          // `<style>` stays mounted for the session but generates no box.
+          children: [...stack.children].map(child => `${child.tagName}.${child.className}`),
+          stackHeight: stack.getBoundingClientRect().height,
+          cardHeight: card.getBoundingClientRect().height,
+        }
+      })
+      assert.deepEqual(
+        hiddenStack.children,
+        ['STYLE.', 'DIV.fake-composer-card'],
+        'an empty dock must leave no box in the composer stack',
+      )
+      assert.equal(hiddenStack.stackHeight, hiddenStack.cardHeight, 'an empty dock must not add a flex gap above the composer')
+      const callsBeforeInit = harness.getTodoCalls().length
+
+      const items = [
+        todoItem({ id: 't1', title: '设计定稿', status: 'done', displayState: 'done' }),
+        todoItem({ id: 't2', title: '跳过文档', status: 'skipped', displayState: 'skipped' }),
+        todoItem({ id: 't3', title: '并行开发', status: 'in_progress', displayState: 'running', activeRunCount: 1, latestRunStatus: 'running' }),
+        todoItem({ id: 't4', title: '补充回归测试', status: 'pending', displayState: 'pending' }),
+        todoItem({ id: 't5', title: '收尾清理', status: 'pending', displayState: 'pending' }),
+      ]
+      harness.setTodoSnapshot('session-A', { version: 1, nextSeq: 6, updatedAt: 3000, items, summary: todoSummary(items) })
+
+      const poll = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([poll, page.clock.runFor(5100)])
+      await dock.waitFor()
+      assert.equal(await page.locator('.easydev-todo-dock-title').textContent(), '任务')
+      assert.equal(
+        await page.locator('.easydev-todo-dock-progress').textContent(),
+        '2 已完成\u2002·\u20021 进行中\u2002·\u20022 待处理',
+      )
+      assert.ok(harness.getTodoCalls().length > callsBeforeInit, 'the hidden dock must keep polling for a new list')
+
+      // An unavailable source hides the card even when a stale item list is attached.
+      harness.setRpcFault(async method => {
+        if (method !== 'todo/get') return null
+        return {
+          response: {
+            ok: true,
+            value: { sessionId: 'session-A', available: false, version: 0, nextSeq: 1, updatedAt: null, items, summary: todoSummary(items) },
+          },
+        }
+      })
+      const unavailablePoll = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([unavailablePoll, page.clock.runFor(5100)])
+      await page.clock.runFor(100)
+      assert.equal(await dock.count(), 0, 'an unavailable todo source must not render a card')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('todo dock: matches the official card geometry above the composer, collapses, and marks each item state', async () => {
+  const items = [
+    todoItem({ id: 't1', title: '设计定稿', status: 'done', displayState: 'done', latestRunStatus: 'completed' }),
+    todoItem({ id: 't2', title: '并行开发', status: 'in_progress', displayState: 'running', activeRunCount: 1, latestRunStatus: 'running' }),
+    todoItem({ id: 't3', title: '等待验收', status: 'in_progress', displayState: 'awaiting_review', latestRunStatus: 'completed' }),
+    todoItem({ id: 't4', title: '分片回归失败', status: 'in_progress', displayState: 'shard_failed', latestRunStatus: 'failed', hasFailedRuns: true }),
+    todoItem({ id: 't5', title: '补充回归测试', status: 'pending', displayState: 'pending' }),
+    todoItem({ id: 't6', title: '等待人工决策', status: 'blocked', displayState: 'blocked' }),
+    todoItem({ id: 't7', title: '跳过文档', status: 'skipped', displayState: 'skipped' }),
+  ]
+  const harness = await startHarness({
+    todos: { 'session-A': { version: 1, nextSeq: 8, updatedAt: 3000, items, summary: todoSummary(items) } },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=todo-dock&session=session-A`)
+      const dock = page.locator('[data-testid="easydev-todo-dock"]')
+      await dock.waitFor()
+      assert.equal(await dock.getAttribute('aria-label'), '任务')
+
+      // Collapsed by default: header only, no list, up-chevron.
+      const header = page.locator('.easydev-todo-dock-header')
+      assert.equal(await header.getAttribute('aria-expanded'), 'false')
+      assert.equal(await page.locator('.easydev-todo-dock-list').count(), 0, 'a collapsed dock must not render the list')
+      assert.equal(await page.locator('.easydev-todo-dock-chevron path').getAttribute('d'), 'M4 10l4-4 4 4')
+      assert.equal(await page.locator('.easydev-todo-dock-title').textContent(), '任务')
+      assert.equal(
+        await page.locator('.easydev-todo-dock-progress').textContent(),
+        '2 已完成\u2002·\u20023 进行中\u2002·\u20021 已阻塞\u2002·\u20021 待处理',
+      )
+
+      await header.click()
+      assert.equal(await header.getAttribute('aria-expanded'), 'true')
+      assert.equal(await page.locator('.easydev-todo-dock-chevron path').getAttribute('d'), 'M4 6l4 4 4-4')
+      await page.locator('.easydev-todo-dock-list').waitFor()
+      assert.deepEqual(
+        await page.locator('.easydev-todo-dock-item').allTextContents(),
+        ['设计定稿', '并行开发', '等待验收', '分片回归失败', '补充回归测试', '等待人工决策', '跳过文档'],
+        'expanded items must keep the ledger order',
+      )
+
+      // Every row keeps the compact official marker language and an announced label.
+      const rows = await page.evaluate(() => [...document.querySelectorAll('.easydev-todo-dock-item')].map(li => {
+        const glyph = li.querySelector('.easydev-todo-dock-glyph')
+        const dot = li.querySelector('.easydev-todo-dock-dot')
+        const dotBox = dot.getBoundingClientRect()
+        return {
+          todoId: li.dataset.todoId,
+          status: li.dataset.status,
+          role: glyph.getAttribute('role'),
+          label: glyph.getAttribute('aria-label'),
+          title: glyph.getAttribute('title'),
+          modifier: [...dot.classList].find(name => name.startsWith('easydev-todo-dock-dot--')),
+          width: dotBox.width,
+          height: dotBox.height,
+          animationName: getComputedStyle(dot).animationName,
+          coreAnimationName: getComputedStyle(dot, '::after').animationName,
+          coreAnimationDuration: getComputedStyle(dot, '::after').animationDuration,
+          coreBackground: getComputedStyle(dot, '::after').backgroundColor,
+          coreContent: getComputedStyle(dot, '::after').content,
+        }
+      }))
+      assert.deepEqual(
+        rows.map(row => [row.status, row.label, row.modifier, row.width]),
+        [
+          ['done', '已完成', 'easydev-todo-dock-dot--done', 10],
+          ['running', '分片运行中', 'easydev-todo-dock-dot--ongoing', 14],
+          ['awaiting_review', '待验收', 'easydev-todo-dock-dot--awaiting', 14],
+          ['shard_failed', '分片失败', 'easydev-todo-dock-dot--error', 10],
+          ['pending', '待开始', 'easydev-todo-dock-dot--idle', 10],
+          ['blocked', '已阻塞', 'easydev-todo-dock-dot--error', 10],
+          ['skipped', '已跳过', 'easydev-todo-dock-dot--idle', 10],
+        ],
+      )
+      for (const row of rows) {
+        assert.equal(row.role, 'img', `${row.todoId} marker must announce its state`)
+        assert.equal(row.title, row.label, `${row.todoId} marker keeps a matching tooltip`)
+        assert.equal(row.height, row.width, `${row.todoId} marker must stay square`)
+      }
+      // Solid markers paint a core; only the ongoing ring's arc turns (the 14px
+      // box itself stays unrotated, so its bounds never wobble).
+      const done = rows[0]
+      const ongoing = rows[1]
+      assert.notEqual(done.coreBackground, 'rgba(0, 0, 0, 0)', 'a done marker must paint a solid core')
+      assert.equal(done.animationName, 'none')
+      assert.equal(ongoing.animationName, 'none', 'the ongoing ring box must stay unrotated')
+      assert.equal(ongoing.coreAnimationName, 'easydev-todo-dock-spin')
+      assert.equal(ongoing.coreAnimationDuration, '1.5s')
+      assert.equal(rows[2].coreAnimationName, 'none', 'an awaiting-review ring stays still')
+
+      // Official geometry: the card is centered inside the composer stack, sized
+      // from the composer tokens, and sits above the composer card.
+      const geometry = await page.evaluate(() => {
+        const dockEl = document.querySelector('.easydev-todo-dock')
+        const container = document.querySelector('.fake-composer-stack > .easydev-root')
+        const card = document.querySelector('.fake-composer-card')
+        const list = document.querySelector('.easydev-todo-dock-list')
+        const d = dockEl.getBoundingClientRect()
+        const c = container.getBoundingClientRect()
+        const k = card.getBoundingClientRect()
+        const dockStyle = getComputedStyle(dockEl)
+        const listStyle = getComputedStyle(list)
+        return {
+          dockWidth: d.width,
+          dockLeftGap: d.left - c.left,
+          dockRightGap: c.right - d.right,
+          dockBottom: d.bottom,
+          containerWidth: c.width,
+          composerTop: k.top,
+          borderRadius: dockStyle.borderRadius,
+          backgroundColor: dockStyle.backgroundColor,
+          boxShadow: dockStyle.boxShadow,
+          bodyPadding: getComputedStyle(document.querySelector('.easydev-todo-dock-body')).padding,
+          listMaxHeight: listStyle.maxHeight,
+          listOverflowY: listStyle.overflowY,
+          listClientHeight: list.clientHeight,
+          listScrollHeight: list.scrollHeight,
+        }
+      })
+      const expectedWidth = Math.min(geometry.containerWidth - 2 * 16 - 4 * 8, 912 - 4 * 8)
+      assert.ok(
+        Math.abs(geometry.dockWidth - expectedWidth) <= 1,
+        `dock width ${geometry.dockWidth} must follow the official composer geometry (${expectedWidth})`,
+      )
+      assert.ok(
+        Math.abs(geometry.dockLeftGap - geometry.dockRightGap) <= 1,
+        `dock must be centered in the composer stack (left ${geometry.dockLeftGap} / right ${geometry.dockRightGap})`,
+      )
+      assert.ok(geometry.dockBottom <= geometry.composerTop + 0.5, 'the dock must sit above the composer card')
+      assert.ok(
+        Math.abs((geometry.composerTop - geometry.dockBottom) - 6) <= 1,
+        `the dock must keep the composer stack's 6px gap (got ${geometry.composerTop - geometry.dockBottom})`,
+      )
+      assert.notEqual(geometry.borderRadius, '0px', 'the card must keep the official rounded surface')
+      assert.notEqual(geometry.backgroundColor, 'rgba(0, 0, 0, 0)', 'the card needs a menu surface background')
+      assert.notEqual(geometry.boxShadow, 'none', 'the card needs the official panel elevation')
+      assert.equal(geometry.bodyPadding, '6px 12px')
+      assert.equal(geometry.listMaxHeight, '180px')
+      assert.equal(geometry.listOverflowY, 'auto')
+      assert.ok(geometry.listClientHeight <= 180, `the list must cap at 180px (got ${geometry.listClientHeight})`)
+      assert.ok(geometry.listScrollHeight > geometry.listClientHeight, 'a long list must scroll inside the 180px cap')
+
+      // The geometry derives from the host composer tokens, not from the
+      // hard-coded fallbacks: retuning the tokens must move the card.
+      const tokenDriven = await page.evaluate(() => {
+        const stack = document.querySelector('.fake-composer-stack')
+        stack.style.setProperty('--dsh-composer-side-clearance', '40px')
+        stack.style.setProperty('--dsh-composer-dock-inset', '12px')
+        const measured = {
+          width: document.querySelector('.easydev-todo-dock').getBoundingClientRect().width,
+          containerWidth: document.querySelector('.fake-composer-stack > .easydev-root').getBoundingClientRect().width,
+        }
+        // Restore the composer defaults for the checks below.
+        stack.style.setProperty('--dsh-composer-side-clearance', '16px')
+        stack.style.setProperty('--dsh-composer-dock-inset', '8px')
+        return measured
+      })
+      assert.ok(
+        Math.abs(tokenDriven.width - Math.min(tokenDriven.containerWidth - 2 * 40 - 4 * 12, 912 - 4 * 12)) <= 1,
+        `dock width ${tokenDriven.width} must follow the host composer tokens`,
+      )
+
+      // Narrower than the 912px cap the width formula itself governs the card.
+      await page.setViewportSize({ width: 700, height: 800 })
+      const narrowGeometry = await page.evaluate(() => ({
+        width: document.querySelector('.easydev-todo-dock').getBoundingClientRect().width,
+        containerWidth: document.querySelector('.fake-composer-stack > .easydev-root').getBoundingClientRect().width,
+      }))
+      assert.ok(narrowGeometry.containerWidth < 800, 'the narrow container must fall below the card max-width cap')
+      assert.ok(
+        Math.abs(narrowGeometry.width - (narrowGeometry.containerWidth - 2 * 16 - 4 * 8)) <= 1,
+        `dock width ${narrowGeometry.width} must shrink with the container (${narrowGeometry.containerWidth})`,
+      )
+      await page.setViewportSize({ width: 1280, height: 800 })
+
+      // Reduced motion stops the ring without breaking the page.
+      await page.emulateMedia({ reducedMotion: 'reduce' })
+      const reducedAnimation = await page.locator('.easydev-todo-dock-item .easydev-todo-dock-dot--ongoing')
+        .first()
+        .evaluate(el => getComputedStyle(el, '::after').animationName)
+      assert.equal(reducedAnimation, 'none', 'reduced motion must stop the ongoing ring')
+
+      // Collapsing again hides the list.
+      await header.click()
+      assert.equal(await page.locator('.easydev-todo-dock-list').count(), 0)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('RoleCard: concrete DSH provider with inherit/empty model shows explicit placeholder and saves the picked catalog model', async () => {
   const harness = await startHarness({
     initialConfig: {

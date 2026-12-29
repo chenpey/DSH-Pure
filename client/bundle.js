@@ -45,7 +45,7 @@ window.__ModuleLoader__.load({
       name: () => name
     });
     module.exports = __toCommonJS(index_exports);
-    var import_react7 = __toESM(require("react"), 1);
+    var import_react9 = __toESM(require("react"), 1);
 
     // client/RoleModelSettings.tsx
     var import_react4 = __toESM(require("react"), 1);
@@ -1933,7 +1933,10 @@ window.__ModuleLoader__.load({
     }
 
     // client/TodoProgressPanel.tsx
-    var import_react6 = __toESM(require("react"), 1);
+    var import_react7 = __toESM(require("react"), 1);
+
+    // client/todo-snapshot.ts
+    var import_react6 = require("react");
     var POLL_INTERVAL_MS2 = 5e3;
     var DISPLAY_STATE_LABEL = {
       pending: "待开始",
@@ -1945,47 +1948,10 @@ window.__ModuleLoader__.load({
       done: "已完成",
       skipped: "已跳过"
     };
-    var RUN_STATUS_LABEL = {
-      running: "运行中",
-      starting: "启动中",
-      completed: "已完成",
-      failed: "失败",
-      timed_out: "超时",
-      canceled: "已取消",
-      interrupted: "已中断"
-    };
     function displayStateLabel(state) {
       return DISPLAY_STATE_LABEL[state] ?? state;
     }
-    function runStatusLabel(status) {
-      return RUN_STATUS_LABEL[status] ?? status;
-    }
-    function runCapsuleModifier(status) {
-      if (status === "running" || status === "starting") return " easydev-todo-run--running";
-      if (status === "failed" || status === "timed_out" || status === "interrupted") return " easydev-todo-run--failed";
-      return "";
-    }
-    function formatRunCapsule(run) {
-      const parts = [
-        roleLabel(run.role || "dev"),
-        run.provider === "agy" ? "agy" : "dsh",
-        runStatusLabel(run.status)
-      ];
-      if (typeof run.round === "number" && run.round > 1) {
-        parts.push(`R${run.round}`);
-      }
-      if (typeof run.elapsedSec === "number") {
-        parts.push(`${run.elapsedSec}s`);
-      }
-      if (run.errorCode) {
-        parts.push(run.errorCode);
-      }
-      return parts.join(" · ");
-    }
-    function TodoProgressPanel({
-      rpc,
-      sessionId
-    }) {
+    function useTodoSnapshot(rpc, sessionId) {
       const [snapshot, setSnapshot] = (0, import_react6.useState)(null);
       const [busy, setBusy] = (0, import_react6.useState)(false);
       const [error, setError] = (0, import_react6.useState)(null);
@@ -2052,14 +2018,57 @@ window.__ModuleLoader__.load({
           document.removeEventListener("visibilitychange", onVisibilityChange);
         };
       }, [refresh]);
+      return { snapshot, busy, error, refresh };
+    }
+
+    // client/TodoProgressPanel.tsx
+    var RUN_STATUS_LABEL = {
+      running: "运行中",
+      starting: "启动中",
+      completed: "已完成",
+      failed: "失败",
+      timed_out: "超时",
+      canceled: "已取消",
+      interrupted: "已中断"
+    };
+    function runStatusLabel(status) {
+      return RUN_STATUS_LABEL[status] ?? status;
+    }
+    function runCapsuleModifier(status) {
+      if (status === "running" || status === "starting") return " easydev-todo-run--running";
+      if (status === "failed" || status === "timed_out" || status === "interrupted") return " easydev-todo-run--failed";
+      return "";
+    }
+    function formatRunCapsule(run) {
+      const parts = [
+        roleLabel(run.role || "dev"),
+        run.provider === "agy" ? "agy" : "dsh",
+        runStatusLabel(run.status)
+      ];
+      if (typeof run.round === "number" && run.round > 1) {
+        parts.push(`R${run.round}`);
+      }
+      if (typeof run.elapsedSec === "number") {
+        parts.push(`${run.elapsedSec}s`);
+      }
+      if (run.errorCode) {
+        parts.push(run.errorCode);
+      }
+      return parts.join(" · ");
+    }
+    function TodoProgressPanel({
+      rpc,
+      sessionId
+    }) {
+      const { snapshot, busy, error, refresh } = useTodoSnapshot(rpc, sessionId);
       if (!sessionId) {
-        return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取任务进度。");
+        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-empty" }, "缺少会话 ID，无法读取任务进度。");
       }
       const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
       const total = snapshot?.summary?.total ?? items.length;
       const completedCount = (snapshot?.summary?.done ?? 0) + (snapshot?.summary?.skipped ?? 0);
       const pct = total > 0 ? Math.round(completedCount / total * 100) : 0;
-      return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react6.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react6.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "任务进度源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && items.length === 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-audit-empty" }, "暂无任务清单"), items.length > 0 && /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-progress" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-progress-head" }, /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-progress-count" }, "进度 ", completedCount, "/", total, "（", pct, "%）"), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-audit-sub" }, snapshot?.summary?.activeRuns ? `在途分片 ${snapshot.summary.activeRuns}` : "无在途分片", snapshot?.summary?.failedItems ? ` · 含失败 ${snapshot.summary.failedItems}` : "")), /* @__PURE__ */ import_react6.default.createElement(
+      return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-toolbar" }, /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-section-hint" }, "会话级 · 每 5 秒自动刷新（页面隐藏时暂停）"), /* @__PURE__ */ import_react7.default.createElement("button", { type: "button", className: "easydev-btn", disabled: busy, onClick: () => refresh(), "aria-busy": busy }, busy && /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-spinner", "aria-hidden": "true" }), busy ? "刷新中..." : "刷新")), error && /* @__PURE__ */ import_react7.default.createElement("div", { role: "alert", className: "easydev-alert easydev-alert--error" }, error), snapshot?.available === false && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-empty" }, "任务进度源不可用（预设未加载或正在重载）。"), snapshot?.available !== false && snapshot !== null && items.length === 0 && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-audit-empty" }, "暂无任务清单"), items.length > 0 && /* @__PURE__ */ import_react7.default.createElement(import_react7.default.Fragment, null, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-progress" }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-progress-head" }, /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-progress-count" }, "进度 ", completedCount, "/", total, "（", pct, "%）"), /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-audit-sub" }, snapshot?.summary?.activeRuns ? `在途分片 ${snapshot.summary.activeRuns}` : "无在途分片", snapshot?.summary?.failedItems ? ` · 含失败 ${snapshot.summary.failedItems}` : "")), /* @__PURE__ */ import_react7.default.createElement(
         "div",
         {
           className: "easydev-todo-bar",
@@ -2070,8 +2079,8 @@ window.__ModuleLoader__.load({
           "aria-valuemax": 100,
           "aria-valuetext": `已完成 ${completedCount}/${total}（${pct}%）`
         },
-        /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-bar-fill", style: { width: `${pct}%` } })
-      )), /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-list" }, items.map((item) => /* @__PURE__ */ import_react6.default.createElement("div", { key: item.id, className: "easydev-todo-item", "data-todo-id": item.id }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-item-head" }, /* @__PURE__ */ import_react6.default.createElement(
+        /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-bar-fill", style: { width: `${pct}%` } })
+      )), /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-list" }, items.map((item) => /* @__PURE__ */ import_react7.default.createElement("div", { key: item.id, className: "easydev-todo-item", "data-todo-id": item.id }, /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-item-head" }, /* @__PURE__ */ import_react7.default.createElement(
         "span",
         {
           className: `easydev-todo-dot easydev-todo-dot--${item.displayState}`,
@@ -2079,7 +2088,7 @@ window.__ModuleLoader__.load({
           "aria-label": displayStateLabel(item.displayState),
           title: displayStateLabel(item.displayState)
         }
-      ), /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-id" }, item.id), /* @__PURE__ */ import_react6.default.createElement("span", { className: `easydev-todo-title${item.status === "done" || item.status === "skipped" ? " easydev-todo-title--done" : ""}` }, item.title), /* @__PURE__ */ import_react6.default.createElement("span", { className: `easydev-todo-pill easydev-todo-pill--${item.displayState}` }, displayStateLabel(item.displayState)), item.hasFailedRuns && item.displayState !== "shard_failed" && item.displayState !== "done" && item.displayState !== "skipped" && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--failed-warn" }, "含失败分片"), item.stale && /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--stale" }, "可能未同步")), item.note && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-note" }, item.note), Array.isArray(item.runs) && item.runs.length > 0 && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-runs" }, item.runs.map((run) => /* @__PURE__ */ import_react6.default.createElement(
+      ), /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-id" }, item.id), /* @__PURE__ */ import_react7.default.createElement("span", { className: `easydev-todo-title${item.status === "done" || item.status === "skipped" ? " easydev-todo-title--done" : ""}` }, item.title), /* @__PURE__ */ import_react7.default.createElement("span", { className: `easydev-todo-pill easydev-todo-pill--${item.displayState}` }, displayStateLabel(item.displayState)), item.hasFailedRuns && item.displayState !== "shard_failed" && item.displayState !== "done" && item.displayState !== "skipped" && /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--failed-warn" }, "含失败分片"), item.stale && /* @__PURE__ */ import_react7.default.createElement("span", { className: "easydev-todo-pill easydev-todo-pill--stale" }, "可能未同步")), item.note && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-note" }, item.note), Array.isArray(item.runs) && item.runs.length > 0 && /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-todo-runs" }, item.runs.map((run) => /* @__PURE__ */ import_react7.default.createElement(
         "span",
         {
           key: `${run.provider}:${run.id}`,
@@ -2088,6 +2097,109 @@ window.__ModuleLoader__.load({
         },
         formatRunCapsule(run)
       ))))))));
+    }
+
+    // client/TodoDock.tsx
+    var import_react8 = __toESM(require("react"), 1);
+    var CHECKLIST_ICON = /* @__PURE__ */ import_react8.default.createElement("svg", { width: "16", height: "16", viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" }, /* @__PURE__ */ import_react8.default.createElement(
+      "path",
+      {
+        d: "M2.4 4.3l1.15 1.15L5.6 3.2M2.4 8.3l1.15 1.15L5.6 7.2M2.4 12.3l1.15 1.15L5.6 11.2",
+        stroke: "currentColor",
+        strokeWidth: "1.3",
+        strokeLinecap: "round",
+        strokeLinejoin: "round"
+      }
+    ), /* @__PURE__ */ import_react8.default.createElement(
+      "path",
+      {
+        d: "M7.6 4.4h6M7.6 8.4h6M7.6 12.4h6",
+        stroke: "currentColor",
+        strokeWidth: "1.3",
+        strokeLinecap: "round"
+      }
+    ));
+    var CHEVRON_UP_ICON = /* @__PURE__ */ import_react8.default.createElement("svg", { width: "16", height: "16", viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" }, /* @__PURE__ */ import_react8.default.createElement("path", { d: "M4 10l4-4 4 4", stroke: "currentColor", strokeWidth: "1.3", strokeLinecap: "round", strokeLinejoin: "round" }));
+    var CHEVRON_DOWN_ICON = /* @__PURE__ */ import_react8.default.createElement("svg", { width: "16", height: "16", viewBox: "0 0 16 16", fill: "none", "aria-hidden": "true" }, /* @__PURE__ */ import_react8.default.createElement("path", { d: "M4 6l4 4 4-4", stroke: "currentColor", strokeWidth: "1.3", strokeLinecap: "round", strokeLinejoin: "round" }));
+    function dockMarkerModifier(displayState) {
+      switch (displayState) {
+        case "done":
+          return "done";
+        case "blocked":
+        case "shard_failed":
+          return "error";
+        case "in_progress":
+        case "running":
+          return "ongoing";
+        case "awaiting_review":
+          return "awaiting";
+        default:
+          return "idle";
+      }
+    }
+    function dockProgressLabel(items) {
+      let completed = 0;
+      let active = 0;
+      let blocked = 0;
+      let pending = 0;
+      for (const item of items) {
+        if (item.status === "done" || item.status === "skipped") completed += 1;
+        else if (item.status === "in_progress") active += 1;
+        else if (item.status === "blocked") blocked += 1;
+        else pending += 1;
+      }
+      return [
+        ...completed > 0 ? [`${completed} 已完成`] : [],
+        ...active > 0 ? [`${active} 进行中`] : [],
+        ...blocked > 0 ? [`${blocked} 已阻塞`] : [],
+        ...pending > 0 ? [`${pending} 待处理`] : []
+      ].join(" · ");
+    }
+    function TodoDock({ rpc, sessionId }) {
+      const { snapshot } = useTodoSnapshot(rpc, sessionId);
+      const [collapsed, setCollapsed] = (0, import_react8.useState)(true);
+      const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+      if (!sessionId || snapshot === null || snapshot.available === false || items.length === 0) return null;
+      return /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react8.default.createElement("section", { className: "easydev-todo-dock", "data-testid": "easydev-todo-dock", "aria-label": "任务" }, /* @__PURE__ */ import_react8.default.createElement("div", { className: "easydev-todo-dock-body" }, /* @__PURE__ */ import_react8.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "easydev-todo-dock-header",
+          "aria-expanded": !collapsed,
+          onClick: () => {
+            setCollapsed((value) => !value);
+          }
+        },
+        /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-todo-dock-lead", "aria-hidden": "true" }, CHECKLIST_ICON),
+        /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-todo-dock-title" }, "任务"),
+        /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-todo-dock-progress" }, dockProgressLabel(items)),
+        /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-todo-dock-chevron", "aria-hidden": "true" }, collapsed ? CHEVRON_UP_ICON : CHEVRON_DOWN_ICON)
+      ), !collapsed && /* @__PURE__ */ import_react8.default.createElement("ul", { className: "easydev-todo-dock-list" }, items.map((item) => /* @__PURE__ */ import_react8.default.createElement(
+        "li",
+        {
+          key: item.id,
+          className: "easydev-todo-dock-item",
+          "data-todo-id": item.id,
+          "data-status": item.displayState
+        },
+        /* @__PURE__ */ import_react8.default.createElement(
+          "span",
+          {
+            className: "easydev-todo-dock-glyph",
+            role: "img",
+            "aria-label": displayStateLabel(item.displayState),
+            title: displayStateLabel(item.displayState)
+          },
+          /* @__PURE__ */ import_react8.default.createElement(
+            "span",
+            {
+              className: `easydev-todo-dock-dot easydev-todo-dock-dot--${dockMarkerModifier(item.displayState)}`,
+              "aria-hidden": "true"
+            }
+          )
+        ),
+        /* @__PURE__ */ import_react8.default.createElement("span", { className: "easydev-todo-dock-content" }, item.title)
+      ))))));
     }
 
     // client/styles.ts
@@ -2861,10 +2973,180 @@ window.__ModuleLoader__.load({
       color: var(--dsw-alias-state-business-primary, #2563eb);
     }
 
+    /* Composer dock compact todo card (easydev-todo-dock).
+       Mirrors DSH's own TodoPanel: same slot (conversation.input.dock), same
+       geometry and surface. Every token carries a fallback so the card also renders
+       in a standalone page without the host theme. */
+    .easydev-todo-dock {
+      box-sizing: border-box;
+      flex: none;
+      overflow: hidden;
+      margin: 0 auto;
+      width: calc(100% - 2 * var(--dsh-composer-side-clearance, 16px) - 4 * var(--dsh-composer-dock-inset, 8px));
+      max-width: calc(var(--dsh-composer-card-max-width, 912px) - 4 * var(--dsh-composer-dock-inset, 8px));
+      border: 0;
+      border-radius: var(--dsw-radius-lg, 16px);
+      background: var(--dsw-specific-menu, #ffffff);
+      -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+      backdrop-filter: var(--dsw-menu-backdrop-filter, none);
+      /* The elevation token paints its hairline from this variable; like DSH's
+         own TodoPanel, bind it locally so the stroke matches the official card. */
+      --dsw-elevation-stroke-color: var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.08));
+      box-shadow: var(--dsw-elevation-panel, 0 2px 12px rgba(0, 0, 0, 0.12));
+      color: var(--dsw-alias-label-primary, #111827);
+      font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif);
+      font-size: 13px;
+      -webkit-font-smoothing: antialiased;
+      /* The card surface and the scrolling list use the l2 scrollbar colors. */
+      --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+      --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
+    }
+    .easydev-todo-dock * { box-sizing: border-box; }
+    .easydev-todo-dock-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 6px 12px;
+    }
+    .easydev-todo-dock-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      padding: 0;
+      border: none;
+      background: transparent;
+      text-align: left;
+      cursor: pointer;
+      font-family: inherit;
+      color: inherit;
+    }
+    .easydev-todo-dock-header:focus-visible {
+      outline: 2px solid var(--dsw-alias-state-business-primary, #2563eb);
+      outline-offset: 2px;
+      border-radius: var(--dsw-radius-xs, 6px);
+    }
+    .easydev-todo-dock-lead {
+      width: 16px;
+      height: 16px;
+      display: grid;
+      flex: none;
+      place-items: center;
+      color: var(--dsw-alias-label-tertiary, #6b7280);
+    }
+    .easydev-todo-dock-title {
+      flex: none;
+      font-size: 13px;
+      line-height: 24px;
+      font-weight: 500;
+      color: var(--dsw-alias-label-primary, #111827);
+    }
+    .easydev-todo-dock-progress {
+      flex: 1 1 auto;
+      min-width: 0;
+      overflow: hidden;
+      font-size: 13px;
+      line-height: 20px;
+      font-weight: 400;
+      color: var(--dsw-alias-label-tertiary, #6b7280);
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .easydev-todo-dock-chevron {
+      display: grid;
+      flex: none;
+      place-items: center;
+      color: var(--dsw-alias-label-tertiary, #6b7280);
+    }
+    .easydev-todo-dock-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .easydev-todo-dock-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      font-size: 13px;
+      line-height: 20px;
+      color: var(--dsw-alias-label-secondary, #4b5563);
+    }
+    .easydev-todo-dock-glyph {
+      display: grid;
+      flex: none;
+      place-items: center;
+      width: 16px;
+      height: 16px;
+    }
+    /* Solid states keep the 10px layout slot but paint one 6px currentColor core. */
+    .easydev-todo-dock-dot {
+      position: relative;
+      display: inline-block;
+      flex: none;
+      width: 10px;
+      height: 10px;
+      color: var(--dsw-alias-state-idle-primary, #9ca3af);
+    }
+    .easydev-todo-dock-dot::after {
+      content: '';
+      position: absolute;
+      inset: 20%;
+      border-radius: 50%;
+      background: currentColor;
+    }
+    .easydev-todo-dock-dot--done { color: var(--dsw-alias-state-success-primary, #16a34a); }
+    .easydev-todo-dock-dot--error { color: var(--dsw-alias-state-error-primary, #dc2626); }
+    .easydev-todo-dock-dot--idle { color: var(--dsw-alias-state-idle-primary, #9ca3af); }
+    /* Rings are the sole non-dot states: a quiet track behind one arc that turns
+       once per 1.5s, or a static warn ring for a finished shard awaiting review. */
+    .easydev-todo-dock-dot--ongoing,
+    .easydev-todo-dock-dot--awaiting {
+      width: 14px;
+      height: 14px;
+      border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
+      border-radius: 50%;
+    }
+    .easydev-todo-dock-dot--ongoing {
+      color: var(--dsw-alias-label-tertiary, #6b7280);
+    }
+    /* Only the arc turns; the 14px box stays unrotated like the official spinner. */
+    .easydev-todo-dock-dot--ongoing::after {
+      inset: -1.5px;
+      box-sizing: border-box;
+      border: 1.5px solid transparent;
+      border-top-color: currentColor;
+      border-right-color: currentColor;
+      border-radius: 50%;
+      background: transparent;
+      animation: easydev-todo-dock-spin 1.5s linear infinite;
+      will-change: transform;
+    }
+    .easydev-todo-dock-dot--awaiting {
+      color: var(--dsw-alias-state-warn-primary, #d97706);
+      border-color: currentColor;
+    }
+    .easydev-todo-dock-dot--awaiting::after { content: none; }
+    /* Figma strip is single-line; long items ellipsize with no inline expand. */
+    .easydev-todo-dock-content {
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    @keyframes easydev-todo-dock-spin { to { transform: rotate(360deg); } }
+
     @keyframes easydev-spin { to { transform: rotate(360deg); } }
     @keyframes easydev-pulse { 0%, 100% { opacity: 0.55; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) {
       .easydev-spinner, .easydev-skeleton { animation: none; }
+      /* No spinning status ring without motion: the static arc stays readable. */
+      .easydev-todo-dock-dot--ongoing::after { animation: none; will-change: auto; }
       .easydev-card, .easydev-btn, .easydev-input, .easydev-seg, .easydev-alert--notice { transition: none; }
       /* No fade without motion: keep the notice readable until it unmounts. */
       .easydev-alert--notice.is-fading { opacity: 1; }
@@ -2911,21 +3193,28 @@ window.__ModuleLoader__.load({
     function createSettingsSection(rpc) {
       return function EasyDevSettingsSection(props) {
         if (props?.view === "summary") return null;
-        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(RoleModelSettings, { rpc }));
+        return /* @__PURE__ */ import_react9.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react9.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react9.default.createElement(RoleModelSettings, { rpc }));
       };
     }
     function createTodoSection(ctx) {
       return function EasyDevTodoSection(props) {
         const sessionId = props?.sessionId;
-        const rpc = (0, import_react7.useMemo)(() => createHostRpcClient(ctx), [ctx]);
-        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(TodoProgressPanel, { key: `todo:${sessionId ?? "none"}`, rpc, sessionId }));
+        const rpc = (0, import_react9.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react9.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react9.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react9.default.createElement(TodoProgressPanel, { key: `todo:${sessionId ?? "none"}`, rpc, sessionId }));
+      };
+    }
+    function createTodoDockSection(ctx) {
+      return function EasyDevTodoDockSection(props) {
+        const sessionId = props?.sessionId;
+        const rpc = (0, import_react9.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react9.default.createElement(import_react9.default.Fragment, null, /* @__PURE__ */ import_react9.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react9.default.createElement(TodoDock, { key: `todo-dock:${sessionId ?? "none"}`, rpc, sessionId }));
       };
     }
     function createAgySection(ctx) {
       return function EasyDevAgySection(props) {
         const sessionId = props?.sessionId;
-        const rpc = (0, import_react7.useMemo)(() => createHostRpcClient(ctx), [ctx]);
-        return /* @__PURE__ */ import_react7.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react7.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react7.default.createElement(AgyRunsPanel, { key: `agy:${sessionId ?? "none"}`, rpc, sessionId }));
+        const rpc = (0, import_react9.useMemo)(() => createHostRpcClient(ctx), [ctx]);
+        return /* @__PURE__ */ import_react9.default.createElement("div", { className: "easydev-root easydev-audit" }, /* @__PURE__ */ import_react9.default.createElement("style", null, EASYDEV_STYLES), /* @__PURE__ */ import_react9.default.createElement(AgyRunsPanel, { key: `agy:${sessionId ?? "none"}`, rpc, sessionId }));
       };
     }
     var name = "easydev-client";
@@ -2942,6 +3231,12 @@ window.__ModuleLoader__.load({
           key: BUNDLE_ID
         }, SettingsSection);
       });
+      const TodoDockSection = createTodoDockSection(ctx);
+      slots.inject("conversation.input.dock", () => slots.register({
+        name: "conversation.input.dock",
+        id: "easydev-todo-dock",
+        order: 10
+      }, TodoDockSection));
       const TodoSection = createTodoSection(ctx);
       slots.inject("conversation.session.panel.section", () => {
         return slots.register({

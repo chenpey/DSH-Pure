@@ -49,7 +49,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 #root{max-width:960px;margin:0 auto;padding:16px}
 </style></head><body>
 <nav class="bar">
-  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="agy">Agy 运行</button>
+  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="todo-dock">任务 Dock</button><button data-panel="agy">Agy 运行</button>
   <span style="margin-left:auto">会话:</span><button data-session="session-A">session-A</button><button data-session="session-B">session-B</button>
 </nav><main id="root"></main>
 <script src="/react-shim.js"></script>
@@ -59,7 +59,16 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 const React=window.__EASYDEV_REACT__,{createRoot}=window.__EASYDEV_REACT_DOM__,slotsMap=new Map();
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(b)}).then(r=>r.json());
 const ctx={
-  slots:{inject(_n,cb){return cb()},register(def,Comp){const k=def.name==='plugins.bundle.config'?'settings':(def.id==='easydev-todo'?'todo':'agy');slotsMap.set(k,Comp);return()=>slotsMap.delete(k)}},
+  slots:{inject(_n,cb){return cb()},register(def,Comp){
+    // Key by slot name + id: the session panel and the composer dock each host
+    // several registrations, so a loose fallback would overwrite a sibling.
+    const k=def.name==='plugins.bundle.config'?'settings'
+      :def.name==='conversation.session.panel.section'?(def.id==='easydev-todo'?'todo':def.id==='easydev-agy'?'agy':null)
+      :def.name==='conversation.input.dock'?(def.id==='easydev-todo-dock'?'todo-dock':null)
+      :null;
+    if(!k)return()=>{};
+    slotsMap.set(k,Comp);return()=>slotsMap.delete(k)
+  }},
   connection:{rpc:{call:(channel,method,payload)=>post('/rpc',{channel,method,payload})}},
 };
 loaded[0].factory(n=>{if(n==='react')return React;throw new Error('unexpected require: '+n)}).apply(ctx);
@@ -67,7 +76,14 @@ const qs=new URLSearchParams(location.search),st={panel:qs.get('panel')||'settin
 function render(){
   document.querySelectorAll('[data-panel]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.panel===st.panel)));
   document.querySelectorAll('[data-session]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.session===st.sessionId)));
-  const C=slotsMap.get(st.panel);root.render(C?React.createElement(C,{sessionId:st.sessionId}):null);
+  const C=slotsMap.get(st.panel),el=C?React.createElement(C,{sessionId:st.sessionId}):null;
+  // The dock sits inside the host composer stack (flex column, gap 6px) right
+  // above the composer card; the fake stack supplies the same custom properties
+  // ConversationContent declares so the official card geometry is exercised.
+  root.render(st.panel==='todo-dock'
+    ?React.createElement('div',{className:'fake-composer-stack',style:{display:'flex',flexDirection:'column',gap:'6px','--dsh-composer-side-clearance':'16px','--dsh-composer-dock-inset':'8px','--dsh-composer-card-max-width':'912px'}},
+      el,React.createElement('div',{className:'fake-composer-card',style:{height:'48px',background:'#eee'}}))
+    :el);
 }
 document.querySelectorAll('[data-panel]').forEach(b=>b.addEventListener('click',()=>{st.panel=b.dataset.panel;render()}));
 document.querySelectorAll('[data-session]').forEach(b=>b.addEventListener('click',()=>{st.sessionId=b.dataset.session;render()}));
