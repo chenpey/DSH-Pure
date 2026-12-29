@@ -14,7 +14,7 @@ export function UpdateBanner({ update }: { update: UpdateCheckResult | null }) {
   return (
     <div className="easydev-alert easydev-alert--warn" role="status">
       <span>
-        EasyDev 有新版本 {update.latest}（当前 {update.current}）。更新方式不变，在终端运行：
+        EasyDev 有新版本 {update.latest}（当前 {update.current}），在终端运行下面命令获取更新：
         <br />
         <code>dsh plugin --profile desktop exec easydev-update</code>
       </span>

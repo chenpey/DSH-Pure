@@ -1255,7 +1255,7 @@ window.__ModuleLoader__.load({
     var import_react3 = __toESM(require("react"), 1);
     function UpdateBanner({ update }) {
       if (!update || !update.hasUpdate || !update.latest) return null;
-      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "EasyDev 有新版本 ", update.latest, "（当前 ", update.current, "）。更新方式不变，在终端运行：", /* @__PURE__ */ import_react3.default.createElement("br", null), /* @__PURE__ */ import_react3.default.createElement("code", null, "dsh plugin --profile desktop exec easydev-update")));
+      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "EasyDev 有新版本 ", update.latest, "（当前 ", update.current, "），在终端运行下面命令获取更新：", /* @__PURE__ */ import_react3.default.createElement("br", null), /* @__PURE__ */ import_react3.default.createElement("code", null, "dsh plugin --profile desktop exec easydev-update")));
     }
     function SettingsStatusBanners({
       error,

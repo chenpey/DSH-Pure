@@ -276,7 +276,7 @@ test('settings page: update banner puts the copyable update command on its own l
       assert.equal(await banner.locator('code').innerText(), 'dsh plugin --profile desktop exec easydev-update')
       // The command starts on its own line and nothing trails it, so selecting that line copies runnable text.
       const text = (await banner.innerText()).trimEnd()
-      assert.match(text, /更新方式不变，在终端运行：\n\s*dsh plugin --profile desktop exec easydev-update$/u)
+      assert.match(text, /（当前 0\.34\.5），在终端运行下面命令获取更新：\n\s*dsh plugin --profile desktop exec easydev-update$/u)
       const lines = text.split('\n').map(line => line.trim()).filter(Boolean)
       assert.equal(lines.at(-1), 'dsh plugin --profile desktop exec easydev-update')
 

@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.42.5 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.42.4→0.42.5。无工具移除、无工具 JSON schema 结构 / 配置 schema / RPC 契约变更，每轮常驻注入零新增文本；**更新提醒横幅文案改为「在终端运行下面命令获取更新」表述**，删除「更新方式不变，」。
+
+- **更新提醒横幅（`client/SettingsStatusBanners.tsx`，重建 `client/bundle.js`）**：中文文案由「EasyDev 有新版本 X（当前 Y）。更新方式不变，在终端运行：」改为「EasyDev 有新版本 X（当前 Y），在终端运行下面命令获取更新：」；`<br />` 换行、独占末行且其后无标点、可整行复制的 `<code>dsh plugin --profile desktop exec easydev-update</code>` 与横幅位置/样式均未改。
+- **测试（`tests/browser/ui.test.mjs`）**：横幅用例文案断言同步为「（当前 0.34.5），在终端运行下面命令获取更新：」+ 换行 + 命令，位置与几何断言未改。
+- **文档 / 版本**：`README.md`、`SpecDesign.md` 同步「当前版本」；两处仅泛述「有新版本横幅提示」、未逐字引用该文案，无需校准；`package.json`（0.42.4→0.42.5）、`package-lock.json` 同步。
+
 ## 0.42.4 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.42.3→0.42.4。无工具移除、无工具 JSON schema 结构 / 配置 schema / RPC 契约变更，每轮常驻注入零新增文本；**审查自动 Diff 快照新增「基线已落后于 `HEAD`」信号**——同会话 `delegate_dev` 之后若 `HEAD` 被并发会话或手动提交推进，不再把这段无关提交静默算进本次改动范围；同时修正输入框上方任务 Dock 的进度口径（分片跑完待验收不再计入「进行中」）并为溢出列表补总数提示。
