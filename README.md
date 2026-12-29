@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.42.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.42.2`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -37,7 +37,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 - **分工明确**：5 个权限隔离的角色，小改动由主代理直做，跨模块或高风险任务自动走独立设计与独立审查。
 - **强弱混搭**：设计、开发、审查各配最合适的模型（DSH 各供应商 + `agy`），并可按北京时间切低谷通道、遇限流或报错自动切备选。
 - **安全兜底**：纯 JS 运行期护栏毫秒级拦截危险命令与凭据文件，工具输出实时脱敏，并阻止占位符写回代码库。
-- **即装即用**：内置工程规范（同步 `AGENTS.md`）与深度调研技能；插件页热更新配置，侧边栏看任务进度与 `agy` 进度。
+- **即装即用**：内置工程规范（同步 `AGENTS.md`）与深度调研技能；插件页热更新配置，输入框上方 Dock 看任务进度、侧边栏看 `agy` 进度。
 
 ## 核心功能
 
@@ -77,7 +77,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 - **全局规范**：自动同步托管版 `$DSH_HOME/AGENTS.md`，统一编码质量与测试纪律。
 - **内置技能（零复制挂载）**：`easydev` 按任务风险分流（`quick` / `normal` / `full`），编排设计、并发开发与独立审查；`easyresearch` 多路并行联网深度调研，输出带一手引用的报告。
-- **配置卡 & 侧边栏监控**：插件页 → EasyDev 详情可热更新工作流并发上限、模型路由与 7 个角色档位；侧边栏提供任务进度与 `agy` 任务监控。
+- **配置卡 & 面板监控**：插件页 → EasyDev 详情可热更新工作流并发上限、模型路由与 7 个角色档位；输入框上方 Dock 显示任务进度，侧边栏提供 `agy` 任务监控。
 
 ## 怎么用
 
@@ -112,10 +112,10 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 ### 4. 查看任务进度与 Agy 运行
 
-会话右侧边栏随时查看两个内置面板；任务进度同时以紧凑 Dock 出现在对话输入框上方（两者读同一份 EasyDev 账本，遵循同一套 5 秒轮询规则，各自独立定时）：
+任务进度只在对话输入框上方以紧凑 Dock 呈现（自带的 5 秒轮询规则，读 EasyDev 账本）；会话右侧边栏只保留 Agy 智能体面板：
 
-- **输入框上方任务 Dock**：与 DSH 官方待办卡片同位置同外观（注册在 DSH 的 `conversation.input.dock` 插槽，默认折叠），标题「任务」加「已完成 / 进行中 / 已阻塞 / 待处理」分段计数（零计数不显示），展开后每项一行只显示标题与状态标记（进行中为转动环、待验收为琥珀色环、失败与阻塞为红点）；仅在本会话确有任务时出现，空清单或进度源不可用时不留空卡片。与侧栏面板同步每 5 秒刷新（页面隐藏时暂停，切回立即刷新）。
-- **任务进度**（侧边栏）：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），面板按读时拼接实时显示每个任务的子代理运行状态（运行中 / 待验收 / 含失败分片）与完成进度；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；面板可见时每 5 秒刷新（页面隐藏时暂停，切回立即刷新），空列表也会持续轮询以便新清单自动出现，`in_progress` 且无在途分片超 10 分钟时提示「可能未同步」。
+- **输入框上方任务 Dock**：与 DSH 官方待办卡片同位置同外观（注册在 DSH 的 `conversation.input.dock` 插槽，默认折叠），标题「任务」加「已完成 / 进行中 / 已阻塞 / 待处理」分段计数（零计数不显示），展开后每项一行只显示标题与状态标记（进行中为转动环、待验收为琥珀色环、失败与阻塞为红点）；仅在本会话确有任务时出现，空清单或进度源不可用时不留空卡片。每 5 秒刷新（页面隐藏时暂停，切回立即刷新）。
+- **任务清单（`easydev_todo`）**：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），Dock 按读时拼接反映每个任务的子代理运行状态并以状态点/环与分段计数表达；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；空列表也会持续轮询以便新清单自动出现。
 - **Agy 智能体**（侧边栏）：面板可见时每 5 秒刷新状态、生效模型、轮次与拒绝计数（页面隐藏时暂停，切回立即刷新），新起的 `agy` 子智能体即使从空列表也能自动出现，支持一键取消。
 
 ## 模型路由配置示例
@@ -186,7 +186,7 @@ npm run smoke                         # 隔离 SDK 实机冒烟测试
 
 ### 2. EasyDSH（远程访问 DSH）
 
-- **EasyDSH**（[`chenpey/easysuite/easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh)，包名 `easydsh`）：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，手机、平板或其他电脑登录浏览器即可进入自己的 DSH，**无需开放入站端口**；共享隧道随 DSH Desktop 启动自动同步端口。搭配 EasyDev，离开电脑也能接着当前会话、看侧边栏任务进度与 `agy` 进度。
+- **EasyDSH**（[`chenpey/easysuite/easydsh`](https://github.com/chenpey/easysuite/tree/main/easydsh)，包名 `easydsh`）：把本机 DSH Web UI 经 Cloudflare Tunnel + Access 发布到固定 HTTPS 域名，手机、平板或其他电脑登录浏览器即可进入自己的 DSH，**无需开放入站端口**；共享隧道随 DSH Desktop 启动自动同步端口。搭配 EasyDev，离开电脑也能接着当前会话、看输入框上方任务 Dock 与侧边栏 `agy` 进度。
 - 两者均为独立插件、**互不依赖**（可分别安装、更新与卸载），许可同为 MIT + No Capture License (MITNC-1.1)；EasyDSH 另需 Cloudflare API Token 与本机 `cloudflared`，凭据保存在 DSH Credentials。
 
 ```sh

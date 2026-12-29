@@ -49,7 +49,7 @@ body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;background
 #root{max-width:960px;margin:0 auto;padding:16px}
 </style></head><body>
 <nav class="bar">
-  <button data-panel="settings">设置页</button><button data-panel="todo">任务进度</button><button data-panel="todo-dock">任务 Dock</button><button data-panel="agy">Agy 运行</button>
+  <button data-panel="settings">设置页</button><button data-panel="todo-dock">任务 Dock</button><button data-panel="agy">Agy 运行</button>
   <span style="margin-left:auto">会话:</span><button data-session="session-A">session-A</button><button data-session="session-B">session-B</button>
 </nav><main id="root"></main>
 <script src="/react-shim.js"></script>
@@ -63,7 +63,7 @@ const ctx={
     // Key by slot name + id: the session panel and the composer dock each host
     // several registrations, so a loose fallback would overwrite a sibling.
     const k=def.name==='plugins.bundle.config'?'settings'
-      :def.name==='conversation.session.panel.section'?(def.id==='easydev-todo'?'todo':def.id==='easydev-agy'?'agy':null)
+      :def.name==='conversation.session.panel.section'?(def.id==='easydev-agy'?'agy':null)
       :def.name==='conversation.input.dock'?(def.id==='easydev-todo-dock'?'todo-dock':null)
       :null;
     if(!k)return()=>{};

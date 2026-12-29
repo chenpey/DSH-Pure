@@ -2,10 +2,9 @@
  * EasyDev Web client (`client/index.tsx`).
  *
  * Entry point of the Web client; `scripts/build-client.mjs` compiles this file
- * with its sibling modules (`RoleModelSettings.tsx`, `TodoProgressPanel.tsx`,
- * `TodoDock.tsx`, `todo-snapshot.ts`, `AgyRunsPanel.tsx`, `role-meta.ts`,
- * `ctx-helper.ts`, `numeric-drafts.js`, `styles.ts`, `types.ts`) into
- * `client/bundle.js`.
+ * with its sibling modules (`RoleModelSettings.tsx`, `TodoDock.tsx`,
+ * `AgyRunsPanel.tsx`, `role-meta.ts`, `ctx-helper.ts`, `numeric-drafts.js`,
+ * `styles.ts`, `types.ts`) into `client/bundle.js`.
  *
  * Surfaces:
  *  - `plugins.bundle.config` keyed by `@local/easydev`: the global role/model
@@ -16,9 +15,8 @@
  *    card above the composer, in the public dock slot DSH's own `TodoPanel`
  *    occupies (`id: 'todo'`, `order: 0`). It reads the same `/easydev`
  *    `todo/get` ledger and never touches DSH's `todo_write` / `todos`
- *    projection.
- *  - `conversation.session.panel.section` `easydev-todo`: the session-scoped
- *    Todo progress view, read over `/easydev` (`todo/get`).
+ *    projection. This dock is now the only task-progress surface: the session
+ *    sidebar Todo panel (`conversation.session.panel.section`) was removed.
  *  - `conversation.session.panel.section` `easydev-agy`: the session-scoped Agy
  *    run list, read over the same `/easydev` Host channel (`agy/list`) so it
  *    stays off the command log and is not blocked by a busy session.
@@ -27,7 +25,6 @@ import React, { useMemo } from 'react'
 import type { HostSettingsRpcClient } from './types.ts'
 import { RoleModelSettings } from './RoleModelSettings.tsx'
 import { AgyRunsPanel } from './AgyRunsPanel.tsx'
-import { TodoProgressPanel } from './TodoProgressPanel.tsx'
 import { TodoDock } from './TodoDock.tsx'
 import { EASYDEV_STYLES } from './styles.ts'
 import { getClientService } from './ctx-helper.ts'
@@ -79,20 +76,6 @@ function createSettingsSection(rpc: HostSettingsRpcClient) {
       <div className="easydev-root">
         <style>{EASYDEV_STYLES}</style>
         <RoleModelSettings rpc={rpc} />
-      </div>
-    )
-  }
-}
-
-function createTodoSection(ctx: any) {
-  return function EasyDevTodoSection(props: { sessionId?: string }) {
-    const sessionId = props?.sessionId
-    const rpc = useMemo(() => createHostRpcClient(ctx), [ctx])
-
-    return (
-      <div className="easydev-root easydev-audit">
-        <style>{EASYDEV_STYLES}</style>
-        <TodoProgressPanel key={`todo:${sessionId ?? 'none'}`} rpc={rpc} sessionId={sessionId} />
       </div>
     )
   }
@@ -162,15 +145,6 @@ export function apply(ctx: any) {
     id: 'easydev-todo-dock',
     order: 10,
   }, TodoDockSection))
-  const TodoSection = createTodoSection(ctx)
-  slots.inject('conversation.session.panel.section', () => {
-    return slots.register({
-      name: 'conversation.session.panel.section',
-      id: 'easydev-todo',
-      order: 45,
-      label: () => '任务进度',
-    }, TodoSection)
-  })
   const AgySection = createAgySection(ctx)
   slots.inject('conversation.session.panel.section', () => {
     return slots.register({

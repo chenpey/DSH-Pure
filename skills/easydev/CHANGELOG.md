@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.42.2 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.42.1→0.42.2。无工具移除、无配置 schema / RPC 契约变更（`easydev_todo` 与 `todo/get` 数据面不变）；**移除右侧会话面板的任务进度分区（`easydev-todo`），任务进度只在输入框上方 `conversation.input.dock` 的 Todo Dock 呈现**，消除同一清单在两处同时显示；`Agy 智能体` 侧栏分区与 DSH 原生「子智能体」面板保持不变。
+
+- **客户端注册（`client/index.tsx`）**：移除 `conversation.session.panel.section` 的 `easydev-todo`（order 45）注册、`createTodoSection()` 与 `TodoProgressPanel` 导入；保留 `conversation.input.dock` 的 `easydev-todo-dock`（order 10）与 `conversation.session.panel.section` 的 `easydev-agy`（order 55）。
+- **代码收敛（`client/TodoDock.tsx`，删除 `client/TodoProgressPanel.tsx` 与 `client/todo-snapshot.ts`）**：`TodoDock` 成为唯一 todo surface，原共享轮询 hook（5s、隐藏暂停/切回立即刷新、空列表仍轮询、in-flight/seq 防重入、失败保留旧快照）与 `displayState` 中文文案内联进 `TodoDock.tsx`；渲染结构/几何/外观/aria 不变；`client/styles.ts` 删除侧栏详细面板专用 `.easydev-todo*` 规则（保留 `.easydev-todo-dock*` 与 Agy 共用的 `.easydev-audit*`）；`client/bundle.js` 重建（176608→163605 字节）。
+- **测试（`tests/browser/{harness,ui}.test.mjs`、`tests/client-contract.test.mjs`）**：浏览器回归删掉 4 条侧栏进度面板用例，补充 1 条 Todo Dock 守护用例（隐藏暂停/恢复立即刷新、瞬时 `todo/get` 失败保留现有卡片、切会话清空旧任务），共 15 条；harness 去掉旧 `todo` 面板映射；契约测试注册数 4→3、`session.panel.section` 2→1 并显式断言不存在 `easydev-todo` 注册，bundle 不含侧栏旧标记（`任务进度源不可用`/`easydev-todo-progress`/`easydev-todo-pill`）。
+- **文档**（`SpecDesign.md`、`README.md`、`DETAIL.md`）：同步「任务进度只在输入框上方 Dock，侧边栏只保留 Agy 面板」、文件树与 §3.6；`Agy 智能体` 与 DSH 原生子智能体描述未变。
+- **版本**：`package.json`（0.42.1→0.42.2）、`package-lock.json`、根 `README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.42.1 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.42.0→0.42.1。无工具移除、无配置 schema / RPC 契约变更；**清理存量规则体系的 8 处口径冲突/缺口与 6 组重复，纳入“因本次改动而失效的导入/变量随改动清理”，并收紧审查输出契约（仅 P0–P2 条件必填 `reachability`/`e2eImpact`、`category` 枚举）与空回复耗尽角色提示**。

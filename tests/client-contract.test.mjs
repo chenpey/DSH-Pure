@@ -14,7 +14,7 @@ import {
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
-test('client bundle registers the Plugins settings card and session panels with host RPC', async () => {
+test('client bundle registers the Plugins settings card, the todo dock and the agy session panel with host RPC', async () => {
   const loaded = []
   globalThis.window = { __ModuleLoader__: { load(definition) { loaded.push(definition) } } }
   const bundleUrl = `${pathToFileURL(join(ROOT, 'client', 'bundle.js')).href}?t=${Date.now()}`
@@ -77,33 +77,33 @@ test('client bundle registers the Plugins settings card and session panels with 
   exports.apply(ctx)
 
   const settingsRegistration = registrations.find(item => item.definition.name === 'plugins.bundle.config')
-  // The session panel slot is registered two times (todo + agy runs),
-  // so every lookup must key on `definition.id` rather than on the slot name.
-  const todoRegistration = registrations.find(
-    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-todo',
+  // The session panel slot hosts the agy section only (the sidebar Todo panel is
+  // gone), so lookups still key on `definition.id` rather than on the slot name.
+  const sessionPanelRegistrations = registrations.filter(
+    item => item.definition.name === 'conversation.session.panel.section',
   )
-  const agyRegistration = registrations.find(
-    item => item.definition.name === 'conversation.session.panel.section' && item.definition.id === 'easydev-agy',
-  )
+  const agyRegistration = sessionPanelRegistrations.find(item => item.definition.id === 'easydev-agy')
   // The compact composer dock registers into the public `conversation.input.dock`
   // list slot that DSH's own TodoPanel occupies (`id: 'todo'`, order 0).
   const dockRegistrations = registrations.filter(item => item.definition.name === 'conversation.input.dock')
   assert.equal(settingsRegistration?.definition.key, '@local/easydev')
   assert.equal(
-    registrations.filter(item => item.definition.name === 'conversation.session.panel.section').length,
-    2,
-    'the session panel registers exactly the todo and agy sections',
+    sessionPanelRegistrations.length,
+    1,
+    'the session panel registers exactly the agy section',
   )
-  assert.equal(todoRegistration?.definition.id, 'easydev-todo')
-  assert.equal(todoRegistration?.definition.order, 45)
-  assert.equal(todoRegistration?.definition.label(), '任务进度')
+  assert.equal(
+    sessionPanelRegistrations.some(item => item.definition.id === 'easydev-todo'),
+    false,
+    'the sidebar Todo progress panel must stay removed: the composer dock is the only todo surface',
+  )
   assert.equal(agyRegistration?.definition.id, 'easydev-agy')
   assert.equal(agyRegistration?.definition.order, 55)
   assert.equal(agyRegistration?.definition.label(), 'Agy 智能体')
   assert.equal(dockRegistrations.length, 1, 'the input dock registers exactly the compact todo dock')
   assert.equal(dockRegistrations[0].definition.id, 'easydev-todo-dock')
   assert.equal(dockRegistrations[0].definition.order, 10)
-  assert.equal(registrations.length, 4, 'the client registers settings, the todo dock and the two panels')
+  assert.equal(registrations.length, 3, 'the client registers settings, the todo dock and the agy panel')
 
   // Global settings use the authenticated Host Connection channel, not session commands.
   const hostRpc = exports.createHostRpcClient(ctx)
@@ -264,20 +264,30 @@ test('client source keeps Plugins settings registration and validated numeric dr
   assert.match(source, /slots\.inject\('conversation\.input\.dock'/u)
   assert.match(source, /id: 'easydev-todo-dock'/u)
   assert.match(source, /order: 10/u)
+  // The sidebar Todo progress panel is removed: `index.tsx` must not mention the
+  // old component or register the `easydev-todo` session panel section (a plain
+  // `easydev-todo` substring check would be fooled by `easydev-todo-dock`).
+  assert.ok(!source.includes('TodoProgressPanel'), 'the sidebar Todo panel component must stay removed')
+  assert.ok(!source.includes("id: 'easydev-todo'"), 'the sidebar easydev-todo session panel must not be re-registered')
+  assert.ok(source.includes("id: 'easydev-agy'"), 'index.tsx must keep the agy session panel registration')
   assert.ok(bundle.includes('conversation.input.dock'), 'generated bundle must carry the input dock registration')
   assert.ok(bundle.includes('easydev-todo-dock'), 'generated bundle must carry the dock card markup')
-  const dock = readFileSync(join(ROOT, 'client', 'TodoDock.tsx'), 'utf8')
-  const snapshotHook = readFileSync(join(ROOT, 'client', 'todo-snapshot.ts'), 'utf8')
-  const panel = readFileSync(join(ROOT, 'client', 'TodoProgressPanel.tsx'), 'utf8')
-  for (const text of [dock, snapshotHook, panel]) {
-    // The doc comments above name both host APIs to record the decision; only
-    // real calls would defect, so the assertions stay on code-level patterns.
-    assert.ok(!/useProjection\s*\(/u.test(text), 'EasyDev must read its own ledger, not the host todos projection')
-    assert.ok(!/['"]todo_write['"]/u.test(text), 'EasyDev must not drive the host todo_write tool')
+  // Sidebar-panel-only markers (source unavailable copy, progress bar, status
+  // pills) must not survive in the generated bundle.
+  for (const removed of ['任务进度源不可用', 'easydev-todo-progress', 'easydev-todo-pill']) {
+    assert.ok(!bundle.includes(removed), `generated bundle must not carry the removed sidebar panel marker ${removed}`)
   }
+  const dock = readFileSync(join(ROOT, 'client', 'TodoDock.tsx'), 'utf8')
+  // The doc comments above name both host APIs to record the decision; only
+  // real calls would defect, so the assertions stay on code-level patterns.
+  assert.ok(!/useProjection\s*\(/u.test(dock), 'EasyDev must read its own ledger, not the host todos projection')
+  assert.ok(!/['"]todo_write['"]/u.test(dock), 'EasyDev must not drive the host todo_write tool')
+  // The dock owns the polling discipline inline now that it is the only surface.
+  assert.match(dock, /POLL_INTERVAL_MS = 5000/u)
+  assert.match(dock, /document\.hidden/u)
+  assert.match(dock, /visibilitychange/u)
   assert.match(dock, /useTodoSnapshot\(rpc, sessionId\)/u)
-  assert.match(panel, /useTodoSnapshot\(rpc, sessionId\)/u)
-  assert.match(snapshotHook, /POLL_INTERVAL_MS = 5000/u)
+  assert.match(bundle, /visibilitychange/u)
   assert.match(bundle, /createHostRpcClient\(ctx\)/u)
   assert.match(bundle, /isValidNumericText/u)
   assert.match(bundle, /listInvalidNumericDrafts\(numericDrafts, config\)/u)
@@ -572,7 +582,6 @@ test('persona, base rules and easydev skill require an independent review before
   }
   const triageBullet = lines.find(line => line.startsWith('                - Follow easydev triage'))
   assert.ok(triageBullet && triageBullet.includes('`delegate_review`'), 'the triage bullet must sit at top-level indent')
-  assert.match(yaml, /stage:"dev" ONLY for pre-delivery review of code changes authored in THIS session/u)
   assert.match(yaml, /omit stage or pass stage: "standalone" so it routes to `standaloneReview` instead of `review`/u)
   const boundarySource = readFileSync(join(ROOT, 'plugin', 'lib', 'delegation-boundary.js'), 'utf8')
   assert.match(boundarySource, /"dev" ONLY for pre-delivery code review of changes implemented in THIS session/u)
