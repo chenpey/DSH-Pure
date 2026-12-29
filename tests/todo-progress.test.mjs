@@ -1107,3 +1107,80 @@ test('DSH subagent cold-resume clears stale stopReason/errorCode in store and to
   const fallbackRun = fallbackSnap.items.find(i => i.id === 't1').runs.find(r => r.id === 'dev-cold-2')
   assert.equal(fallbackRun.errorCode, 'error', 'projection must fall back to stopReason when errorCode is absent')
 })
+
+test('DSH empty-reply recovery survives restart: failureKind persists for list_agents, cold resume keeps count, completed clears count and projects awaiting_review', async () => {
+  const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+  const storage = createMemoryStorage()
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const agent = makeAgent('sess-dsh-empty-reply-restart')
+  const first = makeHarness({ storage, subagents })
+  await first.delegation.handleTodo(agent, {
+    op: 'init',
+    items: [{ title: '空回复恢复跨重启', status: 'in_progress' }],
+  })
+  const dispatched = await first.delegation.dispatchRole(agent, 'dev', {
+    prompt: 'Patch',
+    name: 'dev-restart',
+    writeSet: ['src/restart.js'],
+    todoId: 't1',
+  })
+  assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+  resolvers.get(dispatched.value.childId)({ stopReason: 'error', errorMessage: 'PI_AI_ERROR: OpenCode Go: an empty reply' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const failedRec = await first.store.getSubagent(dispatched.value.childId)
+  assert.equal(failedRec.status, 'failed')
+  assert.equal(failedRec.failureKind, 'empty_reply')
+
+  // Process restart: fresh store/delegation over the same storage, no in-memory queue.
+  const second = makeHarness({ storage, subagents })
+  const middleware = createUnifiedControlMiddleware({ delegation: second.delegation })
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'dev-restart', status: 'inactive', description: 'dev' }] }, content: [] }),
+  )
+  const row = listed.value.agents.find(a => a.name === 'dev-restart')
+  assert.match(row.description, /emptyReply=PI_AI_ERROR/u)
+  assert.match(row.description, /recovery=0\/1/u)
+
+  // send_message recovery on the fresh instance persists the counter across the synchronous subagent/start.
+  const sendRes = await middleware(
+    { name: 'send_message', arguments: { agent: 'dev-restart', message: '仅汇总' }, agent },
+    async () => {
+      await second.delegation.onSubagentStart({ childId: dispatched.value.childId, parentSessionId: agent.id })
+      return { isError: false, value: { messageId: 'msg-restart' } }
+    },
+  )
+  assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+  const activeRec = await second.store.getSubagent(dispatched.value.childId)
+  assert.equal(activeRec.status, 'active')
+  assert.equal(activeRec.emptyReplyRecoveries, 1)
+  assert.equal(Object.hasOwn(activeRec, 'failureKind'), false, 'cold resume clears failureKind')
+  const activeSnap = await second.delegation.getTodoSnapshot(agent.id)
+  const activeItem = activeSnap.items.find(i => i.id === 't1')
+  assert.equal(activeItem.runs[0].status, 'running')
+  assert.equal(Object.hasOwn(activeItem.runs[0], 'errorCode'), false)
+
+  // Completion clears the counter and projects awaiting_review.
+  await second.delegation.onSubagentEnd({ childId: dispatched.value.childId, stopReason: 'completed' })
+  const doneRec = await second.store.getSubagent(dispatched.value.childId)
+  assert.equal(doneRec.status, 'completed')
+  assert.equal(Object.hasOwn(doneRec, 'emptyReplyRecoveries'), false)
+  const doneSnap = await second.delegation.getTodoSnapshot(agent.id)
+  const doneItem = doneSnap.items.find(i => i.id === 't1')
+  assert.equal(doneItem.displayState, 'awaiting_review')
+  assert.equal(doneItem.hasFailedRuns, false)
+
+  // A later non-empty-reply failure must not inherit a stale failureKind.
+  await second.store.reserveSubagent({ childId: 'dev-other-fail', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't1', model: 'm' })
+  await second.store.updateSubagentStatus('dev-other-fail', 'failed', { stopReason: 'error', errorMessage: 'boom' })
+  const otherRec = await second.store.getSubagent('dev-other-fail')
+  assert.equal(Object.hasOwn(otherRec, 'failureKind'), false)
+})

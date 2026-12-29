@@ -4452,3 +4452,441 @@ test('DSH async settlement gate: non-routing failures never trip the breaker and
   resolvers.get(rNext.value.childId)({ stopReason: 'completed' })
   await new Promise(resolve => setTimeout(resolve, 15))
 })
+
+test('DSH empty-reply recovery: scout/dev settlement yields [easydev_recovery] notice, list_agents annotation, 1/1 send_message accounting and audit', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog })
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-empty-reply', session: { id: 'sess-empty-reply', header: { cwd: process.cwd() }, events: [] } }
+  const failPayload = { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply (the model answered nothing; try again)' }
+
+  // 1. scout shard fails with a provider empty reply; both settlement signals (activation.result + subagent/end) fire.
+  const scout = await delegation.dispatchRole(parent, 'scout', { prompt: 'Scan client', name: 'scout-core' })
+  assert.equal(scout.isError, false, JSON.stringify(scout.error ?? {}))
+  resolvers.get(scout.value.childId)(failPayload)
+  await delegation.onSubagentEnd({ childId: scout.value.childId, ...failPayload })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const scoutRec = await store.getSubagent(scout.value.childId)
+  assert.equal(scoutRec.status, 'failed')
+  assert.equal(scoutRec.errorCode, 'EMPTY_REPLY')
+  assert.equal(scoutRec.failureKind, 'empty_reply', 'empty reply settlement must persist failureKind')
+
+  // 2. wait_agent content carries exactly one [easydev_recovery] notice pointing at the scout name; value stays host-strict.
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const waitRes = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'Background subagent scout-core failed before it finished.' }] }))
+  assertHostControlValue('wait_agent', waitRes.value)
+  const decision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  assert.equal(decision.kind, 'accept')
+  const recoveryTexts = decision.content.filter(part => part.type === 'text' && part.text.includes('[easydev_recovery]'))
+  assert.equal(recoveryTexts.length, 1, 'exactly one recovery notice per settled empty reply')
+  assert.match(recoveryTexts[0].text, /scout-core/u)
+  assert.match(recoveryTexts[0].text, /EMPTY_REPLY/u)
+  assert.match(recoveryTexts[0].text, /send_message/u)
+  assert.match(recoveryTexts[0].text, /继续完成原任务/u, 'read-only role notice should continue on the existing context')
+  const again = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  assert.deepEqual(again, { kind: 'accept' }, 'recovery notice must drain exactly once')
+
+  // 3. list_agents annotates the failed empty-reply row (creating description when the host row omits it).
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'scout-core', status: 'inactive' }, { name: 'unrelated', status: 'inactive' }] }, content: [] }),
+  )
+  assertHostControlValue('list_agents', listed.value)
+  const scoutRow = listed.value.agents.find(row => row.name === 'scout-core')
+  assert.match(scoutRow.description, /emptyReply=EMPTY_REPLY/u)
+  assert.match(scoutRow.description, /recovery=0\/1/u)
+  const otherRow = listed.value.agents.find(row => row.name === 'unrelated')
+  assert.equal(Object.hasOwn(otherRow, 'description'), false, 'unrelated rows stay untouched')
+
+  // 4. send_message to the failed scout: host accepts -> counter persisted and one recovery audit event recorded.
+  const sendRes = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-core', message: '继续' }, agent: parent },
+    async () => ({ isError: false, value: { messageId: 'msg-1' } }),
+  )
+  assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+  const recovered = await store.getSubagent(scout.value.childId)
+  assert.equal(recovered.emptyReplyRecoveries, 1)
+  const recoveryEvents = auditLog.recent({ sessionId: parent.id, kind: 'dispatch' }).filter(ev => ev.trigger === 'recovery')
+  assert.equal(recoveryEvents.length, 1)
+  assert.equal(recoveryEvents[0].dispatchId, scout.value.childId)
+  assert.equal(recoveryEvents[0].role, 'scout')
+
+  // 5. subagent/start -> active clears failureKind while keeping the counter; completed resets it.
+  await delegation.onSubagentStart({ childId: scout.value.childId, parentSessionId: parent.id })
+  const activeRec = await store.getSubagent(scout.value.childId)
+  assert.equal(activeRec.status, 'active')
+  assert.equal(Object.hasOwn(activeRec, 'failureKind'), false)
+  assert.equal(activeRec.emptyReplyRecoveries, 1)
+  await delegation.onSubagentEnd({ childId: scout.value.childId, stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const doneRec = await store.getSubagent(scout.value.childId)
+  assert.equal(doneRec.status, 'completed')
+  assert.equal(Object.hasOwn(doneRec, 'emptyReplyRecoveries'), false, 'completed run resets the recovery counter')
+
+  // 6. dev shard empty reply: notice forbids re-dispatch and asks for a summary-only send_message; timedOut wait still delivers it.
+  const dev = await delegation.dispatchRole(parent, 'dev', { prompt: 'Patch', name: 'dev-w', writeSet: ['src/a.js'] })
+  assert.equal(dev.isError, false, JSON.stringify(dev.error ?? {}))
+  resolvers.get(dev.value.childId)({ stopReason: 'error', errorMessage: 'PI_AI_ERROR: empty reply' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const devWaitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const devWaitRes = await middleware(devWaitExec, async () => ({ isError: false, value: { timedOut: true }, content: [{ type: 'text', text: 'timed out' }] }))
+  assertHostControlValue('wait_agent', devWaitRes.value)
+  const devDecision = await contentMiddleware(devWaitExec, devWaitRes, async () => ({ kind: 'accept' }))
+  assert.equal(devDecision.kind, 'accept')
+  const devNotice = devDecision.content?.find?.(part => part.text?.includes('[easydev_recovery]'))
+  assert.ok(devNotice, 'timedOut wait_agent still delivers an already-queued recovery notice')
+  assert.match(devNotice.text, /dev-w/u)
+  assert.match(devNotice.text, /仅汇总/u, 'dev notice must require a summary-only nudge')
+  assert.match(devNotice.text, /禁止再修改文件/u)
+  assert.match(devNotice.text, /delegate_review\(stage:"dev"\)/u)
+})
+
+test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, sync cold-resume accounting and 90s async breaker', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  let clock = 1_000_000
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { delegation, store } = makeHarness({
+    subagents,
+    now: () => clock,
+    config: ROUTED_CONFIG(undefined, [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ]),
+  })
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-empty-reply-exhaust', session: { id: 'sess-empty-reply-exhaust', header: { cwd: process.cwd() }, events: [] } }
+  const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+
+  await delegation.handleTodo(parent, { op: 'init', items: [{ title: '待办提醒不应在 timedOut 时注入', status: 'pending' }] })
+
+  // 1. First failure: errorCode is another provider code; only errorMessage reveals the empty reply.
+  const r = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard', name: 'dev-e', writeSet: ['src/e.js'] })
+  assert.equal(r.isError, false, JSON.stringify(r.error ?? {}))
+  assert.equal(r.value.model, 'opencode-go/cand-primary')
+  resolvers.get(r.value.childId)({ stopReason: 'error', errorCode: 'PROVIDER_ERROR', errorMessage: 'gateway returned empty reply' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const failedRec = await store.getSubagent(r.value.childId)
+  assert.equal(failedRec.errorCode, 'PROVIDER_ERROR')
+  assert.equal(failedRec.failureKind, 'empty_reply', 'message-only empty reply must still classify as empty_reply')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'first async failure must not open the breaker')
+
+  // 2. First notice offers the single recovery nudge (0/1).
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const firstWait = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'failed notice' }] }))
+  const firstDecision = await contentMiddleware(waitExec, firstWait, async () => ({ kind: 'accept' }))
+  const firstNotice = firstDecision.content.find(part => part.text?.includes('[easydev_recovery]'))
+  assert.ok(firstNotice, 'expected a first recovery notice')
+  assert.match(firstNotice.text, /dev-e/u)
+
+  // 3. send_message while the host synchronously fires subagent/start inside next(): the counter still persists on the active record.
+  const sendExec = { name: 'send_message', arguments: { agent: 'dev-e', message: '仅汇总' }, agent: parent }
+  const sendRes = await middleware(sendExec, async () => {
+    await delegation.onSubagentStart({ childId: r.value.childId, parentSessionId: parent.id })
+    return { isError: false, value: { messageId: 'msg-e-1' } }
+  })
+  assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+  const activeRec = await store.getSubagent(r.value.childId)
+  assert.equal(activeRec.status, 'active')
+  assert.equal(activeRec.emptyReplyRecoveries, 1, 'sync subagent/start inside next() must not lose the recovery count')
+
+  // 4. Second empty reply on the resumed run -> 1/1 exhausted notice and the 2nd consecutive async failure opens the 90s breaker.
+  await delegation.onSubagentEnd({ childId: r.value.childId, stopReason: 'error', errorMessage: 'an empty reply' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd consecutive async empty reply must open the breaker')
+  const exhaustRec = await store.getSubagent(r.value.childId)
+  assert.equal(exhaustRec.status, 'failed')
+  assert.equal(exhaustRec.failureKind, 'empty_reply')
+  assert.equal(exhaustRec.emptyReplyRecoveries, 1)
+
+  // timedOut:true still delivers the already-queued recovery notice, without injecting the todo reminder.
+  const timeoutWait = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: true }, content: [{ type: 'text', text: 'timed out' }] }))
+  assertHostControlValue('wait_agent', timeoutWait.value)
+  const exhaustDecision = await contentMiddleware(waitExec, timeoutWait, async () => ({ kind: 'accept' }))
+  assert.equal(exhaustDecision.kind, 'accept')
+  const exhaustNotice = exhaustDecision.content.find(part => part.text?.includes('[easydev_recovery]'))
+  assert.ok(exhaustNotice, 'timedOut wait_agent must still deliver the queued recovery notice')
+  assert.match(exhaustNotice.text, /1\/1/u)
+  assert.match(exhaustNotice.text, /耗尽|停续/u)
+  assert.equal(exhaustDecision.content.some(part => part.text?.includes('[easydev_todo]')), false, 'timedOut wait_agent must not inject the todo reminder')
+
+  // 5. list_agents marks the exhausted row.
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'dev-e', status: 'inactive', description: 'dev' }] }, content: [] }),
+  )
+  assertHostControlValue('list_agents', listed.value)
+  const row = listed.value.agents.find(a => a.name === 'dev-e')
+  assert.match(row.description, /emptyReply=EMPTY_REPLY/u)
+  assert.match(row.description, /recovery=1\/1/u)
+  assert.match(row.description, /exhausted/u)
+})
+
+test('DSH empty-reply recovery boundaries: non-recoverable stop reasons, blocked reservations, host rejection and mid-recovery interrupt', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog, maxActiveShards: 2 })
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-empty-reply-bounds', session: { id: 'sess-empty-reply-bounds', header: { cwd: process.cwd() }, events: [] } }
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const recoveryEvents = () => auditLog.recent({ sessionId: parent.id, kind: 'dispatch' }).filter(ev => ev.trigger === 'recovery')
+  const drainNotice = async () => {
+    const res = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'wait' }] }))
+    const decision = await contentMiddleware(waitExec, res, async () => ({ kind: 'accept' }))
+    return decision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
+  }
+  const settleEmptyReply = async (childId, payload = { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' }) => {
+    resolvers.get(childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+  }
+  const listAgents = () => middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({
+      isError: false,
+      value: {
+        running: 0,
+        limit: 6,
+        agents: [
+          { name: 'scout-b0', status: 'inactive' },
+          { name: 'scout-b1', status: 'inactive' },
+          { name: 'scout-b2', status: 'inactive' },
+          { name: 'scout-b3', status: 'inactive' },
+          { name: 'scout-b4', status: 'inactive' },
+          { name: 'scout-b5', status: 'inactive' },
+          { name: 'scout-b6', status: 'inactive' },
+          { name: 'scout-int', status: 'inactive' },
+        ],
+      },
+      content: [],
+    }),
+  )
+
+  // 1. Table-driven: non-empty-reply or non-recoverable stop reasons never classify and never queue a notice.
+  const cases = [
+    { payload: { stopReason: 'aborted' }, label: 'aborted' },
+    { payload: { stopReason: 'interrupted' }, label: 'interrupted' },
+    { payload: { stopReason: 'canceled' }, label: 'canceled' },
+    { payload: { stopReason: 'max_turns' }, label: 'max_turns' },
+    { payload: { stopReason: 'max_tokens' }, label: 'max_tokens' },
+    { payload: { stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' }, label: '5xx' },
+    { payload: { stopReason: 'error', errorMessage: 'context length exceeded' }, label: 'context' },
+  ]
+  for (const [idx, c] of cases.entries()) {
+    const name = `scout-b${idx}`
+    const r = await delegation.dispatchRole(parent, 'scout', { prompt: `Boundary ${idx}`, name })
+    assert.equal(r.isError, false, `${c.label}: ${JSON.stringify(r.error ?? {})}`)
+    await settleEmptyReply(r.value.childId, c.payload)
+    const rec = await store.getSubagent(r.value.childId)
+    assert.equal(rec.status, 'failed', `${c.label}: expected failed status`)
+    assert.equal(Object.hasOwn(rec, 'failureKind'), false, `${c.label}: must not classify as empty_reply`)
+    assert.equal(await drainNotice(), null, `${c.label}: must not queue a recovery notice`)
+  }
+
+  // 2. Concurrency-full blocks send_message without calling the host or consuming the 0/1 budget.
+  const fullTarget = await delegation.dispatchRole(parent, 'scout', { prompt: 'Full target', name: 'scout-full' })
+  assert.equal(fullTarget.isError, false, JSON.stringify(fullTarget.error ?? {}))
+  await settleEmptyReply(fullTarget.value.childId)
+  const busy1 = await delegation.dispatchRole(parent, 'scout', { prompt: 'Busy 1', name: 'scout-busy-1' })
+  const busy2 = await delegation.dispatchRole(parent, 'scout', { prompt: 'Busy 2', name: 'scout-busy-2' })
+  assert.equal(busy1.isError, false, JSON.stringify(busy1.error ?? {}))
+  assert.equal(busy2.isError, false, JSON.stringify(busy2.error ?? {}))
+  let nextCallsFull = 0
+  const fullSend = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-full', message: '继续' }, agent: parent },
+    async () => { nextCallsFull++; return { isError: false, value: { messageId: 'should-not-happen' } } },
+  )
+  assert.equal(fullSend.isError, true)
+  assert.equal(fullSend.error.info.code, 'CONCURRENCY_LIMIT_REACHED')
+  assert.equal(nextCallsFull, 0, 'blocked send_message must not reach the host')
+  const fullRec = await store.getSubagent(fullTarget.value.childId)
+  assert.equal(fullRec.emptyReplyRecoveries, undefined, 'blocked send_message must not consume the recovery budget')
+  assert.equal(recoveryEvents().length, 0, 'blocked send_message must not write a recovery audit event')
+  resolvers.get(busy1.value.childId)({ stopReason: 'completed' })
+  resolvers.get(busy2.value.childId)({ stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+
+  // 3. Active dev writeSet conflict blocks send_message to a failed empty-reply dev shard.
+  const devConflict = await delegation.dispatchRole(parent, 'dev', { prompt: 'Conflict target', name: 'dev-conflict', writeSet: ['src/shared.js'] })
+  assert.equal(devConflict.isError, false, JSON.stringify(devConflict.error ?? {}))
+  await settleEmptyReply(devConflict.value.childId)
+  const devHold = await delegation.dispatchRole(parent, 'dev', { prompt: 'Hold writeSet', name: 'dev-hold', writeSet: ['src/shared.js'] })
+  assert.equal(devHold.isError, false, JSON.stringify(devHold.error ?? {}))
+  let nextCallsConflict = 0
+  const conflictSend = await middleware(
+    { name: 'send_message', arguments: { agent: 'dev-conflict', message: '仅汇总' }, agent: parent },
+    async () => { nextCallsConflict++; return { isError: false, value: { messageId: 'should-not-happen' } } },
+  )
+  assert.equal(conflictSend.isError, true)
+  assert.equal(conflictSend.error.info.code, 'WRITESET_CONFLICT')
+  assert.equal(nextCallsConflict, 0)
+  const conflictRec = await store.getSubagent(devConflict.value.childId)
+  assert.equal(conflictRec.emptyReplyRecoveries, undefined, 'writeSet conflict must not consume the recovery budget')
+  assert.equal(recoveryEvents().length, 0)
+  resolvers.get(devHold.value.childId)({ stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+
+  // 4. Host rejects send_message -> no counter, no audit, queued notice stays pending.
+  const rejTarget = await delegation.dispatchRole(parent, 'scout', { prompt: 'Rejected target', name: 'scout-rej' })
+  assert.equal(rejTarget.isError, false, JSON.stringify(rejTarget.error ?? {}))
+  await settleEmptyReply(rejTarget.value.childId)
+  const rejected = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-rej', message: '继续' }, agent: parent },
+    async () => ({ isError: true, error: { info: { code: 'HOST_DENIED' }, message: 'send_message denied' } }),
+  )
+  assert.equal(rejected.isError, true)
+  const rejRec = await store.getSubagent(rejTarget.value.childId)
+  assert.equal(rejRec.emptyReplyRecoveries, undefined, 'host rejection must not consume the recovery budget')
+  assert.equal(recoveryEvents().length, 0)
+  const pendingNotice = await drainNotice()
+  assert.ok(pendingNotice, 'rejected send_message leaves the recovery notice pending')
+  assert.match(pendingNotice.text, /scout-rej/u)
+
+  // 5. Interrupt mid-recovery: no fresh notice, handles released, failureKind stays cleared.
+  const intTarget = await delegation.dispatchRole(parent, 'scout', { prompt: 'Interrupted target', name: 'scout-int' })
+  assert.equal(intTarget.isError, false, JSON.stringify(intTarget.error ?? {}))
+  await settleEmptyReply(intTarget.value.childId)
+  const intSend = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-int', message: '继续' }, agent: parent },
+    async () => {
+      await delegation.onSubagentStart({ childId: intTarget.value.childId, parentSessionId: parent.id })
+      return { isError: false, value: { messageId: 'msg-int' } }
+    },
+  )
+  assert.equal(intSend.isError, false, JSON.stringify(intSend.error ?? {}))
+  await delegation.onSubagentEnd({ childId: intTarget.value.childId, stopReason: 'interrupted' })
+  const intRec = await store.getSubagent(intTarget.value.childId)
+  assert.equal(intRec.status, 'failed')
+  assert.equal(Object.hasOwn(intRec, 'failureKind'), false, 'interrupted recovery must not re-classify as empty_reply')
+  assert.equal(intRec.emptyReplyRecoveries, 1, 'interrupt keeps the consumed recovery count')
+  assert.equal(store.activeHandles.has(intTarget.value.childId), false, 'interrupt releases handles')
+  assert.equal(await drainNotice(), null, 'interrupt must not queue a new recovery notice')
+  assert.equal(recoveryEvents().length, 1, 'only the successful scout-int send_message is audited as recovery')
+
+  // 6. list_agents never annotates the non-empty-reply boundary rows.
+  const listed = await listAgents()
+  assertHostControlValue('list_agents', listed.value)
+  for (const row of listed.value.agents) {
+    assert.equal(Object.hasOwn(row, 'description'), false, `${row.name}: non-empty-reply row must not be annotated`)
+  }
+})
+
+test('DSH empty-reply recovery: duplicate shard names annotate only the latest persisted record', async () => {
+  const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+  let clock = 1_000_000
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { delegation } = makeHarness({ subagents, now: () => clock })
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const parent = { id: 'sess-empty-reply-dup', session: { id: 'sess-empty-reply-dup', header: { cwd: process.cwd() }, events: [] } }
+  const failPayload = { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' }
+
+  // An old empty-reply failure must not annotate a newer shard that reused the same name.
+  const oldShard = await delegation.dispatchRole(parent, 'scout', { prompt: 'Old shard', name: 'scout-dup' })
+  assert.equal(oldShard.isError, false, JSON.stringify(oldShard.error ?? {}))
+  resolvers.get(oldShard.value.childId)(failPayload)
+  await new Promise(resolve => setTimeout(resolve, 15))
+  clock += 5_000
+  const newShard = await delegation.dispatchRole(parent, 'scout', { prompt: 'New shard', name: 'scout-dup' })
+  assert.equal(newShard.isError, false, JSON.stringify(newShard.error ?? {}))
+  resolvers.get(newShard.value.childId)({ stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const dupListed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'scout-dup', status: 'inactive', description: 'scout' }] }, content: [] }),
+  )
+  assertHostControlValue('list_agents', dupListed.value)
+  const dupRow = dupListed.value.agents.find(row => row.name === 'scout-dup')
+  assert.equal(dupRow.description, 'scout', 'a newer completed record with the same name must clear the old annotation')
+})
+
+test('DSH empty-reply recovery: a notice queued while wait_agent drains survives for the next batch', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const interceptors = new Map()
+  const memory = createMemoryStorage()
+  const storage = {
+    domain() { return this },
+    async get(key) {
+      const hook = interceptors.get(key)
+      if (hook) { interceptors.delete(key); await hook() }
+      return memory.get(key)
+    },
+    async set(k, v) { return memory.set(k, v) },
+    async delete(k) { return memory.delete(k) },
+    async keys(prefix) { return memory.keys(prefix) },
+  }
+  const { delegation } = makeHarness({ storage, subagents })
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-empty-reply-drain', session: { id: 'sess-empty-reply-drain', header: { cwd: process.cwd() }, events: [] } }
+  const failPayload = { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' }
+
+  const first = await delegation.dispatchRole(parent, 'scout', { prompt: 'First', name: 'scout-n1' })
+  const second = await delegation.dispatchRole(parent, 'scout', { prompt: 'Second', name: 'scout-n2' })
+  assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+  assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
+  resolvers.get(first.value.childId)(failPayload)
+  await new Promise(resolve => setTimeout(resolve, 15))
+  // Settle the sibling exactly while the drain awaits the first record read.
+  interceptors.set(`subagent-${first.value.childId}`, async () => {
+    await delegation.onSubagentEnd({ childId: second.value.childId, ...failPayload })
+  })
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const waitRes = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'wait' }] }))
+  const firstDecision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  const firstNotice = firstDecision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
+  assert.ok(firstNotice, 'first queued notice must be delivered')
+  assert.match(firstNotice.text, /scout-n1/u)
+  assert.equal(firstNotice.text.includes('scout-n2'), false, 'a sibling settled mid-drain belongs to the next batch')
+  const secondDecision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  const secondNotice = secondDecision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
+  assert.ok(secondNotice, 'a settlement queued during drain must survive for the next wait_agent')
+  assert.match(secondNotice.text, /scout-n2/u)
+})

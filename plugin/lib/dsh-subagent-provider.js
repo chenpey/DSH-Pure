@@ -36,6 +36,21 @@ import {
 
 const WRITE_TOOLS = new Set(['write', 'edit'])
 
+// Empty reply / PI_AI_ERROR is the one failure class the control plane offers a
+// bounded recovery for: `MAX_DSH_EMPTY_REPLY_RECOVERIES` is the number of
+// follow-up `send_message` rounds a single `subagent-*` record may consume.
+export const MAX_DSH_EMPTY_REPLY_RECOVERIES = 1
+const EMPTY_REPLY_ERROR_CODES = new Set(['PI_AI_ERROR', 'EMPTY_REPLY'])
+// Shared by the message -> errorCode derivation and the `failureKind`
+// classification below so both always agree on what an empty reply looks like.
+const EMPTY_REPLY_MESSAGE_RE = /pi_ai_error|an empty reply|empty reply/iu
+// User cancels and turn/step limits are never vendor empty replies.
+const NON_RECOVERABLE_DSH_STOP_REASONS = new Set(['aborted', 'interrupted', 'canceled', 'cancelled', 'user', 'max_turns', 'max_tokens'])
+// shortcut: 100 parent sessions x 20 notices, in-memory only; move to a
+// store-backed outbox only if one host process ever hosts more parents.
+const MAX_PENDING_RECOVERY_SESSIONS = 100
+const MAX_PENDING_RECOVERY_PER_SESSION = 20
+
 function normalizeStoredWriteSet(raw) {
   if (raw === undefined || raw === null) return { ok: true, paths: null }
   if (!Array.isArray(raw) || raw.length === 0) {
@@ -97,16 +112,41 @@ function extractDshFailureDetail(payload, rejectedError = null) {
     }
   }
   if (!errorCode && errorMessage) {
-    if (/pi_ai_error/iu.test(errorMessage)) {
-      errorCode = 'PI_AI_ERROR'
-    } else if (/an empty reply|empty reply/iu.test(errorMessage)) {
-      errorCode = 'EMPTY_REPLY'
+    const emptyReply = EMPTY_REPLY_MESSAGE_RE.exec(errorMessage)
+    if (emptyReply) {
+      errorCode = emptyReply[0].toLowerCase() === 'pi_ai_error' ? 'PI_AI_ERROR' : 'EMPTY_REPLY'
     } else {
       const matched = SNAKE_ERROR_CODE_RE.exec(errorMessage) ?? ERRNO_ERROR_CODE_RE.exec(errorMessage)
       if (matched && matched[1]) errorCode = matched[1]
     }
   }
-  return { stopReason: rawStop, errorCode, errorMessage }
+  // Single trust boundary: `failureKind` is normalized here once and every
+  // downstream module trusts it verbatim.
+  const stopLower = rawStop === undefined ? '' : rawStop.toLowerCase()
+  const isEmptyReply = (errorCode !== null && EMPTY_REPLY_ERROR_CODES.has(errorCode))
+    || (errorMessage !== '' && EMPTY_REPLY_MESSAGE_RE.test(errorMessage))
+  const failureKind = rawStop !== 'completed' && !NON_RECOVERABLE_DSH_STOP_REASONS.has(stopLower) && isEmptyReply
+    ? 'empty_reply'
+    : null
+  return { stopReason: rawStop, errorCode, errorMessage, failureKind }
+}
+
+/**
+ * Role-split control-plane guidance for one empty-reply settlement. Only
+ * normalized safe fields (`name`, `role`, `errorCode`, `recoveryAttempts`) may
+ * appear here — the raw `errorMessage` is never echoed into the model content.
+ */
+function formatEmptyReplyNotice({ name, role, errorCode, recoveryAttempts }) {
+  const target = `DSH 子代理 ${name}（role=${role}）因模型空回复（${errorCode || 'EMPTY_REPLY'}）失败`
+  const budget = `${recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}`
+  if (recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES) {
+    return role === 'dev'
+      ? `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续并禁止重派新分片；转主代理直接核对 git diff 与测试结果后按规程降级收尾，后续 delegate_review(stage:"dev") 照常执行。`
+      : `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message 或直接拆片重派；按规程降级处理（切换模型或压缩上下文后重派，或由主代理直接完成该工作）。`
+  }
+  return role === 'dev'
+    ? `[easydev_recovery] ${target}；恢复预算 ${budget}。禁止重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"仅汇总已完成改动、验证结果与未竟事项，禁止再修改文件或重跑全套命令。") 催收汇总；若宿主拒绝续聊或续轮再次空回复，立即停续并转主代理核对工作区与测试结果，后续 delegate_review(stage:"dev") 照常执行。`
+    : `[easydev_recovery] ${target}；恢复预算 ${budget}。已保留前序上下文：优先执行 1 次 send_message(agent:"${name}", message:"上一轮因模型空回复中断，请基于已有上下文直接继续完成原任务并输出结论，勿重复已完成的只读检索。") 继续完成原任务，勿直接拆片重派。`
 }
 
 function parseBindingFromRecord(record) {
@@ -142,8 +182,36 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // Child session ids currently between `reserveSubagent` and `handlesMap.set`.
   // Always cleared in `finally` so early returns (e.g. CHILD_ID_MISMATCH) never leak.
   const startingChildIds = new Set()
+  // Parent session id -> FIFO of unread `[easydev_recovery]` notices, queued
+  // once per empty-reply settlement and drained by `wait_agent`. Bounded: a
+  // parent may stop waiting altogether.
+  const pendingEmptyReplyNotices = new Map()
 
-  const reportTurnSettledOnce = (childId, source, { status, stopReason, errorCode, errorMessage }, payload = null) => {
+  const enqueueEmptyReplyNotice = (parentSessionId, notice) => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
+    let queue = pendingEmptyReplyNotices.get(parentSessionId)
+    if (!queue) {
+      if (pendingEmptyReplyNotices.size >= MAX_PENDING_RECOVERY_SESSIONS) {
+        const oldestKey = pendingEmptyReplyNotices.keys().next().value
+        if (oldestKey !== undefined) pendingEmptyReplyNotices.delete(oldestKey)
+      }
+      queue = []
+      pendingEmptyReplyNotices.set(parentSessionId, queue)
+    }
+    if (queue.length >= MAX_PENDING_RECOVERY_PER_SESSION) queue.shift()
+    queue.push(notice)
+  }
+
+  const clearPendingEmptyReplyNotice = childId => {
+    for (const [parentSessionId, queue] of pendingEmptyReplyNotices) {
+      const index = queue.findIndex(notice => notice.childId === childId)
+      if (index < 0) continue
+      queue.splice(index, 1)
+      if (queue.length === 0) pendingEmptyReplyNotices.delete(parentSessionId)
+    }
+  }
+
+  const reportTurnSettledOnce = (childId, source, { status, stopReason, errorCode, errorMessage, failureKind = null }, payload = null) => {
     const turn = activeTurns.get(childId)
     if (!turn) return
     activeTurns.delete(childId)
@@ -152,6 +220,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       ctx.logger?.debug?.(
         `easydev role-delegation: dsh settlement probe childId=${childId} source=${source} status=${status} stopReason=${String(stopReason ?? '')} errorCode=${String(errorCode ?? '')} payloadKeys=[${payloadKeys}]`,
       )
+      if (failureKind === 'empty_reply') {
+        enqueueEmptyReplyNotice(handleParents.get(childId), {
+          childId,
+          name: handleNames.get(childId) ?? childId,
+          role: turn.role,
+          errorCode,
+        })
+      }
     }
     if (typeof onRunSettled === 'function') {
       try {
@@ -579,13 +655,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           reportTurnSettledOnce(
             effectiveChildId,
             'activation.result',
-            { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage },
+            { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind },
             childResult,
           )
           try {
             await store.updateSubagentStatus(effectiveChildId, finalStatus, {
               ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
               ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
+              ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
             })
           } catch {} finally {
             getHandles().delete(effectiveChildId)
@@ -600,12 +677,13 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           reportTurnSettledOnce(
             effectiveChildId,
             'activation.result.reject',
-            { status: 'failed', stopReason: detail.stopReason ?? 'error', errorCode: detail.errorCode, errorMessage: detail.errorMessage },
+            { status: 'failed', stopReason: detail.stopReason ?? 'error', errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind },
             rejectedError,
           )
           try {
             await store.updateSubagentStatus(effectiveChildId, 'failed', {
               ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
+              ...(detail.failureKind ? { failureKind: detail.failureKind } : {}),
             })
           } catch {} finally {
             getHandles().delete(effectiveChildId)
@@ -803,7 +881,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     reportTurnSettledOnce(
       childId,
       'subagent/end',
-      { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage },
+      { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind },
       payload,
     )
     getHandles().delete(childId)
@@ -817,6 +895,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         await getStore().updateSubagentStatus(childId, finalStatus, {
           ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
           ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
+          ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
         })
       }
     } catch { /* best-effort */ }
@@ -852,14 +931,100 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       if (!best || (rec.createdAt ?? 0) > (best.createdAt ?? 0)) best = rec
     }
     if (!best) return { matched: false }
+    const binding = parseBindingFromRecord(best)
     return {
       matched: true,
       active: handlesMap.has(best.childId),
       childId: best.childId,
+      name: best.name ?? null,
       role: best.role ?? null,
+      status: best.status ?? null,
+      failureKind: best.failureKind ?? null,
+      emptyReplyRecoveries: best.emptyReplyRecoveries ?? 0,
       writeSet: Array.isArray(best.writeSet) && best.writeSet.length > 0 ? best.writeSet : null,
       cwd: best.writeSetCwd ?? best.cwd ?? null,
+      provider: binding.provider,
+      model: binding.model,
     }
+  }
+
+  /**
+   * Whether `parentSessionId` still has an unread `[easydev_recovery]` notice
+   * queued by an empty-reply settlement.
+   */
+  const hasPendingEmptyReplyNotices = parentSessionId => (
+    (pendingEmptyReplyNotices.get(parentSessionId)?.length ?? 0) > 0
+  )
+
+  /**
+   * Drain `parentSessionId`'s queued recovery notices into model-facing text.
+   * `recoveryAttempts` is read from the persisted record at drain time (single
+   * source of truth), never tracked in memory.
+   */
+  const drainEmptyReplyNoticeText = async parentSessionId => {
+    const queue = pendingEmptyReplyNotices.get(parentSessionId)
+    if (!queue || queue.length === 0) return ''
+    const store = getStore()
+    // Snapshot and drop the session key before the first `await`: anything
+    // queued (or cleared) while storage is read belongs to the next batch, so
+    // counts never mismatch and no fresh notice is swallowed.
+    const batch = queue.slice()
+    pendingEmptyReplyNotices.delete(parentSessionId)
+    let records
+    try {
+      records = await Promise.all(batch.map(notice => store.getSubagent(notice.childId)))
+    } catch {
+      records = batch.map(() => undefined)
+    }
+    return batch
+      .map((notice, index) => formatEmptyReplyNotice({
+        name: notice.name,
+        role: notice.role,
+        errorCode: notice.errorCode,
+        recoveryAttempts: records[index]?.emptyReplyRecoveries ?? 0,
+      }))
+      .join('\n')
+  }
+
+  /**
+   * Persisted empty-reply failures of `parentSessionId` that are no longer
+   * tracked by a live handle, for `list_agents` row annotation (covers parents
+   * woken by the host's own failure notice and cross-restart cold reads).
+   * A host row is named, so only the newest non-aborted record of that name
+   * speaks for it (same rule as `resolveSubagentForSendMessage`): a shard that
+   * replaced an older same-name failure never inherits its annotation.
+   * Storage failures degrade silently to "no rows annotated".
+   */
+  const listEmptyReplyFailedRows = async parentSessionId => {
+    let records
+    try {
+      records = await getStore().listSubagentsByParent(parentSessionId)
+    } catch {
+      return []
+    }
+    const latestByName = new Map()
+    for (const rec of (records ?? [])) {
+      if (!rec || rec.status === 'aborted') continue
+      if (typeof rec.name !== 'string' || rec.name === '') continue
+      const prev = latestByName.get(rec.name)
+      if (!prev || (rec.createdAt ?? 0) > (prev.createdAt ?? 0)) latestByName.set(rec.name, rec)
+    }
+    const handlesMap = getHandles()
+    const rows = []
+    for (const best of latestByName.values()) {
+      if (best.status !== 'failed' || best.failureKind !== 'empty_reply') continue
+      if (handlesMap.has(best.childId)) continue
+      const recoveryAttempts = best.emptyReplyRecoveries ?? 0
+      rows.push({
+        childId: best.childId,
+        name: best.name,
+        role: best.role ?? null,
+        errorCode: best.errorCode ?? null,
+        recoveryAttempts,
+        exhausted: recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES,
+      })
+    }
+    return rows
   }
 
   return {
@@ -871,6 +1036,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     listActiveDevShards,
     listActiveWriteSets,
     resolveSubagentForSendMessage,
+    hasPendingEmptyReplyNotices,
+    drainEmptyReplyNoticeText,
+    listEmptyReplyFailedRows,
+    clearPendingEmptyReplyNotice,
     getStartingChildIds: () => new Set(startingChildIds),
   }
 }

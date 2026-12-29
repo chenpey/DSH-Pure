@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.41.0 更新说明（2026-12-29）
+
+按中版本升级：`@local/easydev` 0.40.1→0.41.0。无工具移除、无配置 schema / RPC 破坏；**新增 DSH 子代理空回复（`PI_AI_ERROR` / `EMPTY_REPLY`）失败的控制面恢复闭环**，把原先只能靠主代理临场拆片重派的瞬时故障，收敛为「至多 1 次 `send_message` 续聊/催收」的有界恢复。起因：DSH 宿主对模型空回复不在 turn 内自动重试（同批另一分片遇 tool-call 入参 JSON 非法却被宿主步内重试 9 次后成功），而宿主注入父会话的失败通知不带错误码，主代理只能人工拆片重派。
+
+- **结算边界归一化（`plugin/lib/dsh-subagent-provider.js`）**：`extractDshFailureDetail` 新增 `failureKind: 'empty_reply' | null`（`stopReason` 非 `completed` 且不在 `aborted`/`interrupted`/`canceled`/`cancelled`/`user`/`max_turns`/`max_tokens`，并命中 `PI_AI_ERROR`/`EMPTY_REPLY` 码或 `/pi_ai_error|an empty reply|empty reply/iu` 消息；同一正则常量兼作 message→`errorCode` 衍生）；导出 `MAX_DSH_EMPTY_REPLY_RECOVERIES = 1`。失败结算按父会话单次入队 1 条待投递提示（有界 `100 会话 × 20 条`，`activation.result` 与 `subagent/end` 双信号经 `activeTurns` 天然去重）。
+- **持久字段（`plugin/state-store.js`）**：`subagent-*` 记录新增可选 `failureKind`（仅 `'empty_reply'`）与 `emptyReplyRecoveries`（非负整数）；`failureKind` 随 `active`/`completed` 清除，`emptyReplyRecoveries` 跨 `failed`/`active` 与宿主重启保留、仅 `completed` 清除；`stopReason`/`errorCode` 既有清态语义不变。
+- **控制面投递（`plugin/lib/unified-control.js` + `plugin/role-delegation.js`）**：`wait_agent` 模型可见 text 追加 `[easydev_recovery]` 提示（`value` 严格不变；`timedOut: true` 仍投递但不注入 `todoReminder`；agy/混合路径写入脱敏载荷字段 `dshRecoveryNotice`），按角色分流——只读角色（`scout`/`design`/`review`/`designReview`/`standaloneReview`/`research`）建议 1 次 `send_message` 基于原上下文续做；`dev` 禁止重派、仅催收汇总（禁改文件、禁重跑全套命令）；`1/1` 耗尽改为停续指令。`list_agents` 非 `running` 行 `description` 追加 `emptyReply=<code|EMPTY_REPLY>, recovery=<n>/1[, exhausted]`（只按同名最新非 aborted 记录标注，宿主严格 `value` schema 与 `status` 枚举不变）。`send_message` 复用既有并发槽位/写集预检，仅宿主放行成功（`!res?.isError`）才原子持久化 `emptyReplyRecoveries`、清未读提示并以 `auditLog.recordDispatch({ trigger: 'recovery', … })` 留痕；满槽/`WRITESET_CONFLICT`/拒续不扣额度。插件层不做后台自动续聊或自动重派（宿主未暴露该 API 且无法抑制 `delivery:'parent'` 通知，避免与主代理竞态）。
+- **规程（`cordis.patch.yml` 与 `skills/easydev/references/engineering.md`）**：主会话 persona 追加 1 条约束（收到 `[easydev_recovery]` 或 `list_agents` 标注时按角色至多 1 次 `send_message`，`1/1` 耗尽或拒续立即停续）；工程规程保留 `dev` 既有不变量原文并补只读分片对称续聊条。
+- **测试（`tests/role-delegation.test.mjs`、`tests/todo-progress.test.mjs`）**：新增 6 条 E2E（只读/dev 正向闭环与 `timedOut` 投递、message-only 匹配与 `1/1` 耗尽+90s 熔断、不可恢复 stopReason/满槽/写集冲突/宿主拒绝/中途 interrupt 边界、跨进程重启与 todo 投影、同名分片只标最新、drain 窗口内新入队不丢）。
+- **文档**（`SpecDesign.md` §3.1.6/§3.2、`README.md` 与 `SpecDesign.md` 版本镜像）：同步 `0.41.0` 与持久字段/恢复闭环契约。
+- **版本**：`package.json`（0.40.1→0.41.0）、`package-lock.json`、`SpecDesign.md` 与根 `README.md` 的「当前版本」同步。
+
 ## 0.40.1 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.40.0→0.40.1。无工具移除、无配置 schema / RPC 契约变更；**只改规则与委派简报文案**：把「写文件走专用文件工具（`write`/`edit`），不要用 shell heredoc / 内嵌脚本改仓库文件」写成全局规则并对每个 `dev` 分片注入委派头。起因：近 92 个会话统计里 `write` 仅 33 次，同期 bash 落盘 220 次（python/node heredoc 补丁 149、`cat > f <<EOF` 49、重定向 19、`sed -i`/`tee` 3，命令长度中位 1220 字符、p90 4383、最长 22708），一次 2.3 KB 单行 heredoc 参数因 JSON 收尾转义出错被宿主 `JSON.parse` 拒绝。

@@ -823,7 +823,49 @@ export function createRoleDelegation(ctx, internals = {}) {
     const incomingDevScope = target.role === 'dev' && targetCwd
       ? { writeSet: target.writeSet ?? null, cwd: targetCwd }
       : null
-    return reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
+    const slot = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
+    if (slot.slotError) return slot
+    // Recovery accounting only applies to a settled empty-reply failure; the
+    // count is persisted by `recordDshEmptyReplyRecovery` once the host accepts.
+    const recoveryTarget = target.status === 'failed' && target.failureKind === 'empty_reply'
+      ? {
+          childId: target.childId,
+          parentSessionId,
+          role: target.role,
+          name: target.name,
+          provider: target.provider,
+          model: target.model,
+          nextCount: (target.emptyReplyRecoveries ?? 0) + 1,
+        }
+      : null
+    return recoveryTarget ? { ...slot, recoveryTarget } : slot
+  }
+
+  /**
+   * Persist one consumed empty-reply recovery round after the host accepted
+   * `send_message`: drop the unread `[easydev_recovery]` notice for that child,
+   * atomically bump `emptyReplyRecoveries`, and audit the recovery dispatch.
+   * Never called when a reservation was refused or the host rejected the call.
+   */
+  const recordDshEmptyReplyRecovery = async ({ childId, parentSessionId, role, provider, model, nextCount }) => {
+    dsh.clearPendingEmptyReplyNotice(childId)
+    try {
+      await getStore().mutateSubagent(childId, existing => {
+        if (!existing || existing.status === 'completed' || existing.status === 'aborted') return { write: false }
+        const record = { ...existing, emptyReplyRecoveries: Math.max(existing.emptyReplyRecoveries ?? 0, nextCount) }
+        return { write: true, record, result: record }
+      })
+    } catch (error) {
+      ctx.logger?.warn?.(`easydev role-delegation: failed to persist empty-reply recovery count for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    getAuditLog()?.recordDispatch?.({
+      sessionId: parentSessionId,
+      dispatchId: childId,
+      trigger: 'recovery',
+      role,
+      provider: provider || 'unknown',
+      model: model || '',
+    })
   }
 
   return {
@@ -833,6 +875,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     onSubagentStart: dsh.onSubagentStart,
     onSubagentEnd: dsh.onSubagentEnd,
     reserveDshSendMessage,
+    recordDshEmptyReplyRecovery,
+    hasPendingDshEmptyReplyNotices: parentSessionId => dsh.hasPendingEmptyReplyNotices(parentSessionId),
+    drainDshEmptyReplyNoticeText: parentSessionId => dsh.drainEmptyReplyNoticeText(parentSessionId),
+    listDshEmptyReplyRows: parentSessionId => dsh.listEmptyReplyFailedRows(parentSessionId),
     dispatchRole,
     handleGetConfig,
     handleGitRead,

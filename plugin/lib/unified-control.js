@@ -24,6 +24,7 @@
  * instead, installed by `createUnifiedControlContentMiddleware`.
  */
 import { makeToolError } from './delegation-boundary.js'
+import { MAX_DSH_EMPTY_REPLY_RECOVERIES } from './dsh-subagent-provider.js'
 import { loadRulePack, sanitizeJson } from '../guard/rules.js'
 import { isRecord } from './shared.js'
 
@@ -89,27 +90,61 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       return null
     }
   }
+  // `wait_agent` is the delivery point for `[easydev_recovery]` notices queued
+  // by a DSH empty-reply settlement. Gated exactly like the todo reminder
+  // (`timedOut: true` still drains an already-settled notice, and the notice
+  // never touches `value`).
+  const pendingRecoverySession = (exec, result) => {
+    if (exec?.name !== 'wait_agent') return null
+    if (result?.isError === true) return null
+    if (typeof delegation?.hasPendingDshEmptyReplyNotices !== 'function') return null
+    const parentSessionId = parentSessionIdOf(exec)
+    if (!parentSessionId) return null
+    return delegation.hasPendingDshEmptyReplyNotices(parentSessionId) ? parentSessionId : null
+  }
+  const drainRecoveryNotice = async parentSessionId => {
+    try {
+      const text = await delegation.drainDshEmptyReplyNoticeText(parentSessionId)
+      return typeof text === 'string' && text.trim() !== '' ? text : null
+    } catch {
+      return null
+    }
+  }
   return async (exec, result, next) => {
     const decision = await next()
     const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
     if (payload !== undefined) richPayloads.delete(exec)
     if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
 
-    const todoReminder = await maybeTodoReminder(exec, result)
+    const recoverySessionId = pendingRecoverySession(exec, result)
 
     if (payload === undefined) {
-      if (!todoReminder) return decision
       const baseContent = Array.isArray(decision.content)
         ? decision.content
         : (Array.isArray(result?.content) ? result.content : null)
+      // Never drain the queue without a content carrier to deliver it in, and
+      // drain before the todo reminder's storage snapshot read so a notice
+      // queued meanwhile lands in the next batch instead of this one.
+      const recoveryNotice = recoverySessionId === null || !baseContent
+        ? null
+        : await drainRecoveryNotice(recoverySessionId)
+      const todoReminder = await maybeTodoReminder(exec, result)
       if (!baseContent) return decision
-      const content = [...baseContent, { type: 'text', text: todoReminder }]
+      const additions = [recoveryNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
+      if (additions.length === 0) return decision
+      const content = [...baseContent, ...additions.map(text => ({ type: 'text', text }))]
       return decision.additionalContexts === undefined
         ? { kind: 'accept', content }
         : { kind: 'accept', content, additionalContexts: decision.additionalContexts }
     }
 
-    const enrichedPayload = todoReminder ? { ...payload, todoReminder } : payload
+    const recoveryNotice = recoverySessionId === null ? null : await drainRecoveryNotice(recoverySessionId)
+    const todoReminder = await maybeTodoReminder(exec, result)
+    const additions = {
+      ...(todoReminder ? { todoReminder } : {}),
+      ...(recoveryNotice ? { dshRecoveryNotice: recoveryNotice } : {}),
+    }
+    const enrichedPayload = Object.keys(additions).length > 0 ? { ...payload, ...additions } : payload
     let text
     try {
       text = JSON.stringify(redactControlPayload(enrichedPayload))
@@ -128,6 +163,38 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
 }
 
 export function createUnifiedControlMiddleware({ delegation }) {
+  /**
+   * Annotate non-running DSH rows whose latest persisted record is a settled
+   * empty-reply failure. Only the model-facing `description` grows: `value`
+   * keeps the host's strict `{ running, limit, agents: [{ name, status, description? }] }`
+   * shape and its `status` enum. Storage failures already degrade to "no rows"
+   * inside the provider, leaving the native `list_agents` result untouched.
+   */
+  const annotateDshEmptyReplyRows = async (dshResult, parentSessionId) => {
+    if (typeof delegation.listDshEmptyReplyRows !== 'function') return dshResult
+    const rows = await delegation.listDshEmptyReplyRows(parentSessionId)
+    if (!Array.isArray(rows) || rows.length === 0) return dshResult
+    const baseValue = isRecord(dshResult.value) ? dshResult.value : {}
+    const baseAgents = Array.isArray(baseValue.agents) ? baseValue.agents : []
+    const byName = new Map()
+    for (const row of rows) {
+      if (typeof row?.name === 'string' && row.name !== '') byName.set(row.name, row)
+    }
+    let annotated = false
+    const agents = baseAgents.map(row => {
+      if (!isRecord(row) || row.status === LIST_AGENT_RUNNING) return row
+      const meta = byName.get(row.name)
+      if (!meta) return row
+      annotated = true
+      const suffix = `emptyReply=${meta.errorCode || 'EMPTY_REPLY'}, recovery=${meta.recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}${meta.exhausted ? ', exhausted' : ''}`
+      const description = typeof row.description === 'string' && row.description !== ''
+        ? `${row.description}, ${suffix}`
+        : suffix
+      return { ...row, description }
+    })
+    return annotated ? { ...dshResult, value: { ...baseValue, agents } } : dshResult
+  }
+
   return async (exec, next) => {
     const toolName = exec?.name
     if (!CONTROL_TOOLS.has(toolName)) return next()
@@ -148,10 +215,14 @@ export function createUnifiedControlMiddleware({ delegation }) {
       const target = delegation.resolveAgyTarget(parentSessionId, args.agent)
       if (!target.matched) {
         if (typeof delegation.reserveDshSendMessage !== 'function') return next()
-        const { slotError, releasePending } = await delegation.reserveDshSendMessage(exec.agent, args.agent)
+        const { slotError, releasePending, recoveryTarget } = await delegation.reserveDshSendMessage(exec.agent, args.agent)
         if (slotError) return slotError
         try {
-          return await next()
+          const res = await next()
+          // Only a host-accepted follow-up consumes the recovery budget: a
+          // refused slot/writeSet, a thrown call or `isError` never counts.
+          if (recoveryTarget && !res?.isError) await delegation.recordDshEmptyReplyRecovery(recoveryTarget)
+          return res
         } finally {
           releasePending?.()
         }
@@ -168,9 +239,10 @@ export function createUnifiedControlMiddleware({ delegation }) {
     if (toolName === 'list_agents') {
       const dshResult = await next()
       if (!dshResult || dshResult.isError) return dshResult
+      const annotated = await annotateDshEmptyReplyRows(dshResult, parentSessionId)
       const agyRows = delegation.listAgyAgentRows(parentSessionId)
-      if (agyRows.length === 0) return dshResult
-      const baseValue = isRecord(dshResult.value) ? dshResult.value : {}
+      if (agyRows.length === 0) return annotated
+      const baseValue = isRecord(annotated.value) ? annotated.value : {}
       const baseAgents = Array.isArray(baseValue.agents) ? baseValue.agents : []
       const activeAgyCount = agyRows.filter(row => row.status === LIST_AGENT_RUNNING).length
       const mergedRunning = (typeof baseValue.running === 'number' ? baseValue.running : 0) + activeAgyCount
@@ -185,7 +257,7 @@ export function createUnifiedControlMiddleware({ delegation }) {
           description: `${row.description}, agyStatus=${row.status}`,
         })),
       ]
-      return { ...dshResult, value: { ...baseValue, running: mergedRunning, agents: mergedAgents } }
+      return { ...annotated, value: { ...baseValue, running: mergedRunning, agents: mergedAgents } }
     }
 
     // toolName === 'wait_agent'
