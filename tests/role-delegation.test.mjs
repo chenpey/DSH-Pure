@@ -3619,6 +3619,33 @@ test('Option A: captureReviewDiffSnapshot hardens git flags, redacts inline diff
       redact: () => { throw new Error('redactor crashed') },
     })
     assert.equal(failedRedact, null)
+
+    // 5. A preDevSnapshot baseline that is no longer HEAD is flagged; current-HEAD and explicit baselines are not.
+    const staleBase = await captureReviewDiffSnapshot(process.cwd(), {
+      diffDir,
+      baseRef: 'c'.repeat(40),
+      baseSource: 'preDevSnapshot',
+      fallbackToHead: false,
+      execFile: makeExec('diff --git a/src/app.js b/src/app.js\n+ok\n'),
+    })
+    assert.equal(staleBase.baseAdvanced, true)
+    assert.equal(staleBase.head, fakeSha)
+    const currentBase = await captureReviewDiffSnapshot(process.cwd(), {
+      diffDir,
+      baseRef: fakeSha,
+      baseSource: 'preDevSnapshot',
+      fallbackToHead: false,
+      execFile: makeExec('diff --git a/src/app.js b/src/app.js\n+ok\n'),
+    })
+    assert.equal('baseAdvanced' in currentBase, false)
+    const explicitBase = await captureReviewDiffSnapshot(process.cwd(), {
+      diffDir,
+      baseRef: 'c'.repeat(40),
+      baseSource: 'explicit',
+      fallbackToHead: false,
+      execFile: makeExec('diff --git a/src/app.js b/src/app.js\n+ok\n'),
+    })
+    assert.equal('baseAdvanced' in explicitBase, false)
   } finally {
     rmSync(diffDir, { recursive: true, force: true })
   }
@@ -3666,6 +3693,12 @@ test('Option A: captureReviewDiffSnapshot marks degraded captures instead of rep
     assert.equal(clean.empty, true)
     assert.equal(clean.degraded, undefined)
     assert.ok(reviewDiffBriefHeader(clean, { runner: 'dsh' }).includes('工作区相对该基线无已跟踪改动或未跟踪文件'))
+
+    // A stale pre-dev baseline adds one HEAD-moved note; an up-to-date baseline stays silent.
+    const staleBrief = reviewDiffBriefHeader({ baseRef: 'c'.repeat(40), baseSource: 'preDevSnapshot', head: 'd'.repeat(40), baseAdvanced: true, empty: false, mode: 'inline', inlineDiff: 'diff --git a/x b/x\n+ok\n', diffBytes: 22, truncated: false }, { runner: 'dsh' })
+    assert.match(staleBrief, /该基线之后 HEAD 已前进到 d{40}/u)
+    const currentBrief = reviewDiffBriefHeader({ baseRef: 'c'.repeat(40), baseSource: 'preDevSnapshot', head: 'c'.repeat(40), empty: false, mode: 'inline', inlineDiff: 'diff --git a/x b/x\n+ok\n', diffBytes: 22, truncated: false }, { runner: 'dsh' })
+    assert.equal(currentBrief.includes('HEAD 已前进到'), false)
   } finally {
     rmSync(diffDir, { recursive: true, force: true })
   }
@@ -3725,6 +3758,7 @@ test('Option A: delegate_review resolves baseline from preDevSnapshot, rejects u
           baseRef: opts.baseRef,
           baseSource: opts.baseSource,
           head: 'c'.repeat(40),
+          ...(opts.baseSource === 'preDevSnapshot' ? { baseAdvanced: true } : {}),
           empty: false,
           mode: 'inline',
           statusShort: ' M src/a.js',
@@ -3768,11 +3802,14 @@ test('Option A: delegate_review resolves baseline from preDevSnapshot, rejects u
     assert.equal(reviewDiffCalls[1].baseRef, preDevSha)
     assert.equal(reviewDiffCalls[1].baseSource, 'preDevSnapshot')
     assert.equal(devRev.value.reviewDiff.mode, 'inline')
+    assert.equal(devRev.value.reviewDiff.baseAdvanced, true)
+    assert.equal(devRev.value.reviewDiff.head, 'c'.repeat(40))
     const dshPrompt = capturedDshPrompts[capturedDshPrompts.length - 1]
     assert.match(dshPrompt, /<!-- easydev:review-diff:begin nonce=[0-9a-f]{32} -->/u)
     assert.match(dshPrompt, /<!-- easydev:review-diff:end nonce=[0-9a-f]{32} -->\n如需按文件查看 diff.*easydev_git_read/u)
     assert.match(dshPrompt, /````diff/u, 'triple-backtick inside diff must widen outer fence')
     assert.match(dshPrompt, /自动捕获的 Git 变更基线（baseRef）：/u)
+    assert.match(dshPrompt, /该基线之后 HEAD 已前进到 c{40}/u)
 
     // 4. agy standaloneReview with explicit baseRef spills to file, grants read-only access to spilledPath only,
     // and omits DSH-only easydev_git_read copy (F4).
@@ -3780,6 +3817,8 @@ test('Option A: delegate_review resolves baseline from preDevSnapshot, rejects u
     assert.equal(agyRev.isError, false, JSON.stringify(agyRev.error ?? {}))
     assert.equal(agyRev.value.reviewDiff.mode, 'file')
     assert.equal(agyRev.value.reviewDiff.diffPath, spilledPath)
+    assert.equal('baseAdvanced' in agyRev.value.reviewDiff, false)
+    assert.equal(clients[0].calls.prompt[0].includes('HEAD 已前进到'), false)
     assert.ok(clients[0].calls.prompt[0].includes(spilledPath))
     assert.equal(clients[0].calls.prompt[0].includes('easydev_git_read'), false, 'agy brief must not mention DSH-only easydev_git_read')
     assert.match(clients[0].calls.prompt[0], /已放行的只读 git 命令/u)

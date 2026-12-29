@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.42.4 更新说明（2026-12-29）
+
+按小版本（修订）升级：`@local/easydev` 0.42.3→0.42.4。无工具移除、无工具 JSON schema 结构 / 配置 schema / RPC 契约变更，每轮常驻注入零新增文本；**审查自动 Diff 快照新增「基线已落后于 `HEAD`」信号**——同会话 `delegate_dev` 之后若 `HEAD` 被并发会话或手动提交推进，不再把这段无关提交静默算进本次改动范围；同时修正输入框上方任务 Dock 的进度口径（分片跑完待验收不再计入「进行中」）并为溢出列表补总数提示。
+
+- **快照信号（`plugin/lib/git-snapshot.js`）**：基线取自 `preDevSnapshot` 且其 SHA ≠ 当前 `HEAD` 时附带 `baseAdvanced: true`（复用已捕获的 `headSha` 与 `effectiveBaseRef`，不新增 git 调用）；基线优先级（显式 `baseRef` > `preDevSnapshot` > `HEAD`）不变，显式 `baseRef` 与 `HEAD` 基线不标记。
+- **回执与审查简报（`plugin/lib/agy-provider.js`、`plugin/lib/dsh-subagent-provider.js`、`plugin/lib/role-prompt.js`）**：仅当 `baseAdvanced` 为真时，派发回执 `reviewDiff` 透出 `{ baseAdvanced: true, head }`，审查 brief 基线行后追加一行「该基线之后 HEAD 已前进到 <head>；较基线多出的提交不属于本次改动范围，除非 brief 明确列为审查对象，请勿计入本次审查」；`HEAD` 未前进时回执与简报逐字节不变，工具描述、persona、常驻提示词未改。
+- **测试（`tests/role-delegation.test.mjs`）**：`captureReviewDiffSnapshot` 用例新增 3 组断言（`preDevSnapshot` 过期标记、与 `HEAD` 一致不标记、显式 `baseRef` 不标记）；degraded 用例新增 brief 提示行有/无断言；Option A 端到端用例断言 DSH 回执与简报、agy 显式基线回执与简报均按预期。
+- **文档 / 版本**：`SpecDesign.md` §3.1「自动只读 Diff 快照（方案 A）」同步该信号与零常驻开销口径；`package.json`（0.42.3→0.42.4）、`package-lock.json`、根 `README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+- **任务 Dock 进度口径与长列表提示（`client/TodoDock.tsx`、`client/styles.ts`、`client/bundle.js` 重建）**：头部进度计数改按投影 `displayState` 分桶——分片跑完待验收（`awaiting_review`）不再算作「进行中」，新增「待验收 / 分片失败 / 已跳过」分段（`skipped` 不再并入「已完成」，未知值回退「待处理」），与逐项状态点/环口径一致；分段顺序 `已完成 / 待验收 / 进行中 / 已阻塞 / 分片失败 / 待处理 / 已跳过`、零计数省略与 `\u2002·\u2002` 连接不变。展开列表沿用官方 180px 滚动上限，溢出时在列表下方显示一行「共 N 项 · 滚动查看全部」（`.easydev-todo-dock-more`，按 `scrollHeight - clientHeight > 1` 判定，展开/折叠/条数变化与 `ResizeObserver` 复测，折叠时不渲染、条数回落到不溢出即消失），修复 11 项清单只露 7 行、新增分片任务落在折叠线下被误判为「未写入」。
+- **测试（`tests/browser/ui.test.mjs`）**：更新两条既有头部断言（新增待验收/分片失败/已跳过分段，`skipped` 不再并入已完成），几何用例补溢出提示文案与折叠后不渲染断言；新增 1 条长清单用例（2 已完成 + 5 待验收 + 4 待处理 → 头部不含「进行中」、提示「共 11 项 · 滚动查看全部」、滚到底部可见最新一项、下一轮 5s 轮询拿到缩短快照后提示消失）。
+- **文档**：根 `README.md` 与 `SpecDesign.md` §3.6 同步 Dock 分段口径与溢出提示；`todo/get`、`summary`、工具 schema 与 RPC 契约未改。
+
 ## 0.42.3 更新说明（2026-12-29）
 
 按小版本（修订）升级：`@local/easydev` 0.42.2→0.42.3。无工具移除、无工具 JSON schema 结构 / 配置 schema / RPC 契约 / 运行时代码变更；**压缩每轮常驻注入的规则与工具说明文本并收敛到单一来源**（主会话常驻 EasyDev 注入 18,526 B → 9,852 B，约 −47%；DSH 子代理每轮同省 persona 的 6.0 KB；每次 `agy` 设计/审查派发再省 180 B），消除 persona ↔ 工具 schema ↔ 全局 `AGENTS.md` ↔ 运行时提示之间的互相复述。

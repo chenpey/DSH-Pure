@@ -719,6 +719,13 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   max-height: 180px;
   overflow-y: auto;
 }
+/* Overflow affordance: the list scrolls inside the official 180px cap, so a
+   longer list states its total instead of silently hiding the tail. */
+.easydev-todo-dock-more {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
 .easydev-todo-dock-item {
   display: flex;
   align-items: center;

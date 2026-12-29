@@ -986,6 +986,7 @@ export function createAgyProvider(options = {}) {
         reviewDiff: {
           baseRef: reviewDiff.baseRef,
           baseSource: reviewDiff.baseSource,
+          ...(reviewDiff.baseAdvanced === true ? { baseAdvanced: true, head: reviewDiff.head } : {}),
           mode: reviewDiff.mode,
           diffBytes: reviewDiff.diffBytes ?? 0,
           truncated: reviewDiff.truncated === true,

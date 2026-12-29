@@ -136,6 +136,9 @@ export function reviewDiffBriefHeader(reviewDiff, { runner = 'dsh' } = {}) {
     ? '显式 baseRef'
     : (reviewDiff.baseSource === 'preDevSnapshot' ? '本次会话 delegate_dev 前置快照' : 'HEAD')
   lines.push(`自动捕获的 Git 变更基线（baseRef）：${reviewDiff.baseRef ?? 'HEAD'}（来源：${sourceLabel}）`)
+  if (reviewDiff.baseAdvanced === true) {
+    lines.push(`注意：该基线之后 HEAD 已前进到 ${reviewDiff.head ?? '（未知）'}；较基线多出的提交不属于本次改动范围，除非 brief 明确列为审查对象，请勿计入本次审查。`)
+  }
   const degraded = reviewDiff.degraded === true
   const degradedSteps = Array.isArray(reviewDiff.degradedSteps) && reviewDiff.degradedSteps.length > 0
     ? reviewDiff.degradedSteps.join(' / ')

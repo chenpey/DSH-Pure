@@ -574,9 +574,11 @@ test('todo dock: stays hidden while empty, appears within one 5s poll, and hides
       await Promise.all([poll, page.clock.runFor(5100)])
       await dock.waitFor()
       assert.equal(await page.locator('.easydev-todo-dock-title').textContent(), '任务')
+      // Counted over the projected displayState: done 1, running 1, pending 2,
+      // skipped 1 — a skipped item is no longer folded into 已完成.
       assert.equal(
         await page.locator('.easydev-todo-dock-progress').textContent(),
-        '2 已完成\u2002·\u20021 进行中\u2002·\u20022 待处理',
+        '1 已完成\u2002·\u20021 进行中\u2002·\u20022 待处理\u2002·\u20021 已跳过',
       )
       assert.ok(harness.getTodoCalls().length > callsBeforeInit, 'the hidden dock must keep polling for a new list')
 
@@ -691,15 +693,23 @@ test('todo dock: matches the official card geometry above the composer, collapse
       assert.equal(await page.locator('.easydev-todo-dock-list').count(), 0, 'a collapsed dock must not render the list')
       assert.equal(await page.locator('.easydev-todo-dock-chevron path').getAttribute('d'), 'M4 10l4-4 4 4')
       assert.equal(await page.locator('.easydev-todo-dock-title').textContent(), '任务')
+      // Every segment follows the projected displayState, matching the row
+      // markers: a finished shard awaiting acceptance is 待验收 (never 进行中),
+      // a failed shard is 分片失败 and a skipped item is 已跳过.
       assert.equal(
         await page.locator('.easydev-todo-dock-progress').textContent(),
-        '2 已完成\u2002·\u20023 进行中\u2002·\u20021 已阻塞\u2002·\u20021 待处理',
+        '1 已完成\u2002·\u20021 待验收\u2002·\u20021 进行中\u2002·\u20021 已阻塞\u2002·\u20021 分片失败\u2002·\u20021 待处理\u2002·\u20021 已跳过',
       )
 
       await header.click()
       assert.equal(await header.getAttribute('aria-expanded'), 'true')
       assert.equal(await page.locator('.easydev-todo-dock-chevron path').getAttribute('d'), 'M4 6l4 4 4-4')
       await page.locator('.easydev-todo-dock-list').waitFor()
+      // Seven rows exceed the official 180px scroll cap, so the card states its total.
+      assert.equal(
+        await page.locator('[data-testid="easydev-todo-dock-more"]').textContent(),
+        '共 7 项 · 滚动查看全部',
+      )
       assert.deepEqual(
         await page.locator('.easydev-todo-dock-item').allTextContents(),
         ['设计定稿', '并行开发', '等待验收', '分片回归失败', '补充回归测试', '等待人工决策', '跳过文档'],
@@ -847,9 +857,94 @@ test('todo dock: matches the official card geometry above the composer, collapse
         .evaluate(el => getComputedStyle(el, '::after').animationName)
       assert.equal(reducedAnimation, 'none', 'reduced motion must stop the ongoing ring')
 
-      // Collapsing again hides the list.
+      // Collapsing again hides the list and its overflow hint.
       await header.click()
       assert.equal(await page.locator('.easydev-todo-dock-list').count(), 0)
+      assert.equal(await page.locator('[data-testid="easydev-todo-dock-more"]').count(), 0)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('todo dock: counts finished shards awaiting review and hints the total of a long list', async () => {
+  // Mirrors the easy_x session: 2 accepted tasks, 5 dev shards finished and
+  // awaiting review, 4 still pending — 11 rows, only 7 fit the 180px cap.
+  const items = [
+    todoItem({ id: 't1', title: '冻结 design.md v3', status: 'done', displayState: 'done', latestRunStatus: 'completed' }),
+    todoItem({ id: 't2', title: '落红测：最小失败端到端用例', status: 'done', displayState: 'done', latestRunStatus: 'completed' }),
+    ...['dev 片 A', 'dev 片 B', 'dev 片 C', 'dev 片 D1', 'dev 片 D2'].map((title, i) => todoItem({
+      id: `t${i + 3}`, title, status: 'in_progress', displayState: 'awaiting_review', latestRunStatus: 'completed',
+    })),
+    ...['测试与快照更新', '文档校准', '独立施工审查', '终审与交付报告'].map((title, i) => todoItem({
+      id: `t${i + 8}`, title, status: 'pending', displayState: 'pending',
+    })),
+  ]
+  const harness = await startHarness({
+    todos: { 'session-A': { version: 1, nextSeq: 12, updatedAt: 3000, items, summary: todoSummary(items) } },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.clock.install()
+      await page.goto(`${harness.url}/?panel=todo-dock&session=session-A`)
+      const dock = page.locator('[data-testid="easydev-todo-dock"]')
+      await dock.waitFor()
+      const progress = page.locator('.easydev-todo-dock-progress')
+      assert.equal(await progress.textContent(), '2 已完成\u2002·\u20025 待验收\u2002·\u20024 待处理')
+      assert.ok(!(await progress.textContent()).includes('进行中'), 'finished shards awaiting acceptance must not be counted as 进行中')
+
+      await page.locator('.easydev-todo-dock-header').click()
+      await page.locator('.easydev-todo-dock-list').waitFor()
+      const more = page.locator('[data-testid="easydev-todo-dock-more"]')
+      await more.waitFor()
+      assert.equal(await more.textContent(), '共 11 项 · 滚动查看全部')
+
+      const fit = await page.evaluate(() => {
+        const ul = document.querySelector('.easydev-todo-dock-list')
+        const box = ul.getBoundingClientRect()
+        const rows = [...ul.querySelectorAll('.easydev-todo-dock-item')]
+        const visible = rows.filter(li => {
+          const r = li.getBoundingClientRect()
+          return r.top >= box.top - 0.5 && r.bottom <= box.bottom + 0.5
+        })
+        return {
+          rows: rows.length,
+          visible: visible.length,
+          lastRowBelowFold: rows.at(-1).getBoundingClientRect().bottom > box.bottom + 0.5,
+        }
+      })
+      assert.equal(fit.rows, 11)
+      assert.ok(fit.visible < 11, `the 180px cap must hide part of an 11-row list (visible ${fit.visible})`)
+      assert.equal(fit.lastRowBelowFold, true, 'the newest row starts below the 180px fold without the hint')
+
+      // Scrolling inside the cap actually reveals the newest item.
+      await page.evaluate(() => {
+        const ul = document.querySelector('.easydev-todo-dock-list')
+        ul.scrollTop = ul.scrollHeight
+      })
+      const lastInView = await page.evaluate(() => {
+        const ul = document.querySelector('.easydev-todo-dock-list')
+        const last = ul.querySelector('.easydev-todo-dock-item:last-child')
+        const r = last.getBoundingClientRect()
+        const box = ul.getBoundingClientRect()
+        return { title: last.textContent, top: r.top, bottom: r.bottom, boxTop: box.top, boxBottom: box.bottom }
+      })
+      assert.equal(lastInView.title, '终审与交付报告')
+      assert.ok(
+        lastInView.top >= lastInView.boxTop - 0.5 && lastInView.bottom <= lastInView.boxBottom + 0.5,
+        'the newest item must be reachable by scrolling inside the 180px cap',
+      )
+
+      // A shrunken snapshot picked up by the next 5s poll drops the hint again.
+      const short = items.slice(0, 2)
+      harness.setTodoSnapshot('session-A', { version: 2, nextSeq: 12, updatedAt: 4000, items: short, summary: todoSummary(short) })
+      const poll = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      await Promise.all([poll, page.clock.runFor(5100)])
+      await more.waitFor({ state: 'detached' })
+      assert.equal(await page.locator('.easydev-todo-dock-item').count(), 2)
+      assert.equal(await progress.textContent(), '2 已完成')
     })
   } finally {
     await harness.close()

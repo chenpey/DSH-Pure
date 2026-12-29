@@ -295,6 +295,12 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
     effectiveBaseSource = 'HEAD'
   }
 
+  // The baseline is still pinned to this session's pre-dev snapshot while HEAD
+  // has moved on since (concurrent session or manual commit). Flag it so neither
+  // the dispatch receipt nor the reviewer brief presents those intervening
+  // commits as part of this change set. Only pre-dev baselines can go stale.
+  const baseAdvanced = effectiveBaseSource === 'preDevSnapshot' && effectiveBaseRef !== headSha
+
   let statusShort = ''
   let stat = ''
   let patch = ''
@@ -370,6 +376,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
       baseRef: effectiveBaseRef,
       baseSource: effectiveBaseSource,
       head: headSha,
+      ...(baseAdvanced ? { baseAdvanced: true } : {}),
       empty: true,
       mode: 'empty',
       statusShort: '',
@@ -387,6 +394,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
       baseRef: effectiveBaseRef,
       baseSource: effectiveBaseSource,
       head: headSha,
+      ...(baseAdvanced ? { baseAdvanced: true } : {}),
       empty: false,
       mode: 'inline',
       statusShort,
@@ -417,6 +425,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
       baseRef: effectiveBaseRef,
       baseSource: effectiveBaseSource,
       head: headSha,
+      ...(baseAdvanced ? { baseAdvanced: true } : {}),
       empty: false,
       mode: 'file',
       statusShort,
@@ -437,6 +446,7 @@ export async function captureReviewDiffSnapshot(cwd, options = {}) {
       baseRef: effectiveBaseRef,
       baseSource: effectiveBaseSource,
       head: headSha,
+      ...(baseAdvanced ? { baseAdvanced: true } : {}),
       empty: false,
       mode: 'inline',
       statusShort,

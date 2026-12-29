@@ -2054,27 +2054,73 @@ window.__ModuleLoader__.load({
       }
     }
     function dockProgressLabel(items) {
-      let completed = 0;
+      let done = 0;
+      let awaiting = 0;
       let active = 0;
       let blocked = 0;
+      let failed = 0;
       let pending = 0;
+      let skipped = 0;
       for (const item of items) {
-        if (item.status === "done" || item.status === "skipped") completed += 1;
-        else if (item.status === "in_progress") active += 1;
-        else if (item.status === "blocked") blocked += 1;
-        else pending += 1;
+        switch (item.displayState) {
+          case "done":
+            done += 1;
+            break;
+          case "awaiting_review":
+            awaiting += 1;
+            break;
+          case "running":
+          case "in_progress":
+            active += 1;
+            break;
+          case "blocked":
+            blocked += 1;
+            break;
+          case "shard_failed":
+            failed += 1;
+            break;
+          case "skipped":
+            skipped += 1;
+            break;
+          // `pending` and anything an older/newer host might project as unknown.
+          default:
+            pending += 1;
+        }
       }
       return [
-        ...completed > 0 ? [`${completed} 已完成`] : [],
+        ...done > 0 ? [`${done} 已完成`] : [],
+        ...awaiting > 0 ? [`${awaiting} 待验收`] : [],
         ...active > 0 ? [`${active} 进行中`] : [],
         ...blocked > 0 ? [`${blocked} 已阻塞`] : [],
-        ...pending > 0 ? [`${pending} 待处理`] : []
+        ...failed > 0 ? [`${failed} 分片失败`] : [],
+        ...pending > 0 ? [`${pending} 待处理`] : [],
+        ...skipped > 0 ? [`${skipped} 已跳过`] : []
       ].join(" · ");
     }
     function TodoDock({ rpc, sessionId }) {
       const { snapshot } = useTodoSnapshot(rpc, sessionId);
       const [collapsed, setCollapsed] = (0, import_react6.useState)(true);
+      const [listOverflow, setListOverflow] = (0, import_react6.useState)(false);
+      const listRef = (0, import_react6.useRef)(null);
       const items = Array.isArray(snapshot?.items) ? snapshot.items : [];
+      const itemCount = items.length;
+      (0, import_react6.useEffect)(() => {
+        const list = listRef.current;
+        if (collapsed || !list) {
+          setListOverflow(false);
+          return;
+        }
+        const measure = () => {
+          setListOverflow(list.scrollHeight - list.clientHeight > 1);
+        };
+        measure();
+        if (typeof ResizeObserver !== "function") return;
+        const observer = new ResizeObserver(measure);
+        observer.observe(list);
+        return () => {
+          observer.disconnect();
+        };
+      }, [collapsed, itemCount]);
       if (!sessionId || snapshot === null || snapshot.available === false || items.length === 0) return null;
       return /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-root" }, /* @__PURE__ */ import_react6.default.createElement("section", { className: "easydev-todo-dock", "data-testid": "easydev-todo-dock", "aria-label": "任务" }, /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-dock-body" }, /* @__PURE__ */ import_react6.default.createElement(
         "button",
@@ -2090,7 +2136,7 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-dock-title" }, "任务"),
         /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-dock-progress" }, dockProgressLabel(items)),
         /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-dock-chevron", "aria-hidden": "true" }, collapsed ? CHEVRON_UP_ICON : CHEVRON_DOWN_ICON)
-      ), !collapsed && /* @__PURE__ */ import_react6.default.createElement("ul", { className: "easydev-todo-dock-list" }, items.map((item) => /* @__PURE__ */ import_react6.default.createElement(
+      ), !collapsed && /* @__PURE__ */ import_react6.default.createElement(import_react6.default.Fragment, null, /* @__PURE__ */ import_react6.default.createElement("ul", { className: "easydev-todo-dock-list", ref: listRef }, items.map((item) => /* @__PURE__ */ import_react6.default.createElement(
         "li",
         {
           key: item.id,
@@ -2115,7 +2161,7 @@ window.__ModuleLoader__.load({
           )
         ),
         /* @__PURE__ */ import_react6.default.createElement("span", { className: "easydev-todo-dock-content" }, item.title)
-      ))))));
+      ))), listOverflow && /* @__PURE__ */ import_react6.default.createElement("div", { className: "easydev-todo-dock-more", "data-testid": "easydev-todo-dock-more" }, `共 ${items.length} 项 · 滚动查看全部`)))));
     }
 
     // client/styles.ts
@@ -2830,6 +2876,13 @@ window.__ModuleLoader__.load({
       list-style: none;
       max-height: 180px;
       overflow-y: auto;
+    }
+    /* Overflow affordance: the list scrolls inside the official 180px cap, so a
+       longer list states its total instead of silently hiding the tail. */
+    .easydev-todo-dock-more {
+      font-size: 12px;
+      line-height: 16px;
+      color: var(--dsw-alias-label-tertiary, #6b7280);
     }
     .easydev-todo-dock-item {
       display: flex;

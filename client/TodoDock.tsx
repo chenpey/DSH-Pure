@@ -11,8 +11,11 @@
  * removed, so the polling discipline lives here (visibility-aware 5s poll, keeps
  * polling while the list is empty, pauses while `document.hidden`, refreshes on
  * return). `todo/get` still returns notes, runs and per-item details, but the
- * dock renders only the compact official view (title, counts, one line per item
- * with a status marker).
+ * dock renders only the compact official view: a header counted over the
+ * projected `displayState` (so a finished shard awaiting acceptance reads 待验收,
+ * never 进行中) and one line per item with a status marker. A list longer than
+ * the official 180px scroll cap states its total underneath, so items below the
+ * fold are never mistaken for tasks that were never recorded.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react'
 import type { HostSettingsRpcClient, TodoItemView, TodoSnapshot } from './types.ts'
@@ -169,34 +172,71 @@ function dockMarkerModifier(displayState: string): string {
 }
 
 /**
- * Header summary, matching the official `completed · in progress · pending`
- * breakdown (plus an explicit blocked segment): zero-count segments are omitted
- * as noise, en-space separators keep the breathing room HTML would collapse.
+ * Header summary over the projected `displayState`, i.e. exactly what the row
+ * markers show: a finished shard awaiting acceptance counts as 待验收 (never
+ * 进行中), a failed shard as 分片失败 and a skipped item as 已跳过. Zero-count
+ * segments are omitted as noise, en-space separators keep the breathing room
+ * HTML would collapse, and the segment order follows the item lifecycle.
  */
 function dockProgressLabel(items: readonly TodoItemView[]): string {
-  let completed = 0
+  let done = 0
+  let awaiting = 0
   let active = 0
   let blocked = 0
+  let failed = 0
   let pending = 0
+  let skipped = 0
   for (const item of items) {
-    if (item.status === 'done' || item.status === 'skipped') completed += 1
-    else if (item.status === 'in_progress') active += 1
-    else if (item.status === 'blocked') blocked += 1
-    else pending += 1
+    switch (item.displayState) {
+      case 'done': done += 1; break
+      case 'awaiting_review': awaiting += 1; break
+      case 'running':
+      case 'in_progress': active += 1; break
+      case 'blocked': blocked += 1; break
+      case 'shard_failed': failed += 1; break
+      case 'skipped': skipped += 1; break
+      // `pending` and anything an older/newer host might project as unknown.
+      default: pending += 1
+    }
   }
   return [
-    ...(completed > 0 ? [`${completed} 已完成`] : []),
+    ...(done > 0 ? [`${done} 已完成`] : []),
+    ...(awaiting > 0 ? [`${awaiting} 待验收`] : []),
     ...(active > 0 ? [`${active} 进行中`] : []),
     ...(blocked > 0 ? [`${blocked} 已阻塞`] : []),
+    ...(failed > 0 ? [`${failed} 分片失败`] : []),
     ...(pending > 0 ? [`${pending} 待处理`] : []),
+    ...(skipped > 0 ? [`${skipped} 已跳过`] : []),
   ].join('\u2002·\u2002')
 }
 
 export function TodoDock({ rpc, sessionId }: { rpc: HostSettingsRpcClient; sessionId?: string }) {
   const { snapshot } = useTodoSnapshot(rpc, sessionId)
   const [collapsed, setCollapsed] = useState(true)
+  const [listOverflow, setListOverflow] = useState(false)
+  const listRef = useRef<HTMLUListElement | null>(null)
 
   const items: TodoItemView[] = Array.isArray(snapshot?.items) ? snapshot.items : []
+  const itemCount = items.length
+
+  // The expanded list scrolls inside the official 180px cap. Once it overflows,
+  // the card states its total so rows below the fold never look like tasks that
+  // were never recorded. Re-measure on mount/collapse and whenever the projected
+  // list length changes (titles stay single-line, so the height only follows it).
+  useEffect(() => {
+    const list = listRef.current
+    if (collapsed || !list) {
+      setListOverflow(false)
+      return
+    }
+    const measure = () => { setListOverflow(list.scrollHeight - list.clientHeight > 1) }
+    measure()
+    if (typeof ResizeObserver !== 'function') return
+    const observer = new ResizeObserver(measure)
+    observer.observe(list)
+    return () => { observer.disconnect() }
+  }, [collapsed, itemCount])
+
   // Nothing to dock: no session, an unavailable source, or an empty list must
   // not leave an empty card above the composer. The hook keeps polling, so a
   // list created mid-session still pops in on its own.
@@ -224,29 +264,36 @@ export function TodoDock({ rpc, sessionId }: { rpc: HostSettingsRpcClient; sessi
             </span>
           </button>
           {!collapsed && (
-            <ul className="easydev-todo-dock-list">
-              {items.map(item => (
-                <li
-                  key={item.id}
-                  className="easydev-todo-dock-item"
-                  data-todo-id={item.id}
-                  data-status={item.displayState}
-                >
-                  <span
-                    className="easydev-todo-dock-glyph"
-                    role="img"
-                    aria-label={displayStateLabel(item.displayState)}
-                    title={displayStateLabel(item.displayState)}
+            <>
+              <ul className="easydev-todo-dock-list" ref={listRef}>
+                {items.map(item => (
+                  <li
+                    key={item.id}
+                    className="easydev-todo-dock-item"
+                    data-todo-id={item.id}
+                    data-status={item.displayState}
                   >
                     <span
-                      className={`easydev-todo-dock-dot easydev-todo-dock-dot--${dockMarkerModifier(item.displayState)}`}
-                      aria-hidden="true"
-                    />
-                  </span>
-                  <span className="easydev-todo-dock-content">{item.title}</span>
-                </li>
-              ))}
-            </ul>
+                      className="easydev-todo-dock-glyph"
+                      role="img"
+                      aria-label={displayStateLabel(item.displayState)}
+                      title={displayStateLabel(item.displayState)}
+                    >
+                      <span
+                        className={`easydev-todo-dock-dot easydev-todo-dock-dot--${dockMarkerModifier(item.displayState)}`}
+                        aria-hidden="true"
+                      />
+                    </span>
+                    <span className="easydev-todo-dock-content">{item.title}</span>
+                  </li>
+                ))}
+              </ul>
+              {listOverflow && (
+                <div className="easydev-todo-dock-more" data-testid="easydev-todo-dock-more">
+                  {`共 ${items.length} 项 · 滚动查看全部`}
+                </div>
+              )}
+            </>
           )}
         </div>
       </section>
