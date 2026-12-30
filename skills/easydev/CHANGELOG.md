@@ -2,6 +2,12 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.8 更新说明（2026-12-30）
+
+空发版（修订号 +1）：`@local/easydev` 0.44.7→0.44.8。无代码、RPC、工具集、配置 schema、规则与权限面变化，`client/bundle.js` 无需重建；仅刷新版本串以便经由页面「直接更新」拉取。
+
+- **版本 / 文档**：`package.json`（0.44.7→0.44.8）、`package-lock.json`（顶层与 `packages[""]`）、`README.md` 与 `SpecDesign.md` 的「当前版本」同步。`client/**`、`plugin/**`、`rules/**`、`skills/easydev/**` 正文与测试均未改动。
+
 ## 0.44.7 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.6→0.44.7。修复设置页点「直接更新」后、未重启 DSH 前「当前版本」被磁盘新版覆盖而误显示已是最新的问题，并把重启提示与 up-to-date 提示统一收进设置 tab 顶部更新横幅槽位；工具集、配置 schema、规则与权限面均不变。
