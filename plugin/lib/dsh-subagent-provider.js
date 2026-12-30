@@ -16,7 +16,7 @@
  */
 import { randomUUID } from 'node:crypto'
 import { relative, resolve, sep } from 'node:path'
-import { CONFIG_ROLES } from '../config.js'
+import { CONFIG_ROLES, EFFORTS } from '../config.js'
 import { getService } from '../ctx-service.js'
 import { cwdOf } from '../guard/path-guard.js'
 import { classifySession } from './session-classifier.js'
@@ -170,6 +170,79 @@ function parseBindingFromRecord(record) {
     return { provider: combined.slice(0, slash), model: combined.slice(slash + 1) }
   }
   return { provider: '', model: combined }
+}
+
+// The only dispatch blocker this guard removes: the Host rejects an effort the
+// model never declared (`UNSUPPORTED_REASONING_EFFORT`), which is not a failover
+// class, so the candidate list was never even tried.
+//
+// Fallback heuristic for the "eco" naming convention: eco variants are
+// capability-trimmed models whose catalog entry frequently declares no
+// reasoning efforts at all. Only a standalone `eco` segment counts, so slugs
+// like `economic-...` never match.
+const ECO_VARIANT_MODEL_RE = /-eco(?:$|[-@/])/iu
+function isEcoVariantModel(model) {
+  return typeof model === 'string' && ECO_VARIANT_MODEL_RE.test(model)
+}
+
+/**
+ * Single decision point for a dispatch's reasoning-effort degrade. Returns
+ * `null` (keep the configured effort) or `{ effectiveConfig, degraded }`:
+ *  1. `known === true` and the declared efforts do not contain the configured
+ *     one — including the "declares no efforts at all" shape — -> degrade; the
+ *     model's own `defaultEffort` wins when it is a legal effort AND the model
+ *     declares it, otherwise the effort becomes `'inherit'` (omitted by
+ *     `buildDshAgentOptions`, so the Host uses the adapter default).
+ *  2. `known === false` (catalog unavailable/fallback) AND the model is an eco
+ *     variant -> degrade the same way: the capability data is missing, and an
+ *     eco slug is a known capability-trimmed variant.
+ *  3. otherwise -> no degrade. A positive catalog signal always wins, and an
+ *     unknown non-eco model is fail-open: never silently drop a configured effort.
+ * The candidate list is never re-ordered and failover is never triggered here.
+ */
+async function resolveReasoningEffortDegrade(easydevService, roleCfg) {
+  const requested = typeof roleCfg?.reasoningEffort === 'string' ? roleCfg.reasoningEffort : ''
+  if (!requested || requested === 'inherit') return null
+  let support = null
+  if (typeof easydevService?.resolveDshReasoningSupport === 'function') {
+    try {
+      support = await easydevService.resolveDshReasoningSupport({ provider: roleCfg.provider, model: roleCfg.model })
+    } catch {
+      support = null // a failing capability lookup must never break the dispatch
+    }
+  }
+  const efforts = Array.isArray(support?.efforts) ? support.efforts : []
+  let reason = null
+  if (support?.known === true) {
+    if (efforts.includes(requested)) return null
+    reason = efforts.length === 0 ? 'catalog_no_efforts' : 'catalog_missing_efforts'
+  } else if (isEcoVariantModel(roleCfg.model)) {
+    reason = 'eco_variant_fallback'
+  } else {
+    return null
+  }
+  const defaultEffort = typeof support?.defaultEffort === 'string' ? support.defaultEffort : ''
+  // Only adopt the catalog's default when the model actually declares it too:
+  // a self-contradictory entry (defaultEffort outside its own `efforts`) must
+  // not dispatch a level the Host would reject.
+  const effective = defaultEffort !== ''
+    && defaultEffort !== requested
+    && EFFORTS.includes(defaultEffort)
+    && efforts.includes(defaultEffort)
+    ? defaultEffort
+    : 'inherit'
+  const model = roleModelOf(roleCfg)
+  const fallbackNote = effective === 'inherit' ? '省略档位、沿用适配器默认' : `默认档位 ${effective}`
+  return {
+    effectiveConfig: { ...roleCfg, reasoningEffort: effective },
+    degraded: {
+      requested,
+      effective,
+      reason,
+      model,
+      notice: `模型 ${model} 未声明推理档位 ${requested}，已按${fallbackNote}派发（未自动切候选）。`,
+    },
+  }
 }
 
 export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled = null }) {
@@ -524,6 +597,11 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       return makeToolError(allowCheck.reason, 'MODEL_NOT_AUTHORIZED')
     }
 
+    // 1b. Capability-aware reasoning-effort degrade, before `buildDshAgentOptions`
+    //     turns the binding into `agentOptions` the Host would reject.
+    const effortDegrade = await resolveReasoningEffortDegrade(getEasyDevService(), roleCfg)
+    const dispatchCfg = effortDegrade ? effortDegrade.effectiveConfig : roleCfg
+
     const store = getStore()
     const allowedTools = [...ROLE_TOOL_ALLOWLISTS[role]]
     const roleSlug = roleSlugFor(role)
@@ -586,7 +664,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
 
       // 3. Start activation with delivery: "parent", do NOT await activation.result.
       try {
-        const agentOptions = buildDshAgentOptions(roleCfg)
+        const agentOptions = buildDshAgentOptions(dispatchCfg)
         const activationSignal = signal ?? new AbortController().signal
         activation = await subagents.startActivation({
           provider: 'spawn',
@@ -735,6 +813,15 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
 
     store.runLazyGc().catch(() => {})
 
+    if (effortDegrade) {
+      // The degrade audit trail is NOT written here: the single `dispatch` event
+      // is emitted once by `recordDispatchSuccess` in `plugin/role-delegation.js`
+      // (which merges these four keys next to `preDevSnapshot`), so a host that
+      // only injects `internals.auditLog` keeps the trail and one dispatch never
+      // produces two events on the same dispatchId.
+      ctx.logger?.warn?.(`easydev role-delegation: ${effortDegrade.degraded.notice}`)
+    }
+
     const reviewDiffSummary = reviewDiff
       ? {
           baseRef: reviewDiff.baseRef,
@@ -756,6 +843,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       model,
       ...(extra?.preDevSnapshot ? { preDevSnapshot: extra.preDevSnapshot } : {}),
       ...(reviewDiffSummary ? { reviewDiff: reviewDiffSummary } : {}),
+      ...(effortDegrade ? { reasoningEffortDegraded: effortDegrade.degraded } : {}),
       ...(role === 'dev'
         ? { nextRequiredStep: 'delegate_review(stage:"dev")' }
         : (role === 'design' ? { nextRequiredStep: 'delegate_review(stage:"design")' } : {})),

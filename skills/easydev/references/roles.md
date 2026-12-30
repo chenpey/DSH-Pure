@@ -12,6 +12,7 @@
 
 - DSH 与 `agy` 子代理均由宿主权限策略隔离：DSH 走角色白名单 `tools.restrict`，`agy` 走 ACP `session/request_permission`（只读角色禁写、shell 仅放行可证明只读白名单命令且 macOS 叠加 OS 只读沙箱，`dev` 限工作区与 `writeSet`/命令审核）；`agy` 推理深度固定 `inherit`（档位见模型 slug）。禁经 `bash` 直启 `agy` CLI；权限与配置细节见 [agy.md](agy.md) 与 [environment.md](environment.md#模型与运行配置)。
 - 7 个配置档与工作流软预算（默认 `defaultDesignRounds: 2` / `defaultReviewRounds: 2`）在插件页配置卡实时热更新，详见 [environment.md](environment.md#模型与运行配置)。
+- **推理档位按模型能力派发**：模型在权威模型目录里未声明所配的 `reasoningEffort`（或目录不可用、且模型是 `-eco` 裁剪变体）时，按默认档位派发（优先模型自带的默认档位，否则省略档位、由宿主沿用适配器默认），并在派发回执与审计记录里留痕（可选字段 `reasoningEffortDegraded`，含 `requested` / `effective` / `reason` / `model`；回执另带一句 `notice` 文案），**不自动切候选**；目录明确声明支持该档位时原样透传，能力未知且非 eco 变体时也原样透传（fail-open）。已保存的档位无需手工改。
 
 ## 角色共性约束
 

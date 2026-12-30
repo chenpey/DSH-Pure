@@ -196,6 +196,52 @@ function normalizeDshCatalog(result) {
   return entries
 }
 
+// Capability queries may only trust the Host's authoritative catalog
+// (`modelController.catalog()`, whose normalization always reflects the live
+// `reasoning.efforts` declaration). Every other source can silently omit
+// capability data, so it must fail open instead of declaring a model
+// "unsupported" and degrading it.
+const AUTHORITATIVE_DSH_CATALOG_SOURCES = new Set(['modelController', 'catalog'])
+const FALLBACK_DSH_CATALOG_SOURCES = new Set(['llm', 'catalog_fallback'])
+
+/**
+ * Narrow capability query: what reasoning efforts does `provider`/`model`
+ * declare? Used by dispatch to drop an unsupported effort BEFORE the Host
+ * rejects it with `UNSUPPORTED_REASONING_EFFORT` (that error is not a failover
+ * class, so one bad effort used to abort the whole dispatch).
+ *
+ * Returns `{ known, source, efforts, defaultEffort }`:
+ *  - `known: true, source: 'catalog'`: the authoritative catalog lists the model;
+ *    `efforts: []` then provably means "declares no reasoning efforts".
+ *  - `known: false, source: 'catalog_fallback'`: only a fallback source
+ *    (`llm` registry / legacy `modelCatalog` shim) was readable — fail open.
+ *  - `known: false, source: 'unknown'`: `inherit`, missing ids, a model the
+ *    authoritative catalog does not list, or an unreadable catalog — fail open.
+ * Never throws: an unusable catalog is just `known: false`.
+ */
+export function resolveDshReasoningSupport({ provider, model, catalog } = {}) {
+  const unknown = source => ({ known: false, source, efforts: [], defaultEffort: null })
+  const providerId = typeof provider === 'string' ? provider.trim() : ''
+  const modelId = typeof model === 'string' ? model.trim() : ''
+  if (!providerId || !modelId || providerId === 'inherit' || modelId === 'inherit') return unknown('unknown')
+  const source = typeof catalog?.source === 'string' ? catalog.source : ''
+  if (!AUTHORITATIVE_DSH_CATALOG_SOURCES.has(source)) {
+    return unknown(FALLBACK_DSH_CATALOG_SOURCES.has(source) ? 'catalog_fallback' : 'unknown')
+  }
+  const models = Array.isArray(catalog?.models) ? catalog.models : []
+  const entry = models.find(candidate => candidate?.provider === providerId && candidate?.model === modelId)
+  if (!entry) return unknown('unknown')
+  const efforts = Array.isArray(entry.reasoningEfforts)
+    ? entry.reasoningEfforts
+      .map(effort => String(effort?.id ?? ''))
+      .filter(id => id.length > 0)
+    : []
+  const defaultEffort = typeof entry.defaultReasoningEffort === 'string' && entry.defaultReasoningEffort !== ''
+    ? entry.defaultReasoningEffort
+    : null
+  return { known: true, source: 'catalog', efforts, defaultEffort }
+}
+
 const DEFAULT_AGY_MODELS_TTL_MS = 30_000
 // Shared default `agy models` cache across `createModelCatalog` instances
 // (root `settings-rpc` + preset-scoped `easydev-service`) so opening the Plugins
@@ -458,6 +504,20 @@ export function createModelCatalog(ctx, internals = {}) {
           error: agy.error ? boundAgyError(agy.error) : null,
         },
       }
+    },
+
+    // Dispatch-time capability lookup (`easydevService` surface, next to
+    // `listModels`) so embedders/tests can stub it through the same service.
+    // Fail-open by construction: a throwing catalog read is `known: false`.
+    async resolveDshReasoningSupport({ provider, model } = {}) {
+      let catalog = null
+      try {
+        catalog = await getDshModelCatalog()
+      } catch (error) {
+        ctx.logger?.warn?.(`easydev service: failed to read DSH model catalog for reasoning support: ${error instanceof Error ? error.message : String(error)}`)
+        return { known: false, source: 'unknown', efforts: [], defaultEffort: null }
+      }
+      return resolveDshReasoningSupport({ provider, model, catalog })
     },
 
     async validateDshModelAllowlist(provider, model) {

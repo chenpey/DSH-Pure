@@ -722,6 +722,65 @@ test('pending-decision closure across persona, skill, roles and dock', () => {
   }
 })
 
+test('question-first response order and action gate across composed rules, persona, skill and triage', () => {
+  // Structural contract only: pin where each rule lives and the invariants it
+  // must keep. Deliberately NO prose-wording substrings (no three-state intent
+  // taxonomy, no "未获明确改动指令" style phrases, no section-ordering lock):
+  // prompt-following quality is not backed by static unit tests, and locking
+  // Chinese sentences makes legitimate rewording fail while proving nothing.
+  const bytes = text => Buffer.byteLength(text, 'utf8')
+  const base = readFileSync(join(ROOT, 'rules', 'base.md'), 'utf8')
+  const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
+  for (const anchor of ['**问句先答**', '禁止零正文直接调工具', '在途任务等待期间收到提问']) {
+    assert.ok(base.includes(anchor), `rules/base.md must carry the response-order invariant (${anchor})`)
+    assert.ok(composed.includes(anchor), `rules/AGENTS.md must be regenerated with the response-order invariant (${anchor})`)
+  }
+  // The global floor rule stays tool-agnostic; tool-level wording belongs to
+  // the always-on persona and the easydev skill references instead.
+  for (const toolName of ['wait_agent', 'delegate_review', 'delegate_dev', 'delegate_research', 'delegate_scout', 'easydev_todo']) {
+    assert.ok(!base.includes(toolName), `rules/base.md must stay tool-agnostic (found ${toolName})`)
+  }
+
+  // Always-on persona: the mid-flight question exception must sit on the same
+  // bullet as the `wait_agent` collection instruction, and stay within budget.
+  const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  const lines = yaml.split('\n')
+  const prefixStart = lines.findIndex(line => line.trimEnd() === '              prefix: |-')
+  const prefixEnd = lines.findIndex((line, index) => index > prefixStart && line.trim() === 'complete: true')
+  assert.ok(prefixStart >= 0 && prefixEnd > prefixStart, 'persona prefix block must stay closed by complete: true')
+  const persona = lines
+    .slice(prefixStart + 1, prefixEnd)
+    .map(line => (line.trim() === '' ? '' : line.slice(16)))
+    .join('\n')
+  assert.ok(bytes(persona) <= 3000, `decoded persona must stay <= 3000 B, got ${bytes(persona)}`)
+  const waitBullet = persona.split('\n').find(line => line.includes('collect it with `wait_agent` until `terminal:true`'))
+  assert.ok(waitBullet, 'persona must keep the wait_agent collection instruction')
+  assert.ok(
+    waitBullet.includes('Answer any mid-flight user question in text before resuming `wait_agent`.'),
+    'persona must answer a mid-flight user question in text before resuming wait_agent, on the same bullet',
+  )
+
+  // Skill entry stays a single dedup pointer; triage.md is the single source
+  // and must state both orthogonal rules (response order + action authorization)
+  // plus the read-only research/scout channels allowed when answering only.
+  const skill = readFileSync(join(ROOT, 'skills', 'easydev', 'SKILL.md'), 'utf8')
+  assert.ok(skill.includes('[意图判定](references/triage.md#意图判定)'), 'SKILL.md must link the triage intent section')
+  const triage = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'triage.md'), 'utf8')
+  assert.ok(triage.includes('## 意图判定'), 'triage.md must document the intent section')
+  const sectionStart = triage.indexOf('## 意图判定')
+  const nextHeading = triage.indexOf('\n## ', sectionStart + 1)
+  const intentSection = triage.slice(sectionStart, nextHeading === -1 ? undefined : nextHeading)
+  for (const rule of ['回应顺序', '行动授权']) {
+    assert.ok(intentSection.includes(rule), `intent section must state the ${rule} rule`)
+  }
+  for (const readOnlyChannel of ['delegate_scout', 'delegate_research']) {
+    assert.ok(
+      intentSection.includes(readOnlyChannel),
+      `intent section must keep the read-only ${readOnlyChannel} channel available when answering only`,
+    )
+  }
+})
+
 test('persona, rules, easydev references and allowlists enforce research-before-design and web tool containment', async () => {
   const { ROLE_TOOL_ALLOWLISTS } = await import('../plugin/role-delegation.js')
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')

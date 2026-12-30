@@ -13,6 +13,8 @@ license: LicenseRef-MITNC-1.1
 
 ## 入口与任务分流
 
+用户消息含提问时，先在可见正文首段直答再调工具（含在途 `wait_agent` 期间）；无具体低风险改动目标则只答不改（细节与判例见 [意图判定](references/triage.md#意图判定)），具体可逆的礼貌请求同轮先答后按下方分流实施。
+
 默认 auto。仅要 `design`/`plan`/`review`/`audit`（只读）或 `demo`（`throwaway`）只交产物，不改代码、不跑全量检查：`design`/`plan`/`demo` 读 [design](references/design.md)，`review`/`audit` 读 [review](references/review.md)（审计加读 [audit](references/audit.md)）。仅要 `debug` 诊断时只读、只交根因/证据/修复建议，读 [debug](references/debug.md#根因排障)；需要修复或重构则按实现任务走 quick/normal/full。
 
 自问四项：**① ≥2 调用方？② 改共享契约且有未改方？③ 缺覆盖该风险面的自动检查（含 UI 交互/视口反馈）？④ 要求独立审查？** 任一成立或涉 [高风险边界](references/triage.md#高风险边界) 读 [分流判定](references/triage.md#分流判定)。涉 ≥2 互斥写模块、≥2 只读调查面或 `normal`/`full` 改 ≥6 文件必读 [并行执行](references/parallel.md#并行执行)；单模块单调查面 `quick` 直走下方核心。

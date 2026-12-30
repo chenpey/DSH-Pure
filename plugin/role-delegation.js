@@ -339,6 +339,12 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
     const val = result.value ?? {}
     const dispatchId = val.runId ?? val.childId ?? val.agentId ?? null
+    // Capability-aware effort degrade travels on the receipt; audit only the
+    // four-key payload (no model-facing `notice`) on this same dispatch event.
+    const degrade = val.reasoningEffortDegraded
+    const reasoningEffortDegraded = degrade && typeof degrade === 'object'
+      ? { requested: degrade.requested, effective: degrade.effective, reason: degrade.reason, model: degrade.model }
+      : null
     getAuditLog()?.recordDispatch?.({
       sessionId,
       dispatchId,
@@ -347,6 +353,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       provider: val.provider ?? provider,
       model: val.model ?? model ?? '',
       ...(preDevSnapshot ? { preDevSnapshot } : {}),
+      ...(reasoningEffortDegraded ? { reasoningEffortDegraded } : {}),
     })
   }
 

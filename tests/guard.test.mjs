@@ -2709,3 +2709,48 @@ test('pure-JS checkCommand rejects env-pipe options, file:// credential URLs, ke
   assert.equal(checkCommand('cat < /dev/null', opts), undefined)
 })
 
+test('dispatch audit events keep the additive reasoningEffortDegraded field on disk, bound its values, and omit the key when absent', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-audit-degrade-'))
+  try {
+    const logPath = join(dir, 'audit.jsonl')
+    const log = createAuditLog({ filePath: logPath, now: () => 1_000_000 })
+    const degraded = {
+      requested: 'high',
+      effective: 'inherit',
+      reason: 'eco_variant_fallback',
+      model: 'magpie/opendesign/kimi-k3.2-flash-eco',
+    }
+    const recorded = log.recordDispatch({
+      sessionId: 'sess-degrade',
+      dispatchId: 'easydev-standalone-review-1',
+      trigger: 'delegation',
+      role: 'standaloneReview',
+      provider: 'magpie',
+      model: 'magpie/opendesign/kimi-k3.2-flash-eco',
+      reasoningEffortDegraded: degraded,
+    })
+    assert.deepEqual({ ...recorded.reasoningEffortDegraded }, degraded, 'ring event keeps all four keys')
+    const plain = log.recordDispatch({ sessionId: 'sess-plain', dispatchId: 'd-plain', role: 'dev', provider: 'magpie', model: 'magpie/x' })
+    assert.equal(Object.hasOwn(plain, 'reasoningEffortDegraded'), false)
+    const nonObject = log.recordDispatch({ sessionId: 'sess-plain-2', dispatchId: 'd-plain-2', role: 'dev', provider: 'magpie', model: 'magpie/x', reasoningEffortDegraded: 'high' })
+    assert.equal(Object.hasOwn(nonObject, 'reasoningEffortDegraded'), false)
+    const long = log.recordDispatch({
+      sessionId: 'sess-long', dispatchId: 'd-long', role: 'dev', provider: 'magpie', model: 'magpie/long',
+      reasoningEffortDegraded: { requested: 'r'.repeat(300), effective: 'e'.repeat(300), reason: 'x'.repeat(300), model: 'm'.repeat(300) },
+    })
+    assert.equal(long.reasoningEffortDegraded.requested.length, 32)
+    assert.equal(long.reasoningEffortDegraded.effective.length, 32)
+    assert.equal(long.reasoningEffortDegraded.reason.length, 40)
+    assert.equal(long.reasoningEffortDegraded.model.length, 200)
+    const events = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const onDisk = events.find(event => event.dispatchId === 'easydev-standalone-review-1')
+    assert.equal(onDisk.kind, 'dispatch')
+    assert.deepEqual(Object.keys(onDisk.reasoningEffortDegraded).sort(), ['effective', 'model', 'reason', 'requested'])
+    assert.deepEqual(onDisk.reasoningEffortDegraded, degraded)
+    assert.equal(Object.hasOwn(events.find(event => event.dispatchId === 'd-plain'), 'reasoningEffortDegraded'), false)
+    assert.equal(events.filter(event => Object.hasOwn(event, 'reasoningEffortDegraded')).length, 2, 'only degraded dispatches carry the field')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+

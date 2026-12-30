@@ -5260,3 +5260,254 @@ test('DSH empty-reply recovery: a notice queued while wait_agent drains survives
   assert.ok(secondNotice, 'a settlement queued during drain must survive for the next wait_agent')
   assert.match(secondNotice.text, /scout-n2/u)
 })
+
+// --- Capability-aware reasoning-effort degrade -------------------------------
+
+const EFFORT_STUBS = {
+  // Authoritative catalog entry that declares NO reasoning efforts at all: the
+  // exact shape that used to fail with UNSUPPORTED_REASONING_EFFORT.
+  'magpie/opendesign/kimi-k3.2-flash-eco': { known: true, source: 'catalog', efforts: [], defaultEffort: null },
+  // Declares `high` (and others) -> the configured effort must pass through.
+  'magpie/opendesign/kimi-k3.2-flash': { known: true, source: 'catalog', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high' },
+  // Declares efforts, but not the configured one; carries a legal default hint.
+  'magpie/opendesign/kimi-k2-default': { known: true, source: 'catalog', efforts: ['low', 'medium'], defaultEffort: 'medium' },
+  // Catalog unavailable/fallback: capability unknown (fail-open).
+  'magpie/opendesign/kimi-k2-unknown': { known: false, source: 'unknown', efforts: [], defaultEffort: null },
+}
+
+function effortHarnessConfig(standaloneReview, review, scout, research) {
+  return normalizeEasyDevConfig({
+    roles: {
+      standaloneReview: { provider: 'magpie', model: standaloneReview, reasoningEffort: 'high' },
+      review: { provider: 'magpie', model: review, reasoningEffort: 'high' },
+      scout: { provider: 'magpie', model: scout, reasoningEffort: 'high' },
+      research: { provider: 'magpie', model: research, reasoningEffort: 'high' },
+    },
+  })
+}
+
+test('dispatch degrades reasoningEffort only when the authoritative catalog proves the model lacks it', async () => {
+  const starts = []
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash' },
+      { provider: 'magpie', model: 'opendesign/kimi-k2-unknown' },
+      { provider: 'magpie', model: 'opendesign/kimi-k2-default' },
+    ],
+    startActivation: async opts => {
+      starts.push(opts)
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const auditEvents = []
+  const auditLog = {
+    recordDispatch: raw => { auditEvents.push({ kind: 'dispatch', ...raw }) },
+    recordRouting: raw => { auditEvents.push({ kind: 'routing', ...raw }) },
+    recordGuard: () => {},
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    auditLog,
+    captureReviewDiffSnapshot: async () => null,
+    easydevServiceOverrides: {
+      resolveDshReasoningSupport: async ({ provider, model }) => (
+        EFFORT_STUBS[`${provider}/${model}`] ?? { known: false, source: 'unknown', efforts: [], defaultEffort: null }
+      ),
+    },
+    config: effortHarnessConfig(
+      'opendesign/kimi-k3.2-flash-eco',
+      'opendesign/kimi-k3.2-flash',
+      'opendesign/kimi-k2-unknown',
+      'opendesign/kimi-k2-default',
+    ),
+  })
+  const agent = { id: 'parent-effort', session: { id: 'parent-effort', header: { cwd: process.cwd() }, events: [] } }
+
+  // 1. Authoritative catalog declares no efforts -> the configured effort is dropped
+  //    (omitted => Host inherits the adapter default) and the degrade is traced.
+  const missing = await delegation.dispatchRole(agent, 'review', { prompt: 'independent review' })
+  assert.equal(missing.isError, false, JSON.stringify(missing.error ?? {}))
+  assert.deepEqual(starts[0].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' })
+  assert.equal(Object.hasOwn(starts[0].agentOptions, 'reasoningEffort'), false, 'no reasoningEffort may reach a model that declares none')
+  assert.equal(missing.value.reasoningEffortDegraded.requested, 'high')
+  assert.equal(missing.value.reasoningEffortDegraded.effective, 'inherit')
+  assert.equal(missing.value.reasoningEffortDegraded.reason, 'catalog_no_efforts')
+  assert.equal(missing.value.reasoningEffortDegraded.model, 'magpie/opendesign/kimi-k3.2-flash-eco')
+  assert.match(missing.value.reasoningEffortDegraded.notice, /未声明推理档位/u)
+  assert.match(missing.value.reasoningEffortDegraded.notice, /未自动切候选/u)
+  const degradedAudit = auditEvents.filter(event => event.reasoningEffortDegraded)
+  assert.equal(degradedAudit.length, 1, 'the degrade must land in the audit log exactly once')
+  assert.deepEqual(
+    { ...degradedAudit[0].reasoningEffortDegraded },
+    { requested: 'high', effective: 'inherit', reason: 'catalog_no_efforts', model: 'magpie/opendesign/kimi-k3.2-flash-eco' },
+  )
+  assert.equal(degradedAudit[0].dispatchId, missing.value.childId)
+  assert.equal(degradedAudit[0].role, 'standaloneReview')
+  // Single-event regression: one dispatch must produce exactly ONE `dispatch`
+  // event on its dispatchId. The harness mounts the SAME `auditLog` object as
+  // the ctx `easydevAuditLog` service and as `internals.auditLog`, so
+  // `getAuditLog()` resolves the internals injection — but the duplicate used to
+  // come from the provider's own `getService(ctx, 'easydevAuditLog').recordDispatch`
+  // call. Both paths append to `auditEvents`, so a second write is caught here.
+  const missingDispatchEvents = auditEvents.filter(event => event.kind === 'dispatch' && event.dispatchId === missing.value.childId)
+  assert.equal(missingDispatchEvents.length, 1, 'a degraded dispatch must emit exactly one dispatch event')
+  assert.deepEqual(
+    Object.keys(missingDispatchEvents[0].reasoningEffortDegraded).sort(),
+    ['effective', 'model', 'reason', 'requested'],
+    'the audit event carries the four-key degrade payload (no notice)',
+  )
+
+  // 2. The model declares `high` -> pass through verbatim, never a silent downgrade.
+  const declared = await delegation.dispatchRole(agent, 'review', { prompt: 'code review', stage: 'dev' })
+  assert.equal(declared.isError, false, JSON.stringify(declared.error ?? {}))
+  assert.deepEqual(starts[1].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', reasoningEffort: 'high' })
+  assert.equal(Object.hasOwn(declared.value, 'reasoningEffortDegraded'), false)
+  // Negative: a non-degraded dispatch must not grow the audit key at all.
+  const declaredDispatchEvents = auditEvents.filter(event => event.kind === 'dispatch' && event.dispatchId === declared.value.childId)
+  assert.equal(declaredDispatchEvents.length, 1)
+  assert.equal(Object.hasOwn(declaredDispatchEvents[0], 'reasoningEffortDegraded'), false)
+
+  // 3. Unknown capability (catalog unavailable or a fallback source) -> fail open.
+  const unknown = await delegation.dispatchRole(agent, 'scout', { prompt: 'scan repo' })
+  assert.equal(unknown.isError, false, JSON.stringify(unknown.error ?? {}))
+  assert.deepEqual(starts[2].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k2-unknown', reasoningEffort: 'high' })
+  assert.equal(Object.hasOwn(unknown.value, 'reasoningEffortDegraded'), false)
+
+  // 4. Declared efforts without the configured one -> use the model's legal default.
+  const defaulted = await delegation.dispatchRole(agent, 'research', { prompt: 'research topic' })
+  assert.equal(defaulted.isError, false, JSON.stringify(defaulted.error ?? {}))
+  assert.deepEqual(starts[3].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k2-default', reasoningEffort: 'medium' })
+  assert.equal(defaulted.value.reasoningEffortDegraded.effective, 'medium')
+  assert.equal(defaulted.value.reasoningEffortDegraded.reason, 'catalog_missing_efforts')
+})
+
+test('a degraded dev dispatch merges reasoningEffortDegraded and preDevSnapshot into the single dispatch event', async () => {
+  const snapshot = { kind: 'head', ref: '0123456789abcdef0123456789abcdef01234567', head: '0123456789abcdef0123456789abcdef01234567', dirty: true }
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }],
+    startActivation: async opts => ({ childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }),
+  }
+  const auditEvents = []
+  const auditLog = {
+    recordDispatch: raw => { auditEvents.push({ kind: 'dispatch', ...raw }) },
+    recordRouting: raw => { auditEvents.push({ kind: 'routing', ...raw }) },
+    recordGuard: () => {},
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    auditLog,
+    capturePreDevSnapshot: async () => snapshot,
+    easydevServiceOverrides: {
+      resolveDshReasoningSupport: async () => ({ known: true, source: 'catalog', efforts: [], defaultEffort: null }),
+    },
+    config: normalizeEasyDevConfig({
+      roles: { dev: { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco', reasoningEffort: 'high' } },
+    }),
+  })
+  const agent = { id: 'parent-effort-dev', session: { id: 'parent-effort-dev', header: { cwd: process.cwd() }, events: [] } }
+
+  const res = await delegation.dispatchRole(agent, 'dev', { prompt: 'implement the change' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  const events = auditEvents.filter(event => event.kind === 'dispatch' && event.dispatchId === res.value.childId)
+  assert.equal(events.length, 1, 'degrade and preDevSnapshot must share ONE dispatch event, not two rows')
+  assert.deepEqual(events[0].preDevSnapshot, snapshot)
+  assert.deepEqual(
+    { ...events[0].reasoningEffortDegraded },
+    { requested: 'high', effective: 'inherit', reason: 'catalog_no_efforts', model: 'magpie/opendesign/kimi-k3.2-flash-eco' },
+  )
+  assert.equal(Object.hasOwn(events[0].reasoningEffortDegraded, 'notice'), false)
+})
+
+test('a catalog defaultEffort the model does not declare itself falls back to inherit', async () => {
+  const starts = []
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'opendesign/kimi-k2-bad-default' }],
+    startActivation: async opts => {
+      starts.push(opts)
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const auditEvents = []
+  const auditLog = {
+    recordDispatch: raw => { auditEvents.push({ kind: 'dispatch', ...raw }) },
+    recordRouting: raw => { auditEvents.push({ kind: 'routing', ...raw }) },
+    recordGuard: () => {},
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    auditLog,
+    easydevServiceOverrides: {
+      // Self-contradictory catalog entry: `max` is a legal effort name, but this
+      // model only declares `low`/`medium`.
+      resolveDshReasoningSupport: async () => ({ known: true, source: 'catalog', efforts: ['low', 'medium'], defaultEffort: 'max' }),
+    },
+    config: normalizeEasyDevConfig({
+      roles: { research: { provider: 'magpie', model: 'opendesign/kimi-k2-bad-default', reasoningEffort: 'high' } },
+    }),
+  })
+  const agent = { id: 'parent-effort-bad-default', session: { id: 'parent-effort-bad-default', header: { cwd: process.cwd() }, events: [] } }
+
+  const res = await delegation.dispatchRole(agent, 'research', { prompt: 'research topic' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  assert.equal(res.value.reasoningEffortDegraded.effective, 'inherit')
+  assert.equal(Object.hasOwn(starts[0].agentOptions, 'reasoningEffort'), false, 'an undeclared defaultEffort must never reach the Host')
+  const events = auditEvents.filter(event => event.kind === 'dispatch' && event.dispatchId === res.value.childId)
+  assert.equal(events.length, 1)
+  assert.equal(events[0].reasoningEffortDegraded.effective, 'inherit')
+  assert.equal(events[0].reasoningEffortDegraded.reason, 'catalog_missing_efforts')
+})
+
+test('an eco variant drops reasoningEffort when capability is unknown, unless the catalog declares the effort', async () => {
+  const starts = []
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco-1214' },
+    ],
+    startActivation: async opts => {
+      starts.push(opts)
+      return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+    },
+  }
+  const auditEvents = []
+  const auditLog = {
+    recordDispatch: raw => { auditEvents.push({ kind: 'dispatch', ...raw }) },
+    recordRouting: raw => { auditEvents.push({ kind: 'routing', ...raw }) },
+    recordGuard: () => {},
+  }
+  const { delegation } = makeHarness({
+    subagents,
+    auditLog,
+    captureReviewDiffSnapshot: async () => null,
+    easydevServiceOverrides: {
+      // Capability unknown for the plain eco variant; the dated eco variant is
+      // explicitly declared to support `high`.
+      resolveDshReasoningSupport: async ({ model }) => (model === 'opendesign/kimi-k3.2-flash-eco-1214'
+        ? { known: true, source: 'catalog', efforts: ['medium', 'high', 'xhigh'], defaultEffort: 'high' }
+        : { known: false, source: 'catalog_fallback', efforts: [], defaultEffort: null }),
+    },
+    config: normalizeEasyDevConfig({
+      roles: {
+        design: { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco', reasoningEffort: 'high' },
+        designReview: { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco-1214', reasoningEffort: 'high' },
+      },
+    }),
+  })
+  const agent = { id: 'parent-eco', session: { id: 'parent-eco', header: { cwd: process.cwd() }, events: [] } }
+
+  // Capability unknown + eco naming -> fallback heuristic drops the effort.
+  const eco = await delegation.dispatchRole(agent, 'design', { prompt: 'design the change' })
+  assert.equal(eco.isError, false, JSON.stringify(eco.error ?? {}))
+  assert.deepEqual(starts[0].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' })
+  assert.equal(Object.hasOwn(starts[0].agentOptions, 'reasoningEffort'), false)
+  assert.equal(eco.value.reasoningEffortDegraded.reason, 'eco_variant_fallback')
+  assert.equal(eco.value.reasoningEffortDegraded.effective, 'inherit')
+  assert.equal(auditEvents.filter(event => event.reasoningEffortDegraded).length, 1)
+
+  // A positive catalog signal always wins: an eco model that declares `high` keeps it.
+  const declaredEco = await delegation.dispatchRole(agent, 'review', { prompt: 'design review', stage: 'design' })
+  assert.equal(declaredEco.isError, false, JSON.stringify(declaredEco.error ?? {}))
+  assert.deepEqual(starts[1].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco-1214', reasoningEffort: 'high' })
+  assert.equal(Object.hasOwn(declaredEco.value, 'reasoningEffortDegraded'), false)
+})

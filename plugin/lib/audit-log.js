@@ -6,7 +6,8 @@
  * or secret values:
  *  - `guard`:    `{ ts, kind: 'guard', sessionId, dispatchId?, trigger?, tool, action, ruleId, summary }`
  *  - `routing`:  `{ ts, kind: 'routing', sessionId, dispatchId?, trigger?, role, logicalModel, attempts, resolved, failoverCount, totalLatencyMs, status }`
- *  - `dispatch`: `{ ts, kind: 'dispatch', sessionId, dispatchId, trigger, role, provider, model, preDevSnapshot? }`
+ *  - `dispatch`: `{ ts, kind: 'dispatch', sessionId, dispatchId, trigger, role, provider, model, reasoningEffortDegraded?, preDevSnapshot? }`
+ *    where `reasoningEffortDegraded` is `{ requested, effective, reason, model }` (bounded lengths)
  *
  * Keeps an in-memory ring buffer (default 200 events) for zero-IO inspection
  * and optionally appends to a rotated JSONL file on disk (best-effort: disk
@@ -108,6 +109,14 @@ function sanitizeRoutingEvent(raw, nowMs) {
 
 function sanitizeDispatchEvent(raw, nowMs) {
   const preDevSnapshot = sanitizeSnapshot(raw?.preDevSnapshot)
+  const degraded = raw?.reasoningEffortDegraded && typeof raw.reasoningEffortDegraded === 'object'
+    ? {
+        requested: String(raw.reasoningEffortDegraded.requested).slice(0, 32),
+        effective: String(raw.reasoningEffortDegraded.effective).slice(0, 32),
+        reason: String(raw.reasoningEffortDegraded.reason).slice(0, 40),
+        model: String(raw.reasoningEffortDegraded.model).slice(0, 200),
+      }
+    : null
   return {
     ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
     kind: 'dispatch',
@@ -117,6 +126,7 @@ function sanitizeDispatchEvent(raw, nowMs) {
     role: typeof raw?.role === 'string' ? raw.role : 'unknown',
     provider: typeof raw?.provider === 'string' ? raw.provider : 'unknown',
     model: typeof raw?.model === 'string' ? raw.model : '',
+    ...(degraded ? { reasoningEffortDegraded: degraded } : {}),
     ...(preDevSnapshot ? { preDevSnapshot } : {}),
   }
 }

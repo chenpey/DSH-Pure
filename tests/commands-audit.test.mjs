@@ -830,3 +830,70 @@ test('easydev-models still returns the catalog when persisting the agy cache fai
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('resolveDshReasoningSupport answers from the authoritative catalog and fails open on fallback sources', async () => {
+  const services = new Map([
+    ['storage', createMemoryStorage()],
+    ['modelController', {
+      catalog: async () => ({
+        groups: [{
+          id: 'magpie',
+          name: 'Magpie',
+          models: [
+            { id: 'opendesign/kimi-k3.2-flash-eco', name: 'Kimi K3.2 Flash Eco' },
+            {
+              id: 'opendesign/kimi-k3.2-flash',
+              name: 'Kimi K3.2 Flash',
+              reasoning: {
+                efforts: [{ id: 'off', name: 'Off' }, { id: 'low', name: 'Low' }, { id: 'high', name: 'High' }],
+                defaultEffort: 'high',
+              },
+            },
+          ],
+        }],
+      }),
+    }],
+  ])
+  const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
+  applyConfig(ctx, DEFAULT_CONFIG)
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+
+  // Authoritative catalog entry without any declared effort -> provably "no reasoning efforts".
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }),
+    { known: true, source: 'catalog', efforts: [], defaultEffort: null },
+  )
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash' }),
+    { known: true, source: 'catalog', efforts: ['low', 'high'], defaultEffort: 'high' },
+  )
+  // Parent inheritance and models the catalog does not list are never judged unsupported.
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'inherit', model: 'inherit' }),
+    { known: false, source: 'unknown', efforts: [], defaultEffort: null },
+  )
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'magpie', model: 'opendesign/not-in-catalog' }),
+    { known: false, source: 'unknown', efforts: [], defaultEffort: null },
+  )
+
+  // A fallback source (legacy modelCatalog shim) can omit capability data: fail open.
+  services.delete('modelController')
+  services.set('modelCatalog', { list: async () => [{ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }] })
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }),
+    { known: false, source: 'catalog_fallback', efforts: [], defaultEffort: null },
+  )
+
+  // No catalog at all, and a throwing catalog, both stay "unknown" instead of "unsupported".
+  services.delete('modelCatalog')
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }),
+    { known: false, source: 'unknown', efforts: [], defaultEffort: null },
+  )
+  services.set('modelController', { catalog: async () => { throw new Error('boom') } })
+  assert.deepEqual(
+    await svc.resolveDshReasoningSupport({ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }),
+    { known: false, source: 'unknown', efforts: [], defaultEffort: null },
+  )
+})
