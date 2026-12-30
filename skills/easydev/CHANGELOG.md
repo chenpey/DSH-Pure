@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.9 更新说明（2026-12-30）
+
+按小版本（修订）升级：`@local/easydev` 0.44.8→0.44.9。仅加固更新检查缓存的并发失效语义，RPC 接口、客户端、工具集、配置 schema、规则与权限面均不变，`client/bundle.js` 无需重建。
+
+- **缓存失效防在途回填（`plugin/lib/update-check.js`）**：`createUpdateChecker()` 新增 `generation` 计数——`check()` 在 `await probe()` 前捕获 `startedAt = generation`，仅当 `startedAt === generation` 才写缓存；`invalidate()` 改为 `generation += 1; cached = null`。`update/run` 结束后（`plugin/settings-rpc.js` `finally` 调 `invalidate()`），更新前已发出、仍在等待 GitHub manifest 的在途 `update/check`（成功/失败/超时）不再把更新前答案写回缓存再撑 1 分钟 TTL；`{ refresh: true }` 与缓存命中语义不变。
+- **测试（红→绿）**：`tests/update-check.test.mjs` 新增 `invalidate() keeps an in-flight check from re-caching its pre-update answer`（挂起首个 manifest 响应，更新磁盘版本并 `invalidate()` 后再放行，断言在途结果未被缓存、下一次 `check()` 重新取到 `installed` 新版本与 `restartRequired: true`）；临时移除 `generation` 守卫该用例失败（`fetches` 1≠2），恢复后通过。`npm test` 593/593 通过。
+- **文档 / 版本**：`SpecDesign.md` 在「`update/run` 完成/失败后使 checker 缓存失效」处补充 generation 作废语义；`package.json`（0.44.8→0.44.9）、`package-lock.json`（顶层与 `packages[""]`）、`README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.44.8 更新说明（2026-12-30）
 
 空发版（修订号 +1）：`@local/easydev` 0.44.7→0.44.8。无代码、RPC、工具集、配置 schema、规则与权限面变化，`client/bundle.js` 无需重建；仅刷新版本串以便经由页面「直接更新」拉取。

@@ -192,6 +192,42 @@ test('update checks reuse the cached answer inside the default 60-second TTL and
   assert.equal(calls.length, 3, 'refresh bypasses the cache')
 })
 
+test('invalidate() keeps an in-flight check from re-caching its pre-update answer', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  let clock = 1_000
+  let installed = '0.44.3'
+  let releaseFetch
+  let fetches = 0
+  const fetch = async () => {
+    fetches += 1
+    if (fetches === 1) return new Promise((resolve) => { releaseFetch = () => resolve(manifestResponse('0.44.4')) })
+    return manifestResponse('0.44.4')
+  }
+  const checker = createUpdateChecker({
+    fetch,
+    now: () => clock,
+    readLocalVersion: () => '0.44.3',
+    readInstalledVersion: () => installed,
+  })
+
+  // A card mount probes the pre-update disk; pnpm finishes the update while
+  // that probe's manifest fetch is still pending.
+  const inFlight = checker.check()
+  installed = '0.44.4'
+  checker.invalidate()
+  releaseFetch()
+  const stale = await inFlight
+  assert.equal(stale.installed, '0.44.3')
+
+  clock += 1_000
+  const fresh = await checker.check()
+  assert.equal(fetches, 2, 'the stale in-flight answer must not have been cached')
+  assert.equal(fresh.current, '0.44.3')
+  assert.equal(fresh.installed, '0.44.4')
+  assert.equal(fresh.restartRequired, true)
+  assert.equal(fresh.hasUpdate, false)
+})
+
 test('the default 60-second TTL also caches failed answers, for both manifest and network failures', async () => {
   const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
   const failures = [

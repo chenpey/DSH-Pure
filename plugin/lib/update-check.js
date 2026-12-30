@@ -121,7 +121,9 @@ function shortMessage(error) {
  * Both successful and failed answers are cached on this instance for `ttlMs`, so
  * a briefly offline Host neither re-asks GitHub on every card mount nor loses
  * the cached "no update" answer (or its `installed`/`restartRequired` frame);
- * `{ refresh: true }` bypasses and rewrites it.
+ * `{ refresh: true }` bypasses and rewrites it. `invalidate()` drops the cached
+ * answer after an in-place update, and a check already in flight at that moment
+ * never caches its pre-update answer.
  */
 export function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS
@@ -131,6 +133,9 @@ export function createUpdateChecker(internals = {}) {
   const readLocalVersion = internals.readLocalVersion ?? defaultReadLocalVersion
   const readInstalledVersion = internals.readInstalledVersion ?? (() => '')
   let cached = null
+  // Bumped by invalidate(): a probe that started before the bump must not write
+  // its pre-update answer into the cache after the update finished.
+  let generation = 0
 
   const probe = async checkedAt => {
     let current = ''
@@ -191,12 +196,14 @@ export function createUpdateChecker(internals = {}) {
     async check(options = {}) {
       const checkedAt = now()
       if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached
+      const startedAt = generation
       const result = await probe(checkedAt)
-      cached = result
+      if (startedAt === generation) cached = result
       return result
     },
     /** Drop the cached comparison after an in-page update so the next check re-reads the installed version. */
     invalidate() {
+      generation += 1
       cached = null
     },
   }
