@@ -1587,6 +1587,22 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls', BypassSandbox: true } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'rm -rf src' } }).action, 'deny')
+  assert.equal(policy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category, 'fetch_denied', 'only the research role may fetch')
+
+  // agy research is the networked read-only role: fetch allowed, writes still denied.
+  const research = makeAgyClientFactory()
+  const researchHarness = makeHarness({
+    agyClientFactory: research.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { research: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => researchHarness.delegation.abortAgyRuns())
+  const researchRes = await researchHarness.delegation.dispatchRole(agent, 'research', { prompt: 'Survey ACP clients' })
+  assert.equal(researchRes.isError, false, JSON.stringify(researchRes.error ?? {}))
+  const researchPolicy = research.factoryOpts[0].permissionPolicy
+  assert.equal(researchPolicy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).action, 'allow')
+  assert.equal(researchPolicy({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
 
   const rec = await store.getAgyRun(res.value.runId)
   assert.equal(rec.status, 'running')

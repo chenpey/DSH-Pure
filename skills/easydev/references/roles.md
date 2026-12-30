@@ -8,7 +8,7 @@
 | designer（设计） | `delegate_design`（`roles.design`） | `agy` / DSH 子代理（默认 `inherit`） | 见下方「设计角色」 |
 | developer（开发） | `delegate_dev`（`roles.dev`） | DSH 子代理 / `agy`（默认 `inherit`） | 见下方「开发角色」 |
 | reviewer（审查） | `delegate_review`（按工作流阶段而非对象类型路由，支持可选 `cwd`/`baseRef`；若会话根目录为多仓父目录而非 Git 仓库，需显式传 `cwd` 指定目标子仓库）：`stage: "design"` → `roles.designReview`（设计审）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前审，含初审、阶段增量与终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查：如审已有 diff/PR/存量代码、本会话未改动代码，或用户明确要求走独立审查） | `agy` / DSH 子代理（默认 `inherit`） | [review-bar.md](review-bar.md)（DSH 路径含只读无 shell 工具 `easydev_git_read`；非设计审自动附带脱敏 Git Diff 快照） |
-| researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 `inherit`；需 `web_search`/`web_fetch` 时用 DSH 路径） | 只读联网调研 |
+| researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 `inherit`；两条路径均支持只读联网） | 只读联网调研 |
 
 - DSH 与 `agy` 子代理均由宿主权限策略隔离：DSH 走角色白名单 `tools.restrict`，`agy` 走 ACP `session/request_permission`（只读角色禁写、shell 仅放行可证明只读白名单命令且 macOS 叠加 OS 只读沙箱，`dev` 限工作区与 `writeSet`/命令审核）；`agy` 推理深度固定 `inherit`（档位见模型 slug）。禁经 `bash` 直启 `agy` CLI；权限与配置细节见 [agy.md](agy.md) 与 [environment.md](environment.md#模型与运行配置)。
 - 7 个配置档与工作流软预算（默认 `defaultDesignRounds: 2` / `defaultReviewRounds: 2`）在插件页配置卡保存后对后续派发生效，详见 [environment.md](environment.md#模型与运行配置)。
@@ -42,7 +42,7 @@
 - 先读约定、目标、直接调用方、测试与冻结设计顶部《冻结施工规格》（忽略文末「已排除备选方案」附录），核 Git 基线/改动；读/测/范围遵 `AGENTS.md` §1/§2/§6。有冻结设计或限定写集时，主代理应向 `delegate_dev` 传入 `specRef` 与 `writeSet`。
 - 按冻结设计 `change_manifest`（精确路径、必复用符号与签名）、`non_goals` 与 `AGENTS.md` §5 做最小完整改动，同步调用方与文档；刻意简化留 `shortcut: <上限>, <升级条件>` 注释。
 - **写集契约（单一来源）**：`writeSet` 条目为工作区相对的文件或目录路径；目录条目按子树生效（DSH 与 `agy` 两强制点一致），授权其下全部文件含新建文件。仅 `writeSet` 内路径可由 `write`/`edit`（及 `agy` 编辑类工具）创建、修改或删除；未列入路径（含前置只读锁定的红测文件与相邻模块）只读禁改。`change_manifest` 所述新增/修改文件（含需修改的测试文件）须全部纳入；前置红测排除在外，若红测与可写文件同目录，`writeSet` 必须逐文件列出而非目录条目；红测依赖未创建导出符号时可再将该测试文件纳入，并受 `test_plan.budget` 与 `do_not_test` 约束。`bash` 写入仍是提示词软约束，停写后由主代理核 `git diff` 兜底。限定写集下 `write`/`edit` 写不了 `/tmp` 与未列入路径——一次性临时探针走 `bash` 并清理，或请主代理把工作区内 `.tmp-*`/`scratch/` 路径纳入 `writeSet`。
-- **严守单一校验边界（`validation_boundary`）与闭合 E2E 测试计划（`test_plan`）**：`0/负/limit±1` 与常见错误分支**仅在上游未校验的真实外部输入/用户配置入口核验**；内部已校验信任区信任上游不变量，**严禁叠加重复类型/空值防御、吞错 `try/catch` 及配套白盒防御单测**。前置红测文件未入 `writeSet` 时严禁修改红测断言；自行写测时严格遵守 `test_plan.budget` 配额、真实公开/集成入口与 `do_not_test` 禁测清单。
+- **严守单一校验边界（`validation_boundary`）与闭合 E2E 测试计划（`test_plan`）**：具体校验边界与 E2E 反膨胀禁令遵 [engineering.md](engineering.md#最小充分实现与质量) 与 [测试硬约束](engineering.md#测试硬约束与选择)；前置红测文件未入 `writeSet` 时严禁修改红测断言，自行写测严格遵守 `test_plan.budget`、真实公开/集成入口与 `do_not_test` 清单。
 - 用仓库脚本验证，阻塞设硬超时，记命令、退出码、关键输出与版本；建树片仅报片内验证（轻量隔离禁构建/测试），[整仓检查](engineering.md#验证调度与证据)由主代理停写后协调。
 - 权限被拒不绕过；不提交/推送/改索引、不触生产数据；写集按上方契约，越界立即停写回报；修复上限遵 `AGENTS.md` §1，到限即停。
 - 范围外不动，不擅改设计；遇规格未定义输入形态或仓库现状与设计前提冲突立即停写报主代理。送审前核未改调用方（`verify_only`）、真实外部边界、对外入口 E2E 测试与文档校准，成组修完一次送审。

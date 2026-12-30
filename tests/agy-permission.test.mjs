@@ -180,6 +180,16 @@ test('fetch and unknown kinds fail closed', t => {
   assert.equal(policy({}).action, 'deny')
 })
 
+test('fetch is allowed only when canFetch is granted, and bypass requests stay denied', t => {
+  const { ws } = makeSandbox(t)
+  const research = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false, canFetch: true })
+  assert.equal(research({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).action, 'allow')
+  assert.equal(research({ kind: 'fetch', rawInput: { Url: 'https://example.com', BypassSandbox: true } }).category, 'bypass_sandbox')
+  assert.equal(research({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
+  const readonly = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false })
+  assert.equal(readonly({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category, 'fetch_denied')
+})
+
 test('isReadOnlyShellCommand allowlist, metacharacters, flags, git subcommands and cwd path constraints (F6)', t => {
   const { ws } = makeSandbox(t)
   const allowCases = [

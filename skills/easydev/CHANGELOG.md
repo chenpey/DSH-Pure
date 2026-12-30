@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.45.0 更新说明（2026-12-30）
+
+按中版本升级：`@local/easydev` 0.44.9→0.45.0。新增 `agy` 路径调研角色只读联网能力（`research` 放行 ACP `fetch`，其余角色仍 fail-closed 拒绝），并将 `agy` 同会话追问的不可信数据围栏提示改为独立 `agy:followup:begin/end` 口径；工具集、配置 schema、RPC 契约不变，`client/bundle.js` 无需重建。
+
+- **`agy` 调研路径只读联网（`plugin/lib/agy-permission.js`、`plugin/lib/agy-subagent-provider.js`）**：`buildAgyPermissionPolicy` 新增 `canFetch`（默认 `false`，缺省维持原 fail-closed 拒绝）；`roleCapabilities` 由角色工具白名单推导 `canFetch = allowlist.includes('web_fetch')`（仅 `research` 为 `true`）并注入 `permissionPolicyFor`。`kind === 'fetch'` 仅在 `canFetch === true` 时放行，其余角色仍返回 `fetch_denied`；带 `BypassSandbox` 的 fetch 仍被拦截，`research` 的写/删除/移动与只读 shell 白名单约束不变。`agy` 内置 `search_web` 不请求权限（实测 `kind` 为 `search`、无 `Path`），本分支只裁决 URL `fetch`；`delegate_research` 的 DSH 与 `agy` 两条路径均支持只读联网。
+- **追问围栏提示校正（`plugin/lib/role-prompt.js`、`plugin/lib/prompts/common-prompt.md`）**：`composeAgyFollowUp` 改用独立 `FOLLOWUP_GUIDANCE`，按本轮 nonce 指明 `agy:followup:begin` / `agy:followup:end` 围栏（不再复用 brief 的 `agy:brief:begin/end` 指引）；`common-prompt.md` 同步说明首轮 brief 与续轮 follow-up 各自的围栏标记与本轮 nonce，围栏内仍一律视为不可信数据。仅影响模板角色（`design` / `review*`）的追问轮提示词，追问正文、角色模板与输出 schema 不变。
+- **规则文档校准（`skills/easydev/references/{agy,design,roles,review-bar,triage}.md`、`skills/easyresearch/SKILL.md`、`SpecDesign.md`）**：`agy.md` / `roles.md` / `easyresearch/SKILL.md` / `SpecDesign.md` 同步 `research` 的只读联网口径；`triage.md` 与 `AGENTS.md` §1「问句先答」及「任务明确直接做」对齐并精简；`design.md` / `review-bar.md` 统一 `[建议]` 以 P3 口径输出；`roles.md` 的校验边界与 E2E 测试改为引用 `engineering.md`。
+- **测试**：`tests/agy-permission.test.mjs` 新增 fetch 仅 `canFetch` 放行、`BypassSandbox` 仍拒绝、未授权与只读编辑仍拒绝；`tests/role-delegation.test.mjs` 新增 agy 调研派发放行 fetch 且禁写、非调研角色 fetch 仍 `fetch_denied`。`npm test` 594/594 通过、`npm run check:client` 通过。
+- **文档 / 版本**：`SpecDesign.md` 校正 `agy` 权限策略中 `fetch` 仅 `research` 放行的口径；`package.json`（0.44.9→0.45.0）、`package-lock.json`（顶层与 `packages[""]`）、`README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.44.9 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.8→0.44.9。仅加固更新检查缓存的并发失效语义，RPC 接口、客户端、工具集、配置 schema、规则与权限面均不变，`client/bundle.js` 无需重建。

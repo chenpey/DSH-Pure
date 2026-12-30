@@ -12,8 +12,8 @@ license: LicenseRef-MITNC-1.1
 
 ## EasyDev 委派规则
 
-- 主会话不直接挂载通用 `subagent` 与 `web_search`/`web_fetch`；全部联网调研与独立核查轨均通过 **`delegate_research`** 派发（`delivery: "parent"` 立即返回 `{childId, name, role, runner}`，完成结果由 DSH completion notice 异步投递，必要时用 `wait_agent` / `send_message` / `interrupt_agent` 协调）。
-- `delegate_research` 子代理被 `tools.restrict` 硬裁剪为只读联网面（`read`, `read_image`, `glob`, `grep`, `web_search`, `web_fetch`，无写、无 `bash`），仅回传压缩后的 `claim | 来源URL | 原文摘录/数值 | 置信度` 证据表、覆盖范围与缺口，由主代理综合并落盘。
+- 主会话不直接挂载通用 `subagent` 与 `web_search`/`web_fetch`；全部联网调研与独立核查轨均通过 **`delegate_research`** 派发（DSH 路径以 `delivery: "parent"` 立即返回 `{childId, agentId, name, role, runner}`，完成结果由 completion notice 异步投递；`agy` 路径返回 `{runId, agentId, name?, provider: "agy", ...}`；统一通过 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 协调）。
+- `delegate_research` 两条路径均具备只读联网能力：DSH 路径由 `tools.restrict` 裁剪为只读联网面（`read`, `read_image`, `glob`, `grep`, `web_search`, `web_fetch`，无写、无 `bash`）；`agy` 路径由 ACP 权限策略放行只读联网搜索与 `fetch`（仍禁写、禁越权 shell）。各轨仅回传压缩后的 `claim | 来源URL | 原文摘录/数值 | 置信度` 证据表、覆盖范围与缺口，由主代理综合并落盘。
 - 若 `delegate_research` 不可用或无外网，暂停说明受阻并等用户明确授权，不虚称已核验。
 
 ## 工作流程

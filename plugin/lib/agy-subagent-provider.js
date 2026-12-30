@@ -49,8 +49,9 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     const allowlist = ROLE_TOOL_ALLOWLISTS[role]
     const canWrite = allowlist.includes('write') || allowlist.includes('edit')
     const canShell = allowlist.includes('bash')
+    const canFetch = allowlist.includes('web_fetch')
     const readOnlySandbox = !canWrite && !canShell && canUseMacOsReadOnlySandbox()
-    return { canWrite, canShell, readOnlySandbox }
+    return { canWrite, canShell, canFetch, readOnlySandbox }
   }
   const agy = createAgyProvider({
     getStore,
@@ -59,7 +60,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     clientFactory,
     readOnlySandboxFor: ({ role }) => roleCapabilities(role).readOnlySandbox,
     permissionPolicyFor: ({ role, cwd, writeSet, extraReadRoots = [] }) => {
-      const { canWrite, canShell, readOnlySandbox } = roleCapabilities(role)
+      const { canWrite, canShell, canFetch, readOnlySandbox } = roleCapabilities(role)
       const roots = [BUNDLED_SKILLS_ROOT]
       if (Array.isArray(extraReadRoots)) {
         for (const root of extraReadRoots) {
@@ -70,6 +71,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
         cwd,
         canWrite,
         canShell,
+        canFetch,
         writeSet,
         commandCheck: checkCommand,
         readOnlySandbox,

@@ -60,7 +60,7 @@ export function findBypassRequest(toolCall) {
   return null
 }
 
-export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [] }) {
+export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = false, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [] }) {
   const cwdReal = resolveRealWithTail(cwd)
   const extraReadRootReals = []
   if (Array.isArray(extraReadRoots)) {
@@ -166,7 +166,15 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, writeSet, co
       return allow('命令通过安全检查')
     }
 
-    if (kind === 'fetch') return deny('禁止 agy 发起网络 fetch 请求', 'fetch_denied')
+    // `fetch` is granted only to roles whose DSH allowlist holds `web_fetch`
+    // (research), so both providers expose the same network surface. agy's
+    // built-in `search_web` never asks for permission (kind `search`, no Path;
+    // observed on agy 1.6.6), so this branch only governs URL fetches.
+    if (kind === 'fetch') {
+      return canFetch === true
+        ? allow('联网调研角色放行网络 fetch 请求')
+        : deny('禁止 agy 发起网络 fetch 请求', 'fetch_denied')
+    }
 
     return deny(`未知或未授权的工具类型：${String(kind)}`, 'unknown_kind')
   }
