@@ -57,6 +57,7 @@ test('easydev-update runs the freshly installed sync tool with the profile DSH_H
     })
     assert.equal(result.status, 0, result.stderr)
     assert.match(result.stdout, /EasyDev 已更新：0\.6\.0 → 0\.7\.0/u)
+    assert.match(result.stdout, /请重启 DSH 使新版本生效/u)
     assert.equal(existsSync(fixture.probe), true, 'the installed easydev-sync must have been executed')
     const probe = JSON.parse(readFileSync(fixture.probe, 'utf8'))
     assert.deepEqual(probe.argv, ['--apply'])

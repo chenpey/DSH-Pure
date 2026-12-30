@@ -1,11 +1,16 @@
 #!/usr/bin/env node
 /**
  * Short wrapper around `pnpm update @local/easydev` for a DSH profile.
- * Run through `dsh plugin --profile <name> exec easydev-update` (cwd = profile dir).
+ * Run through `dsh plugin --profile <name> exec easydev-update` (cwd = profile dir),
+ * or spawned by the Host settings RPC (`plugin/lib/update-run.js`, which injects
+ * `npm_execpath` pointing at DSH's bundled pnpm).
  * After a successful update it runs the *newly installed* `easydev-sync --apply`
  * so the managed `$DSH_HOME/AGENTS.md` and the shadowed skill copies follow the
  * updated rules without waiting for the next profile load. The sync runs in a
  * fresh process because pnpm may have swapped the package directory under us.
+ * EasyDev is mounted through DSH's session preset, so the updated code takes
+ * effect only after a full DSH restart; the script prints that reminder after
+ * a version change.
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -85,6 +90,7 @@ if (after === '') {
   console.log(`EasyDev 版本未变化：${after}`)
 } else {
   console.log(`EasyDev 已更新：${before || '未知'} → ${after}`)
+  console.log('请重启 DSH 使新版本生效。')
 }
 
 // The update may have changed the bundled rules: run the freshly installed sync

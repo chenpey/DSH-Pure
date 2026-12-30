@@ -10,9 +10,12 @@
  * preset-isolated agy runs are read through the shared `lib/agy-feeds.js`
  * registry instead of a root-realm `easydevStateStore` (which never exists here).
  *
- * `update/check` is the settings card's update REMINDER: it only reports whether
- * a newer EasyDev exists on GitHub (`lib/update-check.js`). It never updates the
- * bundle — updating stays a manual `easydev-update` run in a terminal.
+ * `update/check` reports whether a newer EasyDev exists on GitHub
+ * (`lib/update-check.js`) and attaches the Host's persistent `pendingRestart`
+ * notice after an in-page update; `update/run` performs that update through
+ * `lib/update-run.js` (pnpm update + freshly installed `easydev-sync --apply`).
+ * EasyDev is preset-mounted, so the new version takes effect only after a full
+ * DSH restart; the notice stays until then.
  *
  * Only owner Peers may read or save configuration. All inputs are validated
  * here and again by `easydevConfig` before reaching storage.
@@ -22,6 +25,7 @@ import { listTodoFeeds } from './lib/todo-feeds.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 import { buildRoutingSummary } from './lib/model-router.js'
 import { createUpdateChecker } from './lib/update-check.js'
+import { createProfileUpdater } from './lib/update-run.js'
 import { getService } from './ctx-service.js'
 import { isPlainObject } from './lib/shared.js'
 
@@ -61,8 +65,8 @@ function byteLength(value) {
 /**
  * Build the `/easydev` endpoint handler over an EasyDevService-like face.
  * Endpoints: `config/get`, `config/save` `{ config }`, `models/list`
- * `{ refresh? }`, `update/check` `{ refresh? }`, `agy/list` `{ sessionId }`,
- * `agy/cancel` `{ sessionId, runId }`.
+ * `{ refresh? }`, `update/check` `{ refresh? }`, `update/run` `{}`,
+ * `agy/list` `{ sessionId }`, `agy/cancel` `{ sessionId, runId }`.
  */
 export function createSettingsRpcHandler(service) {
   return async (method, payload, signal, peer) => {
@@ -109,9 +113,17 @@ export function createSettingsRpcHandler(service) {
         if (payload?.refresh !== undefined && typeof payload.refresh !== 'boolean') {
           return failure('easydev/invalid-args', 'update/check payload.refresh must be a boolean')
         }
-        // Reminder only: `refresh: true` bypasses the in-process one-minute cache
-        // so a reopened card can re-ask GitHub. Nothing is updated here.
+        // Read-only comparison; `refresh: true` bypasses the in-process one-minute
+        // cache. `pendingRestart` (when present) is Host state independent of it.
         value = await service.checkUpdate({ refresh: payload?.refresh === true })
+      } else if (method === 'update/run') {
+        if (payload !== undefined && (!isPlainObject(payload) || Object.keys(payload).length > 0)) {
+          return failure('easydev/invalid-args', 'update/run payload must be an empty object')
+        }
+        if (typeof service.runUpdate !== 'function') {
+          return failure('easydev/unavailable', '当前环境不支持在设置页更新 EasyDev；请在终端运行 `dsh plugin --profile desktop exec easydev-update`。')
+        }
+        value = await service.runUpdate()
       } else if (method === 'agy/list') {
         if (!isPlainObject(payload) || !isAgyId(payload.sessionId)) {
           return failure('easydev/invalid-args', 'agy/list requires payload.sessionId to be a non-empty string')
@@ -227,9 +239,20 @@ export function apply(ctx) {
   // One update checker per apply(): its one-minute cache lives on the instance, so
   // the `check` method must stay bound to it (never passed unbound).
   const checker = createUpdateChecker()
+  const updater = createProfileUpdater({ ctx })
   const handler = createSettingsRpcHandler({
     ...createModelCatalog(ctx),
-    checkUpdate: options => checker.check(options),
+    async checkUpdate(options) {
+      return updater.decorateCheck(await checker.check(options))
+    },
+    async runUpdate() {
+      try {
+        return await updater.runUpdate()
+      } finally {
+        // The installed version may have changed: the next check must re-read it.
+        checker.invalidate()
+      }
+    },
   })
   // Inject both `connection` and `webServer`: `connection.rpc.handle()`
   // registers a physical route through the caller scope's WebServer service,

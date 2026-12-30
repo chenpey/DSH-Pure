@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.4 更新说明（2026-12-30）
+
+按小版本（修订）升级：`@local/easydev` 0.44.3→0.44.4。工具集、配置 schema、规则与权限面不变；新增设置页「一键更新到 X」与持久重启提示，配套 EasyDSH 0.15.1 的「自写插件」列表排除 `@local/easydev`，由 EasyDev 自己的页面独立管理更新提醒。真实起因：EasyDev 通过 DSH 会话预设加载（HMR 报 `unmanaged-plugin`），经 EasyDSH 通用热重载更新后虽然磁盘已是新版，但 Host 进程仍运行旧模块，且旧版页面只提示「在终端运行 easydev-update」、不持续提示重启，容易误以为刷新页面即可生效。
+
+- **Host 更新执行器与持久状态（`plugin/lib/update-run.js`、`plugin/settings-rpc.js`、`plugin/lib/update-check.js`）**：新增 `createProfileUpdater` 与 owner-only RPC `update/run`（空对象请求体校验；非 owner 仍拒绝）。解析 profile（`profileContext.dir` → 模块路径 → 宿主 cwd → `$DSH_HOME/profiles/desktop`）与 DSH 随附 bundled pnpm，以 `package.json.lock` 与 `.plugin-manager/run.json` 护栏串行调用已安装的 `scripts/easydev-update.mjs`（复用与 CLI 相同的流程：`pnpm update @local/easydev` 后用新版 `easydev-sync --apply` 同步规则），设置 `ELECTRON_RUN_AS_NODE=1` 与 `npm_execpath`，带 180s 超时与进程组终止，不触发 `hmr.reconcileProfile()`、不调用 `pluginManager.updateBundle`。版本变化后仅在 Host 进程内存（`globalThis[Symbol.for('easydev.updateState')]`）记录 `pendingRestart: { from, to, updatedAt }`，由 `update/check` 每次附带（包括离线/检查失败结果）；`update/run` 结束（成功或失败）后使 checker 缓存失效，DSH 重启后内存清空、提示自然消失。重复更新（进行中或已待重启）拒绝并释放 `inFlight`，失败/超时保留错误明细。
+- **设置页更新横幅与持久重启提示（`client/RoleModelSettings.tsx`、`client/SettingsStatusBanners.tsx`、`client/types.ts`、`client/index.tsx`、`client/styles.ts`、重建 `client/bundle.js`）**：`HostSettingsRpcClient` 新增 `runUpdate()`；有新版时横幅提供「更新到 X」主按钮（更新中显示「正在更新…」并禁用，点击由 ref + state 双重防重入），保留可复制的终端命令 `dsh plugin --profile desktop exec easydev-update` 作为备选；失败时在横幅内显示 Host 错误并恢复可点击；更新成功后切换为持久 `role="alert"` 展示「EasyDev 已更新至 X，请重启 DSH 使新版本生效」，跨页面刷新/切换一直保留直到 DSH 重启。`scripts/easydev-update.mjs` 在版本变化后也打印同一重启提示。
+- **测试与验证**：新增 `tests/update-run.test.mjs`（成功更新/持久提示/重复更新拒绝、up-to-date 不设提示、失败清理锁与状态、profile 锁占用拒绝、profile/pnpm 解析）；扩充 `tests/settings-rpc.test.mjs`（`update/run` owner-only/参数校验/不可用降级）、`tests/update-check.test.mjs`（`apply` 在离线检查下仍附带 `pendingRestart`，清空后消失）、`tests/client-contract.test.mjs`、`tests/easydev-update.test.mjs`、`tests/browser/harness.mjs` 与 `tests/browser/ui.test.mjs`（真实点击更新按钮→持久提示→刷新/切换保留、失败恢复可重试）。`npm test` **589/589** 通过，`npm run check:client` 通过，`node --test tests/browser/ui.test.mjs` **18/18** 通过。独立 `delegate_review(stage:"dev")` 因当前 Host 报 `domain 'easydev' is already open` 未能执行，本轮为自查（非独立）。
+- **文档 / 版本**：`README.md`、`DETAIL.md`、`SpecDesign.md` 校准为一键更新与持久重启提示语义；`package.json`（0.44.3→0.44.4）、`package-lock.json`、`README.md` 与 `SpecDesign.md` 版本同步。配套 EasyDSH 0.15.1 已同步将其「自写插件」列表与更新白名单排除 `@local/easydev`。
+
 ## 0.44.3 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.2→0.44.3。无工具移除、无工具 JSON schema / 配置 schema / RPC 契约或宿主严格 `value` schema 变更；新增 DSH 子代理瞬时服务/网关故障的有界恢复闭环（与空回复共享 1/1 恢复预算），并补齐 Cloudflare 52x、Open Design `400 [code=upstream_error]` 与 Open Code Go / Open Design 429/配额/限流文案的故障分类与路由熔断。真实起因：Open Design 源站异常经 Cloudflare 返回 521/523（`code: SERVER`、`Retry-After: 120`），宿主 `llm-retry` 因 `Retry-After` 超过默认 `maxDelayMs`（10s）零重试直接失败，EasyDev 的 5xx 正则（仅 `50[0234]`）与空回复恢复均未覆盖，子代理直接停死。

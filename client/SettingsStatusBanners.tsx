@@ -6,18 +6,58 @@ import type { Notice } from './notice-timing.ts'
 import type { UpdateCheckResult } from './types.ts'
 
 /**
- * Update reminder from `update/check`; the settings page renders it above the
- * hero card (top of the tab), not among the status banners below the hero.
+ * Update banner from `update/check` / `update/run`; the settings page renders
+ * it above the hero card (top of the tab), not among the status banners below.
+ * A completed update switches to a persistent restart notice (`pendingRestart`)
+ * that stays on screen across reloads until DSH restarts.
  */
-export function UpdateBanner({ update }: { update: UpdateCheckResult | null }) {
-  if (!update || !update.hasUpdate || !update.latest) return null
+export function UpdateBanner({
+  update,
+  updating = false,
+  error = null,
+  onUpdate,
+}: {
+  update: UpdateCheckResult | null
+  updating?: boolean
+  error?: string | null
+  onUpdate?: () => void
+}) {
+  if (!update) return null
+  if (update.pendingRestart) {
+    const { from, to } = update.pendingRestart
+    return (
+      <div className="easydev-alert easydev-alert--warn easydev-restart-notice" role="alert" data-testid="easydev-restart-notice">
+        <span>
+          EasyDev 已更新至 {to}{from ? `（当前运行 ${from}）` : ''}，请重启 DSH 使新版本生效。
+          <br />
+          重启 DSH 桌面应用前此提示会一直保留。
+        </span>
+      </div>
+    )
+  }
+  if (!update.hasUpdate || !update.latest) return null
   return (
-    <div className="easydev-alert easydev-alert--warn" role="status">
-      <span>
-        EasyDev 有新版本 {update.latest}（当前 {update.current}），在终端运行下面命令获取更新：
+    <div className="easydev-alert easydev-alert--warn easydev-update-banner" role="status" data-testid="easydev-update-banner">
+      <div className="easydev-update-banner-main">
+        <span className="easydev-update-banner-copy">
+          EasyDev 有新版本 {update.latest}（当前 {update.current}）。点击「更新到 {update.latest}」将自动更新并同步内置规则，完成后请重启 DSH 使新版本生效。
+        </span>
+        <button
+          type="button"
+          className="easydev-btn easydev-btn--primary"
+          onClick={onUpdate}
+          disabled={updating || typeof onUpdate !== 'function'}
+          aria-busy={updating}
+        >
+          {updating ? '正在更新…' : `更新到 ${update.latest}`}
+        </button>
+      </div>
+      <div className="easydev-update-banner-fallback">
+        <span>也可在终端运行下面命令获取更新：</span>
         <br />
         <code>dsh plugin --profile desktop exec easydev-update</code>
-      </span>
+      </div>
+      {error ? <div className="easydev-update-banner-error" role="alert">更新失败：{error}</div> : null}
     </div>
   )
 }

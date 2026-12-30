@@ -16,12 +16,15 @@ export interface HostSettingsRpcClient {
   cancelAgyRun(sessionId: string, runId: string): Promise<any>
   getTodo(sessionId: string): Promise<TodoSnapshot>
   checkUpdate(options?: { refresh?: boolean }): Promise<UpdateCheckResult>
+  runUpdate(): Promise<UpdateRunResult>
 }
 
 /**
- * `update/check`: the settings card's update REMINDER. `latest === null` with
- * `error` means the check itself failed (the card stays silent about it);
- * `hasUpdate` is only ever true for a strictly newer published version.
+ * `update/check`: Host version comparison. `latest === null` with `error` means
+ * the check itself failed (the card stays silent about it); `hasUpdate` is only
+ * ever true for a strictly newer published version. `pendingRestart` is Host
+ * process state set after an in-page update and kept on every check until DSH
+ * restarts (which loads the new code and clears the process memory).
  */
 export interface UpdateCheckResult {
   current: string
@@ -29,6 +32,24 @@ export interface UpdateCheckResult {
   hasUpdate: boolean
   checkedAt: number
   error?: string
+  pendingRestart?: PendingRestartNotice
+}
+
+/** Persistent reminder returned after a successful in-page update. */
+export interface PendingRestartNotice {
+  from: string
+  to: string
+  updatedAt: number
+}
+
+/** `update/run`: update installed files + sync rules; the new code loads only after a DSH restart. */
+export interface UpdateRunResult {
+  status: 'updated' | 'up-to-date'
+  from?: string
+  to?: string
+  current?: string | null
+  restartRequired?: boolean
+  pendingRestart?: PendingRestartNotice
 }
 
 /** One in-flight agy run (`agy/list` → `running[]`). */

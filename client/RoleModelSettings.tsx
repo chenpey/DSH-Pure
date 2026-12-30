@@ -3,10 +3,11 @@
  *
  * Rendered from the Plugins page bundle card via `plugins.bundle.config`,
  * backed by the owner-only Host RPC channel `/easydev` (`config/get`,
- * `config/save`, `models/list`, plus the reminder-only `update/check`). It loads
- * the configuration on mount so the form is visible immediately; the model
- * catalog and the update reminder load independently and never block editing
- * or saving.
+ * `config/save`, `models/list`, `update/check`, `update/run`). It loads the
+ * configuration on mount so the form is visible immediately; the model catalog
+ * and the update banner load independently and never block editing or saving.
+ * Updating from the banner installs files and syncs rules; the notice then
+ * stays until DSH restarts (preset-mounted EasyDev needs a full restart).
  *
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
  * review), 独立审查 (standaloneReview) — plus the workflow card (review rounds +
@@ -101,8 +102,11 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   const [loading, setLoading] = useState(true)
   const [modelsLoading, setModelsLoading] = useState(true)
   const [modelsError, setModelsError] = useState<string | null>(null)
-  // Host-reported update reminder (`update/check`); `null` until it answers.
+  // Host-reported update state (`update/check` + `update/run`); `null` until it answers.
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
+  const [updating, setUpdating] = useState(false)
+  const [updateError, setUpdateError] = useState<string | null>(null)
+  const updateBusyRef = useRef(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<Notice | null>(null)
@@ -190,11 +194,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     void loadModels()
   }, [loadConfig, loadModels])
 
-  // Update reminder: one background check per card mount (the Host caches the
-  // answer for 1 minute, so reopening the card is cheap). Deliberately no
+  // Update check: one background check per card mount (the Host caches the
+  // comparison for 1 minute, so reopening the card is cheap). Deliberately no
   // polling and no re-check on 「重新加载」; a failed check stays silent — a
-  // reminder must never become an error banner or block the form. Updating
-  // itself remains the manual `easydev-update` CLI run.
+  // reminder must never become an error banner or block the form. After an
+  // in-page update, every mount's `update/check` carries the Host's persistent
+  // `pendingRestart` notice until DSH restarts.
   useEffect(() => {
     let alive = true
     rpc.checkUpdate()
@@ -204,6 +209,41 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       .catch(() => {})
     return () => {
       alive = false
+    }
+  }, [rpc])
+
+  const handleUpdate = useCallback(async () => {
+    if (updateBusyRef.current) return
+    updateBusyRef.current = true
+    setUpdating(true)
+    setUpdateError(null)
+    try {
+      const result = await rpc.runUpdate()
+      if (result?.status === 'updated' && result.pendingRestart) {
+        setUpdate(prev => ({
+          current: result.to ?? result.pendingRestart!.to,
+          latest: result.to ?? result.pendingRestart!.to,
+          hasUpdate: false,
+          checkedAt: prev?.checkedAt ?? Date.now(),
+          pendingRestart: result.pendingRestart,
+        }))
+      } else if (result?.status === 'up-to-date') {
+        setUpdate(prev => (prev === null
+          ? prev
+          : {
+              ...prev,
+              ...(typeof result.current === 'string' && result.current !== '' ? { current: result.current, latest: result.current } : {}),
+              hasUpdate: false,
+            }))
+      } else {
+        const next = await rpc.checkUpdate({ refresh: true })
+        if (next) setUpdate(next)
+      }
+    } catch (err: any) {
+      setUpdateError(err?.message ?? String(err))
+    } finally {
+      updateBusyRef.current = false
+      setUpdating(false)
     }
   }, [rpc])
 
@@ -529,9 +569,10 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
   return (
     <div className="easydev-page">
-      {/* Top of the settings tab, above the hero card: an available update is
-          the one message that concerns the whole page, not the form below. */}
-      <UpdateBanner update={update} />
+      {/* Top of the settings tab, above the hero card: an available update or
+          the persistent restart reminder is the one message that concerns the
+          whole page, not the form below. */}
+      <UpdateBanner update={update} updating={updating} error={updateError} onUpdate={handleUpdate} />
 
       <div className="easydev-hero">
         <div className="easydev-hero-main">

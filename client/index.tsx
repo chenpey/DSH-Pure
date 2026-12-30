@@ -63,6 +63,7 @@ export function createHostRpcClient(ctx: any): HostSettingsRpcClient {
     cancelAgyRun: (sessionId: string, runId: string) => invoke('agy/cancel', { sessionId, runId }),
     getTodo: (sessionId: string) => invoke('todo/get', { sessionId }),
     checkUpdate: (options?: { refresh?: boolean }) => invoke('update/check', options?.refresh ? { refresh: true } : {}),
+    runUpdate: () => invoke('update/run', {}),
   }
 }
 

@@ -104,13 +104,15 @@ const EMPTY_TODO_SNAPSHOT = Object.freeze({
   summary: { total: 0, pending: 0, inProgress: 0, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
 })
 
-export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {}, update = {} } = {}) {
+export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {}, update = {}, runUpdate } = {}) {
   let config = normalizeEasyDevConfig(initialConfig)
   const agyState = new Map(Object.entries(structuredClone(agyRuns)))
   const todoState = new Map(Object.entries(structuredClone(todos)))
   const agyListCalls = []
   const todoGetCalls = []
   let rpcFault = null
+  let updateState = { current: '0.33.1', latest: '0.33.1', hasUpdate: false, checkedAt: 42, ...update }
+  const updateRunCalls = []
 
   const fakeCtx = {
     easydevConfig: {
@@ -125,7 +127,24 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
   })
   const rpcHandler = createSettingsRpcHandler({
     ...catalog,
-    checkUpdate: async () => ({ current: '0.33.1', latest: '0.33.1', hasUpdate: false, checkedAt: 42, ...update }),
+    checkUpdate: async () => structuredClone(updateState),
+    runUpdate: async () => {
+      updateRunCalls.push('run')
+      const result = typeof runUpdate === 'function'
+        ? await runUpdate(updateState)
+        : { status: 'up-to-date', current: updateState.current }
+      if (result?.status === 'updated' && result.pendingRestart) {
+        // Mirror the Host process-memory state so a page reload still gets the notice.
+        updateState = {
+          ...updateState,
+          current: result.to ?? result.pendingRestart.to,
+          latest: result.to ?? result.pendingRestart.to,
+          hasUpdate: false,
+          pendingRestart: structuredClone(result.pendingRestart),
+        }
+      }
+      return result
+    },
   })
 
   const disposeFeed = registerAgyFeed({
@@ -169,6 +188,8 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
     getConfig: () => structuredClone(config),
     getAgyListCalls: () => [...agyListCalls],
     getTodoCalls: () => [...todoGetCalls],
+    getUpdateState: () => structuredClone(updateState),
+    getUpdateRunCalls: () => [...updateRunCalls],
     setAgyRuns: (sessionId, snapshot) => {
       if (snapshot === undefined) agyState.delete(sessionId)
       else agyState.set(sessionId, structuredClone(snapshot))

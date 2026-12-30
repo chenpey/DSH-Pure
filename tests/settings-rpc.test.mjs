@@ -555,3 +555,43 @@ test('agy/cancel probes feeds in order, maps not-found and other failures', asyn
     disposeDenied()
   }
 })
+
+test('update/run routes to the Host updater, stays owner-only and rejects unexpected payloads', async () => {
+  const calls = []
+  const result = {
+    status: 'updated',
+    from: '0.44.3',
+    to: '0.44.4',
+    restartRequired: true,
+    pendingRestart: { from: '0.44.3', to: '0.44.4', updatedAt: 1234 },
+  }
+  const handler = createSettingsRpcHandler({
+    async runUpdate() {
+      calls.push('run')
+      return result
+    },
+  })
+  const signal = new AbortController().signal
+
+  const denied = await handler('update/run', {}, signal, guestPeer)
+  assert.equal(denied.ok, false)
+  assert.equal(denied.error.code, 'easydev/forbidden')
+  assert.equal(calls.length, 0)
+
+  const accepted = await handler('update/run', {}, signal, ownerPeer)
+  assert.equal(accepted.ok, true)
+  assert.deepEqual(accepted.value, result)
+  assert.deepEqual(calls, ['run'])
+
+  for (const bad of ['nope', [], { unexpected: true }]) {
+    const rejected = await handler('update/run', bad, signal, ownerPeer)
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.error.code, 'easydev/invalid-args')
+  }
+  assert.deepEqual(calls, ['run'], 'invalid payloads must be rejected before running the updater')
+
+  const unavailable = await createSettingsRpcHandler(fakeService())('update/run', {}, signal, ownerPeer)
+  assert.equal(unavailable.ok, false)
+  assert.equal(unavailable.error.code, 'easydev/unavailable')
+  assert.match(unavailable.error.message, /easydev-update/u)
+})

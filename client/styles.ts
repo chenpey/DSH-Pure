@@ -233,6 +233,24 @@ export const EASYDEV_STYLES = `
 .easydev-alert--notice.is-fading {
   opacity: 0;
 }
+.easydev-update-banner-main {
+  display: flex;
+  flex: 1 1 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+.easydev-update-banner-copy {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+.easydev-update-banner-fallback { flex: 1 1 100%; }
+.easydev-update-banner-error {
+  flex: 1 1 100%;
+  font-weight: 500;
+}
+.easydev-restart-notice { font-weight: 500; }
 
 /* Sections */
 .easydev-section-head {

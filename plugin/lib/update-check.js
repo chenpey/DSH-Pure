@@ -1,12 +1,10 @@
 /**
- * EasyDev update reminder (`plugin/lib/update-check.js`).
+ * EasyDev update check (`plugin/lib/update-check.js`).
  *
  * The Plugins-page settings card asks the Host whether a newer EasyDev exists on
- * GitHub, and shows a banner when there is one. This is a REMINDER only: no
- * auto-update, no update button, no `pluginManager.updateBundle` call — updating
- * still happens in a terminal via
- * `dsh plugin --profile desktop exec easydev-update`, so a bad release can never
- * rewrite a running Host behind the user's back.
+ * GitHub and shows a banner when there is one. This module only performs the
+ * read-only comparison (the settings card's update button uses the separate
+ * `plugin/lib/update-run.js` flow); it never installs or reloads anything.
  *
  * The check reads the published `package.json` of the EasyDev repo (a plain
  * static file, no API rate limit) and compares its `version` with the installed
@@ -138,6 +136,10 @@ export function createUpdateChecker(internals = {}) {
       const result = await probe(checkedAt)
       cached = result
       return result
+    },
+    /** Drop the cached comparison after an in-page update so the next check reads the new installed version. */
+    invalidate() {
+      cached = null
     },
   }
 }

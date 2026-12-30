@@ -191,3 +191,51 @@ test('the applied /easydev channel answers update/check from the real manifest e
     globalThis.fetch = original
   }
 })
+
+test('applied /easydev update/check keeps pendingRestart on every check until the process state clears', async () => {
+  const { apply: applySettingsRpc } = await import('../plugin/settings-rpc.js')
+  const { defaultUpdateState } = await import('../plugin/lib/update-run.js')
+  const registered = []
+  const services = new Map([
+    ['connection', { rpc: { handle(channel, handler) { registered.push({ channel, handler }); return () => {} } } }],
+  ])
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    inject(names, callback) { callback(ctx) },
+    effect() {},
+    on() {},
+    logger: { warn() {} },
+  }
+  const previous = defaultUpdateState.pendingRestart
+  const original = globalThis.fetch
+  let calls = 0
+  globalThis.fetch = async () => {
+    calls += 1
+    // Second call is offline: the persistent restart notice must survive it.
+    if (calls > 1) throw new Error('offline')
+    return manifestResponse('999.0.0')
+  }
+  try {
+    defaultUpdateState.pendingRestart = { from: '0.44.2', to: '0.44.3', updatedAt: 77 }
+    applySettingsRpc(ctx)
+    const handler = registered[0].handler
+    const online = await handler('update/check', {}, rpcSignal(), ownerPeer)
+    assert.equal(online.ok, true)
+    assert.equal(online.value.hasUpdate, true)
+    assert.deepEqual(online.value.pendingRestart, { from: '0.44.2', to: '0.44.3', updatedAt: 77 })
+    const offline = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
+    assert.equal(offline.ok, true)
+    assert.equal(offline.value.latest, null)
+    assert.deepEqual(offline.value.pendingRestart, { from: '0.44.2', to: '0.44.3', updatedAt: 77 })
+
+    // Simulating the next DSH process: empty in-memory state -> notice disappears.
+    defaultUpdateState.pendingRestart = null
+    const afterRestart = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
+    assert.equal(afterRestart.ok, true)
+    assert.equal(Object.hasOwn(afterRestart.value, 'pendingRestart'), false)
+  } finally {
+    defaultUpdateState.pendingRestart = previous
+    globalThis.fetch = original
+  }
+})

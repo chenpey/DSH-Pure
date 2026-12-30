@@ -1253,9 +1253,29 @@ window.__ModuleLoader__.load({
 
     // client/SettingsStatusBanners.tsx
     var import_react3 = __toESM(require("react"), 1);
-    function UpdateBanner({ update }) {
-      if (!update || !update.hasUpdate || !update.latest) return null;
-      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn", role: "status" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "EasyDev 有新版本 ", update.latest, "（当前 ", update.current, "），在终端运行下面命令获取更新：", /* @__PURE__ */ import_react3.default.createElement("br", null), /* @__PURE__ */ import_react3.default.createElement("code", null, "dsh plugin --profile desktop exec easydev-update")));
+    function UpdateBanner({
+      update,
+      updating = false,
+      error = null,
+      onUpdate
+    }) {
+      if (!update) return null;
+      if (update.pendingRestart) {
+        const { from, to } = update.pendingRestart;
+        return /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn easydev-restart-notice", role: "alert", "data-testid": "easydev-restart-notice" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "EasyDev 已更新至 ", to, from ? `（当前运行 ${from}）` : "", "，请重启 DSH 使新版本生效。", /* @__PURE__ */ import_react3.default.createElement("br", null), "重启 DSH 桌面应用前此提示会一直保留。"));
+      }
+      if (!update.hasUpdate || !update.latest) return null;
+      return /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-alert easydev-alert--warn easydev-update-banner", role: "status", "data-testid": "easydev-update-banner" }, /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-update-banner-main" }, /* @__PURE__ */ import_react3.default.createElement("span", { className: "easydev-update-banner-copy" }, "EasyDev 有新版本 ", update.latest, "（当前 ", update.current, "）。点击「更新到 ", update.latest, "」将自动更新并同步内置规则，完成后请重启 DSH 使新版本生效。"), /* @__PURE__ */ import_react3.default.createElement(
+        "button",
+        {
+          type: "button",
+          className: "easydev-btn easydev-btn--primary",
+          onClick: onUpdate,
+          disabled: updating || typeof onUpdate !== "function",
+          "aria-busy": updating
+        },
+        updating ? "正在更新…" : `更新到 ${update.latest}`
+      )), /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-update-banner-fallback" }, /* @__PURE__ */ import_react3.default.createElement("span", null, "也可在终端运行下面命令获取更新："), /* @__PURE__ */ import_react3.default.createElement("br", null), /* @__PURE__ */ import_react3.default.createElement("code", null, "dsh plugin --profile desktop exec easydev-update")), error ? /* @__PURE__ */ import_react3.default.createElement("div", { className: "easydev-update-banner-error", role: "alert" }, "更新失败：", error) : null);
     }
     function SettingsStatusBanners({
       error,
@@ -1320,6 +1340,9 @@ window.__ModuleLoader__.load({
       const [modelsLoading, setModelsLoading] = (0, import_react4.useState)(true);
       const [modelsError, setModelsError] = (0, import_react4.useState)(null);
       const [update, setUpdate] = (0, import_react4.useState)(null);
+      const [updating, setUpdating] = (0, import_react4.useState)(false);
+      const [updateError, setUpdateError] = (0, import_react4.useState)(null);
+      const updateBusyRef = (0, import_react4.useRef)(false);
       const [saving, setSaving] = (0, import_react4.useState)(false);
       const [error, setError] = (0, import_react4.useState)(null);
       const [notice, setNotice] = (0, import_react4.useState)(null);
@@ -1388,6 +1411,38 @@ window.__ModuleLoader__.load({
         return () => {
           alive = false;
         };
+      }, [rpc]);
+      const handleUpdate = (0, import_react4.useCallback)(async () => {
+        if (updateBusyRef.current) return;
+        updateBusyRef.current = true;
+        setUpdating(true);
+        setUpdateError(null);
+        try {
+          const result = await rpc.runUpdate();
+          if (result?.status === "updated" && result.pendingRestart) {
+            setUpdate((prev) => ({
+              current: result.to ?? result.pendingRestart.to,
+              latest: result.to ?? result.pendingRestart.to,
+              hasUpdate: false,
+              checkedAt: prev?.checkedAt ?? Date.now(),
+              pendingRestart: result.pendingRestart
+            }));
+          } else if (result?.status === "up-to-date") {
+            setUpdate((prev) => prev === null ? prev : {
+              ...prev,
+              ...typeof result.current === "string" && result.current !== "" ? { current: result.current, latest: result.current } : {},
+              hasUpdate: false
+            });
+          } else {
+            const next = await rpc.checkUpdate({ refresh: true });
+            if (next) setUpdate(next);
+          }
+        } catch (err) {
+          setUpdateError(err?.message ?? String(err));
+        } finally {
+          updateBusyRef.current = false;
+          setUpdating(false);
+        }
       }, [rpc]);
       (0, import_react4.useEffect)(() => {
         if (!notice || !noticeAutoDismisses(notice)) {
@@ -1636,7 +1691,7 @@ window.__ModuleLoader__.load({
           onUpdateNumericDraft: updateNumericDraft
         }
       );
-      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react4.default.createElement(UpdateBanner, { update }), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。"))), /* @__PURE__ */ import_react4.default.createElement(
+      return /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react4.default.createElement(UpdateBanner, { update, updating, error: updateError, onUpdate: handleUpdate }), /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react4.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react4.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react4.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。"))), /* @__PURE__ */ import_react4.default.createElement(
         SettingsStatusBanners,
         {
           error,
@@ -2399,6 +2454,24 @@ window.__ModuleLoader__.load({
     .easydev-alert--notice.is-fading {
       opacity: 0;
     }
+    .easydev-update-banner-main {
+      display: flex;
+      flex: 1 1 100%;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px 12px;
+    }
+    .easydev-update-banner-copy {
+      flex: 1 1 260px;
+      min-width: 0;
+    }
+    .easydev-update-banner-fallback { flex: 1 1 100%; }
+    .easydev-update-banner-error {
+      flex: 1 1 100%;
+      font-weight: 500;
+    }
+    .easydev-restart-notice { font-weight: 500; }
 
     /* Sections */
     .easydev-section-head {
@@ -3019,7 +3092,8 @@ window.__ModuleLoader__.load({
         listAgyRuns: (sessionId) => invoke("agy/list", { sessionId }),
         cancelAgyRun: (sessionId, runId) => invoke("agy/cancel", { sessionId, runId }),
         getTodo: (sessionId) => invoke("todo/get", { sessionId }),
-        checkUpdate: (options) => invoke("update/check", options?.refresh ? { refresh: true } : {})
+        checkUpdate: (options) => invoke("update/check", options?.refresh ? { refresh: true } : {}),
+        runUpdate: () => invoke("update/run", {})
       };
     }
     function createSettingsSection(rpc) {

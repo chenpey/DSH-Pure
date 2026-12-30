@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.44.3`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.44.4`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -26,7 +26,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 安装、更新或卸载后重启 DSH，新会话生效。
 
-- **更新提醒**：配置卡打开时后台比对 GitHub 版本，有新版本在设置 tab 最顶部（模型与运行配置卡之上）横幅提示；只提醒，不自动更新。
+- **一键更新与重启提示**：配置卡打开时后台比对 GitHub 版本，有新版本在设置 tab 最顶部（模型与运行配置卡之上）横幅提示，点击「更新到 X」即可自动完成更新与内置规则同步；EasyDev 通过 DSH 会话预设加载，更新完成后页面会持续显示「请重启 DSH 使新版本生效」直到重启 DSH，跨页面刷新/切换均保留该提示。也可在终端运行 `dsh plugin --profile desktop exec easydev-update`。
 - **规则安全同步**：每次加载自动更新带托管标记的 `$DSH_HOME/AGENTS.md`（写前备份到 `$DSH_HOME/.easydev-backups`），不覆盖自定义文件；手动同步或清理 `~/.agents/skills/` 中遮蔽内置技能的同名副本可用 `dsh plugin --profile desktop exec easydev-sync --apply`（`--check` 预览、`--rollback` 回滚）。
 - **干净卸载**：`easydev-uninstall --apply` 一并清理插件配置、运行状态、模型缓存、备份与托管规则。
 

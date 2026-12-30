@@ -187,7 +187,9 @@ test('update/check rides the shared host RPC channel with an optional refresh fl
   assert.deepEqual(refreshed, { channel: '/easydev', endpoint: 'update/check', payload: { refresh: true } })
   const noRefresh = await hostRpc.checkUpdate({ refresh: false })
   assert.deepEqual(noRefresh.payload, {})
-  assert.equal(calls.length, 3)
+  const updated = await hostRpc.runUpdate()
+  assert.deepEqual(updated, { channel: '/easydev', endpoint: 'update/run', payload: {} })
+  assert.equal(calls.length, 4)
 })
 
 test('client bundle is generated from the TSX single source and stays in sync', async () => {
