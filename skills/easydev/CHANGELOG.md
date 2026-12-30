@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.2 更新说明（2026-12-30）
+
+按小版本（修订）升级：`@local/easydev` 0.44.1→0.44.2。无工具移除、无工具 JSON schema / 配置 schema / RPC 契约或运行时代码变更；在全局规则、常驻人设与排障手册中补齐「先查成熟方案」触发节点（新能力定方案前与缺陷复修前），并补充结构性契约断言。
+
+- **全局规则（`rules/base.md` §1，同步生成物 `rules/AGENTS.md`，10,122 B）**：保留原有调研/3 次暂停条款不动，紧随其后新增「**先查成熟方案**」条款（涉密/禁外发仓与仓内既有模式局部复用豁免）：① 新能力或新机制，定方案前调研；② 同一缺陷的上次修复经复验或用户反馈仍未解决（含复发、A↔B 回归；本轮笔误与红测迭代不计），再改代码前先列原症状、已试改法与失败证据，再调研同类根因与成熟解法；动手前用一两句交代采纳/不采纳什么、与上次改法有何不同；查无依据则先补复现或观测证据，不换个猜想盲改；开发子代理遇 ② 回报主代理。保持工具无关。
+- **常驻人设（`cordis.patch.yml`）**：收紧 `Research-before-design & proactive web lookup` 非锚点措辞，同时覆盖 `new features/`delegate_design`` 与 `before re-fixing a defect`，解码后 2,971 B（≤3,000 B 上限，余量 29 B）。
+- **排障手册与契约测试（`skills/easydev/references/debug.md`、`tests/client-contract.test.mjs`）**：`debug.md`「根因排障」末尾追加单源引用「复修同一缺陷先过 `AGENTS.md` §1『先查成熟方案』」；`client-contract.test.mjs` 补充对应结构锚点断言。
+- **版本**：`package.json`（0.44.1→0.44.2）、`package-lock.json`、根 `README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.44.1 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.0→0.44.1。无工具移除、无工具 JSON schema / 配置 schema / RPC 契约或运行时代码变更；在全局「问句先答」规则中补充关键前提核验条款。

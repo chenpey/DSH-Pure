@@ -786,6 +786,7 @@ test('persona, rules, easydev references and allowlists enforce research-before-
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
   assert.match(yaml, /Research-before-design & proactive web lookup/u)
   assert.match(yaml, /proactively dispatch `delegate_research` first \(do not wait for 3 failed fix attempts\)/u)
+  assert.match(yaml, /before re-fixing a defect/u)
 
   // Main session policy allowlist must keep web tools off the main agent.
   const allowStart = yaml.indexOf('              allow:\n')
@@ -816,6 +817,8 @@ test('persona, rules, easydev references and allowlists enforce research-before-
   const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
   assert.ok(base.includes('主动先委派只读联网调研查一手依据，不必等到连续修复 3 次失败才触发'))
   assert.ok(composed.includes('主动先委派只读联网调研查一手依据，不必等到连续修复 3 次失败才触发'))
+  assert.ok(base.includes('**先查成熟方案**') && composed.includes('**先查成熟方案**'))
+  assert.ok(base.includes('开发子代理遇 ② 回报主代理'))
   assert.ok(!base.includes('delegate_research'), 'rules/base.md must stay tool-agnostic')
 
   const designRef = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'design.md'), 'utf8')
@@ -824,6 +827,7 @@ test('persona, rules, easydev references and allowlists enforce research-before-
 
   const debugRef = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'debug.md'), 'utf8')
   assert.ok(debugRef.includes('仅诊断时只读') && debugRef.includes('外部事实核验按 `AGENTS.md` §1'))
+  assert.ok(debugRef.includes('先查成熟方案'))
   assert.ok(debugRef.includes('delegate_research'))
 })
 

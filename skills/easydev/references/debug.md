@@ -6,7 +6,7 @@
 
 仅诊断时只读：只交根因、证据位置与最小修复建议，不改代码、不跑全量检查；需实跑先授权（遵 `AGENTS.md` §1）。先收区分假设的证据再决定是否改代码：① 明症状（实际/预期、最小输入、堆栈、最近改动）；② 定位偏离层（追调用方与生命周期）；③ 对照正常样本分清暴露点与违约层；④ 单变量验单一假设；非代码根因明排除假设与报错，不靠随机重试或放宽阈值。
 
-外部事实核验按 `AGENTS.md` §1 先委派只读联网调研；联网查询仅走 `delegate_research`（不向 `dev` 或主代理放开 web 工具；脱敏边界见 `AGENTS.md` §4 与 [easyresearch SKILL](../../easyresearch/SKILL.md)）。
+外部事实核验按 `AGENTS.md` §1 先委派只读联网调研；联网查询仅走 `delegate_research`（不向 `dev` 或主代理放开 web 工具；脱敏边界见 `AGENTS.md` §4 与 [easyresearch SKILL](../../easyresearch/SKILL.md)）。复修同一缺陷先过 `AGENTS.md` §1「先查成熟方案」。
 
 ## 修复与回归（获修复授权并分流后）
 
