@@ -20,12 +20,12 @@
 
 ## 待决策闭环
 
-`agy` 终态载荷里的 `blockedQuestions`、`wait_agent` 文本里的 `[easydev_decision]`、以及 DSH 子代理回报的「需决策/停写待裁决」，三者同一口径：**未裁决即未收敛**，不得进入下一阶段、续聊推进或标 `done`。
+`agy` 终态载荷里的 `blockedQuestions`、`wait_agent` 文本里的 `[easydev_decision]`、以及 DSH 子代理回报的「需决策/停写待裁决」，三者同一口径：**未裁决即未收敛**，不得进入下一阶段、续聊推进或标 `done`。Host 已对未裁决与越界加硬门禁（G1/G2）：存在未裁决 `blockedQuestions` 的 todo 项标 `done` 返回 `UNRESOLVED_DECISIONS`，跨角色推进与下游 `dependsOn` 派发同样拦截（依赖未满足 `DEPENDENCY_NOT_SATISFIED`、上游存在未核销 `writeSetViolation` 返回 `WRITESET_VIOLATION`）；`[easydev_decision]` 仍只负责提示送达。
 
-1. **收口检查**：每个终态结果先看有无待决策（`blockedQuestions` 非空即视为有）。任务 Dock 的「待决策」派生状态与 `[easydev_todo] 待决策：<ids>` 同为该检查的运行时提示。
+1. **收口检查**：每个终态结果先看有无待决策（`blockedQuestions` 非空即视为有）与写集越界（`writeSetViolation`）。任务 Dock 的「待决策」派生状态（按最近 `completed` 轮判定，后续 `running`/`failed`/`timed_out` 轮不掩盖）、`[easydev_todo] 待决策：<ids>` 与 `[easydev_todo] 写集越界：<ids>` 分桶同为该检查的运行时提示。
 2. **归属分流**：可逆、等于该项 `default`、不动契约/可见行为/成本量级 → 主代理自行裁决，并在 `send_message` 续聊原 run 时写明裁决与依据；其余（涉用户意图、方案取舍、契约/数据承诺、成本量级）→ 与当前进度同轮上呈用户，按 [选项式澄清](clarify.md#选项式澄清) 一次 ≤3 题、带 `[推荐]` 与安全「未答默认」。
-3. **顺序**：裁决（或用户答复）→ 再 `send_message` 续聊 / 执行 `nextRequiredStep` → 再标 todo `done`。用户明示「先按默认推进」时记 `default-applied` 入残余风险。
-4. **留痕**：裁决写入 `findings.md`/交付说明「问题 → 裁决 → 依据 → 来源（user / parent / default）」。
+3. **顺序与核销**：裁决（或用户答复）→ 再 `send_message` 续聊 / 执行 `nextRequiredStep` → 再标 todo `done`。落 `done` 前若仍有未裁决 `blockedQuestions` 或未核销 `writeSetViolation`，须在 `easydev_todo(op:"update")` 带 `decision: "user|parent|default: <摘要>"`（1..500 字符、脱敏）与 `status:"done"` 同次原子核销，否则返回 `UNRESOLVED_DECISIONS`（优先）/ `WRITESET_VIOLATION`；也可经 `send_message` 续聊，由新的无 `blockedQuestions` 的 `completed` 轮自动收敛清零后直接标 `done`。用户明示「先按默认推进」时记 `default-applied` 入残余风险。
+4. **留痕**：裁决写入 `findings.md`/交付说明「问题 → 裁决 → 依据 → 来源（user / parent / default）」，并在 `decision` 字段以 `{ runId, source, summary, resolvedAt }` 落盘。
 5. 子代理侧仍不向用户提问（`agy` 提示词已要求非交互上报），由主代理统一上呈。
 
 ## 设计角色
@@ -41,7 +41,7 @@
 
 - 先读约定、目标、直接调用方、测试与冻结设计顶部《冻结施工规格》（忽略文末「已排除备选方案」附录），核 Git 基线/改动；读/测/范围遵 `AGENTS.md` §1/§2/§6。有冻结设计或限定写集时，主代理应向 `delegate_dev` 传入 `specRef` 与 `writeSet`。
 - 按冻结设计 `change_manifest`（精确路径、必复用符号与签名）、`non_goals` 与 `AGENTS.md` §5 做最小完整改动，同步调用方与文档；刻意简化留 `shortcut: <上限>, <升级条件>` 注释。
-- **写集契约（单一来源）**：`writeSet` 条目为工作区相对的文件或目录路径；目录条目按子树生效（DSH 与 `agy` 两强制点一致），授权其下全部文件含新建文件。仅 `writeSet` 内路径可由 `write`/`edit`（及 `agy` 编辑类工具）创建、修改或删除；未列入路径（含前置只读锁定的红测文件与相邻模块）只读禁改。`change_manifest` 所述新增/修改文件（含需修改的测试文件）须全部纳入；前置红测排除在外，若红测与可写文件同目录，`writeSet` 必须逐文件列出而非目录条目；红测依赖未创建导出符号时可再将该测试文件纳入，并受 `test_plan.budget` 与 `do_not_test` 约束。`bash` 写入仍是提示词软约束，停写后由主代理核 `git diff` 兜底。限定写集下 `write`/`edit` 写不了 `/tmp` 与未列入路径——一次性临时探针走 `bash` 并清理，或请主代理把工作区内 `.tmp-*`/`scratch/` 路径纳入 `writeSet`。
+- **写集契约（单一来源）**：`writeSet` 条目为工作区相对的文件或目录路径；目录条目按子树生效（DSH 与 `agy` 两强制点一致），授权其下全部文件含新建文件。仅 `writeSet` 内路径可由 `write`/`edit`（及 `agy` 编辑类工具）创建、修改或删除；未列入路径（含前置只读锁定的红测文件与相邻模块）只读禁改。`change_manifest` 所述新增/修改文件（含需修改的测试文件）须全部纳入；前置红测排除在外，若红测与可写文件同目录，`writeSet` 必须逐文件列出而非目录条目；红测依赖未创建导出符号时可再将该测试文件纳入，并受 `test_plan.budget` 与 `do_not_test` 约束。`bash` 写入不再是纯软约束：dev 结算时 Host 以加固只读 git 事后硬核对自派发起净变更（G3，仅 `writeSet !== null`；非 git fail-open、敏感路径 fail-closed 隐匿），越出 `writeSet` 即写入 `writeSetViolation`（敏感路径只计 `sensitiveCount`、不泄露文件名），并阻断同 `todoId` 的标 `done`、`delegate_review(stage:"dev")` 与下游派发（`WRITESET_VIOLATION`）；无 `todoId` 时仅标记提示（`[easydev_writeset]`、移除 agy `nextRequiredStep`）不硬锁 review。恢复：主代理核查 `git diff` 回滚/确认后，在 `easydev_todo(op:"update")` 带 `decision:"parent: ..."` 留痕核销解锁。限定写集下 `write`/`edit` 写不了 `/tmp` 与未列入路径——一次性临时探针走 `bash` 并清理（结算前无净残留），或请主代理把工作区内 `.tmp-*`/`scratch/` 路径纳入 `writeSet`。
 - **严守单一校验边界（`validation_boundary`）与闭合 E2E 测试计划（`test_plan`）**：具体校验边界与 E2E 反膨胀禁令遵 [engineering.md](engineering.md#最小充分实现与质量) 与 [测试硬约束](engineering.md#测试硬约束与选择)；前置红测文件未入 `writeSet` 时严禁修改红测断言，自行写测严格遵守 `test_plan.budget`、真实公开/集成入口与 `do_not_test` 清单。
 - 用仓库脚本验证，阻塞设硬超时，记命令、退出码、关键输出与版本；建树片仅报片内验证（轻量隔离禁构建/测试），[整仓检查](engineering.md#验证调度与证据)由主代理停写后协调。
 - 权限被拒不绕过；不提交/推送/改索引、不触生产数据；写集按上方契约，越界立即停写回报；修复上限遵 `AGENTS.md` §1，到限即停。

@@ -23,6 +23,7 @@ import {
   breakerKeyOf,
   classifyFailoverTier,
   createRouteBreaker,
+  DEFAULT_BREAKER_OPTIONS,
   parseRetryAfterMs,
 } from '../plugin/lib/route-breaker.js'
 
@@ -573,6 +574,19 @@ test('isFailoverError classifies Open Design 400 [code=upstream_error] and the s
   assert.equal(isFailoverError(envelope('GoUsageLimitError', 'WRITESET_CONFLICT')), false, 'blacklist beats quota wording')
 })
 
+test('isFailoverError classifies the host diagnostic transport/stream_closed code lines as failover-eligible', () => {
+  // `dsh-subagent-provider.js` already classes transport/stream_closed as
+  // `provider_transient`; the failover gate and breaker back-feed must agree.
+  for (const code of ['TRANSPORT', 'STREAM_CLOSED']) {
+    assert.equal(isFailoverError({ code, message: '' }), true, `${code} code line matches`)
+    assert.equal(isFailoverError({ code, message: `Subagent failure (code: ${code})` }), true, `${code} in the host settlement envelope`)
+    assert.equal(isFailoverError({ message: `${code}\nsecond line` }), true, `${code} as a standalone line matches`)
+    // A bare word inside prose is still not a standalone code line.
+    assert.equal(isFailoverError({ message: `the transport layer reported ${code.toLowerCase()} prose` }), false, `${code} prose stays unmatched`)
+  }
+  assert.equal(isFailoverError({ code: 'STREAM_CLOSED', message: 'Error: INVALID_ARGS' }), false, 'the blacklist still wins')
+})
+
 test('route-breaker: parseRetryAfterMs parses seconds and clamps to [1s, 300s]', () => {
   assert.equal(parseRetryAfterMs({ message: 'HTTP 429 Retry-After: 45' }), 45_000)
   assert.equal(parseRetryAfterMs({ message: 'retry-after: 0.2' }), 1_000)
@@ -591,7 +605,7 @@ test('route-breaker: classifyFailoverTier distinguishes auth, rate_limit, and tr
   assert.equal(classifyFailoverTier({ code: 'AGY_TIMEOUT' }).kind, 'transient')
 })
 
-test('route-breaker: shared quota/rate-limit wording maps to rate_limit and a short Retry-After never shortens the async transient cooldown', () => {
+test('route-breaker: shared quota/rate-limit wording maps to rate_limit and a short Retry-After never shortens the transient ejection probe window', () => {
   for (const message of ['GoUsageLimitError', 'too many requests', 'usage limit reached', 'concurrency limit reached']) {
     assert.equal(classifyFailoverTier({ message }).kind, 'rate_limit', message)
   }
@@ -603,11 +617,11 @@ test('route-breaker: shared quota/rate-limit wording maps to rate_limit and a sh
   const c = { backend: 'dsh', provider: 'opencode-go', model: 'cand-c' }
   const d = { backend: 'dsh', provider: 'opencode-go', model: 'cand-d' }
   const e = { backend: 'dsh', provider: 'opencode-go', model: 'cand-e' }
-  const f = { backend: 'dsh', provider: 'opencode-go', model: 'cand-f' }
 
   // 1. One quota/rate-limit failure opens the 60s cooldown immediately — no 2nd failure needed.
   const single = breaker.recordFailure(a, { code: 'RATE_LIMIT', message: '429: Too Many Requests' })
   assert.equal(single.cooldownMs, 60_000)
+  assert.equal(single.ejected, false)
   assert.equal(breaker.isCoolingDown(a), true, 'a single rate_limit failure must open the breaker')
   const quota = breaker.recordFailure(b, { message: 'GoUsageLimitError: Monthly usage limit reached' })
   assert.equal(quota.cooldownMs, 60_000)
@@ -624,49 +638,73 @@ test('route-breaker: shared quota/rate-limit wording maps to rate_limit and a sh
   assert.equal(breaker.isCoolingDown(d, clock + 120_000), true)
   assert.equal(breaker.isCoolingDown(d, clock + 300_001), false)
 
-  // 3. Transient (2-failure async tier): a short Retry-After never shortens the 90s base,
-  //    while a longer one still extends it.
-  breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock, { asyncSettlement: true })
-  const shortTransient = breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock, { asyncSettlement: true })
-  assert.equal(shortTransient.cooldownMs, 90_000, 'Retry-After: 1s must not shorten the 90s async transient cooldown')
-  assert.equal(breaker.isCoolingDown(e, clock + 89_000), true)
-  assert.equal(breaker.isCoolingDown(e, clock + 90_001), false)
-  breaker.recordFailure(f, { message: 'HTTP 503 Service Unavailable' }, clock, { asyncSettlement: true })
-  const longTransient = breaker.recordFailure(f, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 150_000 }, clock, { asyncSettlement: true })
-  assert.equal(longTransient.cooldownMs, 150_000, 'a longer Retry-After extends the transient cooldown')
-  assert.equal(breaker.isCoolingDown(f, clock + 149_000), true)
-  assert.equal(breaker.isCoolingDown(f, clock + 150_001), false)
+  // 3. Transient (unified 3-failure ejection): a short Retry-After never shortens the
+  //    5-minute probe window, while a longer one still extends the blocked cooldown.
+  breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock)
+  breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock)
+  const shortTransient = breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock)
+  assert.equal(shortTransient.cooldownMs, 300_000, 'Retry-After: 1s must not shorten the 5-minute transient window')
+  assert.equal(shortTransient.ejected, true)
+  assert.equal(breaker.isCoolingDown(e, clock + 299_999), true)
+  assert.equal(breaker.isCoolingDown(e, clock + 300_000), false)
+  assert.equal(breaker.probeDue(e, clock + 300_000), true)
+  // A Retry-After beyond the 5-minute base still extends it (with a raised clamp ceiling)
+  // and the probe stays not-due until both the window and the cooldown are reached.
+  const wideBreaker = createRouteBreaker({ now: () => clock, maxRetryAfterMs: 900_000 })
+  const g = { backend: 'dsh', provider: 'opencode-go', model: 'cand-g' }
+  wideBreaker.recordFailure(g, { message: 'HTTP 503 Service Unavailable' }, clock)
+  wideBreaker.recordFailure(g, { message: 'HTTP 503 Service Unavailable' }, clock)
+  const longTransient = wideBreaker.recordFailure(g, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 450_000 }, clock)
+  assert.equal(longTransient.cooldownMs, 450_000, 'a longer Retry-After extends the transient cooldown')
+  assert.equal(longTransient.ejected, true)
+  assert.equal(wideBreaker.isCoolingDown(g, clock + 300_000), true, 'the extended cooldown still blocks at the 5-minute mark')
+  assert.equal(wideBreaker.probeDue(g, clock + 300_000), false, 'the probe is not due while cooldownUntil is in the future')
+  assert.equal(wideBreaker.isCoolingDown(g, clock + 449_999), true)
+  assert.equal(wideBreaker.isCoolingDown(g, clock + 450_000), false)
+  assert.equal(wideBreaker.probeDue(g, clock + 450_000), true)
 })
 
-test('route-breaker: tiered cooldowns, half-open recovery, fail-open, and canAttempt veto', () => {
+test('route-breaker: ejected transient tier, rate_limit/auth expiry, fail-open, and canAttempt veto', () => {
   let clock = 1_000_000
   const breaker = createRouteBreaker({ now: () => clock })
   const a = { backend: 'dsh', provider: 'magpie', model: 'cand-a' }
   const b = { backend: 'dsh', provider: 'magpie', model: 'cand-b' }
   const c = { backend: 'agy', provider: 'agy', model: 'cand-c' }
 
-  // Transient requires 2 consecutive failures before opening 30s cooldown.
+  // Transient requires 3 consecutive failures, then ejects immediately.
   const t1 = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
   assert.equal(t1.cooldownMs, 0)
+  assert.equal(t1.ejected, false)
   assert.equal(breaker.isCoolingDown(a), false)
   const t2 = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
-  assert.equal(t2.cooldownMs, 30_000)
-  assert.equal(breaker.isCoolingDown(a), true)
+  assert.equal(t2.cooldownMs, 0)
+  assert.equal(t2.ejected, false)
+  assert.equal(breaker.isCoolingDown(a), false, '2 consecutive failures stay below transientThreshold=3')
+  const t3 = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  assert.equal(t3.cooldownMs, 300_000)
+  assert.equal(t3.ejected, true)
+  assert.equal(breaker.isCoolingDown(a), true, 'the 3rd consecutive failure ejects the binding immediately')
+  assert.equal(breaker.isCoolingDown(a, clock + 299_999), true, 'ejection never auto-expires before the 5-minute probe window')
+  assert.equal(breaker.isCoolingDown(a, clock + 300_000), false)
+  assert.equal(breaker.probeDue(a, clock + 300_000), true)
 
-  // Rate limit opens immediately for 60s (or Retry-After).
+  // Rate limit opens immediately for 60s (or Retry-After) and expires without a probe.
   const rl = breaker.recordFailure(b, { message: 'HTTP 429 Too Many Requests Retry-After: 15' })
   assert.equal(rl.cooldownMs, 15_000)
+  assert.equal(rl.ejected, false)
   assert.equal(breaker.isCoolingDown(b), true)
 
-  // Auth opens immediately for 30m.
+  // Auth opens immediately for 30m and expires without a probe.
   const auth = breaker.recordFailure(c, { code: 'MODEL_NOT_AUTHORIZED' })
   assert.equal(auth.cooldownMs, 30 * 60_000)
+  assert.equal(auth.ejected, false)
   assert.equal(breaker.isCoolingDown(c), true)
 
-  // All three cooling down -> fail-open returns all veto-surviving candidates.
+  // All three blocked -> fail-open returns all veto-surviving candidates.
   const failOpen = breaker.selectCandidates([a, b, c])
   assert.equal(failOpen.allCoolingDown, true)
   assert.equal(failOpen.candidates.length, 3)
+  assert.equal(breaker.snapshot()[breakerKeyOf(a)].probe, null, 'selecting never claims a probe')
 
   // canAttempt veto excludes cand-c even during fail-open.
   const vetoed = breaker.selectCandidates([a, b, c], {
@@ -676,21 +714,31 @@ test('route-breaker: tiered cooldowns, half-open recovery, fail-open, and canAtt
   assert.deepEqual(vetoed.candidates.map(x => x.model), ['cand-a', 'cand-b'])
   assert.equal(vetoed.vetoed.length, 1)
 
-  // Advance 16s -> cand-b exits 15s cooldown (half-open); cand-a still cooling.
+  // Advance 16s -> cand-b exits its rate_limit cooldown (no probe needed); cand-a still ejected.
   clock += 16_000
+  assert.equal(breaker.isCoolingDown(b), false, 'rate_limit expires on time without probing')
+  assert.equal(breaker.probeDue(b), false)
   const afterB = breaker.selectCandidates([a, b])
   assert.equal(afterB.allCoolingDown, false)
   assert.deepEqual(afterB.candidates.map(x => x.model), ['cand-b'])
   assert.equal(afterB.skippedCoolingDown.length, 1)
+  assert.equal(breaker.snapshot()[breakerKeyOf(b)].probing, false)
+  assert.equal(breaker.snapshot()[breakerKeyOf(b)].probe, null)
 
   // Single success on cand-b clears its breaker state.
   breaker.recordSuccess(b)
   assert.equal(breaker.isCoolingDown(b), false)
   assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(b)), false)
 
+  // Auth expires on time without probing after 30 minutes.
+  assert.equal(breaker.isCoolingDown(c, clock + 29 * 60_000), true)
+  assert.equal(breaker.isCoolingDown(c, clock + 30 * 60_000), false, 'auth expires on time without probing')
+  assert.equal(breaker.probeDue(c, clock + 30 * 60_000), false)
+
   // Monotonic cooldown invariant: a subsequent transient failure must never shorten
   // an existing 30m auth cooldown (e.g. during fail-open retries).
   const beforeShorten = breaker.snapshot()[breakerKeyOf(c)].cooldownUntil
+  breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' })
   breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' })
   breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' })
   assert.equal(breaker.snapshot()[breakerKeyOf(c)].cooldownUntil, beforeShorten)
@@ -722,33 +770,225 @@ test('P2-3: nextSwitchAt compares resolved bindings so explicit role effort and 
   )
 })
 
-test('route-breaker: asyncSettlement transient failures use 90s cooldown while sync transient stays 30s', () => {
+test('route-breaker: defaults use 3-failure ejection with a 5-minute probe interval (sync and async unified)', () => {
+  assert.equal(DEFAULT_BREAKER_OPTIONS.transientThreshold, 3)
+  assert.equal(DEFAULT_BREAKER_OPTIONS.transientProbeIntervalMs, 5 * 60_000)
+  assert.equal(Object.hasOwn(DEFAULT_BREAKER_OPTIONS, 'transientCooldownMs'), false, 'the old 30s transient cooldown is gone')
+  assert.equal(Object.hasOwn(DEFAULT_BREAKER_OPTIONS, 'probeLeaseMs'), false, 'the probe lease is gone')
+  assert.equal(Object.hasOwn(DEFAULT_BREAKER_OPTIONS, 'asyncTransientCooldownMs'), false, 'the async-only transient cooldown is gone')
+
   let clock = 1_000_000
   const breaker = createRouteBreaker({ now: () => clock })
-  const asyncCand = { backend: 'dsh', provider: 'magpie', model: 'async-cand' }
-  const syncCand = { backend: 'dsh', provider: 'magpie', model: 'sync-cand' }
+  const candA = { backend: 'dsh', provider: 'magpie', model: 'unified-a' }
+  const candB = { backend: 'dsh', provider: 'magpie', model: 'unified-b' }
 
-  // Sync transient: 2 consecutive failures -> 30s cooldown.
-  assert.equal(breaker.recordFailure(syncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 0)
-  assert.equal(breaker.recordFailure(syncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 30_000)
-
-  // Async settlement transient: 1st failure does not trip; 2nd consecutive opens 90s (90_000ms) cooldown.
-  const first = breaker.recordFailure(asyncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }, clock, { asyncSettlement: true })
+  // 1st and 2nd consecutive failures count but never eject.
+  const first = breaker.recordFailure(candA, { code: 'PI_AI_ERROR', message: 'empty reply' })
   assert.equal(first.cooldownMs, 0)
-  assert.equal(breaker.isCoolingDown(asyncCand), false)
+  assert.equal(first.ejected, false)
+  assert.equal(breaker.isCoolingDown(candA), false)
+  const second = breaker.recordFailure(candA, { code: 'PI_AI_ERROR', message: 'empty reply' })
+  assert.equal(second.cooldownMs, 0)
+  assert.equal(second.ejected, false)
+  assert.equal(breaker.isCoolingDown(candA), false)
 
-  const second = breaker.recordFailure(asyncCand, { code: 'PI_AI_ERROR', message: 'empty reply' }, clock, { asyncSettlement: true })
-  assert.equal(second.cooldownMs, 90_000)
-  assert.equal(breaker.isCoolingDown(asyncCand), true)
+  // 3rd consecutive failure ejects immediately: blocked now and never auto-expires on its own.
+  const opened = breaker.recordFailure(candA, { code: 'PI_AI_ERROR', message: 'empty reply' })
+  assert.equal(opened.cooldownMs, 300_000)
+  assert.equal(opened.ejected, true)
+  assert.equal(opened.nextProbeAt, clock + 300_000)
+  assert.equal(opened.probe, null)
+  assert.equal(breaker.isCoolingDown(candA), true)
+  assert.equal(breaker.isCoolingDown(candA, clock + 299_999), true)
+  assert.equal(breaker.isCoolingDown(candA, clock + 300_000), false, 'the ejected binding becomes probeable at the 5-minute mark')
+  assert.equal(breaker.probeDue(candA, clock + 299_999), false)
+  assert.equal(breaker.probeDue(candA, clock + 300_000), true)
+  assert.equal(breaker.snapshot(clock + 10_000_000)[breakerKeyOf(candA)].ejected, true, 'ejection never auto-expires without a successful probe')
 
-  // After 60s, sync candidate has exited cooldown, while async candidate is still cooling down.
-  clock += 60_000
-  assert.equal(breaker.isCoolingDown(syncCand), false)
-  assert.equal(breaker.isCoolingDown(asyncCand), true)
+  // A second binding behaves identically (no async/sync split in threshold or interval).
+  assert.equal(breaker.recordFailure(candB, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 0)
+  assert.equal(breaker.recordFailure(candB, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 0)
+  assert.equal(breaker.recordFailure(candB, { code: 'PI_AI_ERROR', message: 'empty reply' }).cooldownMs, 300_000)
+  assert.equal(breaker.isCoolingDown(candB), true)
+  breaker.recordSuccess(candB)
+  assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(candB)), false)
+})
 
-  // After 90s + 1ms, async candidate exits cooldown and a subsequent success clears its breaker state.
-  clock += 30_000 + 1
-  assert.equal(breaker.isCoolingDown(asyncCand), false)
-  breaker.recordSuccess(asyncCand)
-  assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(asyncCand)), false)
+test('route-breaker: ejected probe API (probeDue/beginProbe single-flight/completeProbe/releaseProbe) and candidate selection', () => {
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'magpie', model: 'probe-a' }
+  const b = { backend: 'dsh', provider: 'magpie', model: 'probe-b' }
+  const eject = () => {
+    breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' }, clock)
+    breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' }, clock)
+    return breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' }, clock)
+  }
+
+  const ejected = eject()
+  assert.equal(ejected.ejected, true)
+  assert.equal(ejected.nextProbeAt, clock + 300_000)
+  assert.equal(ejected.probe, null)
+
+  // Before the window: selectCandidates skips the ejected binding and claims nothing.
+  const cooling = breaker.selectCandidates([a, b], { nowMs: clock + 299_999 })
+  assert.deepEqual(cooling.candidates.map(x => x.model), ['probe-b'])
+  assert.deepEqual(cooling.skippedCoolingDown.map(x => x.model), ['probe-a'])
+  assert.equal(cooling.allCoolingDown, false)
+  assert.equal(breaker.probeDue(a, clock + 299_999), false)
+  assert.equal(breaker.snapshot()[breakerKeyOf(a)].probe, null, 'selecting never claims a probe')
+
+  // At the 5-minute mark the probe is due; beginProbe claims single-flight.
+  const probeAt = clock + 300_000
+  assert.equal(breaker.probeDue(a, probeAt), true)
+  assert.equal(breaker.beginProbe(a, probeAt), true)
+  assert.equal(breaker.beginProbe(a, probeAt), false, 'only one probe may be in flight per binding')
+  assert.equal(breaker.probeDue(a, probeAt), false)
+  assert.equal(breaker.beginProbe(b, probeAt), false, 'a healthy binding is never probed')
+  const probingSnap = breaker.snapshot(probeAt)[breakerKeyOf(a)]
+  assert.equal(probingSnap.probe.startedAt, probeAt)
+  assert.equal(probingSnap.probing, true)
+  assert.equal(probingSnap.coolingDown, true, 'an in-flight probe keeps the binding blocked for real dispatch selection')
+  // While the probe is in flight, selection skips it and returns only the fallback.
+  const duringProbe = breaker.selectCandidates([a, b], { nowMs: probeAt })
+  assert.deepEqual(duringProbe.candidates.map(x => x.model), ['probe-b'])
+  assert.deepEqual(duringProbe.skippedCoolingDown.map(x => x.model), ['probe-a'])
+  assert.equal(duringProbe.allCoolingDown, false)
+
+  // Failed probe: keeps ejected, pushes nextProbeAt 5 more minutes, does not increment consecutiveFails.
+  breaker.completeProbe(a, { ok: false, nowMs: probeAt })
+  const failedSnap = breaker.snapshot(probeAt)[breakerKeyOf(a)]
+  assert.equal(failedSnap.probe, null)
+  assert.equal(failedSnap.probing, false)
+  assert.equal(failedSnap.ejected, true)
+  assert.equal(failedSnap.consecutiveFails, 3, 'a failed probe never increments consecutiveFails')
+  assert.equal(failedSnap.nextProbeAt, probeAt + 300_000)
+  assert.equal(failedSnap.cooldownUntil, probeAt + 300_000)
+  assert.equal(failedSnap.lastFailureAt, probeAt)
+  assert.equal(failedSnap.remainingMs, 300_000)
+  assert.equal(breaker.isCoolingDown(a, probeAt), true)
+  assert.equal(breaker.isCoolingDown(a, probeAt + 299_999), true)
+  assert.equal(breaker.isCoolingDown(a, probeAt + 300_000), false)
+  assert.equal(breaker.probeDue(a, probeAt + 299_999), false)
+  assert.equal(breaker.probeDue(a, probeAt + 300_000), true)
+  assert.deepEqual(breaker.selectCandidates([a, b], { nowMs: probeAt + 1_000 }).candidates.map(x => x.model), ['probe-b'])
+
+  // Successful probe at the next window clears the state and restores preference.
+  const nextProbeAt = probeAt + 300_000
+  assert.equal(breaker.beginProbe(a, nextProbeAt), true)
+  breaker.completeProbe(a, { ok: true, nowMs: nextProbeAt })
+  assert.equal(Object.hasOwn(breaker.snapshot(nextProbeAt), breakerKeyOf(a)), false)
+  assert.equal(breaker.isCoolingDown(a, nextProbeAt), false)
+  assert.equal(breaker.probeDue(a, nextProbeAt), false)
+  const restored = breaker.selectCandidates([a, b], { nowMs: nextProbeAt })
+  assert.deepEqual(restored.candidates.map(x => x.model), ['probe-a', 'probe-b'])
+
+  // releaseProbe only drops the marker (unsupported-probe degradation): once the
+  // window is due, selection treats the binding as a half-open real attempt again.
+  eject()
+  const degradeAt = clock + 300_000
+  assert.equal(breaker.beginProbe(a, degradeAt), true)
+  breaker.releaseProbe(a)
+  const released = breaker.snapshot(degradeAt)[breakerKeyOf(a)]
+  assert.equal(released.probe, null)
+  assert.equal(released.probing, false)
+  assert.equal(released.ejected, true, 'releaseProbe never clears the ejection')
+  assert.equal(released.consecutiveFails, 3)
+  assert.equal(breaker.isCoolingDown(a, degradeAt), false, 'released probe lets the real dispatch act as a half-open attempt')
+  assert.equal(breaker.probeDue(a, degradeAt), true, 'the probe stays due for a later capable dispatch')
+  assert.deepEqual(breaker.selectCandidates([a, b], { nowMs: degradeAt }).candidates.map(x => x.model), ['probe-a', 'probe-b'])
+  // releaseProbe no-ops on unknown or probe-less bindings.
+  breaker.releaseProbe({ provider: 'nobody', model: 'none' })
+  breaker.releaseProbe(b)
+  assert.equal(Object.hasOwn(breaker.snapshot(), breakerKeyOf(b)), false)
+})
+
+test('route-breaker: old-run failures inside the ejection window keep nextProbeAt; a failure at the probe window pushes it another 5 minutes', () => {
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'magpie', model: 'window-a' }
+
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  const opened = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  const scheduledProbe = opened.nextProbeAt
+  assert.equal(scheduledProbe, clock + 300_000)
+
+  // An in-flight older run settling 10s later must NOT push the scheduled probe.
+  const inWindow = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' }, clock + 10_000)
+  assert.equal(inWindow.ejected, true)
+  assert.equal(inWindow.consecutiveFails, 4)
+  assert.equal(inWindow.nextProbeAt, scheduledProbe, 'in-window failures never delay the scheduled probe')
+  assert.equal(inWindow.cooldownUntil, scheduledProbe, 'in-window old-run failures never extend cooldownUntil past the scheduled probe')
+  assert.equal(breaker.probeDue(a, scheduledProbe), true, 'the probe is due exactly at the originally scheduled time')
+
+  // At the probe window, a real half-open attempt failing pushes the next probe another 5 minutes.
+  const atWindow = scheduledProbe
+  const windowFailure = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' }, atWindow)
+  assert.equal(windowFailure.ejected, true)
+  assert.equal(windowFailure.consecutiveFails, 5)
+  assert.equal(windowFailure.nextProbeAt, atWindow + 300_000)
+  assert.equal(windowFailure.cooldownUntil, atWindow + 300_000)
+  assert.equal(breaker.isCoolingDown(a, atWindow), true)
+  assert.equal(breaker.probeDue(a, atWindow + 299_999), false)
+  assert.equal(breaker.probeDue(a, atWindow + 300_000), true)
+})
+
+test('route-breaker: an old run settling while a probe is in flight leaves the probe marker intact', () => {
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'magpie', model: 'probe-old-a' }
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  const probeAt = clock + 300_000
+  assert.equal(breaker.beginProbe(a, probeAt), true)
+
+  // Another already-dispatched run settles while the pre-check probe is in flight.
+  const oldSettle = breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' }, probeAt)
+  assert.equal(oldSettle.probe.startedAt, probeAt, 'an old run settling must not clear the in-flight probe marker')
+  assert.equal(breaker.snapshot(probeAt)[breakerKeyOf(a)].probing, true)
+  assert.equal(breaker.probeDue(a, probeAt), false)
+  assert.equal(breaker.selectCandidates([a], { nowMs: probeAt }).allCoolingDown, true, 'the binding stays blocked while the probe is in flight')
+
+  breaker.completeProbe(a, { ok: true, nowMs: probeAt })
+  assert.equal(Object.hasOwn(breaker.snapshot(probeAt), breakerKeyOf(a)), false)
+})
+
+test('route-breaker: a success settlement during an in-flight probe keeps the marker and the probe result still lands', () => {
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'magpie', model: 'probe-success-a' }
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  breaker.recordFailure(a, { message: 'HTTP 503 Service Unavailable' })
+  const probeAt = clock + 300_000
+  assert.equal(breaker.beginProbe(a, probeAt), true)
+
+  // An older run that crossed the window completes while the probe is in flight:
+  // recordSuccess must NOT erase the state/probe marker.
+  breaker.recordSuccess(a)
+  const snap = breaker.snapshot(probeAt)[breakerKeyOf(a)]
+  assert.ok(snap, 'the state must survive a success settlement during an in-flight probe')
+  assert.equal(snap.probe.startedAt, probeAt)
+  assert.equal(snap.probing, true)
+  assert.equal(snap.ejected, true)
+  assert.equal(breaker.probeDue(a, probeAt), false, 'the in-flight probe still owns the window')
+  const during = breaker.selectCandidates([a], { nowMs: probeAt })
+  assert.equal(during.allCoolingDown, true, 'real dispatch selection stays blocked while the probe is in flight')
+  assert.equal(during.candidates.length, 1)
+
+  // The probe still lands its failure: state stays ejected and the next probe is pushed 5 minutes out.
+  breaker.completeProbe(a, { ok: false, nowMs: probeAt })
+  const afterFail = breaker.snapshot(probeAt)[breakerKeyOf(a)]
+  assert.equal(afterFail.probe, null)
+  assert.equal(afterFail.ejected, true)
+  assert.equal(afterFail.consecutiveFails, 3)
+  assert.equal(afterFail.nextProbeAt, probeAt + 300_000)
+  assert.equal(afterFail.cooldownUntil, probeAt + 300_000)
+  assert.equal(breaker.isCoolingDown(a, probeAt), true)
+
+  // Once no probe is in flight, recordSuccess clears the state again.
+  breaker.recordSuccess(a)
+  assert.equal(Object.hasOwn(breaker.snapshot(probeAt), breakerKeyOf(a)), false)
 })

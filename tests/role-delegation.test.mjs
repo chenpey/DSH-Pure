@@ -3,18 +3,22 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, dirname } from 'node:path'
 import { normalizeEasyDevConfig } from '../plugin/config.js'
 import { createStateStore, SEVEN_DAYS_MS, TERMINAL_AGY_STATUSES } from '../plugin/state-store.js'
 import {
   apply as applyRoleDelegation,
   createRoleDelegation,
+  DEFAULT_ROUTE_PROBE_TIMEOUT_MS,
+  probeBindingViaLlm,
   ROLE_TOOL_ALLOWLISTS,
 } from '../plugin/role-delegation.js'
 import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-classifier.js'
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createEasyDevService } from '../plugin/easydev-service.js'
 import { createAuditLog } from '../plugin/lib/audit-log.js'
+import { breakerKeyOf } from '../plugin/lib/route-breaker.js'
+import { resolveGitRepoRoot } from '../plugin/lib/git-snapshot.js'
 
 function createMemoryStorage({ failOnGet = false } = {}) {
   const map = new Map()
@@ -31,7 +35,7 @@ function createMemoryStorage({ failOnGet = false } = {}) {
   }
 }
 
-function makeHarness({ storage = createMemoryStorage(), sessions = null, subagents = null, now = () => 1_000_000, config = DEFAULT_CONFIG, agyClientFactory, agyBin, maxActiveShards, maxFailoverAttempts, canAttempt, auditLog, easydevServiceOverrides, capturePreDevSnapshot, captureReviewDiffSnapshot, executeGitRead } = {}) {
+function makeHarness({ storage = createMemoryStorage(), sessions = null, subagents = null, now = () => 1_000_000, config = DEFAULT_CONFIG, agyClientFactory, agyBin, maxActiveShards, maxFailoverAttempts, canAttempt, auditLog, easydevServiceOverrides, capturePreDevSnapshot, captureReviewDiffSnapshot, executeGitRead, probeBinding, probeTimeoutMs } = {}) {
   const services = new Map()
   const ctx = {
     get(key) { return services.get(key) },
@@ -62,8 +66,34 @@ function makeHarness({ storage = createMemoryStorage(), sessions = null, subagen
     ...(capturePreDevSnapshot ? { capturePreDevSnapshot } : {}),
     ...(captureReviewDiffSnapshot ? { captureReviewDiffSnapshot } : {}),
     ...(executeGitRead ? { executeGitRead } : {}),
+    ...(probeBinding ? { probeBinding } : {}),
+    ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
   })
   return { ctx, store, svc, delegation, storage }
+}
+
+async function waitUntil(condition, label, { timeoutMs = 5000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await condition()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, intervalMs))
+  }
+}
+
+// Semantic settlement wait: poll the persisted record until it leaves `active`
+// (or meets the caller's predicate) instead of racing a fixed timeout.
+async function waitForSubagent(store, childId, predicate = rec => rec != null && rec.status !== 'active', opts) {
+  try {
+    return await waitUntil(async () => {
+      const rec = await store.getSubagent(childId)
+      return predicate(rec) ? rec : null
+    }, `subagent ${childId} terminal record`, opts)
+  } catch (error) {
+    const rec = await store.getSubagent(childId)
+    throw new Error(`${error.message} (last record=${JSON.stringify(rec ?? null)})`)
+  }
 }
 
 test('delegate_* uses delivery:"parent" and returns {childId,name,role,runner} immediately without awaiting result', async () => {
@@ -1324,6 +1354,8 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
   const outsideDir = mkdtempSync(join(tmpdir(), 'easydev-dev-outside-'))
   try {
     symlinkSync(outsideDir, join(wsDir, 'escape-link'))
+    mkdirSync(join(wsDir, '.easydev', 'task-1'), { recursive: true })
+    writeFileSync(join(wsDir, '.easydev', 'task-1', 'design.md'), '# frozen spec\n\n## scope\n- cache module\n')
     const capturedPrompts = []
     const registered = new Map()
     const services = new Map()
@@ -1344,11 +1376,13 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
       },
     })
     applyConfig(ctx, {})
-    services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+    const store = createStateStore(ctx, { activeHandles: new Map() })
+    services.set('easydevStateStore', store)
     services.set('easydevService', createEasyDevService(ctx))
     applyRoleDelegation(ctx)
 
     const devTool = registered.get('delegate_dev')
+    const reviewTool = registered.get('delegate_review')
     assert.ok(devTool.parameters.properties.specRef, 'delegate_dev must expose specRef')
     const writeSetSchema = devTool.parameters.properties.writeSet
     assert.equal(writeSetSchema?.type, 'array', 'delegate_dev must expose writeSet array')
@@ -1357,25 +1391,37 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
     assert.equal(writeSetSchema?.items?.maxLength, 256)
     const parent = { id: 'parent-dev-e2e', session: { id: 'parent-dev-e2e', header: { cwd: wsDir }, events: [] } }
 
+    // 0. G4: the real spec file must pass delegate_review(stage:"design") first;
+    //    a completed designReview with an unchanged file records the approval.
+    const reviewed = await reviewTool.execute({
+      stage: 'design',
+      specRef: '  .easydev/task-1/design.md  ',
+      prompt: '审查冻结规格',
+    }, { agent: parent, signal: new AbortController().signal })
+    assert.equal(reviewed.role, 'designReview')
+    const reviewRec = await waitForSubagent(store, reviewed.childId, rec => rec?.status === 'completed')
+    assert.equal(reviewRec.status, 'completed')
+    assert.equal(reviewRec.role, 'designReview')
+
     // 1. E2E happy path: specRef + deduplicated workspace-relative writeSet (red test excluded)
     const out = await devTool.execute({
       prompt: 'Implement cache module to pass pre-locked red tests',
-      specRef: '  .easydev/task-1/\ndesign.md  ',
+      specRef: '  .easydev/task-1/design.md  ',
       writeSet: ['./src/cache.js', 'src/index.js', 'src/cache.js'],
     }, { agent: parent, signal: new AbortController().signal })
     assert.equal(out.role, 'dev')
     assert.equal(out.nextRequiredStep, 'delegate_review(stage:"dev")')
-    assert.match(capturedPrompts[0], /^冻结规格（specRef）：\.easydev\/task-1\/ design\.md\n施工硬约束：/u)
-    assert.match(capturedPrompts[0], /\n授权写集（writeSet）：src\/cache\.js, src\/index\.js\n写集硬约束：/u)
-    assert.ok(capturedPrompts[0].endsWith('\n\nImplement cache module to pass pre-locked red tests'))
+    assert.match(capturedPrompts[1], /^冻结规格（specRef）：\.easydev\/task-1\/design\.md\n施工硬约束：/u)
+    assert.match(capturedPrompts[1], /\n授权写集（writeSet）：src\/cache\.js, src\/index\.js\n写集硬约束：/u)
+    assert.ok(capturedPrompts[1].endsWith('\n\nImplement cache module to pass pre-locked red tests'))
 
     // 2. writeSet-only mode (e.g. normal flow with pre-locked E2E red test and no separate design.md)
     await devTool.execute({
       prompt: 'Fix parser bug',
       writeSet: ['src/parser.js'],
     }, { agent: parent, signal: new AbortController().signal })
-    assert.equal(capturedPrompts[1].includes('冻结规格（specRef）'), false)
-    assert.match(capturedPrompts[1], /^授权写集（writeSet）：src\/parser\.js\n写集硬约束：/u)
+    assert.equal(capturedPrompts[2].includes('冻结规格（specRef）'), false)
+    assert.match(capturedPrompts[2], /^授权写集（writeSet）：src\/parser\.js\n写集硬约束：/u)
 
     // 3. Table-driven boundary failures at the single tool validation boundary
     await assert.rejects(
@@ -1397,7 +1443,7 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
         /\[INVALID_ARGS\].*writeSet/u,
       )
     }
-    assert.equal(capturedPrompts.length, 2, 'rejected writeSet calls must never dispatch a subagent')
+    assert.equal(capturedPrompts.length, 3, 'rejected writeSet calls must never dispatch a subagent')
   } finally {
     rmSync(wsDir, { recursive: true, force: true })
     rmSync(outsideDir, { recursive: true, force: true })
@@ -4605,7 +4651,7 @@ test('createUnifiedControlContentMiddleware injects [easydev_decision] decisionN
   await new Promise(r => setTimeout(r, 20))
 })
 
-test('DSH async settlement feeds routeBreaker with 90s cooldown, per-turn dedup, non-breaker stopReason filter, errorCode extraction, and debug probe', async () => {
+test('DSH async settlement feeds routeBreaker with the unified 5-minute cooldown on the 3rd failure, per-turn dedup, non-breaker stopReason filter, errorCode extraction, and debug probe', async () => {
   let clock = 1_000_000
   const resolvers = new Map()
   const startedModels = []
@@ -4639,7 +4685,7 @@ test('DSH async settlement feeds routeBreaker with 90s cooldown, per-turn dedup,
   const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
 
   // 1. Dispatch does NOT call recordSuccess synchronously; first async failure with BOTH
-  // activation.result AND subagent/end firing must be deduped to 1 failure (does NOT trip threshold=2).
+  // activation.result AND subagent/end firing must be deduped to 1 failure (below threshold=3).
   const r1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 1', writeSet: ['src/s1.js'] })
   assert.equal(r1.isError, false, JSON.stringify(r1.error ?? {}))
   assert.equal(r1.value.model, 'opencode-go/cand-primary')
@@ -4650,12 +4696,12 @@ test('DSH async settlement feeds routeBreaker with 90s cooldown, per-turn dedup,
   }
   resolvers.get(r1.value.childId)(failPayload)
   await delegation.onSubagentEnd({ childId: r1.value.childId, ...failPayload })
-  await new Promise(r => setTimeout(r, 15))
+  await waitForSubagent(store, r1.value.childId)
 
   assert.equal(
     delegation.routeBreaker.isCoolingDown(primaryBinding),
     false,
-    'duplicate activation.result + subagent/end for the same turn must count only once',
+    'duplicate activation.result + subagent/end for the same turn must count only once (1/3, still below threshold)',
   )
   const rec1 = await store.getSubagent(r1.value.childId)
   assert.equal(rec1.status, 'failed')
@@ -4671,39 +4717,49 @@ test('DSH async settlement feeds routeBreaker with 90s cooldown, per-turn dedup,
   assert.equal(rCancel.isError, false)
   assert.equal(rCancel.value.model, 'opencode-go/cand-primary')
   resolvers.get(rCancel.value.childId)({ stopReason: 'aborted' })
-  await new Promise(r => setTimeout(r, 15))
+  await waitForSubagent(store, rCancel.value.childId)
   assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'aborted stopReason must not count toward breaker')
 
-  // 3. Second consecutive runtime failure opens the 90-second async cooldown and routes the next dispatch to fallback.
+  // 3. A 2nd consecutive runtime failure stays below the 3-failure transient threshold.
   const r2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 2', writeSet: ['src/s3.js'] })
   assert.equal(r2.isError, false)
   assert.equal(r2.value.model, 'opencode-go/cand-primary')
   resolvers.get(r2.value.childId)({ stopReason: 'error', errorMessage: 'an empty reply' })
-  await new Promise(r => setTimeout(r, 15))
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd consecutive async runtime failure must open breaker')
+  await waitForSubagent(store, r2.value.childId)
   const rec2 = await store.getSubagent(r2.value.childId)
   assert.equal(rec2.errorCode, 'EMPTY_REPLY')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, '2nd consecutive async runtime failure must stay below transientThreshold=3')
 
-  // Even 60s later (past the 30s sync cooldown), primary stays in the 90s async cooldown and fallback is chosen.
-  clock += 60_000
-  const r3 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 3', writeSet: ['src/s4.js'] })
+  // 4. The 3rd consecutive runtime failure opens the unified 5-minute cooldown and routes new dispatches to the fallback.
+  const r3 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 3', writeSet: ['src/s3b.js'] })
   assert.equal(r3.isError, false)
-  assert.equal(r3.value.model, 'opendesign/cand-fallback')
-  resolvers.get(r3.value.childId)({ stopReason: 'completed' })
-  await new Promise(r => setTimeout(r, 15))
+  assert.equal(r3.value.model, 'opencode-go/cand-primary')
+  resolvers.get(r3.value.childId)({ stopReason: 'error', errorMessage: 'an empty reply' })
+  await waitForSubagent(store, r3.value.childId)
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '3rd consecutive async runtime failure must open breaker')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding, clock + 299_999), true, 'the transient cooldown is 5 minutes')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding, clock + 300_001), false)
 
-  // 4. Cold-resuming r2 via subagent/start + subagent/end(completed) reports success once and clears primary's breaker.
+  clock += 299_999
+  const r4 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 4', writeSet: ['src/s4.js'] })
+  assert.equal(r4.isError, false)
+  assert.equal(r4.value.model, 'opendesign/cand-fallback')
+  resolvers.get(r4.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, r4.value.childId)
+
+  // 5. Cold-resuming r2 via subagent/start + subagent/end(completed) reports success once and clears primary's breaker.
   await delegation.onSubagentStart({ childId: r2.value.childId, parentSessionId: parent.id })
   await delegation.onSubagentEnd({ childId: r2.value.childId, stopReason: 'completed' })
   assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'cold-resume completion must clear primary breaker')
 
-  const r4 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 4', writeSet: ['src/s5.js'] })
-  assert.equal(r4.isError, false)
-  assert.equal(r4.value.model, 'opencode-go/cand-primary')
-  resolvers.get(r4.value.childId)({ stopReason: 'completed' })
-  await new Promise(r => setTimeout(r, 15))
+  const r5 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 5', writeSet: ['src/s5.js'] })
+  assert.equal(r5.isError, false)
+  assert.equal(r5.value.model, 'opencode-go/cand-primary')
+  resolvers.get(r5.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, r5.value.childId)
 
   assert.deepEqual(startedModels, [
+    'opencode-go/cand-primary',
     'opencode-go/cand-primary',
     'opencode-go/cand-primary',
     'opencode-go/cand-primary',
@@ -4746,7 +4802,7 @@ test('DSH async settlement gate: non-routing failures never trip the breaker and
     assert.equal(r.isError, false, JSON.stringify(r.error ?? {}))
     assert.equal(r.value.model, 'opencode-go/cand-primary')
     resolvers.get(r.value.childId)(payload)
-    await new Promise(resolve => setTimeout(resolve, 15))
+    await waitForSubagent(store, r.value.childId)
     assert.equal(
       delegation.routeBreaker.isCoolingDown(primaryBinding),
       false,
@@ -4758,7 +4814,7 @@ test('DSH async settlement gate: non-routing failures never trip the breaker and
   const rHttp1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Provider 5xx #1', writeSet: ['src/provider-5xx-1.js'] })
   assert.equal(rHttp1.isError, false, JSON.stringify(rHttp1.error ?? {}))
   resolvers.get(rHttp1.value.childId)({ stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, rHttp1.value.childId)
   const recHttp1 = await store.getSubagent(rHttp1.value.childId)
   assert.equal(recHttp1.status, 'failed')
   assert.equal(recHttp1.stopReason, 'error')
@@ -4768,14 +4824,21 @@ test('DSH async settlement gate: non-routing failures never trip the breaker and
   assert.equal(rHttp2.isError, false, JSON.stringify(rHttp2.error ?? {}))
   assert.equal(rHttp2.value.model, 'opencode-go/cand-primary')
   resolvers.get(rHttp2.value.childId)({ stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' })
-  await new Promise(resolve => setTimeout(resolve, 15))
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd provider-level async failure must open the breaker')
+  await waitForSubagent(store, rHttp2.value.childId)
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, '2nd provider-level async failure must stay below transientThreshold=3')
+
+  const rHttp3 = await delegation.dispatchRole(parent, 'dev', { prompt: 'Provider 5xx #3', writeSet: ['src/provider-5xx-3.js'] })
+  assert.equal(rHttp3.isError, false, JSON.stringify(rHttp3.error ?? {}))
+  assert.equal(rHttp3.value.model, 'opencode-go/cand-primary')
+  resolvers.get(rHttp3.value.childId)({ stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' })
+  await waitForSubagent(store, rHttp3.value.childId)
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '3rd provider-level async failure must open the breaker')
 
   const rNext = await delegation.dispatchRole(parent, 'dev', { prompt: 'After cooldown', writeSet: ['src/provider-after.js'] })
   assert.equal(rNext.isError, false, JSON.stringify(rNext.error ?? {}))
   assert.equal(rNext.value.model, 'opendesign/cand-fallback', 'cooled primary must route to the fallback candidate')
   resolvers.get(rNext.value.childId)({ stopReason: 'completed' })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, rNext.value.childId)
 })
 
 test('DSH empty-reply recovery: scout/dev settlement yields [easydev_recovery] notice, list_agents annotation, 1/1 send_message accounting and audit', async () => {
@@ -4877,7 +4940,7 @@ test('DSH empty-reply recovery: scout/dev settlement yields [easydev_recovery] n
   assert.match(devNotice.text, /delegate_review\(stage:"dev"\)/u)
 })
 
-test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, sync cold-resume accounting and 90s async breaker', async () => {
+test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, sync cold-resume accounting and unified 3-failure breaker threshold', async () => {
   const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   let clock = 1_000_000
   const resolvers = new Map()
@@ -4912,7 +4975,7 @@ test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, 
   assert.equal(r.isError, false, JSON.stringify(r.error ?? {}))
   assert.equal(r.value.model, 'opencode-go/cand-primary')
   resolvers.get(r.value.childId)({ stopReason: 'error', errorCode: 'PROVIDER_ERROR', errorMessage: 'gateway returned empty reply' })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, r.value.childId)
   const failedRec = await store.getSubagent(r.value.childId)
   assert.equal(failedRec.errorCode, 'PROVIDER_ERROR')
   assert.equal(failedRec.failureKind, 'empty_reply', 'message-only empty reply must still classify as empty_reply')
@@ -4937,10 +5000,10 @@ test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, 
   assert.equal(activeRec.status, 'active')
   assert.equal(activeRec.emptyReplyRecoveries, 1, 'sync subagent/start inside next() must not lose the recovery count')
 
-  // 4. Second empty reply on the resumed run -> 1/1 exhausted notice and the 2nd consecutive async failure opens the 90s breaker.
+  // 4. Second empty reply on the resumed run -> 1/1 exhausted notice; still below the 3-failure breaker threshold.
   await delegation.onSubagentEnd({ childId: r.value.childId, stopReason: 'error', errorMessage: 'an empty reply' })
-  await new Promise(resolve => setTimeout(resolve, 15))
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd consecutive async empty reply must open the breaker')
+  await waitForSubagent(store, r.value.childId)
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, '2nd consecutive async empty reply must stay below transientThreshold=3')
   const exhaustRec = await store.getSubagent(r.value.childId)
   assert.equal(exhaustRec.status, 'failed')
   assert.equal(exhaustRec.failureKind, 'empty_reply')
@@ -5320,8 +5383,8 @@ test('DSH provider_transient recovery: 521/523 settlements persist failureKind/r
     const dispatched = await delegation.dispatchRole(parent, role, opts)
     assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
     resolvers.get(dispatched.value.childId)(payload)
-    await new Promise(resolve => setTimeout(resolve, 15))
-    return { record: await store.getSubagent(dispatched.value.childId), childId: dispatched.value.childId }
+    const record = await waitForSubagent(store, dispatched.value.childId)
+    return { record, childId: dispatched.value.childId }
   }
 
   // 1. Flat shape: top-level `errorCode: 'SERVER'` + `providerRetryAfterMs: 120000`.
@@ -5447,8 +5510,8 @@ test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() 
     const dispatched = await delegation.dispatchRole(parent, role, opts)
     assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
     resolvers.get(dispatched.value.childId)(payload)
-    await new Promise(resolve => setTimeout(resolve, 15))
-    return { record: await store.getSubagent(dispatched.value.childId), childId: dispatched.value.childId }
+    const record = await waitForSubagent(store, dispatched.value.childId)
+    return { record, childId: dispatched.value.childId }
   }
   const send = (name, nextImpl = null) => middleware(
     { name: 'send_message', arguments: { agent: name, message: '继续' }, agent: parent },
@@ -5520,7 +5583,7 @@ test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() 
   assert.equal(sleepCalls.length, sleepCountBeforeConflict, 'a refused reservation never sleeps')
   assert.equal((await store.getSubagent(conflictTarget.childId)).emptyReplyRecoveries, undefined, 'a refused reservation must not consume the budget')
   resolvers.get(hold.value.childId)({ stopReason: 'completed' })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, hold.value.childId)
 
   // 6. Resumed turn fails with provider_transient again -> 1/1 exhausted stop notice and `exhausted` row.
   const exhaustTarget = await settle('dev', { prompt: 'Exhaust', name: 'dev-pt-ex', writeSet: ['src/ex.js'] }, { stopReason: 'error', errorCode: 'SERVER', providerRetryAfterMs: 120000 })
@@ -5531,7 +5594,7 @@ test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() 
   assert.equal((await store.getSubagent(exhaustTarget.childId)).emptyReplyRecoveries, 1)
   await delegation.onSubagentStart({ childId: exhaustTarget.childId, parentSessionId: parent.id })
   await delegation.onSubagentEnd({ childId: exhaustTarget.childId, stopReason: 'error', errorCode: 'SERVER', errorMessage: CLOUDFLARE_523_MESSAGE })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, exhaustTarget.childId)
   const exhaustRec = await store.getSubagent(exhaustTarget.childId)
   assert.equal(exhaustRec.status, 'failed')
   assert.equal(exhaustRec.failureKind, 'provider_transient')
@@ -5558,7 +5621,7 @@ test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() 
   assert.equal((await store.getSubagent(sharedTarget.childId)).emptyReplyRecoveries, 1)
   await delegation.onSubagentStart({ childId: sharedTarget.childId, parentSessionId: parent.id })
   await delegation.onSubagentEnd({ childId: sharedTarget.childId, stopReason: 'error', errorCode: 'SERVER', errorMessage: CLOUDFLARE_523_MESSAGE })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, sharedTarget.childId)
   const sharedRec = await store.getSubagent(sharedTarget.childId)
   assert.equal(sharedRec.failureKind, 'provider_transient')
   assert.equal(sharedRec.emptyReplyRecoveries, 1)
@@ -5572,52 +5635,569 @@ test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() 
   assert.match(sharedListed.value.agents[0].description, /providerError=SERVER, recovery=1\/1, exhausted/u)
 })
 
-test('DSH provider_transient settlement opens the 90s async route breaker on the 2nd consecutive 521/523 failure', async () => {
-  let clock = 1_000_000
+test('DSH host diagnostic 521 (real activation.result shape): SERVER provider_transient, debug probe, [easydev_recovery] delivery and list_agents row', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { resolvers, subagents } = makeDshRecoveryHarness()
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { ctx, delegation, store } = makeHarness({ subagents, auditLog })
+  const debugLogs = []
+  ctx.logger = { warn() {}, debug: msg => debugLogs.push(String(msg)) }
+  const middleware = createUnifiedControlMiddleware({ delegation, sleep: async () => {} })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-host-diagnostic-521', session: { id: 'sess-host-diagnostic-521', header: { cwd: process.cwd() }, events: [] } }
+  const payload = { stopReason: 'error', diagnostic: 'Subagent failure (code: SERVER; HTTP status: 521)' }
+
+  const dispatched = await delegation.dispatchRole(parent, 'scout', { prompt: 'Scan', name: 'scout-host-521' })
+  assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+  resolvers.get(dispatched.value.childId)(payload)
+  await waitForSubagent(store, dispatched.value.childId)
+  const rec = await store.getSubagent(dispatched.value.childId)
+  assert.equal(rec.status, 'failed')
+  assert.equal(rec.stopReason, 'error')
+  assert.equal(rec.errorCode, 'SERVER', 'the host diagnostic code must be extracted into errorCode')
+  assert.equal(rec.failureKind, 'provider_transient', 'SERVER + HTTP status 521 must classify as provider_transient')
+  assert.ok(
+    debugLogs.some(line => line.includes('dsh settlement probe') && line.includes(`childId=${dispatched.value.childId}`) && line.includes('errorCode=SERVER')),
+    `expected debug probe with errorCode=SERVER, got: ${JSON.stringify(debugLogs)}`,
+  )
+
+  // wait_agent delivers exactly one [easydev_recovery] notice; the host-strict value stays untouched.
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const waitRes = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'failed notice' }] }))
+  assertHostControlValue('wait_agent', waitRes.value)
+  const decision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  assert.equal(decision.kind, 'accept')
+  const notices = decision.content.filter(part => part.type === 'text' && part.text.includes('[easydev_recovery]'))
+  assert.equal(notices.length, 1, 'exactly one recovery notice per provider_transient settlement')
+  assert.match(notices[0].text, /scout-host-521/u)
+  assert.match(notices[0].text, /SERVER/u)
+  assert.match(notices[0].text, /模型服务\/网关暂时故障/u)
+  assert.deepEqual(await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' })), { kind: 'accept' }, 'the recovery notice drains once')
+
+  // list_agents annotates the failed row with providerError=SERVER, recovery=0/1.
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'scout-host-521', status: 'inactive' }] }, content: [] }),
+  )
+  assertHostControlValue('list_agents', listed.value)
+  assert.match(listed.value.agents[0].description, /providerError=SERVER, recovery=0\/1/u)
+})
+
+test('DSH user-abort diagnostic (The user stopped this subagent.) sets no failureKind/errorCode, queues no notice and never counts toward the breaker', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const { resolvers, subagents } = makeDshRecoveryHarness([
     { provider: 'opencode-go', model: 'cand-primary' },
     { provider: 'opendesign', model: 'cand-fallback' },
   ])
-  const { store, delegation } = makeHarness({
+  const { delegation, store } = makeHarness({
     subagents,
-    now: () => clock,
     config: ROUTED_CONFIG(undefined, [
       { provider: 'opencode-go', model: 'cand-primary' },
       { provider: 'opendesign', model: 'cand-fallback' },
     ]),
   })
-  const parent = { id: 'sess-pt-breaker', session: { id: 'sess-pt-breaker', header: { cwd: process.cwd() }, events: [] } }
+  const middleware = createUnifiedControlMiddleware({ delegation, sleep: async () => {} })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-abort-diagnostic', session: { id: 'sess-abort-diagnostic', header: { cwd: process.cwd() }, events: [] } }
   const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
 
-  // 1. One async 521 failure classifies as provider_transient but never opens the breaker alone.
-  const first = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 1', writeSet: ['src/pt-1.js'] })
-  assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
-  assert.equal(first.value.model, 'opencode-go/cand-primary')
-  resolvers.get(first.value.childId)({
-    stopReason: 'error',
-    errorMessage: '521 Web server is down: connection was refused',
-    providerRetryAfterMs: 120000,
+  const dispatched = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard abort', writeSet: ['src/abort.js'] })
+  assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+  resolvers.get(dispatched.value.childId)({ stopReason: 'aborted', diagnostic: 'The user stopped this subagent.' })
+  await waitForSubagent(store, dispatched.value.childId)
+  const rec = await store.getSubagent(dispatched.value.childId)
+  assert.equal(rec.status, 'failed')
+  assert.equal(rec.stopReason, 'aborted')
+  assert.equal(Object.hasOwn(rec, 'failureKind'), false, 'a user abort must never set failureKind')
+  assert.equal(Object.hasOwn(rec, 'errorCode'), false, 'the abort diagnostic must never become an errorCode')
+  assert.equal(Object.hasOwn(delegation.routeBreaker.snapshot(), breakerKeyOf(primaryBinding)), false, 'a user abort must never record a breaker failure')
+
+  // No [easydev_recovery] notice is queued for a user abort.
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const waitRes = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'stopped' }] }))
+  assertHostControlValue('wait_agent', waitRes.value)
+  const decision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  assert.equal(decision.content?.some?.(part => part.text?.includes('[easydev_recovery]')) ?? false, false, 'a user abort must not queue a recovery notice')
+})
+
+// --- Ejected binding + 5-minute pre-check probe (corrected policy) ----------
+
+const HOST_DIAG_521 = 'Subagent failure (code: SERVER; HTTP status: 521)'
+const PRIMARY_DSH_BINDING = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+const FALLBACK_DSH_BINDING = { backend: 'dsh', provider: 'opendesign', model: 'cand-fallback' }
+
+// Fake Host `llm` service shaped like `@deepseek-ai/dsh-llm`'s LlmRuntime
+// `stream()`: records every request and yields the produced finish chunks.
+function makeFakeLlm(streamImpl = () => [{ type: 'finish', reason: { kind: 'stop' } }]) {
+  const calls = []
+  const llm = {
+    stream(request) {
+      calls.push(request)
+      return (async function* () {
+        const produced = await streamImpl(request, calls.length - 1)
+        if (!produced) return
+        for await (const chunk of produced) yield chunk
+      })()
+    },
+  }
+  return { llm, calls }
+}
+
+function makeRoutedDshHarness({ now, llm = null, subagents = null, probeBinding, probeTimeoutMs } = {}) {
+  const { resolvers, subagents: recoverySubagents } = makeDshRecoveryHarness([
+    { provider: 'opencode-go', model: 'cand-primary' },
+    { provider: 'opendesign', model: 'cand-fallback' },
+  ])
+  const { ctx, delegation, store } = makeHarness({
+    subagents: subagents ?? recoverySubagents,
+    now: now ?? (() => 1_000_000),
+    config: ROUTED_CONFIG(undefined, [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ]),
+    ...(probeBinding ? { probeBinding } : {}),
+    ...(probeTimeoutMs !== undefined ? { probeTimeoutMs } : {}),
   })
-  await new Promise(resolve => setTimeout(resolve, 15))
-  const firstRec = await store.getSubagent(first.value.childId)
-  assert.equal(firstRec.failureKind, 'provider_transient')
-  assert.equal(firstRec.retryAfterMs, 120000)
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'a single async transient failure must not open the breaker')
+  if (llm) ctx.provide('llm', llm)
+  return { ctx, delegation, store, resolvers }
+}
 
-  // 2. Second consecutive failure settles with the bare SERVER code only (^server$ m flag): the 90s async cooldown opens.
-  const second = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 2', writeSet: ['src/pt-2.js'] })
-  assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
-  assert.equal(second.value.model, 'opencode-go/cand-primary')
-  resolvers.get(second.value.childId)({ stopReason: 'error', errorCode: 'SERVER' })
-  await new Promise(resolve => setTimeout(resolve, 15))
-  assert.equal((await store.getSubagent(second.value.childId)).failureKind, 'provider_transient')
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd consecutive async 5xx/gateway failure must open the breaker')
+test('DSH host diagnostic 521 E2E: 3 consecutive server failures eject the binding and the 4th dispatch immediately takes the fallback without any probe', async () => {
+  let clock = 1_000_000
+  const { llm, calls } = makeFakeLlm()
+  const { delegation, store, resolvers } = makeRoutedDshHarness({ now: () => clock, llm })
+  const parent = { id: 'sess-pt-breaker', session: { id: 'sess-pt-breaker', header: { cwd: process.cwd() }, events: [] } }
+  const dispatchAndSettle = async (prompt, writeSet, payload) => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    resolvers.get(res.value.childId)(payload)
+    const rec = await waitForSubagent(store, res.value.childId)
+    return { res, rec }
+  }
 
-  // 3. The async transient cooldown is 90s: still cooling at +60s, over at +90s.
-  clock += 60_000
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, 'async transient cooldown outlasts the 30s sync window')
-  clock += 30_001
-  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'the async transient cooldown is 90s')
+  // 1. The 1st and 2nd host-diagnostic 521 failures count but never eject the binding.
+  const first = await dispatchAndSettle('Shard 1', ['src/pt-1.js'], { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  assert.equal(first.res.value.model, 'opencode-go/cand-primary')
+  assert.equal(first.rec.errorCode, 'SERVER')
+  assert.equal(first.rec.failureKind, 'provider_transient')
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), false, 'a single 521 failure must not eject the binding')
+  const second = await dispatchAndSettle('Shard 2', ['src/pt-2.js'], { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  assert.equal(second.res.value.model, 'opencode-go/cand-primary')
+  assert.equal(second.rec.failureKind, 'provider_transient')
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), false, '2 521 failures stay below transientThreshold=3')
+
+  // 2. The 3rd consecutive 521 ejects immediately: blocked now, probe window 5 minutes out.
+  const third = await dispatchAndSettle('Shard 3', ['src/pt-3.js'], { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  assert.equal(third.res.value.model, 'opencode-go/cand-primary')
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), true, '3 consecutive 521 failures must eject the binding')
+  const snap = delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)]
+  assert.equal(snap.ejected, true)
+  assert.equal(snap.nextProbeAt, clock + 300_000)
+  assert.equal(snap.probe, null)
+
+  // 3. All 4 dispatches happen inside the 5-minute window; the 4th goes straight to the fallback with no probe.
+  assert.equal(clock, 1_000_000, 'ejection switches candidates immediately without waiting for the probe window')
+  const fourth = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 4', writeSet: ['src/pt-4.js'] })
+  assert.equal(fourth.isError, false, JSON.stringify(fourth.error ?? {}))
+  assert.equal(fourth.value.model, 'opendesign/cand-fallback', 'the 4th dispatch must fail over immediately')
+  assert.equal(calls.length, 0, 'no pre-check probe may run inside the 5-minute window')
+  resolvers.get(fourth.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, fourth.value.childId)
+})
+
+test('DSH pre-check probe success: after 5 minutes the next dispatch probes the resolved preferred candidate with llm.stream and then uses it', async () => {
+  let clock = 1_000_000
+  const { llm, calls } = makeFakeLlm(() => [{ type: 'finish', reason: { kind: 'stop' } }])
+  const { delegation, store, resolvers } = makeRoutedDshHarness({ now: () => clock, llm })
+  const parent = { id: 'sess-probe-success', session: { id: 'sess-probe-success', header: { cwd: process.cwd() }, events: [] } }
+  let seq = 0
+  const dispatch = async prompt => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet: [`src/probe-ok-${seq++}.js`] })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    return waitForSubagent(store, res.value.childId)
+  }
+  for (let n = 0; n < 3; n++) {
+    const r = await dispatch(`Cool ${n}`)
+    assert.equal(r.value.model, 'opencode-go/cand-primary')
+    await settle(r, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  }
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), true)
+
+  // +4:59: still ejected -> fallback and no probe.
+  clock += 299_999
+  const stillEjected = await dispatch('Still ejected')
+  assert.equal(stillEjected.value.model, 'opendesign/cand-fallback')
+  assert.equal(calls.length, 0, 'no probe may run before the 5-minute window')
+  await settle(stillEjected, { stopReason: 'completed' })
+
+  // +5:00: the pre-check probe runs before selection and succeeds; the same dispatch resolves the preferred candidate.
+  clock += 1
+  const recovered = await dispatch('Probe success')
+  assert.equal(calls.length, 1, 'the dispatch after the 5-minute window must run exactly one pre-check probe')
+  const probeCall = calls[0]
+  assert.equal(probeCall.provider, 'opencode-go')
+  assert.equal(probeCall.model, 'cand-primary')
+  assert.deepEqual(probeCall.messages, [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }])
+  assert.equal(probeCall.maxTokens, 32)
+  assert.ok(probeCall.signal instanceof AbortSignal, 'the probe request must carry an AbortSignal')
+  assert.equal(recovered.value.model, 'opencode-go/cand-primary', 'the same dispatch must use the recovered preferred candidate')
+  assert.equal(Object.hasOwn(delegation.routeBreaker.snapshot(), breakerKeyOf(PRIMARY_DSH_BINDING)), false, 'a successful probe clears the binding state')
+  const recoveredRec = await settle(recovered, { stopReason: 'completed' })
+  assert.equal(recoveredRec.status, 'completed')
+
+  const next = await dispatch('After recovery')
+  assert.equal(next.value.model, 'opencode-go/cand-primary', 'subsequent dispatches stay on the preferred candidate')
+  assert.equal(calls.length, 1, 'no further probe once the state is cleared')
+  await settle(next, { stopReason: 'completed' })
+})
+
+test('DSH pre-check probe failure: the same dispatch succeeds on the fallback, the binding stays ejected and the next probe is pushed 5 minutes out', async () => {
+  let clock = 1_000_000
+  const { llm, calls } = makeFakeLlm(() => [{ type: 'finish', reason: { kind: 'error', failure: { code: 'HTTP_521' } } }])
+  const { delegation, store, resolvers } = makeRoutedDshHarness({ now: () => clock, llm })
+  const parent = { id: 'sess-probe-fail', session: { id: 'sess-probe-fail', header: { cwd: process.cwd() }, events: [] } }
+  let seq = 0
+  const dispatch = async prompt => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet: [`src/probe-fail-${seq++}.js`] })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return store.getSubagent(res.value.childId)
+  }
+  const ejectPrimary = async () => {
+    for (let n = 0; n < 3; n++) {
+      const r = await dispatch(`Cool ${n}`)
+      assert.equal(r.value.model, 'opencode-go/cand-primary')
+      await settle(r, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+    }
+    assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), true)
+  }
+  await ejectPrimary()
+
+  clock += 300_000
+  const probeAt = clock
+  const failedProbe = await dispatch('Probe fails')
+  assert.equal(calls.length, 1, 'a pre-check probe ran once the window arrived')
+  assert.equal(failedProbe.isError, false, 'a failed probe must never fail the dispatch')
+  assert.equal(failedProbe.value.model, 'opendesign/cand-fallback', 'a failed probe keeps the dispatch on the fallback')
+  const failedRec = await settle(failedProbe, { stopReason: 'completed' })
+  assert.equal(failedRec.model, 'opendesign/cand-fallback')
+
+  const snap = delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)]
+  assert.equal(snap.ejected, true)
+  assert.equal(snap.probe, null, 'the probe marker must not linger after a failed probe')
+  assert.equal(snap.probing, false)
+  assert.equal(snap.consecutiveFails, 3, 'a failed probe never increments consecutiveFails')
+  assert.equal(snap.nextProbeAt, probeAt + 300_000, 'a failed probe pushes the next probe 5 minutes out')
+  assert.equal(snap.cooldownUntil, probeAt + 300_000)
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING, probeAt), true)
+
+  // +4:59 after the failed probe: fallback and no new probe call.
+  clock += 299_999
+  const beforeNext = await dispatch('Before next probe')
+  assert.equal(beforeNext.value.model, 'opendesign/cand-fallback')
+  assert.equal(calls.length, 1, 'no probe before the pushed window')
+  await settle(beforeNext, { stopReason: 'completed' })
+
+  // +5:00: the next probe runs (the fake still fails) and the dispatch still falls back.
+  clock += 1
+  const secondProbeDispatch = await dispatch('Second probe')
+  assert.equal(calls.length, 2, 'the probe is retried once the pushed window arrives')
+  assert.equal(secondProbeDispatch.value.model, 'opendesign/cand-fallback')
+  await settle(secondProbeDispatch, { stopReason: 'completed' })
+})
+
+test('DSH pre-check probe single-flight: a concurrent dispatch during an in-flight probe takes the fallback without a second probe', async () => {
+  let clock = 1_000_000
+  let releaseProbe = null
+  const probeGate = new Promise(resolve => { releaseProbe = resolve })
+  const { llm, calls } = makeFakeLlm(async () => {
+    await probeGate
+    return [{ type: 'finish', reason: { kind: 'stop' } }]
+  })
+  const { delegation, store, resolvers } = makeRoutedDshHarness({ now: () => clock, llm })
+  const parent = { id: 'sess-probe-singleflight', session: { id: 'sess-probe-singleflight', header: { cwd: process.cwd() }, events: [] } }
+  let seq = 0
+  const dispatch = async prompt => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet: [`src/probe-sf-${seq++}.js`] })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return store.getSubagent(res.value.childId)
+  }
+  for (let n = 0; n < 3; n++) {
+    const r = await dispatch(`Cool ${n}`)
+    assert.equal(r.value.model, 'opencode-go/cand-primary')
+    await settle(r, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  }
+  clock += 300_000
+
+  // A triggers the probe and stays pending while the fake stream is gated.
+  const pendingProbe = dispatch('Probe pending')
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(calls.length, 1, 'dispatch A claimed the single-flight probe')
+  assert.equal(delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)].probing, true)
+
+  // B runs while A's probe is still in flight: it must not probe again and goes to the fallback.
+  const concurrent = await dispatch('Concurrent B')
+  assert.equal(calls.length, 1, 'dispatch B must not start a second probe while one is in flight')
+  assert.equal(concurrent.value.model, 'opendesign/cand-fallback', 'B falls back while the probe is in flight')
+  await settle(concurrent, { stopReason: 'completed' })
+
+  // A's probe succeeds -> A resolves the preferred candidate.
+  releaseProbe()
+  const a = await pendingProbe
+  assert.equal(a.isError, false, JSON.stringify(a.error ?? {}))
+  assert.equal(a.value.model, 'opencode-go/cand-primary', 'A uses the preferred candidate after its probe succeeds')
+  await settle(a, { stopReason: 'completed' })
+
+  // C needs no probe: the binding state is already cleared.
+  const c = await dispatch('After single flight')
+  assert.equal(c.value.model, 'opencode-go/cand-primary')
+  assert.equal(calls.length, 1, 'the recovered binding needs no further probe')
+  await settle(c, { stopReason: 'completed' })
+})
+
+test('DSH pre-check probe degradation: without a probe-capable llm service the real dispatch acts as the half-open attempt and a failure pushes the probe 5 minutes out', async () => {
+  let clock = 1_000_000
+  // No `llm` service registered -> probeBindingViaLlm returns 'unsupported'.
+  const { delegation, store, resolvers } = makeRoutedDshHarness({ now: () => clock })
+  const parent = { id: 'sess-probe-degraded', session: { id: 'sess-probe-degraded', header: { cwd: process.cwd() }, events: [] } }
+  let seq = 0
+  const dispatch = async prompt => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet: [`src/probe-degraded-${seq++}.js`] })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    return waitForSubagent(store, res.value.childId)
+  }
+  for (let n = 0; n < 3; n++) {
+    const r = await dispatch(`Cool ${n}`)
+    assert.equal(r.value.model, 'opencode-go/cand-primary')
+    await settle(r, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  }
+  clock += 300_000
+  const probeAt = clock
+
+  // Degraded half-open: the real dispatch itself attempts the preferred candidate.
+  const halfOpen = await dispatch('Degraded half-open')
+  assert.equal(halfOpen.value.model, 'opencode-go/cand-primary', 'degraded mode uses the real dispatch as the half-open attempt')
+  const snapDuring = delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)]
+  assert.equal(snapDuring.probe, null, 'an unsupported probe must not leave a probe marker')
+  assert.equal(snapDuring.probing, false)
+
+  // The half-open attempt fails with a host diagnostic 521 -> counted as a failure and the probe window is pushed 5 minutes.
+  const rec = await settle(halfOpen, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  assert.equal(rec.failureKind, 'provider_transient')
+  const snapAfter = delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)]
+  assert.equal(snapAfter.ejected, true)
+  assert.equal(snapAfter.probe, null)
+  assert.equal(snapAfter.nextProbeAt, probeAt + 300_000, 'the failed half-open attempt pushes the next probe out 5 minutes')
+  assert.equal(snapAfter.cooldownUntil, probeAt + 300_000)
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING, probeAt), true)
+
+  const next = await dispatch('After degraded failure')
+  assert.equal(next.value.model, 'opendesign/cand-fallback', 'after the failed half-open attempt the dispatch takes the fallback')
+  await settle(next, { stopReason: 'completed' })
+})
+
+test('DSH pre-check probe degradation: NO_ADAPTER from llm.stream lets the real dispatch attempt the preferred candidate without wedging the pool', async () => {
+  let clock = 1_000_000
+  const { llm, calls } = makeFakeLlm(() => [{ type: 'finish', reason: { kind: 'error', failure: { code: 'NO_ADAPTER' } } }])
+  const { delegation, store, resolvers } = makeRoutedDshHarness({ now: () => clock, llm })
+  const parent = { id: 'sess-probe-noadapter', session: { id: 'sess-probe-noadapter', header: { cwd: process.cwd() }, events: [] } }
+  let seq = 0
+  const dispatch = async prompt => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet: [`src/probe-noadapter-${seq++}.js`] })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return store.getSubagent(res.value.childId)
+  }
+  for (let n = 0; n < 3; n++) {
+    const r = await dispatch(`Cool ${n}`)
+    assert.equal(r.value.model, 'opencode-go/cand-primary')
+    await settle(r, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  }
+  clock += 300_000
+  const probeAt = clock
+
+  const halfOpen = await dispatch('No adapter')
+  assert.equal(calls.length, 1, 'the probe was attempted once')
+  assert.equal(halfOpen.value.model, 'opencode-go/cand-primary', 'NO_ADAPTER degrades to a real half-open attempt')
+  const snap = delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)]
+  assert.equal(snap.probe, null, 'NO_ADAPTER releases the probe marker')
+  assert.equal(snap.probing, false)
+  // A failed half-open attempt still pushes the next probe window out 5 minutes.
+  await settle(halfOpen, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  assert.equal(delegation.routeBreaker.snapshot()[breakerKeyOf(PRIMARY_DSH_BINDING)].nextProbeAt, probeAt + 300_000)
+  const fallback = await dispatch('Fallback after no adapter')
+  assert.equal(fallback.value.model, 'opendesign/cand-fallback')
+  await settle(fallback, { stopReason: 'completed' })
+
+  // At the next window NO_ADAPTER again degrades to a real half-open attempt; success clears the ejection.
+  clock += 300_000
+  const secondWindow = await dispatch('No adapter again')
+  assert.equal(calls.length, 2, 'the probe is retried at the next window')
+  assert.equal(secondWindow.value.model, 'opencode-go/cand-primary')
+  await settle(secondWindow, { stopReason: 'completed' })
+  assert.equal(Object.hasOwn(delegation.routeBreaker.snapshot(), breakerKeyOf(PRIMARY_DSH_BINDING)), false, 'a successful half-open attempt clears the state')
+  const next = await dispatch('After success')
+  assert.equal(next.value.model, 'opencode-go/cand-primary', 'the pool is never wedged on the fallback')
+  await settle(next, { stopReason: 'completed' })
+})
+
+test('probeBindingViaLlm: unsupported guards, finish mapping, timeout bound and NO_ADAPTER errors never throw', async () => {
+  const binding = { provider: 'opencode-go', model: 'cand-primary' }
+  let streamCalls = 0
+  const trackingLlm = { stream: () => { streamCalls++; return (async function* () {})() } }
+  for (const bad of [
+    { provider: 'agy', model: 'gemini' },
+    { provider: 'inherit', model: 'inherit' },
+    { provider: 'auto', model: 'logical' },
+    { provider: '', model: 'm' },
+    { provider: 'p', model: '' },
+    null,
+  ]) {
+    assert.equal(await probeBindingViaLlm(bad, { llm: trackingLlm }), 'unsupported', JSON.stringify(bad))
+  }
+  assert.equal(await probeBindingViaLlm(binding, { llm: null }), 'unsupported')
+  assert.equal(await probeBindingViaLlm(binding, { llm: {} }), 'unsupported')
+  assert.equal(streamCalls, 0, 'unsupported bindings never call llm.stream')
+
+  const withChunks = chunks => ({
+    stream: () => (async function* () {
+      for (const chunk of chunks) yield chunk
+    })(),
+  })
+  assert.equal(await probeBindingViaLlm(binding, { llm: withChunks([{ type: 'finish', reason: { kind: 'stop' } }]) }), 'ok')
+  assert.equal(await probeBindingViaLlm(binding, { llm: withChunks([{ type: 'finish', reason: { kind: 'error' } }]) }), 'failed')
+  assert.equal(await probeBindingViaLlm(binding, { llm: withChunks([{ type: 'finish', reason: { kind: 'aborted' } }]) }), 'failed')
+  assert.equal(await probeBindingViaLlm(binding, { llm: withChunks([{ type: 'text', text: 'x' }]) }), 'failed', 'a stream ending without a finish counts as failed')
+  assert.equal(await probeBindingViaLlm(binding, { llm: withChunks([{ type: 'finish', reason: { kind: 'error', failure: { code: 'NO_ADAPTER' } } }]) }), 'unsupported')
+  assert.equal(
+    await probeBindingViaLlm(binding, { llm: { stream: () => { throw Object.assign(new Error('no adapter'), { code: 'NO_ADAPTER' }) } } }),
+    'unsupported',
+    'a thrown NO_ADAPTER maps to unsupported',
+  )
+  assert.equal(await probeBindingViaLlm(binding, { llm: { stream: () => { throw new Error('boom') } } }), 'failed')
+
+  // Request shape and default timeout export.
+  let seen = null
+  await probeBindingViaLlm(binding, {
+    llm: {
+      stream: request => {
+        seen = request
+        return (async function* () { yield { type: 'finish', reason: { kind: 'stop' } } })()
+      },
+    },
+  })
+  assert.equal(seen.provider, binding.provider)
+  assert.equal(seen.model, binding.model)
+  assert.deepEqual(seen.messages, [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }])
+  assert.equal(seen.maxTokens, 32)
+  assert.equal(seen.signal instanceof AbortSignal, true)
+  assert.equal(DEFAULT_ROUTE_PROBE_TIMEOUT_MS, 20_000)
+
+  // A hanging stream is bounded by timeoutMs, resolves 'failed' and aborts the signal.
+  let aborted = false
+  const hanging = {
+    stream: request => {
+      request.signal.addEventListener('abort', () => { aborted = true })
+      return { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }
+    },
+  }
+  const startedAt = Date.now()
+  assert.equal(await probeBindingViaLlm(binding, { llm: hanging, timeoutMs: 20 }), 'failed')
+  assert.ok(Date.now() - startedAt < 2_000, 'the timeout bounds the probe')
+  assert.equal(aborted, true, 'timeout aborts the probe signal')
+})
+
+test('DSH in-flight isolation: a probe-driven switch back to the preferred candidate never interrupts, rebinds or re-dispatches an already-active session', async () => {
+  let clock = 1_000_000
+  const { llm, calls: probeCalls } = makeFakeLlm()
+  const resolvers = new Map()
+  const starts = []
+  const disposeCalls = []
+  const interruptCalls = []
+  const subagents = {
+    listAuthorizedModels: async () => [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ],
+    startActivation: async opts => {
+      starts.push({ childId: opts.childId, model: `${opts.agentOptions.provider}/${opts.agentOptions.model}` })
+      return {
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => { disposeCalls.push(opts.childId) },
+      }
+    },
+    interrupt: (...args) => { interruptCalls.push(args) },
+  }
+  const { delegation, store } = makeRoutedDshHarness({ now: () => clock, llm, subagents })
+  const parent = { id: 'sess-in-flight', session: { id: 'sess-in-flight', header: { cwd: process.cwd() }, events: [] } }
+  const dispatch = async (prompt, writeSet) => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    return waitForSubagent(store, res.value.childId)
+  }
+
+  // Eject the primary with 3 consecutive 521 failures.
+  for (let n = 0; n < 3; n++) {
+    const r = await dispatch(`Cool ${n}`, [`src/inflight-cool-${n}.js`])
+    assert.equal(r.value.model, 'opencode-go/cand-primary')
+    await settle(r, { stopReason: 'error', diagnostic: HOST_DIAG_521 })
+  }
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), true)
+
+  // A is dispatched while the primary is ejected -> locked to the fallback and left in flight.
+  const a = await dispatch('In-flight A', ['src/inflight-a.js'])
+  assert.equal(a.value.model, 'opendesign/cand-fallback')
+  const aStartsBefore = starts.filter(s => s.childId === a.value.childId).length
+  assert.equal(aStartsBefore, 1)
+
+  // Probe window arrives: B probes the primary, succeeds, and clears the ejection before selecting.
+  clock += 300_000
+  const b = await dispatch('Probe B', ['src/inflight-b.js'])
+  assert.equal(probeCalls.length, 1, 'B ran the pre-check probe before selection')
+  assert.equal(b.value.model, 'opencode-go/cand-primary')
+  await settle(b, { stopReason: 'completed' })
+  assert.equal(delegation.routeBreaker.isCoolingDown(PRIMARY_DSH_BINDING), false)
+  assert.equal(delegation.routeBreaker.isCoolingDown(FALLBACK_DSH_BINDING), false)
+
+  // A is untouched: still active, still pinned to the fallback binding, never restarted or interrupted.
+  const aRec = await store.getSubagent(a.value.childId)
+  assert.equal(aRec.status, 'active', 'the in-flight session must stay active across the probe-driven switch')
+  assert.equal(aRec.model, 'opendesign/cand-fallback', 'the in-flight record keeps the model locked at dispatch time')
+  assert.equal(starts.filter(s => s.childId === a.value.childId).length, aStartsBefore, 'no new startActivation may be issued for an already-dispatched session')
+  assert.equal(starts.filter(s => s.childId === a.value.childId)[0].model, 'opendesign/cand-fallback')
+  assert.equal(disposeCalls.length, 0, 'no dispatched handle may be disposed by a breaker switch')
+  assert.equal(interruptCalls.length, 0, 'no dispatched handle may be interrupted by a breaker switch')
+
+  // A later completes on its original fallback binding.
+  const aDone = await settle(a, { stopReason: 'completed' })
+  assert.equal(aDone.status, 'completed')
+  assert.equal(aDone.model, 'opendesign/cand-fallback', 'the late completion is still recorded on the fallback binding')
 })
 
 test('DSH Open Design 400 [code=upstream_error] settles as provider_transient and recovers, while a plain HTTP 400 stays unrecoverable', async () => {
@@ -5717,8 +6297,7 @@ test('DSH 429/quota async settlement opens the rate_limit breaker on a single fa
   }
   const settle = async (res, payload) => {
     resolvers.get(res.value.childId)(payload)
-    await new Promise(resolve => setTimeout(resolve, 15))
-    return store.getSubagent(res.value.childId)
+    return waitForSubagent(store, res.value.childId)
   }
 
   // 1. `stopReason: 'max_tokens'` is an output-truncation stop, never a provider failure.
@@ -5757,7 +6336,7 @@ test('DSH 429/quota async settlement opens the rate_limit breaker on a single fa
   const bothCooling = await dispatch('Both cooling', ['src/rl-3.js'])
   assert.equal(bothCooling.isError, false)
   resolvers.get(bothCooling.value.childId)({ stopReason: 'completed' })
-  await new Promise(resolve => setTimeout(resolve, 15))
+  await waitForSubagent(store, bothCooling.value.childId)
 
   // 5. Retry-After passthrough: providerRetryAfterMs: 120000 stretches the rate_limit cooldown to 120s.
   clock += 121_000
@@ -6027,4 +6606,755 @@ test('an eco variant drops reasoningEffort when capability is unknown, unless th
   assert.equal(declaredEco.isError, false, JSON.stringify(declaredEco.error ?? {}))
   assert.deepEqual(starts[1].agentOptions, { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco-1214', reasoningEffort: 'high' })
   assert.equal(Object.hasOwn(declaredEco.value, 'reasoningEffortDegraded'), false)
+})
+
+// --- G3 / G4 helpers --------------------------------------------------------
+
+const makeDelegationAgent = (id, cwd) => ({ id, session: { id, header: { cwd }, events: [] } })
+
+function createTempGitRepo(prefix, files = {}, { ignore = [] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), prefix))
+  const git = args => execFileSync('git', [
+    '-c', 'user.email=t@e',
+    '-c', 'user.name=t',
+    '-c', 'commit.gpgsign=false',
+    ...args,
+  ], { cwd: dir, stdio: 'ignore' })
+  git(['init', '-q'])
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel)
+    mkdirSync(dirname(full), { recursive: true })
+    writeFileSync(full, content)
+  }
+  if (ignore.length > 0) writeFileSync(join(dir, '.gitignore'), ignore.map(entry => `${entry}\n`).join(''))
+  git(['add', '-A'])
+  git(['commit', '-q', '-m', 'base'])
+  return { dir, git }
+}
+
+function makeDeferredSubagents() {
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  return { resolvers, subagents }
+}
+
+function makeAgyCollector() {
+  const clients = []
+  const agyClientFactory = () => {
+    const client = createFakeAgyClient()
+    clients.push(client)
+    return client
+  }
+  return { clients, agyClientFactory }
+}
+
+function listSpecRecords(storage) {
+  return [...storage.map.entries()]
+    .filter(([key]) => key.startsWith('spec-'))
+    .map(([key, value]) => ({ key, ...value }))
+}
+
+// --- G3: post-hoc writeSet audit -------------------------------------------
+
+test('G3 E2E: real git repo dev bash escapes are audited on DSH first-turn, DSH cold-resume and agy settle, hide sensitive paths, and block done/review/downstream until a decision', async t => {
+  const { createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const baseFiles = {
+    'src/allowed/ok.js': 'export const ok = 1\n',
+    'src/forbidden.js': 'export const forbidden = 1\n',
+    'src/remove-me.js': 'export const removeMe = 1\n',
+    'src/rename-me.js': 'export const renameMe = 1\n',
+    'README.md': '# repo\n',
+  }
+  const applyEscapes = (repo, tag) => {
+    writeFileSync(join(repo.dir, 'src/allowed/ok.js'), `export const ok = '${tag}'\n`)
+    writeFileSync(join(repo.dir, 'src/forbidden.js'), `export const forbidden = '${tag}'\n`)
+    rmSync(join(repo.dir, 'src/remove-me.js'))
+    repo.git(['mv', 'src/rename-me.js', 'src/renamed-out.js'])
+    writeFileSync(join(repo.dir, 'src/new-outside.js'), `export const outside = '${tag}'\n`)
+    writeFileSync(join(repo.dir, '.env'), `SECRET=${tag}\n`)
+  }
+  const assertViolation = (violation, label) => {
+    assert.ok(violation, `${label}: expected writeSetViolation`)
+    assert.equal(violation.sensitiveCount, 1, `${label}: .env must be counted as sensitive only`)
+    assert.equal(violation.totalCount, 6, `${label}: 5 visible paths + 1 sensitive path`)
+    assert.equal(violation.paths.length, 5, `${label}: sensitive path must be hidden from paths`)
+    for (const expected of ['src/forbidden.js', 'src/remove-me.js', 'src/renamed-out.js', 'src/rename-me.js', 'src/new-outside.js']) {
+      assert.ok(violation.paths.includes(expected), `${label}: expected ${expected} in ${JSON.stringify(violation.paths)}`)
+    }
+    assert.equal(violation.paths.some(p => p.includes('.env')), false, `${label}: sensitive filename must never leak`)
+    assert.equal(violation.truncated, false)
+  }
+
+  // A. DSH first turn: dispatchRole -> activation.result (no onSubagentStart).
+  const repoA = createTempGitRepo('easydev-g3-dsh-first-', baseFiles)
+  const dshA = makeDeferredSubagents()
+  const harnessA = makeHarness({ subagents: dshA.subagents })
+  try {
+    const parent = makeDelegationAgent('sess-g3-dsh-first', repoA.dir)
+    await harnessA.delegation.handleTodo(parent, {
+      op: 'init',
+      items: [
+        { title: 'dev shard', status: 'pending' }, // t1
+        { title: 'downstream', status: 'pending', dependsOn: ['t1'] }, // t2
+      ],
+    })
+    const dispatched = await harnessA.delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Implement allowed files',
+      writeSet: ['src/allowed'],
+      todoId: 't1',
+    })
+    assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+    applyEscapes(repoA, 'first')
+    dshA.resolvers.get(dispatched.value.childId)({ stopReason: 'completed' })
+    const record = await waitForSubagent(harnessA.store, dispatched.value.childId, rec => rec?.status === 'completed')
+    assertViolation(record.writeSetViolation, 'DSH first turn')
+
+    // wait_agent delivers the queued [easydev_writeset] notice without leaking .env.
+    const contentMiddleware = createUnifiedControlContentMiddleware({ delegation: harnessA.delegation })
+    const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+    const waitResult = { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh shard completed' }] }
+    const decision = await contentMiddleware(waitExec, waitResult, async () => ({ kind: 'accept' }))
+    assert.equal(decision.kind, 'accept')
+    const noticePart = decision.content.find(part => typeof part.text === 'string' && part.text.includes('[easydev_writeset]'))
+    assert.ok(noticePart, 'DSH wait_agent must deliver the [easydev_writeset] notice')
+    assert.equal(noticePart.text.includes('.env'), false, 'sensitive filename must never appear in the model notice')
+    assert.ok(noticePart.text.includes('src/forbidden.js'))
+
+    // Acceptance / review / downstream are all blocked until a decision resolves it.
+    const doneBlocked = await harnessA.delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+    assert.equal(doneBlocked.isError, true)
+    assert.equal(doneBlocked.error.info.code, 'WRITESET_VIOLATION')
+    const reviewBlocked = await harnessA.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't1' })
+    assert.equal(reviewBlocked.isError, true)
+    assert.equal(reviewBlocked.error.info.code, 'WRITESET_VIOLATION')
+    const downstreamBlocked = await harnessA.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream', todoId: 't2' })
+    assert.equal(downstreamBlocked.isError, true)
+    assert.equal(downstreamBlocked.error.info.code, 'WRITESET_VIOLATION')
+
+    const resolved = await harnessA.delegation.handleTodo(parent, {
+      op: 'update',
+      id: 't1',
+      status: 'done',
+      decision: 'parent: 已回滚',
+    })
+    assert.equal(resolved.isError, false, JSON.stringify(resolved.error ?? {}))
+    const reviewOk = await harnessA.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review after rollback', todoId: 't1' })
+    assert.equal(reviewOk.isError, false, JSON.stringify(reviewOk.error ?? {}))
+    dshA.resolvers.get(reviewOk.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(harnessA.store, reviewOk.value.childId)
+    const downstreamOk = await harnessA.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream after rollback', todoId: 't2' })
+    assert.equal(downstreamOk.isError, false, JSON.stringify(downstreamOk.error ?? {}))
+    dshA.resolvers.get(downstreamOk.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(harnessA.store, downstreamOk.value.childId)
+  } finally {
+    rmSync(repoA.dir, { recursive: true, force: true })
+  }
+
+  // B. DSH cold resume: onSubagentStart -> onSubagentEnd with a fresh baseline.
+  const repoB = createTempGitRepo('easydev-g3-dsh-cold-', baseFiles)
+  const dshB = makeDeferredSubagents()
+  const harnessB = makeHarness({ subagents: dshB.subagents })
+  try {
+    const parent = makeDelegationAgent('sess-g3-dsh-cold', repoB.dir)
+    const first = await harnessB.delegation.dispatchRole(parent, 'dev', {
+      prompt: 'First turn only allowed',
+      writeSet: ['src/allowed'],
+    })
+    assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+    writeFileSync(join(repoB.dir, 'src/allowed/ok.js'), 'export const ok = 2\n')
+    dshB.resolvers.get(first.value.childId)({ stopReason: 'completed' })
+    const firstRec = await waitForSubagent(harnessB.store, first.value.childId, rec => rec?.status === 'completed')
+    assert.equal(Object.hasOwn(firstRec, 'writeSetViolation'), false, 'allowed-only first turn must not record a violation')
+
+    await harnessB.delegation.onSubagentStart({ childId: first.value.childId, parentSessionId: parent.id })
+    applyEscapes(repoB, 'cold')
+    await harnessB.delegation.onSubagentEnd({ childId: first.value.childId, stopReason: 'completed' })
+    const coldRec = await waitForSubagent(harnessB.store, first.value.childId, rec => rec?.status === 'completed' && Boolean(rec?.writeSetViolation))
+    assertViolation(coldRec.writeSetViolation, 'DSH cold resume')
+  } finally {
+    rmSync(repoB.dir, { recursive: true, force: true })
+  }
+
+  // C. agy dev settle: wait_agent must only publish after the audit; payload
+  //    carries writeSetViolation and drops nextRequiredStep.
+  const repoC = createTempGitRepo('easydev-g3-agy-', baseFiles)
+  const agyCollector = makeAgyCollector()
+  const agyHarness = makeHarness({
+    subagents: makeDeferredSubagents().subagents,
+    agyClientFactory: agyCollector.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { dev: { provider: 'agy', model: 'dev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => agyHarness.delegation.abortAgyRuns())
+  try {
+    const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+    const parent = makeDelegationAgent('sess-g3-agy', repoC.dir)
+    const started = await agyHarness.delegation.dispatchRole(parent, 'dev', {
+      prompt: 'agy dev edit',
+      writeSet: ['src/allowed'],
+    })
+    assert.equal(started.isError, false, JSON.stringify(started.error ?? {}))
+    const runId = started.value.runId
+    applyEscapes(repoC, 'agy')
+    agyCollector.clients[0].finish('work done')
+    const agyMiddleware = createUnifiedControlMiddleware({ delegation: agyHarness.delegation, sleep: async () => {} })
+    const contentMiddleware = createUnifiedControlContentMiddleware({ delegation: agyHarness.delegation })
+    const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+    const waitRes = await agyMiddleware(waitExec, async () => ({ isError: false, value: { timedOut: true } }))
+    assert.equal(waitRes.isError, false, JSON.stringify(waitRes.error ?? {}))
+    const decision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+    assert.equal(decision.kind, 'accept')
+    const payloadText = decision.content[0].text
+    assert.equal(payloadText.includes('.env'), false, 'agy wait payload must never leak the sensitive filename')
+    const payload = JSON.parse(payloadText)
+    assert.equal(payload.agyResults.length, 1)
+    const agyResult = payload.agyResults[0]
+    assert.equal(agyResult.runId, runId)
+    assertViolation(agyResult.writeSetViolation, 'agy wait payload')
+    assert.equal(Object.hasOwn(agyResult, 'nextRequiredStep'), false, 'agy violation must suppress nextRequiredStep')
+    const agyRec = await agyHarness.store.getAgyRun(runId)
+    assert.equal(agyRec.status, 'completed')
+    assertViolation(agyRec.writeSetViolation, 'agy store record')
+  } finally {
+    rmSync(repoC.dir, { recursive: true, force: true })
+  }
+
+  // D. DSH double settlement signals: whichever of `activation.result` and
+  //    `subagent/end` consumes the turn first persists the audit verdict, and
+  //    the late signal never erases/skips `writeSetViolation` (all orderings:
+  //    subagent/end first, both interleaved, activation.result first).
+  for (const order of ['end-then-result', 'end-and-result-interleaved', 'result-then-end']) {
+    const repo = createTempGitRepo(`easydev-g3-dsh-double-${order}-`, baseFiles)
+    const dsh = makeDeferredSubagents()
+    const harness = makeHarness({ subagents: dsh.subagents })
+    try {
+      const parent = makeDelegationAgent(`sess-g3-dsh-double-${order}`, repo.dir)
+      await harness.delegation.handleTodo(parent, {
+        op: 'init',
+        items: [
+          { title: 'dev shard', status: 'pending' }, // t1
+          { title: 'downstream', status: 'pending', dependsOn: ['t1'] }, // t2
+        ],
+      })
+      const dispatched = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Implement allowed files',
+        writeSet: ['src/allowed'],
+        todoId: 't1',
+      })
+      assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+      const childId = dispatched.value.childId
+      applyEscapes(repo, order)
+      if (order === 'end-then-result') {
+        await harness.delegation.onSubagentEnd({ childId, stopReason: 'completed' })
+        dsh.resolvers.get(childId)({ stopReason: 'completed' })
+      } else if (order === 'end-and-result-interleaved') {
+        const ending = harness.delegation.onSubagentEnd({ childId, stopReason: 'completed' })
+        dsh.resolvers.get(childId)({ stopReason: 'completed' })
+        await ending
+      } else {
+        dsh.resolvers.get(childId)({ stopReason: 'completed' })
+        await waitForSubagent(harness.store, childId, rec => rec?.status === 'completed' && Boolean(rec?.writeSetViolation))
+        await harness.delegation.onSubagentEnd({ childId, stopReason: 'completed' })
+      }
+      // Let the late settlement handler finish so an overwrite would surface.
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const record = await waitForSubagent(harness.store, childId, rec => rec?.status === 'completed')
+      assertViolation(record.writeSetViolation, `DSH double settlement (${order})`)
+
+      const doneBlocked = await harness.delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+      assert.equal(doneBlocked.isError, true, order)
+      assert.equal(doneBlocked.error.info.code, 'WRITESET_VIOLATION', order)
+      const reviewBlocked = await harness.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't1' })
+      assert.equal(reviewBlocked.isError, true, order)
+      assert.equal(reviewBlocked.error.info.code, 'WRITESET_VIOLATION', order)
+      const downstreamBlocked = await harness.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream', todoId: 't2' })
+      assert.equal(downstreamBlocked.isError, true, order)
+      assert.equal(downstreamBlocked.error.info.code, 'WRITESET_VIOLATION', order)
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('G3 false-positive matrix: pre-existing dirty/untracked/ignored files, concurrent dev shards in both settlement orders, cwd subdir, git worktree, writeSet=null and non-git fail-open', async t => {
+  // 1. Pre-existing dirty tracked / untracked / ignored files never trigger a violation.
+  {
+    const repo = createTempGitRepo('easydev-g3-fp-preexisting-', {
+      'src/allowed/ok.js': 'export const ok = 1\n',
+      'README.md': '# repo\n',
+    }, { ignore: ['ignored.log'] })
+    const dsh = makeDeferredSubagents()
+    const harness = makeHarness({ subagents: dsh.subagents })
+    try {
+      const parent = makeDelegationAgent('sess-g3-fp-pre', repo.dir)
+      await harness.delegation.handleTodo(parent, { op: 'init', items: [{ title: 'dev item', status: 'pending' }] })
+      writeFileSync(join(repo.dir, 'README.md'), '# dirty before dispatch\n')
+      writeFileSync(join(repo.dir, 'pre-untracked.txt'), 'before\n')
+      writeFileSync(join(repo.dir, 'ignored.log'), 'ignored\n')
+      const res = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Only touch writeSet',
+        writeSet: ['src/allowed'],
+        todoId: 't1',
+      })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      mkdirSync(join(repo.dir, 'src/allowed/nested'), { recursive: true })
+      writeFileSync(join(repo.dir, 'src/allowed/nested/new.js'), 'export const nested = 1\n')
+      writeFileSync(join(repo.dir, 'src/allowed/ok.js'), 'export const ok = 2\n')
+      dsh.resolvers.get(res.value.childId)({ stopReason: 'completed' })
+      const rec = await waitForSubagent(harness.store, res.value.childId, r => r?.status === 'completed')
+      assert.equal(Object.hasOwn(rec, 'writeSetViolation'), false, 'pre-existing dirty/untracked/ignored files must not false-positive')
+      const done = await harness.delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+      assert.equal(done.isError, false, JSON.stringify(done.error ?? {}))
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+
+  // 2. Concurrent mutually exclusive dev shards in both settlement orders.
+  for (const order of ['a-first', 'b-first']) {
+    const repo = createTempGitRepo(`easydev-g3-fp-concurrent-${order}-`, { 'README.md': '# repo\n' })
+    const dsh = makeDeferredSubagents()
+    const harness = makeHarness({ subagents: dsh.subagents })
+    try {
+      const parent = makeDelegationAgent(`sess-g3-fp-concurrent-${order}`, repo.dir)
+      const a = await harness.delegation.dispatchRole(parent, 'dev', { prompt: 'Shard A', writeSet: ['src/a.js'] })
+      const b = await harness.delegation.dispatchRole(parent, 'dev', { prompt: 'Shard B', writeSet: ['src/b.js'] })
+      assert.equal(a.isError, false, JSON.stringify(a.error ?? {}))
+      assert.equal(b.isError, false, JSON.stringify(b.error ?? {}))
+      mkdirSync(join(repo.dir, 'src'), { recursive: true })
+      writeFileSync(join(repo.dir, 'src/a.js'), 'export const a = 1\n')
+      writeFileSync(join(repo.dir, 'src/b.js'), 'export const b = 1\n')
+      if (order === 'a-first') {
+        dsh.resolvers.get(a.value.childId)({ stopReason: 'completed' })
+        dsh.resolvers.get(b.value.childId)({ stopReason: 'completed' })
+      } else {
+        dsh.resolvers.get(b.value.childId)({ stopReason: 'completed' })
+        dsh.resolvers.get(a.value.childId)({ stopReason: 'completed' })
+      }
+      const [recA, recB] = await Promise.all([
+        waitForSubagent(harness.store, a.value.childId, r => r?.status === 'completed'),
+        waitForSubagent(harness.store, b.value.childId, r => r?.status === 'completed'),
+      ])
+      assert.equal(Object.hasOwn(recA, 'writeSetViolation'), false, `${order}: shard A must not be blamed for shard B`)
+      assert.equal(Object.hasOwn(recB, 'writeSetViolation'), false, `${order}: shard B must not be blamed for shard A`)
+      assert.equal(harness.store.activeHandles.size, 0)
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+
+  // 3. cwd subdirectory: changes inside the writeSet pass, changes outside the
+  //    subdir (and outside the writeSet) are attributed relative to repo/subdir.
+  {
+    const repo = createTempGitRepo('easydev-g3-fp-subdir-', {
+      'README.md': '# root\n',
+      'packages/app/src/allowed/ok.js': 'export const ok = 1\n',
+      'packages/app/src/other.js': 'export const other = 1\n',
+    })
+    const dsh = makeDeferredSubagents()
+    const harness = makeHarness({ subagents: dsh.subagents })
+    try {
+      const parent = makeDelegationAgent('sess-g3-fp-subdir', repo.dir)
+      const res = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Subdir dev',
+        cwd: 'packages/app',
+        writeSet: ['src/allowed'],
+      })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      writeFileSync(join(repo.dir, 'packages/app/src/allowed/ok.js'), 'export const ok = 2\n')
+      writeFileSync(join(repo.dir, 'packages/app/src/other.js'), 'export const other = 2\n')
+      writeFileSync(join(repo.dir, 'README.md'), '# dirty root\n')
+      dsh.resolvers.get(res.value.childId)({ stopReason: 'completed' })
+      const rec = await waitForSubagent(harness.store, res.value.childId, r => r?.status === 'completed')
+      assert.ok(rec.writeSetViolation, 'subdir dispatch must report out-of-writeSet edits')
+      assert.equal(rec.writeSetViolation.sensitiveCount, 0)
+      assert.equal(rec.writeSetViolation.totalCount, 2)
+      assert.ok(rec.writeSetViolation.paths.includes('src/other.js'), `subdir-relative path expected, got ${JSON.stringify(rec.writeSetViolation.paths)}`)
+      assert.ok(rec.writeSetViolation.paths.includes('<repo>/README.md'), `repo-relative prefix expected, got ${JSON.stringify(rec.writeSetViolation.paths)}`)
+      assert.equal(rec.writeSetViolation.paths.some(p => p.includes('allowed')), false, 'allowed subtree change must not be reported')
+
+      // A fresh turn on the now-dirty repo that only touches the allowed subtree stays clean.
+      const res2 = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Subdir dev clean turn',
+        cwd: 'packages/app',
+        writeSet: ['src/allowed'],
+      })
+      assert.equal(res2.isError, false, JSON.stringify(res2.error ?? {}))
+      writeFileSync(join(repo.dir, 'packages/app/src/allowed/ok.js'), 'export const ok = 3\n')
+      dsh.resolvers.get(res2.value.childId)({ stopReason: 'completed' })
+      const rec2 = await waitForSubagent(harness.store, res2.value.childId, r => r?.status === 'completed')
+      assert.equal(Object.hasOwn(rec2, 'writeSetViolation'), false, 'allowed-only subdir edit must stay clean despite pre-existing dirty parent repo')
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+
+  // 4. Independent git worktree.
+  {
+    const repo = createTempGitRepo('easydev-g3-fp-worktree-', {
+      'src/allowed/ok.js': 'export const ok = 1\n',
+      'src/forbidden.js': 'export const forbidden = 1\n',
+    })
+    const wtRoot = mkdtempSync(join(tmpdir(), 'easydev-g3-fp-worktree-path-'))
+    const wt = join(wtRoot, 'wt')
+    try {
+      repo.git(['worktree', 'add', '-q', '-b', 'wt-branch', wt])
+      const dsh = makeDeferredSubagents()
+      const harness = makeHarness({ subagents: dsh.subagents })
+      const parent = makeDelegationAgent('sess-g3-fp-worktree', wt)
+      const res = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Worktree dev',
+        writeSet: ['src/allowed'],
+      })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      writeFileSync(join(wt, 'src/allowed/ok.js'), 'export const ok = 2\n')
+      writeFileSync(join(wt, 'src/forbidden.js'), 'export const forbidden = 2\n')
+      dsh.resolvers.get(res.value.childId)({ stopReason: 'completed' })
+      const rec = await waitForSubagent(harness.store, res.value.childId, r => r?.status === 'completed')
+      assert.ok(rec.writeSetViolation, 'worktree dev escaping its writeSet must be flagged')
+      assert.deepEqual(rec.writeSetViolation.paths, ['src/forbidden.js'])
+
+      const res2 = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Worktree clean turn',
+        writeSet: ['src/allowed'],
+      })
+      assert.equal(res2.isError, false, JSON.stringify(res2.error ?? {}))
+      writeFileSync(join(wt, 'src/allowed/ok.js'), 'export const ok = 3\n')
+      dsh.resolvers.get(res2.value.childId)({ stopReason: 'completed' })
+      const rec2 = await waitForSubagent(harness.store, res2.value.childId, r => r?.status === 'completed')
+      assert.equal(Object.hasOwn(rec2, 'writeSetViolation'), false, 'allowed-only worktree edit must stay clean')
+    } finally {
+      rmSync(wtRoot, { recursive: true, force: true })
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+
+  // 5. writeSet=null is not audited; non-git directories fail open without marking violations.
+  {
+    const repo = createTempGitRepo('easydev-g3-fp-unscoped-', { 'README.md': '# repo\n' })
+    const dsh = makeDeferredSubagents()
+    const harness = makeHarness({ subagents: dsh.subagents })
+    try {
+      const parent = makeDelegationAgent('sess-g3-fp-unscoped', repo.dir)
+      const res = await harness.delegation.dispatchRole(parent, 'dev', { prompt: 'Unscoped dev' })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      writeFileSync(join(repo.dir, 'README.md'), '# changed anywhere\n')
+      dsh.resolvers.get(res.value.childId)({ stopReason: 'completed' })
+      const rec = await waitForSubagent(harness.store, res.value.childId, r => r?.status === 'completed')
+      assert.equal(rec.status, 'completed')
+      assert.equal(Object.hasOwn(rec, 'writeSetViolation'), false, 'writeSet=null must not run G3')
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+
+    const nonGit = mkdtempSync(join(tmpdir(), 'easydev-g3-fp-nongit-'))
+    const dshNonGit = makeDeferredSubagents()
+    const harnessNonGit = makeHarness({ subagents: dshNonGit.subagents })
+    try {
+      const parent = makeDelegationAgent('sess-g3-fp-nongit', nonGit)
+      const res = await harnessNonGit.delegation.dispatchRole(parent, 'dev', { prompt: 'Non git dev', writeSet: ['src/allowed'] })
+      assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+      mkdirSync(join(nonGit, 'src/allowed'), { recursive: true })
+      writeFileSync(join(nonGit, 'src/allowed/ok.js'), 'export const ok = 1\n')
+      writeFileSync(join(nonGit, 'src/forbidden.js'), 'export const forbidden = 1\n')
+      dshNonGit.resolvers.get(res.value.childId)({ stopReason: 'completed' })
+      const rec = await waitForSubagent(harnessNonGit.store, res.value.childId, r => r?.status === 'completed')
+      assert.equal(rec.status, 'completed')
+      assert.equal(Object.hasOwn(rec, 'writeSetViolation'), false, 'non-git directories fail open')
+    } finally {
+      rmSync(nonGit, { recursive: true, force: true })
+    }
+  }
+
+  // 6. writeSet=null dev shards register a sibling-attribution window: a
+  //    concurrent scoped shard in another subdirectory of the same repo must
+  //    never blame the unscoped shard's legitimate cwd-only edits (both
+  //    settlement orders).
+  for (const order of ['unscoped-first', 'scoped-first']) {
+    const repo = createTempGitRepo(`easydev-g3-fp-sibling-${order}-`, {
+      'packages/a/README.md': '# a\n',
+      'packages/b/src/b.js': 'export const b = 0\n',
+    })
+    const dsh = makeDeferredSubagents()
+    const harness = makeHarness({ subagents: dsh.subagents })
+    try {
+      const parent = makeDelegationAgent(`sess-g3-fp-sibling-${order}`, repo.dir)
+      const unscoped = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Unscoped subdir dev',
+        cwd: 'packages/a',
+      })
+      const scoped = await harness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Scoped subdir dev',
+        cwd: 'packages/b',
+        writeSet: ['src/b.js'],
+      })
+      assert.equal(unscoped.isError, false, JSON.stringify(unscoped.error ?? {}))
+      assert.equal(scoped.isError, false, JSON.stringify(scoped.error ?? {}))
+      writeFileSync(join(repo.dir, 'packages/a/README.md'), '# a edited\n')
+      writeFileSync(join(repo.dir, 'packages/a/new.js'), 'export const a = 1\n')
+      writeFileSync(join(repo.dir, 'packages/b/src/b.js'), 'export const b = 1\n')
+      if (order === 'unscoped-first') {
+        dsh.resolvers.get(unscoped.value.childId)({ stopReason: 'completed' })
+        dsh.resolvers.get(scoped.value.childId)({ stopReason: 'completed' })
+      } else {
+        dsh.resolvers.get(scoped.value.childId)({ stopReason: 'completed' })
+        dsh.resolvers.get(unscoped.value.childId)({ stopReason: 'completed' })
+      }
+      const [recUnscoped, recScoped] = await Promise.all([
+        waitForSubagent(harness.store, unscoped.value.childId, r => r?.status === 'completed'),
+        waitForSubagent(harness.store, scoped.value.childId, r => r?.status === 'completed'),
+      ])
+      assert.equal(Object.hasOwn(recUnscoped, 'writeSetViolation'), false, `${order}: writeSet=null shard must not be audited`)
+      assert.equal(Object.hasOwn(recScoped, 'writeSetViolation'), false, `${order}: scoped shard must attribute sibling cwd edits to the unscoped window`)
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+
+  // 7. Same unattributed-sibling protection on the agy path
+  //    (`buildDispatchExtra` registers the writeSet:null window with repo root).
+  {
+    const repo = createTempGitRepo('easydev-g3-fp-sibling-agy-', {
+      'packages/a/README.md': '# a\n',
+      'packages/b/src/b.js': 'export const b = 0\n',
+    })
+    const agyCollector = makeAgyCollector()
+    const agyHarness = makeHarness({
+      subagents: makeDeferredSubagents().subagents,
+      agyClientFactory: agyCollector.agyClientFactory,
+      config: normalizeEasyDevConfig({
+        roles: { dev: { provider: 'agy', model: 'dev-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+      }),
+    })
+    t.after(() => agyHarness.delegation.abortAgyRuns())
+    try {
+      const parent = makeDelegationAgent('sess-g3-fp-sibling-agy', repo.dir)
+      const unscoped = await agyHarness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Unscoped agy dev',
+        cwd: 'packages/a',
+      })
+      const scoped = await agyHarness.delegation.dispatchRole(parent, 'dev', {
+        prompt: 'Scoped agy dev',
+        cwd: 'packages/b',
+        writeSet: ['src/b.js'],
+      })
+      assert.equal(unscoped.isError, false, JSON.stringify(unscoped.error ?? {}))
+      assert.equal(scoped.isError, false, JSON.stringify(scoped.error ?? {}))
+      writeFileSync(join(repo.dir, 'packages/a/README.md'), '# a edited\n')
+      writeFileSync(join(repo.dir, 'packages/b/src/b.js'), 'export const b = 1\n')
+      agyCollector.clients[0].finish('work done')
+      agyCollector.clients[1].finish('work done')
+      const [recUnscoped, recScoped] = await Promise.all([
+        waitUntil(async () => {
+          const rec = await agyHarness.store.getAgyRun(unscoped.value.runId)
+          return rec?.status === 'completed' ? rec : null
+        }, 'agy unscoped run settled'),
+        waitUntil(async () => {
+          const rec = await agyHarness.store.getAgyRun(scoped.value.runId)
+          return rec?.status === 'completed' ? rec : null
+        }, 'agy scoped run settled'),
+      ])
+      assert.equal(Object.hasOwn(recUnscoped, 'writeSetViolation'), false, 'agy writeSet=null shard must not be audited')
+      assert.equal(Object.hasOwn(recScoped, 'writeSetViolation'), false, 'agy scoped shard must attribute sibling cwd edits to the unscoped window')
+    } finally {
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+
+  // 8. resolveGitRepoRoot: canonical root from a subdirectory and fail-open
+  //    null on a non-git directory.
+  {
+    const repo = createTempGitRepo('easydev-g3-repo-root-', { 'packages/a/keep.txt': 'x\n' })
+    const nonGit = mkdtempSync(join(tmpdir(), 'easydev-g3-repo-root-nongit-'))
+    try {
+      assert.equal(await resolveGitRepoRoot(join(repo.dir, 'packages/a')), realpathSync(repo.dir))
+      assert.equal(await resolveGitRepoRoot(nonGit), null)
+    } finally {
+      rmSync(nonGit, { recursive: true, force: true })
+      rmSync(repo.dir, { recursive: true, force: true })
+    }
+  }
+})
+
+// --- G4: specRef fingerprint approval gate ---------------------------------
+
+test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 refresh via send_message and DSH cold resume, silent modification, cross-session isolation and 7-day GC', async t => {
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-g4-ws-'))
+  t.after(() => rmSync(ws, { recursive: true, force: true }))
+  mkdirSync(join(ws, 'docs', 'spec'), { recursive: true })
+  const SPEC_REL = 'docs/spec/design.md'
+  const specPath = join(ws, SPEC_REL)
+  const V1 = '# frozen spec v1\n\n## scope\n- module A\n'
+  const V2 = '# frozen spec v2\n\n## scope\n- module A\n- module B\n'
+  const V3 = '# frozen spec v3\n\n## scope\n- module A\n- module B\n- module C\n'
+  writeFileSync(specPath, V1)
+
+  let clock = 10_000_000
+  const storageA = createMemoryStorage()
+  const dshA = makeDeferredSubagents()
+  const agyCollector = makeAgyCollector()
+  const harnessA = makeHarness({
+    storage: storageA,
+    subagents: dshA.subagents,
+    now: () => clock,
+    agyClientFactory: agyCollector.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { designReview: { provider: 'agy', model: 'dr-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => harnessA.delegation.abortAgyRuns())
+  const parentA = makeDelegationAgent('sess-g4-agy', ws)
+
+  const dispatchDevOk = async (harness, resolvers, parent, prompt, specRef = SPEC_REL) => {
+    const res = await harness.delegation.dispatchRole(parent, 'dev', {
+      prompt,
+      ...(specRef === null ? {} : { specRef }),
+    })
+    assert.equal(res.isError, false, `${prompt}: ${JSON.stringify(res.error ?? {})}`)
+    resolvers.get(res.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(harness.store, res.value.childId)
+    return res
+  }
+  const agyReview = async text => {
+    const res = await harnessA.delegation.dispatchRole(parentA, 'review', {
+      stage: 'design',
+      specRef: SPEC_REL,
+      prompt: '审查冻结规格',
+    })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    const client = agyCollector.clients[agyCollector.clients.length - 1]
+    client.finish(text)
+    const waited = await harnessA.delegation.handleAgyWait(parentA, { runId: res.value.runId })
+    assert.equal(waited.value.terminal, true)
+    return res
+  }
+
+  // 1. delegate_dev without specRef is never gated.
+  const noSpec = await dispatchDevOk(harnessA, dshA.resolvers, parentA, 'dev without specRef', null)
+  assert.equal(noSpec.value.role, 'dev')
+
+  // 2. Boundary failures on delegate_dev(specRef).
+  writeFileSync(join(ws, 'docs', 'spec', 'big.md'), 'x'.repeat(2 * 1024 * 1024 + 1))
+  const subagentCountBefore = (await harnessA.store.listSubagentsByParent(parentA.id)).length
+  const boundaryCases = [
+    ['docs/spec/missing.md', 'SPEC_FILE_UNREADABLE'],
+    ['docs/spec', 'SPEC_FILE_UNREADABLE'],
+    ['docs/spec/big.md', 'SPEC_FILE_UNREADABLE'],
+    ['.env', 'SENSITIVE_PATH'],
+    [SPEC_REL, 'SPEC_NOT_APPROVED'],
+  ]
+  for (const [specRef, code] of boundaryCases) {
+    const res = await harnessA.delegation.dispatchRole(parentA, 'dev', { prompt: `boundary ${specRef}`, specRef })
+    assert.equal(res.isError, true, `${specRef} must be rejected`)
+    assert.equal(res.error.info.code, code, `${specRef} error code`)
+  }
+  assert.equal((await harnessA.store.listSubagentsByParent(parentA.id)).length, subagentCountBefore, 'rejected delegate_dev calls must never dispatch')
+  assert.equal((await harnessA.store.listAgyRunsByParent(parentA.id)).length, 0)
+
+  // 3. agy designReview non-approve verdicts and malformed approve JSON persist
+  //    rejected and keep delegate_dev blocked.
+  const rejectCases = [
+    ['revise', JSON.stringify({ verdict: 'revise', findings: [] })],
+    ['block', JSON.stringify({ verdict: 'block', findings: [] })],
+    ['blockedQuestions', JSON.stringify({ verdict: 'approve', findings: [], blockedQuestions: [{ question: '选哪个方案？' }] })],
+    ['malformed-approve', JSON.stringify({ verdict: 'approve' })],
+  ]
+  for (const [label, text] of rejectCases) {
+    await agyReview(text)
+    const recs = listSpecRecords(storageA)
+    assert.equal(recs.length, 1, `${label}: one session-scoped spec record expected`)
+    assert.equal(recs[0].status, 'rejected', `${label}: must persist rejected`)
+    assert.equal(recs[0].source, 'agy_design_review')
+    const blocked = await harnessA.delegation.dispatchRole(parentA, 'dev', { prompt: `dev after ${label}`, specRef: SPEC_REL })
+    assert.equal(blocked.isError, true, `${label}: delegate_dev must stay blocked`)
+    assert.equal(blocked.error.info.code, 'SPEC_NOT_APPROVED')
+  }
+
+  // 4. v2 rewrite + agy send_message follow-up approving v2 refreshes the fingerprint.
+  const reviseSource = await agyReview(JSON.stringify({ verdict: 'revise', findings: [] }))
+  const shaBeforeV2 = listSpecRecords(storageA)[0].sha256
+  writeFileSync(specPath, V2)
+  const continued = await harnessA.delegation.handleAgyContinue(parentA, { runId: reviseSource.value.runId, prompt: '复核 v2' })
+  assert.equal(continued.isError, false, JSON.stringify(continued.error ?? {}))
+  const continueClient = agyCollector.clients[agyCollector.clients.length - 1]
+  continueClient.finish(JSON.stringify({ verdict: 'approve', findings: [] }))
+  const continuedWait = await harnessA.delegation.handleAgyWait(parentA, { runId: continued.value.runId })
+  assert.equal(continuedWait.value.terminal, true)
+  const approvedA = listSpecRecords(storageA)[0]
+  assert.equal(approvedA.status, 'approved', 'v2 approve must persist approved')
+  assert.equal(approvedA.verdict, 'approve')
+  assert.equal(approvedA.source, 'agy_design_review')
+  assert.notEqual(approvedA.sha256, shaBeforeV2, 'v2 approval must refresh the sha256 fingerprint')
+  await dispatchDevOk(harnessA, dshA.resolvers, parentA, 'dev after agy approval v2')
+
+  // 5. Silent post-approval modification blocks delegate_dev.
+  writeFileSync(specPath, `${V2}\n<!-- silent edit -->\n`)
+  const silentModified = await harnessA.delegation.dispatchRole(parentA, 'dev', { prompt: 'dev after silent edit', specRef: SPEC_REL })
+  assert.equal(silentModified.isError, true)
+  assert.equal(silentModified.error.info.code, 'SPEC_MODIFIED_AFTER_REVIEW')
+  writeFileSync(specPath, V2)
+
+  // 6. DSH designReview completed approves the unchanged file; silent v3
+  //    rewrite invalidates it; DSH cold resume refreshes via persisted specPathKey.
+  const storageB = createMemoryStorage()
+  const dshB = makeDeferredSubagents()
+  const harnessB = makeHarness({ storage: storageB, subagents: dshB.subagents, now: () => clock })
+  const parentB = makeDelegationAgent('sess-g4-dsh', ws)
+  const reviewB = await harnessB.delegation.dispatchRole(parentB, 'review', {
+    stage: 'design',
+    specRef: SPEC_REL,
+    prompt: '设计审查 v2',
+  })
+  assert.equal(reviewB.isError, false, JSON.stringify(reviewB.error ?? {}))
+  assert.equal(reviewB.value.role, 'designReview')
+  dshB.resolvers.get(reviewB.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(harnessB.store, reviewB.value.childId, rec => rec?.status === 'completed')
+  const approvedB1 = listSpecRecords(storageB).find(r => r.status === 'approved')
+  assert.ok(approvedB1, 'DSH designReview completed must approve the unchanged spec')
+  assert.equal(approvedB1.source, 'dsh_design_review')
+  assert.equal(approvedB1.verdict, null)
+  await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after DSH review v2')
+
+  writeFileSync(specPath, V3)
+  const modifiedB = await harnessB.delegation.dispatchRole(parentB, 'dev', { prompt: 'dev after silent v3', specRef: SPEC_REL })
+  assert.equal(modifiedB.isError, true)
+  assert.equal(modifiedB.error.info.code, 'SPEC_MODIFIED_AFTER_REVIEW')
+
+  await harnessB.delegation.onSubagentStart({ childId: reviewB.value.childId, parentSessionId: parentB.id })
+  await harnessB.delegation.onSubagentEnd({ childId: reviewB.value.childId, stopReason: 'completed' })
+  await waitForSubagent(harnessB.store, reviewB.value.childId, rec => rec?.status === 'completed')
+  const approvedB2 = listSpecRecords(storageB).find(r => r.status === 'approved')
+  assert.ok(approvedB2, 'cold resume must persist an approved record')
+  assert.notEqual(approvedB2.sha256, approvedB1.sha256, 'cold resume must refresh the fingerprint to v3')
+  assert.equal(approvedB2.source, 'dsh_design_review')
+  await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after DSH cold-resume v3')
+
+  // 7. Cross-session isolation: the same path in another session is unapproved.
+  const parentOther = makeDelegationAgent('sess-g4-other', ws)
+  const crossSession = await harnessB.delegation.dispatchRole(parentOther, 'dev', { prompt: 'other session dev', specRef: SPEC_REL })
+  assert.equal(crossSession.isError, true)
+  assert.equal(crossSession.error.info.code, 'SPEC_NOT_APPROVED')
+
+  // 8. 7-day lazy GC removes spec- records (including the throttled early return).
+  const specKeysBefore = [...storageA.map.keys()].filter(key => key.startsWith('spec-'))
+  assert.equal(specKeysBefore.length, 1)
+  const gcForced = await harnessA.store.runLazyGc({ force: true })
+  assert.equal(gcForced.specsRemoved, 0, 'fresh spec records must survive')
+  const gcThrottled = await harnessA.store.runLazyGc()
+  assert.equal(gcThrottled.specsRemoved, 0, 'throttled early return reports specsRemoved: 0')
+  clock += SEVEN_DAYS_MS + 1000
+  const gcAfter = await harnessA.store.runLazyGc()
+  assert.equal(gcAfter.specsRemoved, specKeysBefore.length, 'expired spec records must be counted in specsRemoved')
+  assert.equal([...storageA.map.keys()].filter(key => key.startsWith('spec-')).length, 0)
+  const afterGc = await harnessA.delegation.dispatchRole(parentA, 'dev', { prompt: 'dev after GC', specRef: SPEC_REL })
+  assert.equal(afterGc.isError, true)
+  assert.equal(afterGc.error.info.code, 'SPEC_NOT_APPROVED')
 })

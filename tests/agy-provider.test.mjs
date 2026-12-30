@@ -18,6 +18,7 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { validateAgyStructuredShape } from '../plugin/lib/role-prompt.js'
 import { createAgyAcpClient } from '../plugin/lib/agy-acp-client.js'
+import { loadRulePack, redactText } from '../plugin/guard/rules.js'
 
 // The provider's wait/deadline/cancel timers are intentionally `unref()`'ed so
 // they never keep the DSH host process alive. Under `node --test` on Node 22
@@ -157,6 +158,16 @@ function setup(t, { clientBehavior = {}, providerOptions = {}, storeOptions = {}
 }
 
 const nextTick = () => new Promise(resolve => setImmediate(resolve))
+
+async function waitForCondition(condition, label, { timeoutMs = 3000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await condition()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, intervalMs))
+  }
+}
 
 test('1. normal dispatch pins default mode, runs prompt, and agy_wait returns terminal payload', async t => {
   const { store, clients, provider, agent } = setup(t)
@@ -2092,4 +2103,167 @@ test('M3: auto-recovery encountering AGY_MODE_DRIFT preserves AGY_MODE_DRIFT ins
   assert.equal(waited.value.errorCode, 'AGY_MODE_DRIFT')
   assert.equal(store.records.get(res.value.runId).errorCode, 'AGY_MODE_DRIFT')
   assert.equal(provider.listActiveHandles().length, 0)
+})
+
+test('S-A: async onBeforeSettle gates wait_agent/continue: unpublished terminal waits for the hook, then carries writeSetViolation without nextRequiredStep', async t => {
+  const hookCalls = []
+  let releaseHook
+  const hookGate = new Promise(resolve => { releaseHook = resolve })
+  const violation = { detectedAt: 1, paths: ['src/out.js'], totalCount: 1, sensitiveCount: 0, truncated: false }
+  const { store, clients, provider, agent } = setup(t, {
+    providerOptions: {
+      onBeforeSettle: async handle => {
+        hookCalls.push(handle.runId)
+        if (hookCalls.length === 1) await hookGate
+        return { writeSetViolation: violation, suppressNextRequiredStep: true }
+      },
+    },
+  })
+  const res = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { model: 'gemini-test-high', totalTimeoutSec: 60 },
+    args: {}, promptText: 'work', writeSet: ['src/a.js'],
+  })
+  assert.equal(res.isError, false)
+  await nextTick()
+  clients[0].finish('work done')
+  await waitForCondition(() => hookCalls.length === 1, 'onBeforeSettle entry')
+
+  // While the hook is pending the terminal payload is not finalized: wait_agent
+  // must not observe it, yet the shard slot is already released.
+  assert.equal(provider.hasPendingOrActive('parent-1'), true)
+  assert.deepEqual(provider.collectSettledRuns('parent-1').results, [])
+  assert.equal(provider.listActiveHandles().length, 0, 'the slot is released at terminal status even while the hook is pending')
+  let waitResolved = false
+  const waitPromise = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } }).then(result => {
+    waitResolved = true
+    return result
+  })
+  await new Promise(resolve => setTimeout(resolve, 25))
+  assert.equal(waitResolved, false, 'wait_agent must not return before onBeforeSettle/store finish')
+
+  releaseHook()
+  const waited = await waitPromise
+  assert.equal(waited.value.status, 'completed')
+  assert.equal(waited.value.terminal, true)
+  assert.deepEqual(waited.value.writeSetViolation, violation)
+  assert.equal(Object.hasOwn(waited.value, 'nextRequiredStep'), false, 'suppressNextRequiredStep must remove the hint')
+  assert.equal(waited.value.warnings.length, 0)
+  assert.deepEqual(store.records.get(res.value.runId).writeSetViolation, violation)
+  assert.equal(store.records.get(res.value.runId).status, 'completed')
+
+  // No residual conversation claim: the follow-up round starts immediately.
+  const continued = await provider.handleAgyContinue({
+    agent,
+    args: { runId: res.value.runId, prompt: 'follow up' },
+    roleConfigFor: () => ({ model: 'gemini-test-high', totalTimeoutSec: 60 }),
+  })
+  assert.equal(continued.isError, false, JSON.stringify(continued.error ?? {}))
+  assert.equal(continued.value.round, 2)
+  await nextTick()
+  clients[1].finish('follow-up done')
+  const waited2 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: continued.value.runId } })
+  assert.equal(waited2.value.status, 'completed')
+  assert.equal(Object.hasOwn(waited2.value, 'nextRequiredStep'), false)
+})
+
+test('S-B: a rejecting store.updateAgyRun still finalizes wait_agent with a redacted warning and releases the ACP session lock', async t => {
+  const pack = loadRulePack()
+  const token = 'ghp_' + 'b'.repeat(36)
+  const violation = { detectedAt: 2, paths: [], totalCount: 1, sensitiveCount: 1, truncated: false }
+  const { store, clients, provider, agent } = setup(t, {
+    providerOptions: {
+      sanitizeText: text => redactText(text, pack.local),
+      onBeforeSettle: async () => ({ writeSetViolation: violation, suppressNextRequiredStep: true }),
+    },
+  })
+  const first = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { model: 'm', totalTimeoutSec: 60 },
+    args: {}, promptText: 'round 1', writeSet: ['src/a.js'],
+  })
+  await nextTick()
+  clients[0].finish('round 1 done')
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: first.value.runId } })
+  assert.equal(w1.value.status, 'completed')
+
+  // Round 2 is a continuation (holds the ACP session claim) whose store write rejects.
+  const continued = await provider.handleAgyContinue({
+    agent,
+    args: { runId: first.value.runId, prompt: 'round 2' },
+    roleConfigFor: () => ({ model: 'm', totalTimeoutSec: 60 }),
+  })
+  assert.equal(continued.isError, false, JSON.stringify(continued.error ?? {}))
+  const rawUpdate = store.updateAgyRun.bind(store)
+  let failUpdates = true
+  store.updateAgyRun = async (runId, patch) => {
+    if (failUpdates && runId === continued.value.runId) throw new Error(`storage down: ${token}`)
+    return rawUpdate(runId, patch)
+  }
+  await nextTick()
+  clients[1].finish('round 2 done')
+  const waited2 = await Promise.race([
+    provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: continued.value.runId } }),
+    new Promise(resolve => setTimeout(() => resolve({ timeout: true }), 1000)),
+  ])
+  assert.equal(waited2.timeout, undefined, 'wait_agent must terminate instead of hanging on a rejecting updateAgyRun')
+  assert.equal(waited2.value.status, 'completed')
+  assert.equal(waited2.value.terminal, true)
+  assert.deepEqual(waited2.value.writeSetViolation, violation)
+  assert.equal(Object.hasOwn(waited2.value, 'nextRequiredStep'), false)
+  assert.ok(waited2.value.warnings.some(line => line.includes('更新运行存储失败')), 'store failure must surface as a warning')
+  assert.equal(waited2.value.warnings.some(line => line.includes(token)), false, 'warning text must be redacted')
+  assert.equal(provider.hasPendingOrActive('parent-1'), false)
+
+  // The claim was released by the finally block: a further continue is not stuck.
+  failUpdates = false
+  const third = await provider.handleAgyContinue({
+    agent,
+    args: { runId: continued.value.runId, prompt: 'round 3' },
+    roleConfigFor: () => ({ model: 'm', totalTimeoutSec: 60 }),
+  })
+  assert.equal(third.isError, false, JSON.stringify(third.error ?? {}))
+  assert.equal(third.value.round, 3)
+  provider.abortAll()
+})
+
+test('S-C: disposeAll synchronously finalizes an in-flight async onBeforeSettle and resolves a pending wait_agent', async t => {
+  let releaseHook
+  const neverResolvingGate = new Promise(resolve => { releaseHook = resolve })
+  let hookEntered = false
+  const { clients, provider, agent } = setup(t, {
+    providerOptions: {
+      onBeforeSettle: async () => {
+        hookEntered = true
+        await neverResolvingGate
+        return {}
+      },
+    },
+  })
+  const res = await provider.dispatchAgy({
+    agent, role: 'dev', mode: 'dev', roleCfg: { model: 'm', totalTimeoutSec: 60 },
+    args: {}, promptText: 'pending hook',
+  })
+  await nextTick()
+  clients[0].finish('done')
+  await waitForCondition(() => hookEntered, 'onBeforeSettle entry')
+  assert.equal(provider.hasPendingOrActive('parent-1'), true)
+  let waitResolved = false
+  const waitPromise = provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId } }).then(result => {
+    waitResolved = true
+    return result
+  })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(waitResolved, false)
+
+  provider.disposeAll()
+  const waited = await Promise.race([
+    waitPromise,
+    new Promise(resolve => setTimeout(() => resolve({ timeout: true }), 500)),
+  ])
+  assert.equal(waited.timeout, undefined, 'disposeAll must resolve the pending settlement promise synchronously')
+  assert.equal(waited.value.terminal, true)
+  assert.equal(waited.value.status, 'completed')
+  assert.equal(provider.listActiveHandles().length, 0)
+  assert.equal(provider.hasPendingOrActive('parent-1'), false)
+  releaseHook()
+  await nextTick()
 })

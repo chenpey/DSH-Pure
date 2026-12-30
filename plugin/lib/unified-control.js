@@ -182,6 +182,26 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       return null
     }
   }
+  // `[easydev_writeset]` notices queued by a DSH dev settlement whose bash/execute
+  // side effects escaped the shard writeSet: delivered on the next `wait_agent`
+  // with the same bounded drain / fail-closed redaction pipeline as the recovery
+  // notices, and never touching the host-validated `value`.
+  const pendingWriteSetSession = (exec, result) => {
+    if (exec?.name !== 'wait_agent') return null
+    if (result?.isError === true) return null
+    if (typeof delegation?.hasPendingWriteSetNotices !== 'function') return null
+    const parentSessionId = parentSessionIdOf(exec)
+    if (!parentSessionId) return null
+    return delegation.hasPendingWriteSetNotices(parentSessionId) ? parentSessionId : null
+  }
+  const drainWriteSetNotice = async parentSessionId => {
+    try {
+      const text = await delegation.drainWriteSetNoticeText(parentSessionId)
+      return typeof text === 'string' && text.trim() !== '' ? text : null
+    } catch {
+      return null
+    }
+  }
   return async (exec, result, next) => {
     const decision = await next()
     const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
@@ -189,6 +209,7 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
     if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
 
     const recoverySessionId = pendingRecoverySession(exec, result)
+    const writeSetSessionId = pendingWriteSetSession(exec, result)
 
     if (payload === undefined) {
       const baseContent = Array.isArray(decision.content)
@@ -200,9 +221,12 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       const recoveryNotice = recoverySessionId === null || !baseContent
         ? null
         : await drainRecoveryNotice(recoverySessionId)
+      const writeSetNotice = writeSetSessionId === null || !baseContent
+        ? null
+        : await drainWriteSetNotice(writeSetSessionId)
       const todoReminder = await maybeTodoReminder(exec, result)
       if (!baseContent) return decision
-      const additions = [recoveryNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
+      const additions = [recoveryNotice, writeSetNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
       if (additions.length === 0) return decision
       const content = [...baseContent, ...additions.map(text => ({ type: 'text', text }))]
       return decision.additionalContexts === undefined
@@ -214,10 +238,12 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       ? buildDecisionNotice(payload)
       : null
     const recoveryNotice = recoverySessionId === null ? null : await drainRecoveryNotice(recoverySessionId)
+    const writeSetNotice = writeSetSessionId === null ? null : await drainWriteSetNotice(writeSetSessionId)
     const todoReminder = await maybeTodoReminder(exec, result)
     const additions = {
       ...(decisionNotice ? { decisionNotice } : {}),
       ...(recoveryNotice ? { dshRecoveryNotice: recoveryNotice } : {}),
+      ...(writeSetNotice ? { dshWriteSetNotice: writeSetNotice } : {}),
       ...(todoReminder ? { todoReminder } : {}),
     }
     const enrichedPayload = Object.keys(additions).length > 0 ? { ...payload, ...additions } : payload

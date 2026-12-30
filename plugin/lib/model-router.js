@@ -275,6 +275,12 @@ const FAILOVER_PATTERNS = Object.freeze([
   // `\n`, so `^server$` only matches a standalone code line, never the word
   // "server" inside prose.
   /^server$/mu,
+  // Same standalone-code-line rule for the other `provider_transient` codes
+  // declared in `dsh-subagent-provider.js` (`transport` / `stream_closed`):
+  // without these a host diagnostic carrying only those codes never fails over
+  // and never feeds the breaker.
+  /^transport$/mu,
+  /^stream_closed$/mu,
   // 521 wording: "connection was refused" / "connection refused".
   /connection.{0,12}refused/u,
   /econnreset/u,

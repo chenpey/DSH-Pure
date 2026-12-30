@@ -22,10 +22,12 @@ import { cwdOf } from '../guard/path-guard.js'
 import { classifySession } from './session-classifier.js'
 import { reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
+import { captureWriteSetBaseline, resolveGitRepoRoot } from './git-snapshot.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
   buildDshAgentOptions,
+  hashSpecFile,
   isPathInWriteSet,
   makeJsonToolResult,
   makeToolError,
@@ -58,6 +60,14 @@ const PROVIDER_TRANSIENT_MESSAGE_RE = /^(?:5(?:0[0234]|2[0-6]))\b|\bHTTP\s*5(?:0
 // Open Design's amr-link wraps relay/upstream failures as HTTP 400 with
 // `[code=upstream_error]`: a server-side transient, never a request-shape error.
 const UPSTREAM_RELAY_ERROR_RE = /\[code=upstream_error\]/iu
+// The DSH Host's `activation.result` resolves to `{ output, stopReason,
+// diagnostic? }` (`captureLocalResult` in the Host app bundle), not the older
+// `errorCode`/`errorMessage`/`status` fields. Failed turns carry the fixed
+// template `Subagent failure (code: <CODE>[; HTTP status: <NNN>])` in
+// `diagnostic` (e.g. `Subagent failure (code: SERVER; HTTP status: 521)`), while
+// a user abort carries `The user stopped this subagent.` (never matches).
+const DSH_DIAGNOSTIC_FAILURE_RE = /^Subagent failure \(code: ([^;()]+?)(?:; HTTP status: (\d{3}))?\)$/u
+const DSH_DIAGNOSTIC_HTTP_STATUS_RE = /\bHTTP status:?\s*(5\d{2})\b/iu
 // `errorCode` is the only free-form token echoed into the recovery notice, so
 // it is whitelisted here; the raw `errorMessage` never reaches the model.
 const SAFE_RECOVERY_CODE_RE = /^[A-Za-z0-9_-]{1,40}$/u
@@ -99,6 +109,8 @@ function extractDshFailureDetail(payload, rejectedError = null) {
   const rawStop = typeof payload?.stopReason === 'string' && payload.stopReason.trim() !== ''
     ? payload.stopReason.trim()
     : undefined
+  const diagnostic = typeof payload?.diagnostic === 'string' ? payload.diagnostic.trim() : ''
+  const diagnosticMatch = diagnostic === '' ? null : DSH_DIAGNOSTIC_FAILURE_RE.exec(diagnostic)
   const codeCandidates = [
     payload?.errorCode,
     payload?.error?.code,
@@ -114,6 +126,7 @@ function extractDshFailureDetail(payload, rejectedError = null) {
       break
     }
   }
+  if (errorCode === null && diagnosticMatch) errorCode = diagnosticMatch[1].trim()
   const msgCandidates = [
     payload?.errorMessage,
     payload?.error?.message,
@@ -128,6 +141,7 @@ function extractDshFailureDetail(payload, rejectedError = null) {
       break
     }
   }
+  if (errorMessage === '' && diagnostic !== '') errorMessage = diagnostic
   if (!errorCode && errorMessage) {
     const emptyReply = EMPTY_REPLY_MESSAGE_RE.exec(errorMessage)
     if (emptyReply) {
@@ -149,8 +163,13 @@ function extractDshFailureDetail(payload, rejectedError = null) {
     : null
   const rawStatus = payload?.status ?? payload?.error?.status ?? payload?.error?.info?.status
   let httpStatus = Number.isInteger(rawStatus) ? rawStatus : null
+  if (httpStatus === null && diagnosticMatch && diagnosticMatch[2] !== undefined) {
+    httpStatus = Number(diagnosticMatch[2])
+  }
   if (httpStatus === null && errorMessage !== '') {
-    const matched = /^(5\d{2})\b/u.exec(errorMessage) ?? /\bHTTP\s*(5\d{2})\b/iu.exec(errorMessage)
+    const matched = /^(5\d{2})\b/u.exec(errorMessage)
+      ?? /\bHTTP\s*(5\d{2})\b/iu.exec(errorMessage)
+      ?? DSH_DIAGNOSTIC_HTTP_STATUS_RE.exec(errorMessage)
     if (matched) httpStatus = Number(matched[1])
   }
   const isProviderTransient = (errorCode !== null && PROVIDER_TRANSIENT_ERROR_CODES.has(errorCode.toLowerCase()))
@@ -208,6 +227,25 @@ function formatRecoveryNotice({ name, role, errorCode, recoveryAttempts, failure
   return role === 'dev'
     ? `[easydev_recovery] ${target}；恢复预算 ${budget}。禁止重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"仅汇总已完成改动、验证结果与未竟事项，禁止再修改文件或重跑全套命令。") 催收汇总；若宿主拒绝续聊或续轮再次空回复，立即停续并转主代理核对工作区与测试结果，后续 delegate_review(stage:"dev") 照常执行。`
     : `[easydev_recovery] ${target}；恢复预算 ${budget}。已保留前序上下文：优先执行 1 次 send_message(agent:"${name}", message:"上一轮因模型空回复中断，请基于已有上下文直接继续完成原任务并输出结论，勿重复已完成的只读检索。") 继续完成原任务，勿直接拆片重派。`
+}
+
+/**
+ * Model-facing `[easydev_writeset]` notice for one dev turn whose bash/execute
+ * side effects escaped the shard's writeSet. Only already-redacted paths and
+ * counts from `git-snapshot.auditWriteSetChanges` may appear here — sensitive
+ * paths are counted, never named.
+ */
+function formatWriteSetViolationNotice({ name, role, violation }) {
+  const visible = Array.isArray(violation.paths) ? violation.paths : []
+  const hiddenText = violation.sensitiveCount > 0
+    ? `其中 ${violation.sensitiveCount} 项敏感路径已隐匿（不列出文件名）。`
+    : ''
+  const pathText = visible.length > 0
+    ? `越界路径（相对工作区）：${visible.join(', ')}${violation.truncated === true ? ' …（已截断）' : ''}。`
+    : ''
+  const headText = violation.headChanged === true ? '检测到 HEAD 变动（疑似违规提交）。' : ''
+  return `[easydev_writeset] DSH 子代理 ${name}（role=${role}）在 writeSet 之外产生净变更（共 ${violation.totalCount} 项）。${hiddenText}${pathText}${headText}`
+    + '已记录 writeSetViolation 并阻断自动流转：核对 git diff 并回滚/确认越界改动后，用 easydev_todo(op:"update", id, decision:"parent: <摘要>") 核销；未核销前阻断同 todoId 的标 done、delegate_review(stage:"dev") 与下游派发。'
 }
 
 function parseBindingFromRecord(record) {
@@ -297,7 +335,7 @@ async function resolveReasoningEffortDegrade(easydevService, roleCfg) {
   }
 }
 
-export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled = null }) {
+export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled = null, onDevDispatch = null, onDevSettled = null, onDesignReviewSettled = null }) {
   // Child session id -> parent session id, filled at dispatch time. Untracked
   // handles are reconciled against the store record on demand.
   const handleParents = new Map()
@@ -320,6 +358,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // once per recoverable (`empty_reply` / `provider_transient`) settlement and
   // drained by `wait_agent`. Bounded: a parent may stop waiting altogether.
   const pendingEmptyReplyNotices = new Map()
+  // Parent session id -> FIFO of unread `[easydev_writeset]` notices, queued
+  // once per dev settlement that produced an out-of-writeSet violation and
+  // drained by `wait_agent` (same bounded pattern as the recovery notices).
+  const pendingWriteSetNotices = new Map()
 
   const enqueueEmptyReplyNotice = (parentSessionId, notice) => {
     if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
@@ -336,6 +378,21 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     queue.push(notice)
   }
 
+  const enqueueWriteSetNotice = (parentSessionId, notice) => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
+    let queue = pendingWriteSetNotices.get(parentSessionId)
+    if (!queue) {
+      if (pendingWriteSetNotices.size >= MAX_PENDING_RECOVERY_SESSIONS) {
+        const oldestKey = pendingWriteSetNotices.keys().next().value
+        if (oldestKey !== undefined) pendingWriteSetNotices.delete(oldestKey)
+      }
+      queue = []
+      pendingWriteSetNotices.set(parentSessionId, queue)
+    }
+    if (queue.length >= MAX_PENDING_RECOVERY_PER_SESSION) queue.shift()
+    queue.push(notice)
+  }
+
   const clearPendingEmptyReplyNotice = childId => {
     for (const [parentSessionId, queue] of pendingEmptyReplyNotices) {
       const index = queue.findIndex(notice => notice.childId === childId)
@@ -345,17 +402,25 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     }
   }
 
-  const reportTurnSettledOnce = (childId, source, { status, stopReason, errorCode, errorMessage, failureKind = null, retryAfterMs = null }, payload = null) => {
+  /**
+   * Single-consumption settlement of the active turn entry (shared by
+   * `activation.result` and `subagent/end`, whichever arrives first; the entry
+   * is removed so the other signal is a no-op). Runs the G3 dev writeSet audit
+   * and the G4 designReview spec settlement *before* the caller persists the
+   * terminal status, and returns the audit violation (or `null`).
+   */
+  const consumeTurnForSettlement = async (childId, source, { status, stopReason, errorCode, errorMessage, failureKind = null, retryAfterMs = null }, payload = null) => {
     const turn = activeTurns.get(childId)
-    if (!turn) return
+    if (!turn) return null
     activeTurns.delete(childId)
+    const parentSessionId = handleParents.get(childId) ?? null
     if (status === 'failed') {
       const payloadKeys = payload && typeof payload === 'object' ? Object.keys(payload).sort().join(',') : typeof payload
       ctx.logger?.debug?.(
         `easydev role-delegation: dsh settlement probe childId=${childId} source=${source} status=${status} stopReason=${String(stopReason ?? '')} errorCode=${String(errorCode ?? '')} payloadKeys=[${payloadKeys}]`,
       )
       if (failureKind === 'empty_reply' || failureKind === 'provider_transient') {
-        enqueueEmptyReplyNotice(handleParents.get(childId), {
+        enqueueEmptyReplyNotice(parentSessionId, {
           childId,
           name: handleNames.get(childId) ?? childId,
           role: turn.role,
@@ -380,6 +445,41 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         })
       } catch {}
     }
+    let writeSetViolation = null
+    if (turn.role === 'dev' && turn.devTracked === true && typeof onDevSettled === 'function') {
+      try {
+        writeSetViolation = (await onDevSettled({
+          parentSessionId,
+          id: childId,
+          cwd: turn.cwd ?? null,
+          writeSet: turn.writeSet ?? null,
+          baseline: turn.writeSetBaseline ?? null,
+          status,
+        })) ?? null
+      } catch (error) {
+        ctx.logger?.warn?.(`easydev role-delegation: dev writeSet audit failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (writeSetViolation) {
+        enqueueWriteSetNotice(parentSessionId, {
+          name: handleNames.get(childId) ?? childId,
+          role: turn.role,
+          violation: writeSetViolation,
+        })
+      }
+    }
+    if (turn.role === 'designReview' && turn.specContext && typeof onDesignReviewSettled === 'function') {
+      try {
+        await onDesignReviewSettled({
+          parentSessionId,
+          childId,
+          status,
+          specContext: turn.specContext,
+        })
+      } catch (error) {
+        ctx.logger?.warn?.(`easydev role-delegation: designReview spec settlement failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return { writeSetViolation }
   }
   // Per-agent disposer for the writeSet pre-execute guard so re-entrant
   // `agent/created` calls replace rather than stack duplicate hooks.
@@ -679,6 +779,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       return makeToolError(scope.reason, scope.code)
     }
     const specRef = scope.specRef
+    const specContext = extra?.specContext ?? null
     const reviewDiff = REVIEW_ROLES.has(role) ? (extra?.reviewDiff ?? null) : null
     const header = REVIEW_ROLES.has(role)
       ? `${specRef === '' ? '' : specRefBriefHeader(specRef, 'review')}${reviewDiffBriefHeader(reviewDiff, { runner: 'dsh' })}`
@@ -688,6 +789,28 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     let resolvedCwd = scope.cwd
     try { resolvedCwd = resolveRealWithTail(scope.cwd) ?? scope.cwd } catch { resolvedCwd = scope.cwd }
     const writeSetCwd = scope.writeSet ? resolvedCwd : null
+    const devWriteSet = Array.isArray(scope.writeSet) && scope.writeSet.length > 0 ? scope.writeSet : null
+    // Every dev shard registers a sibling-attribution window (`writeSet: null`
+    // shards are attributed by their cwd); only a non-null writeSet gets a
+    // fingerprinted baseline and the G3 audit.
+    const devTracked = role === 'dev'
+    const devAudit = devTracked && devWriteSet !== null
+    const devCwd = writeSetCwd ?? resolvedCwd
+    // G3 baseline: captured strictly before `subagents.startActivation` so the
+    // turn's net worktree changes are diffed against the pre-dispatch state.
+    const writeSetBaseline = devAudit
+      ? await captureWriteSetBaseline(scope.cwd, { warn: message => ctx.logger?.warn?.(`easydev role-delegation: ${message}`) })
+      : null
+    const devRepoRoot = devAudit
+      ? (writeSetBaseline?.repoRoot ?? null)
+      : (devTracked ? await resolveGitRepoRoot(scope.cwd) : null)
+    const specRecordFields = specContext
+      ? {
+          specRef: specContext.specRef,
+          specPathKey: specContext.specPathKey,
+          ...(typeof specContext.sha256 === 'string' && specContext.sha256 !== '' ? { specSha256: specContext.sha256 } : {}),
+        }
+      : {}
 
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
     let activation
@@ -707,6 +830,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           writeSet: scope.writeSet,
           writeSetCwd,
           ...(scope.todoId ? { todoId: scope.todoId } : {}),
+          ...specRecordFields,
           preDevSnapshot: extra?.preDevSnapshot ?? null,
         })
       } catch (error) {
@@ -714,6 +838,19 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           `Failed to persist role record before starting subagent: ${error instanceof Error ? error.message : String(error)}`,
           'STORAGE_ERROR',
         )
+      }
+      if (devTracked && typeof onDevDispatch === 'function') {
+        try {
+          onDevDispatch({
+            parentSessionId,
+            id: childId,
+            cwd: devCwd,
+            writeSet: devWriteSet,
+            repoRoot: devRepoRoot,
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`easydev role-delegation: onDevDispatch failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
       }
 
       // 3. Start activation with delivery: "parent", do NOT await activation.result.
@@ -742,6 +879,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         handleDevShards.delete(childId)
         handleBindings.delete(childId)
         activeTurns.delete(childId)
+        if (devTracked && typeof onDevSettled === 'function') {
+          try { await onDevSettled({ parentSessionId, id: childId, cwd: devCwd, writeSet: devWriteSet, baseline: null, status: 'failed' }) } catch { /* best-effort window cleanup */ }
+        }
         try { await store.updateSubagentStatus(childId, 'aborted') } catch { /* best-effort rollback */ }
         return makeToolError(
           `Failed to start ${role} subagent: ${error instanceof Error ? error.message : String(error)}`,
@@ -765,8 +905,24 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             writeSet: scope.writeSet,
             writeSetCwd,
             ...(scope.todoId ? { todoId: scope.todoId } : {}),
+            ...specRecordFields,
           })
           await store.updateSubagentStatus(childId, 'aborted')
+          activeTurns.delete(childId)
+          if (devTracked && typeof onDevDispatch === 'function') {
+            try {
+              onDevDispatch({
+                parentSessionId,
+                id: effectiveChildId,
+                cwd: devCwd,
+                writeSet: devWriteSet,
+                repoRoot: devRepoRoot,
+                replacesId: childId,
+              })
+            } catch (error) {
+              ctx.logger?.warn?.(`easydev role-delegation: onDevDispatch failed for ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`)
+            }
+          }
         } catch (error) {
           const reason = `failed to reconcile mismatched childId ${effectiveChildId}: ${error instanceof Error ? error.message : String(error)}`
           ctx.logger?.warn?.(`easydev role-delegation: ${reason}`)
@@ -777,6 +933,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
               subagentsSvc.interrupt(effectiveChildId, { kind: 'user' })
             }
           } catch {}
+          if (devTracked && typeof onDevSettled === 'function') {
+            try { await onDevSettled({ parentSessionId, id: childId, cwd: devCwd, writeSet: devWriteSet, baseline: null, status: 'failed' }) } catch { /* best-effort window cleanup */ }
+          }
           try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
           return makeToolError(reason, 'CHILD_ID_MISMATCH')
         }
@@ -796,32 +955,53 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     if (role === 'dev') {
       handleDevShards.set(effectiveChildId, {
         id: effectiveChildId,
-        writeSet: Array.isArray(scope.writeSet) && scope.writeSet.length > 0 ? scope.writeSet : null,
-        cwd: writeSetCwd ?? resolvedCwd,
+        writeSet: devWriteSet,
+        cwd: devCwd,
       })
     }
     onHandleRegistered?.()
 
     if (activation?.result && typeof activation.result.then === 'function') {
-      activeTurns.set(effectiveChildId, { ...concreteBinding, role })
+      // The first-turn entry is created from the dispatch-time baseline and
+      // specContext (captured before `startActivation`) so a later assignment
+      // (e.g. an early `subagent/start` during activation) can never drop them.
+      activeTurns.set(effectiveChildId, {
+        ...concreteBinding,
+        role,
+        cwd: devCwd,
+        writeSet: devWriteSet,
+        devTracked,
+        writeSetBaseline,
+        specContext,
+      })
       activation.result.then(
         async childResult => {
+          // Release the shard slot immediately at terminal settlement; the
+          // G3/G4 audit and status write below still finish before `wait_agent`
+          // observes the record.
+          getHandles().delete(effectiveChildId)
           const detail = extractDshFailureDetail(childResult)
           const stopReason = detail.stopReason
           const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
-          reportTurnSettledOnce(
+          const outcome = await consumeTurnForSettlement(
             effectiveChildId,
             'activation.result',
             { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
             childResult,
           )
           try {
-            await store.updateSubagentStatus(effectiveChildId, finalStatus, {
-              ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
-              ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
-              ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
-              ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
-            })
+            // Only the signal that actually consumed the turn entry writes the
+            // terminal status: a late `subagent/end` already persisted the audit
+            // verdict and must not be overwritten/cleared here.
+            if (outcome !== null) {
+              await store.updateSubagentStatus(effectiveChildId, finalStatus, {
+                ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+                ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
+                ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
+                ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
+                ...(outcome.writeSetViolation ? { writeSetViolation: outcome.writeSetViolation } : {}),
+              })
+            }
           } catch {} finally {
             getHandles().delete(effectiveChildId)
             handleParents.delete(effectiveChildId)
@@ -831,19 +1011,23 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           }
         },
         async rejectedError => {
+          getHandles().delete(effectiveChildId)
           const detail = extractDshFailureDetail(null, rejectedError)
-          reportTurnSettledOnce(
+          const outcome = await consumeTurnForSettlement(
             effectiveChildId,
             'activation.result.reject',
             { status: 'failed', stopReason: detail.stopReason ?? 'error', errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
             rejectedError,
           )
           try {
-            await store.updateSubagentStatus(effectiveChildId, 'failed', {
-              ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
-              ...(detail.failureKind ? { failureKind: detail.failureKind } : {}),
-              ...transientRetryAfterField(detail),
-            })
+            if (outcome !== null) {
+              await store.updateSubagentStatus(effectiveChildId, 'failed', {
+                ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
+                ...(detail.failureKind ? { failureKind: detail.failureKind } : {}),
+                ...transientRetryAfterField(detail),
+                ...(outcome.writeSetViolation ? { writeSetViolation: outcome.writeSetViolation } : {}),
+              })
+            }
           } catch {} finally {
             getHandles().delete(effectiveChildId)
             handleParents.delete(effectiveChildId)
@@ -856,6 +1040,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     } else {
       // Without a settlement promise a handle would occupy a shard slot forever.
       // Settlement unknown: write failed before releasing handles so concurrent reads never flicker.
+      if (devTracked && typeof onDevSettled === 'function') {
+        try { await onDevSettled({ parentSessionId, id: effectiveChildId, cwd: devCwd, writeSet: devWriteSet, baseline: null, status: 'failed' }) } catch { /* best-effort window cleanup */ }
+      }
       try {
         await store.updateSubagentStatus(effectiveChildId, 'failed')
       } catch {} finally {
@@ -1023,14 +1210,61 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     }
     const binding = handleBindings.get(childId) ?? parseBindingFromRecord(record)
     if (binding.provider || binding.model) handleBindings.set(childId, binding)
-    if (!activeTurns.has(childId)) {
-      activeTurns.set(childId, { ...binding, role: record.role ?? '' })
+    const devWriteSet = Array.isArray(record.writeSet) && record.writeSet.length > 0 ? record.writeSet : null
+    const devCwd = record.writeSetCwd ?? record.cwd ?? null
+    const devTracked = record.role === 'dev' && typeof devCwd === 'string' && devCwd.length > 0
+    const devAudit = devTracked && devWriteSet !== null
+    // Cold-resume new turn: capture a fresh baseline (the previous turn's entry
+    // was consumed at settlement) and rebuild the turn entry for this round.
+    let writeSetBaseline = null
+    if (devTracked) {
+      if (devAudit) {
+        writeSetBaseline = await captureWriteSetBaseline(devCwd, { warn: message => ctx.logger?.warn?.(`easydev role-delegation: ${message}`) })
+      }
+      const devRepoRoot = devAudit
+        ? (writeSetBaseline?.repoRoot ?? null)
+        : await resolveGitRepoRoot(devCwd)
+      if (typeof onDevDispatch === 'function') {
+        try {
+          onDevDispatch({
+            parentSessionId: record.parentSessionId ?? null,
+            id: childId,
+            cwd: devCwd,
+            writeSet: devWriteSet,
+            repoRoot: devRepoRoot,
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`easydev role-delegation: onDevDispatch failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     }
+    // designReview cold resume: rebuild `specContext` from the persisted
+    // canonical `specPathKey` (never re-resolve `displayPath`/basename) and
+    // recompute the current on-disk sha256 so a reviewed v2 refreshes the lock.
+    let specContext = null
+    if (record.role === 'designReview' && typeof record.specPathKey === 'string' && record.specPathKey !== '') {
+      const hashed = hashSpecFile(record.specPathKey)
+      specContext = {
+        specRef: typeof record.specRef === 'string' && record.specRef !== '' ? record.specRef : record.specPathKey,
+        specPathKey: record.specPathKey,
+        targetReal: record.specPathKey,
+        sha256: hashed.ok ? hashed.sha256 : null,
+      }
+    }
+    activeTurns.set(childId, {
+      ...binding,
+      role: record.role ?? '',
+      cwd: devCwd,
+      writeSet: devWriteSet,
+      devTracked,
+      writeSetBaseline,
+      specContext,
+    })
     if (record.role === 'dev') {
       handleDevShards.set(childId, {
         id: childId,
-        writeSet: Array.isArray(record.writeSet) && record.writeSet.length > 0 ? record.writeSet : null,
-        cwd: record.writeSetCwd ?? record.cwd ?? null,
+        writeSet: devWriteSet,
+        cwd: devCwd,
       })
     }
     if (record.status !== 'active') {
@@ -1045,10 +1279,12 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   const onSubagentEnd = async payload => {
     const childId = childIdFromEvent(payload)
     if (!childId) return
+    // Release the shard slot immediately at terminal settlement.
+    getHandles().delete(childId)
     const detail = extractDshFailureDetail(payload)
     const stopReason = detail.stopReason
     const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
-    reportTurnSettledOnce(
+    const outcome = await consumeTurnForSettlement(
       childId,
       'subagent/end',
       { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
@@ -1059,15 +1295,25 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     handleDevShards.delete(childId)
     handleNames.delete(childId)
     handleBindings.delete(childId)
+    // The first signal owns the terminal status write; the late signal must
+    // neither overwrite it nor drop the audit verdict computed here.
+    if (outcome === null) return
     try {
       const record = await getStore().getSubagent(childId)
-      if (record && record.status === 'active') {
+      if (!record) return
+      const violation = outcome.writeSetViolation ?? null
+      if (record.status === 'active') {
         await getStore().updateSubagentStatus(childId, finalStatus, {
           ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
           ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
           ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
           ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
+          ...(violation ? { writeSetViolation: violation } : {}),
         })
+      } else if (violation) {
+        // The other settlement signal already persisted the terminal status:
+        // attach this turn's violation without rewriting that status.
+        await getStore().updateSubagentStatus(childId, record.status, { writeSetViolation: violation })
       }
     } catch { /* best-effort */ }
   }
@@ -1162,6 +1408,26 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   }
 
   /**
+   * Whether `parentSessionId` still has an unread `[easydev_writeset]` notice
+   * queued by a dev settlement that produced an out-of-writeSet violation.
+   */
+  const hasPendingWriteSetNotices = parentSessionId => (
+    (pendingWriteSetNotices.get(parentSessionId)?.length ?? 0) > 0
+  )
+
+  /**
+   * Drain `parentSessionId`'s queued `[easydev_writeset]` notices into
+   * model-facing text. Paths were already redacted/hidden by
+   * `git-snapshot.auditWriteSetChanges`, so no raw sensitive filename can leak.
+   */
+  const drainWriteSetNoticeText = parentSessionId => {
+    const queue = pendingWriteSetNotices.get(parentSessionId)
+    if (!queue || queue.length === 0) return ''
+    pendingWriteSetNotices.delete(parentSessionId)
+    return queue.map(formatWriteSetViolationNotice).join('\n')
+  }
+
+  /**
    * Persisted recoverable failures (`empty_reply` / `provider_transient`) of
    * `parentSessionId` that are no longer tracked by a live handle, for
    * `list_agents` row annotation (covers parents woken by the host's own failure
@@ -1216,6 +1482,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     resolveSubagentForSendMessage,
     hasPendingEmptyReplyNotices,
     drainEmptyReplyNoticeText,
+    hasPendingWriteSetNotices,
+    drainWriteSetNoticeText,
     listEmptyReplyFailedRows,
     clearPendingEmptyReplyNotice,
     getStartingChildIds: () => new Set(startingChildIds),

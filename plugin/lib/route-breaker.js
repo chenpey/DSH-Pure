@@ -3,17 +3,25 @@
  * (`plugin/lib/route-breaker.js`).
  *
  * Designed for single-user / low-concurrency delegation (up to 6 active shards):
- *  - `auth` (`MODEL_NOT_AUTHORIZED`): 1 failure -> 30m cooldown.
+ *  - `auth` (`MODEL_NOT_AUTHORIZED`): 1 failure -> 30m cooldown; eligible again
+ *    as soon as the cooldown expires (no active probe).
  *  - `rate_limit` (`429`, `quota`, `rate_limit`, `insufficient`, plus the rest of
  *    `QUOTA_RATE_LIMIT_RE` such as `usage limit` / `too many requests` /
  *    `concurrency limit`): 1 failure -> 60s cooldown (or parsed `Retry-After`,
- *    clamped to `maxRetryAfterMs`).
+ *    clamped to `maxRetryAfterMs`); eligible again once it expires.
  *  - `transient` (`5xx`, `timeout`, `overloaded`, `unavailable`, `ECONNRESET`,
- *    `AGY_START_FAILED`, `AGY_TIMEOUT`): 2 consecutive failures -> 30s cooldown
- *    (90s for async settlements); a `Retry-After` here can only extend it.
- *  - Half-open probe: once `cooldownUntil <= nowMs`, the binding is eligible
- *    again; a single success resets its failure count and cooldown.
- *  - Fail-open: if every available candidate is currently in cooldown, all
+ *    `AGY_START_FAILED`, `AGY_TIMEOUT`, provider empty replies):
+ *    `transientThreshold` (3) consecutive failures *eject* the binding
+ *    immediately — it never auto-expires on a timer: while ejected, every new
+ *    dispatch skips it. Once `transientProbeIntervalMs` (5m) has passed, the next
+ *    dispatch runs a lightweight pre-check probe against the currently resolved
+ *    preferred candidate before selecting (never using the real dispatch as the
+ *    probe). Probe success clears the state (preferred again); probe failure
+ *    keeps it ejected and pushes the next probe 5 minutes out (the real dispatch
+ *    falls back to the next candidate, no extra failure count). When a binding
+ *    cannot be probed, callers release the probe marker and the binding degrades
+ *    to "next real dispatch after the window is a half-open attempt".
+ *  - Fail-open: if every available candidate is currently blocked, all
  *    candidates are returned in configured order so a recovered upstream is
  *    never permanently masked.
  */
@@ -22,9 +30,8 @@ import { QUOTA_RATE_LIMIT_RE } from './model-router.js'
 export const DEFAULT_BREAKER_OPTIONS = Object.freeze({
   authCooldownMs: 30 * 60_000,
   rateLimitCooldownMs: 60_000,
-  transientCooldownMs: 30_000,
-  asyncTransientCooldownMs: 90_000,
-  transientThreshold: 2,
+  transientThreshold: 3,
+  transientProbeIntervalMs: 5 * 60_000,
   minRetryAfterMs: 1_000,
   maxRetryAfterMs: 300_000,
 })
@@ -116,52 +123,139 @@ export function createRouteBreaker(options = {}) {
   const cfg = { ...DEFAULT_BREAKER_OPTIONS, ...options }
   const now = typeof options.now === 'function' ? options.now : (() => Date.now())
   const states = new Map()
+  const keyOf = binding => (typeof binding === 'string' ? binding : breakerKeyOf(binding))
 
-  const isCoolingDown = (binding, nowMs = now()) => {
-    const key = typeof binding === 'string' ? binding : breakerKeyOf(binding)
-    const state = states.get(key)
-    return state !== undefined && state.cooldownUntil > nowMs
+  const isBlocked = (state, nowMs) => {
+    if (state == null) return false
+    if (state.cooldownUntil > nowMs) return true
+    if (state.ejected === true) {
+      // Ejected never auto-expires: blocked until the probe window is reached,
+      // and while a pre-check probe is in flight.
+      return nowMs < state.nextProbeAt || state.probe != null
+    }
+    return false
   }
+
+  const isCoolingDown = (binding, nowMs = now()) => isBlocked(states.get(keyOf(binding)), nowMs)
 
   const recordSuccess = (binding) => {
-    const key = typeof binding === 'string' ? binding : breakerKeyOf(binding)
-    if (key) states.delete(key)
+    const key = keyOf(binding)
+    if (!key) return
+    const state = states.get(key)
+    // Never let a settling old run erase an in-flight pre-check probe (or its
+    // pending result): the bounded probe settles the state via `completeProbe`
+    // / `releaseProbe`.
+    if (state?.probe != null) return
+    states.delete(key)
   }
 
-  const recordFailure = (binding, resultOrError, nowMs = now(), failureOpts = {}) => {
-    const key = typeof binding === 'string' ? binding : breakerKeyOf(binding)
+  const recordFailure = (binding, resultOrError, nowMs = now()) => {
+    const key = keyOf(binding)
     if (!key) return null
     const tier = classifyFailoverTier(resultOrError, cfg)
     const prev = states.get(key)
     const consecutiveFails = (prev?.consecutiveFails ?? 0) + 1
+    const wasEjected = prev?.ejected === true
+    const windowElapsed = wasEjected && nowMs >= (prev.nextProbeAt ?? 0)
     let cooldownMs = 0
     if (tier.kind === 'auth') {
       cooldownMs = cfg.authCooldownMs
     } else if (tier.kind === 'rate_limit') {
       cooldownMs = tier.retryAfterMs ?? cfg.rateLimitCooldownMs
     } else if (consecutiveFails >= cfg.transientThreshold) {
-      const baseTransientCooldown = failureOpts?.asyncSettlement === true
-        ? cfg.asyncTransientCooldownMs
-        : cfg.transientCooldownMs
+      // An in-window failure from an already-dispatched run keeps the base
+      // cooldown at 0 so it never pushes `cooldownUntil` past the scheduled
+      // probe (which would delay the actual probe via `isBlocked`/`probeDue`);
+      // a `Retry-After` hint is still only ever an extension.
+      const transientBase = (!wasEjected || windowElapsed) ? cfg.transientProbeIntervalMs : 0
       cooldownMs = tier.retryAfterMs !== null
-        ? Math.max(baseTransientCooldown, tier.retryAfterMs)
-        : baseTransientCooldown
+        ? Math.max(transientBase, tier.retryAfterMs)
+        : transientBase
     }
+    const opening = tier.kind === 'transient' && consecutiveFails >= cfg.transientThreshold
+    const ejected = wasEjected || opening
+    // A failure from an already-dispatched run inside the ejection window must
+    // not push the scheduled probe out; a failure at/after the probe window
+    // (degraded half-open real attempt) pushes it another full interval.
+    const nextProbeAt = (opening && !wasEjected) || (wasEjected && windowElapsed)
+      ? nowMs + cfg.transientProbeIntervalMs
+      : (prev?.nextProbeAt ?? 0)
     const prevUntil = prev?.cooldownUntil ?? 0
     const next = {
       consecutiveFails,
       kind: tier.kind,
       lastFailureAt: nowMs,
+      // `cooldownUntil === 0` means the binding is only counting (not open).
       cooldownUntil: cooldownMs > 0 ? Math.max(nowMs + cooldownMs, prevUntil) : prevUntil,
+      ejected,
+      nextProbeAt,
+      // Keep an in-flight probe marker: a settling old run must not clear it.
+      probe: prev?.probe ?? null,
     }
     states.set(key, next)
     return { ...next, cooldownMs }
   }
 
+  /** True when the binding is ejected and its 5-minute probe window is due. */
+  const probeDue = (binding, nowMs = now()) => {
+    const state = states.get(keyOf(binding))
+    return state?.ejected === true
+      && state.probe == null
+      && nowMs >= state.nextProbeAt
+      && nowMs >= state.cooldownUntil
+  }
+
   /**
-   * Filter ordered bindings by optional external veto (`canAttempt`) and active
-   * cooldowns. When every veto-surviving binding is cooling down, fails open by
-   * returning all veto-surviving bindings in original order.
+   * Claim the single-flight pre-check probe for `binding`. Returns false when
+   * the probe is not due or one is already in flight.
+   */
+  const beginProbe = (binding, nowMs = now()) => {
+    const key = keyOf(binding)
+    if (!key || !probeDue(binding, nowMs)) return false
+    const state = states.get(key)
+    states.set(key, { ...state, probe: { startedAt: nowMs } })
+    return true
+  }
+
+  /**
+   * Settle a claimed probe: `ok === true` clears the binding state; a failed
+   * probe keeps the binding ejected, clears the marker and pushes the next
+   * probe/cooldown 5 minutes out without incrementing `consecutiveFails`.
+   */
+  const completeProbe = (binding, { ok, nowMs = now() } = {}) => {
+    const key = keyOf(binding)
+    const state = key ? states.get(key) : undefined
+    if (!state) return
+    if (ok === true) {
+      states.delete(key)
+      return
+    }
+    states.set(key, {
+      ...state,
+      probe: null,
+      nextProbeAt: Math.max(nowMs + cfg.transientProbeIntervalMs, state.nextProbeAt ?? 0),
+      cooldownUntil: Math.max(nowMs + cfg.transientProbeIntervalMs, state.cooldownUntil ?? 0),
+      lastFailureAt: nowMs,
+    })
+  }
+
+  /**
+   * Drop only the probe marker. Used when a binding cannot be probed
+   * (`unsupported`): the ejection/count stay, but once the window is due
+   * `isBlocked` turns false so the next real dispatch acts as a half-open retry.
+   */
+  const releaseProbe = (binding) => {
+    const key = keyOf(binding)
+    const state = key ? states.get(key) : undefined
+    if (!state || state.probe == null) return
+    states.set(key, { ...state, probe: null })
+  }
+
+  /**
+   * Filter ordered bindings by optional external veto (`canAttempt`) and the
+   * blocked state (cooldown, ejection window, or in-flight probe). When every
+   * veto-surviving binding is blocked, fails open by returning all
+   * veto-surviving bindings in configured order.
    */
   const selectCandidates = (ordered, { nowMs = now(), canAttempt = null } = {}) => {
     const eligible = []
@@ -182,13 +276,13 @@ export function createRouteBreaker(options = {}) {
       eligible.push(binding)
     }
     const ready = []
-    const coolingDown = []
+    const skippedCoolingDown = []
     for (const binding of eligible) {
-      if (isCoolingDown(binding, nowMs)) coolingDown.push(binding)
+      if (isBlocked(states.get(keyOf(binding)), nowMs)) skippedCoolingDown.push(binding)
       else ready.push(binding)
     }
     if (ready.length > 0) {
-      return { candidates: ready, skippedCoolingDown: coolingDown, vetoed, allCoolingDown: false }
+      return { candidates: ready, skippedCoolingDown, vetoed, allCoolingDown: false }
     }
     return { candidates: eligible, skippedCoolingDown: [], vetoed, allCoolingDown: eligible.length > 0 }
   }
@@ -196,10 +290,14 @@ export function createRouteBreaker(options = {}) {
   const snapshot = (nowMs = now()) => {
     const out = {}
     for (const [key, state] of states) {
+      const blockUntil = state.ejected === true
+        ? Math.max(state.nextProbeAt ?? 0, state.cooldownUntil ?? 0)
+        : (state.cooldownUntil ?? 0)
       out[key] = {
         ...state,
-        coolingDown: state.cooldownUntil > nowMs,
-        remainingMs: Math.max(0, state.cooldownUntil - nowMs),
+        coolingDown: isBlocked(state, nowMs),
+        probing: state.probe != null,
+        remainingMs: Math.max(0, blockUntil - nowMs),
       }
     }
     return out
@@ -211,6 +309,10 @@ export function createRouteBreaker(options = {}) {
     isCoolingDown,
     recordSuccess,
     recordFailure,
+    probeDue,
+    beginProbe,
+    completeProbe,
+    releaseProbe,
     selectCandidates,
     snapshot,
     clear,

@@ -44,7 +44,7 @@ function sanitizeDeniedText(text) {
   return redactText(text, cachedRedactionPack.local)
 }
 
-export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor, onRunSettled = null }) {
+export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory, roleConfigFor, onRunSettled = null, onBeforeSettle = null }) {
   const roleCapabilities = role => {
     const allowlist = ROLE_TOOL_ALLOWLISTS[role]
     const canWrite = allowlist.includes('write') || allowlist.includes('edit')
@@ -89,6 +89,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     composeRecoveryPrompt: composeAgyRecoveryPrompt,
     sanitizeText: sanitizeDeniedText,
     onRunSettled,
+    onBeforeSettle,
   })
 
   const parentSessionIdOf = agent => agent?.session?.id ?? agent?.id
@@ -131,6 +132,8 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
       onHandleRegistered,
       preDevSnapshot: extra?.preDevSnapshot ?? null,
       reviewDiff,
+      specContext: extra?.specContext ?? null,
+      writeSetBaseline: extra?.writeSetBaseline ?? null,
     })
   }
 
@@ -138,7 +141,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     dispatch,
     wait: (agent, args) => agy.handleAgyWait({ parentSessionId: parentSessionIdOf(agent), args }),
     cancel: (agent, args) => agy.handleAgyCancel({ parentSessionId: parentSessionIdOf(agent), args }),
-    continue: (agent, args, onHandleRegistered = null) => agy.handleAgyContinue({ agent, args, roleConfigFor, onHandleRegistered }),
+    continue: (agent, args, onHandleRegistered = null, extra = null) => agy.handleAgyContinue({ agent, args, roleConfigFor, onHandleRegistered, extra }),
     validateContinueArgs: args => agy.validateAgyContinueArgs(args),
     getContinueMeta: (parentSessionId, runId) => agy.getContinueMeta(parentSessionId, runId),
     getContinueWriteSet: (parentSessionId, runId) => agy.getContinueWriteSet(parentSessionId, runId),

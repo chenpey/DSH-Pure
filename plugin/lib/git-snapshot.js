@@ -19,12 +19,14 @@
  */
 import { execFile as nodeExecFile } from 'node:child_process'
 import { Buffer } from 'node:buffer'
-import { lstatSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { lstatSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, relative, sep } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { isSensitivePath } from '../guard/path-guard.js'
 import { loadRulePack, redactText } from '../guard/rules.js'
+import { isPathInWriteSet, resolveWriteSetTargets } from './delegation-boundary.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 
 const execFileAsync = promisify(nodeExecFile)
@@ -57,6 +59,12 @@ export const GIT_READ_DEFAULT_MAX_BYTES = 32_768
 export const GIT_READ_MIN_MAX_BYTES = 1_024
 export const GIT_READ_MAX_MAX_BYTES = 65_536
 export const GIT_READ_OPS = Object.freeze(['status', 'diff', 'show', 'log', 'blame'])
+export const WRITE_SET_BASELINE_MAX_FILES = 200
+export const WRITE_SET_HASH_MAX_BYTES = 4_194_304
+export const WRITE_SET_VIOLATION_MAX_PATHS = 20
+const WRITE_SET_BASELINE_TIMEOUT_MS = 5_000
+const WRITE_SET_GIT_MAX_BUFFER = 8 * 1024 * 1024
+const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 
 const FALLBACK_CREDENTIAL_NAMES = Object.freeze([
   '.aws', '.docker', '.git-credentials', '.gnupg', '.kube', '.netrc', '.npmrc', '.pypirc', '.ssh',
@@ -207,6 +215,337 @@ export async function capturePreDevSnapshot(cwd, options = {}) {
     }
   } catch {
     return null
+  }
+}
+
+/**
+ * G3 writeSet audit: read-only, lock-free baseline and settlement comparison
+ * for `bash`/`execute` writes escaping a dev shard's `writeSet`.
+ *
+ * Everything is fail-open on non-git/unavailable git (returns
+ * `{ status: 'skipped', reason }`) and fail-closed on sensitive-path checks or
+ * redaction failure (paths are hidden and counted in `sensitiveCount`).
+ */
+function parseStatusPorcelainZ(raw) {
+  const fields = String(raw).split('\0')
+  const records = []
+  let index = 0
+  while (index < fields.length) {
+    const field = fields[index]
+    index++
+    if (field.length < 3) continue
+    const xy = field.slice(0, 2)
+    const newPath = field.slice(3)
+    let oldPath = null
+    if (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') {
+      oldPath = fields[index] ?? null
+      index++
+    }
+    if (newPath) records.push({ xy, newPath, oldPath })
+  }
+  return records
+}
+
+function parseNameStatusZ(raw) {
+  const fields = String(raw).split('\0')
+  const paths = []
+  let index = 0
+  while (index < fields.length) {
+    const statusField = fields[index]
+    index++
+    if (!statusField) continue
+    if (statusField[0] === 'R' || statusField[0] === 'C') {
+      const oldPath = fields[index]
+      const newPath = fields[index + 1]
+      index += 2
+      if (oldPath) paths.push(oldPath)
+      if (newPath) paths.push(newPath)
+    } else {
+      const path = fields[index]
+      index++
+      if (path) paths.push(path)
+    }
+  }
+  return paths
+}
+
+function writeSetFingerprint(repoRootReal, repoRel, xy) {
+  const fullPath = resolve(repoRootReal, repoRel)
+  let st
+  try {
+    st = lstatSync(fullPath)
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return 'missing'
+    return 'unstatable'
+  }
+  if (st.isSymbolicLink()) {
+    try {
+      return `link:${createHash('sha256').update(readlinkSync(fullPath)).digest('hex')}`
+    } catch {
+      return 'unstatable'
+    }
+  }
+  if (st.isFile()) {
+    if (st.size <= WRITE_SET_HASH_MAX_BYTES) {
+      try {
+        return `file:${st.size}:${createHash('sha256').update(readFileSync(fullPath)).digest('hex')}`
+      } catch {
+        return `stat:${st.size}:${Math.trunc(st.mtimeMs)}`
+      }
+    }
+    return `stat:${st.size}:${Math.trunc(st.mtimeMs)}`
+  }
+  return `dir:${xy}`
+}
+
+function collectWriteSetEntries(repoRootReal, statusRaw) {
+  const records = parseStatusPorcelainZ(statusRaw)
+  const entries = new Map()
+  let truncated = false
+  for (const record of records) {
+    const involved = record.oldPath ? [record.newPath, record.oldPath] : [record.newPath]
+    for (const repoRel of involved) {
+      if (!repoRel || entries.has(repoRel)) continue
+      if (entries.size >= WRITE_SET_BASELINE_MAX_FILES) {
+        truncated = true
+        continue
+      }
+      entries.set(repoRel, { xy: record.xy, sig: writeSetFingerprint(repoRootReal, repoRel, record.xy) })
+    }
+  }
+  return { entries, truncated }
+}
+
+/**
+ * Resolve the canonical git worktree root for `cwd` (covers subdirectories and
+ * linked worktrees). Lightweight read-only helper for sibling-attribution
+ * windows: returns `null` on non-git/unavailable git (fail-open).
+ */
+export async function resolveGitRepoRoot(cwd, options = {}) {
+  if (typeof cwd !== 'string' || cwd.trim().length === 0) return null
+  const {
+    execFile = execFileAsync,
+    timeoutMs = WRITE_SET_BASELINE_TIMEOUT_MS,
+  } = options
+  try {
+    const toplevelRaw = (await runGit(['rev-parse', '--show-toplevel'], cwd, {
+      execFile,
+      timeoutMs,
+      maxBuffer: WRITE_SET_GIT_MAX_BUFFER,
+    })).trim()
+    if (toplevelRaw === '') return null
+    return resolveRealWithTail(toplevelRaw)
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Capture the per-turn writeSet baseline: repo root, HEAD (null for a repo
+ * without commits) and a lightweight `{ xy, sig }` fingerprint per dirty path.
+ * Returns `null` when `cwd` is not a readable git worktree (fail-open).
+ */
+export async function captureWriteSetBaseline(cwd, options = {}) {
+  if (typeof cwd !== 'string' || cwd.trim().length === 0) return null
+  const {
+    execFile = execFileAsync,
+    timeoutMs = WRITE_SET_BASELINE_TIMEOUT_MS,
+    warn = null,
+  } = options
+  const gitOpts = { execFile, timeoutMs, maxBuffer: WRITE_SET_GIT_MAX_BUFFER }
+  try {
+    const repoRoot = await resolveGitRepoRoot(cwd, { execFile, timeoutMs })
+    if (repoRoot === null) return null
+    let head = null
+    try {
+      const headRaw = (await runGit(['rev-parse', '--verify', 'HEAD'], cwd, gitOpts)).trim()
+      if (GIT_SHA_RE.test(headRaw)) head = headRaw
+    } catch {
+      head = null
+    }
+    const statusRaw = await runGit(
+      ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+      cwd,
+      gitOpts,
+    )
+    const { entries, truncated } = collectWriteSetEntries(repoRoot, statusRaw)
+    if (truncated && typeof warn === 'function') {
+      warn(`easydev writeset baseline truncated at ${WRITE_SET_BASELINE_MAX_FILES} dirty files`)
+    }
+    return { repoRoot, head, entries, truncated }
+  } catch {
+    return null
+  }
+}
+
+function isAttributedToPeer(peers, repoRootReal, lexicalAbs, targetReal) {
+  for (const peer of peers) {
+    if (!peer || peer.repoRoot !== repoRootReal) continue
+    let peerCwdReal
+    try {
+      peerCwdReal = resolveRealWithTail(peer.cwd)
+    } catch {
+      continue
+    }
+    if (!isStrictlyInside(peerCwdReal, lexicalAbs, { allowSame: false })) continue
+    if (peer.writeSet === null || peer.writeSet === undefined) {
+      if (targetReal && isStrictlyInside(peerCwdReal, targetReal, { allowSame: false })) return true
+      continue
+    }
+    if (!Array.isArray(peer.writeSet) || peer.writeSet.length === 0) continue
+    if (!targetReal || !isStrictlyInside(peerCwdReal, targetReal, { allowSame: false })) continue
+    const peerAllowed = resolveWriteSetTargets(peerCwdReal, peer.writeSet)
+    if (isPathInWriteSet(peerAllowed, lexicalAbs) && isPathInWriteSet(peerAllowed, targetReal)) return true
+  }
+  return false
+}
+
+/**
+ * Compare the settlement working tree against a captured baseline and report
+ * out-of-writeSet changes. Returns `{ status: 'skipped', reason }` (fail-open),
+ * `{ status: 'ok', violation: null }`, or
+ * `{ status: 'ok', violation: { detectedAt, paths, totalCount, sensitiveCount,
+ * truncated, headChanged? } }`.
+ */
+export async function auditWriteSetChanges({ cwd, writeSet, baseline, peerWriteSets, options } = {}) {
+  const {
+    execFile = execFileAsync,
+    timeoutMs = WRITE_SET_BASELINE_TIMEOUT_MS,
+    redact = defaultRedact,
+    now = () => Date.now(),
+    warn = null,
+  } = options ?? {}
+  const warnOnce = message => {
+    if (typeof warn === 'function') warn(message)
+  }
+  if (!baseline) {
+    warnOnce('easydev writeset audit skipped: no baseline captured')
+    return { status: 'skipped', reason: 'write_set_baseline_unavailable' }
+  }
+  if (baseline.truncated) {
+    warnOnce(`easydev writeset baseline was truncated at ${WRITE_SET_BASELINE_MAX_FILES} dirty files`)
+  }
+  if (!Array.isArray(writeSet) || writeSet.length === 0) {
+    return { status: 'skipped', reason: 'write_set_unavailable' }
+  }
+  let baseCwdReal
+  try {
+    baseCwdReal = resolveRealWithTail(cwd)
+  } catch {
+    return { status: 'skipped', reason: 'cwd_unresolvable' }
+  }
+  const post = await captureWriteSetBaseline(cwd, { execFile, timeoutMs, warn })
+  if (!post) {
+    warnOnce('easydev writeset audit skipped: git status unavailable')
+    return { status: 'skipped', reason: 'git_status_unavailable' }
+  }
+  const repoRootReal = post.repoRoot
+  const headChanged = (post.head ?? null) !== (baseline.head ?? null)
+  const changedRepoRels = new Map()
+  for (const [repoRel, rec] of post.entries) {
+    const prev = baseline.entries.get(repoRel)
+    if (!prev || prev.xy !== rec.xy || prev.sig !== rec.sig) changedRepoRels.set(repoRel, rec.xy)
+  }
+  for (const [repoRel, rec] of baseline.entries) {
+    if (!post.entries.has(repoRel)) changedRepoRels.set(repoRel, rec.xy)
+  }
+  if (headChanged) {
+    let diffRaw
+    try {
+      diffRaw = await runGit(
+        ['diff', '--name-status', '-z', '--no-ext-diff', '--no-textconv', baseline.head ?? EMPTY_TREE_SHA, 'HEAD'],
+        cwd,
+        { execFile, timeoutMs, maxBuffer: WRITE_SET_GIT_MAX_BUFFER },
+      )
+    } catch {
+      warnOnce('easydev writeset audit skipped: git diff unavailable')
+      return { status: 'skipped', reason: 'git_diff_unavailable' }
+    }
+    for (const repoRel of parseNameStatusZ(diffRaw)) {
+      if (!changedRepoRels.has(repoRel)) changedRepoRels.set(repoRel, 'head')
+    }
+  }
+
+  const allowedReals = resolveWriteSetTargets(baseCwdReal, writeSet)
+  const peers = Array.isArray(peerWriteSets) ? peerWriteSets : []
+  const violations = []
+  for (const [repoRel] of changedRepoRels) {
+    const lexicalAbs = resolve(repoRootReal, repoRel)
+    let targetReal = null
+    try {
+      targetReal = resolveRealWithTail(repoRel, { baseDir: repoRootReal })
+    } catch {
+      targetReal = null
+    }
+    const insideBase = local => (
+      typeof local === 'string'
+      && isStrictlyInside(baseCwdReal, local, { allowSame: false })
+    )
+    const inOwnWriteSet = insideBase(lexicalAbs)
+      && insideBase(targetReal)
+      && isPathInWriteSet(allowedReals, lexicalAbs)
+      && isPathInWriteSet(allowedReals, targetReal)
+    if (inOwnWriteSet) continue
+    if (isAttributedToPeer(peers, repoRootReal, lexicalAbs, targetReal)) continue
+    violations.push({ lexicalAbs, targetReal })
+  }
+  if (violations.length === 0) return { status: 'ok', violation: null }
+
+  const totalCount = violations.length
+  let sensitiveCount = 0
+  let redactionFailed = false
+  const displayPaths = []
+  for (const violation of violations) {
+    let sensitive = !violation.targetReal
+    if (!sensitive) {
+      try {
+        sensitive = isSensitivePath(violation.targetReal, baseCwdReal, undefined, { allowSafeCredentialPaths: false })
+          || isSensitivePath(violation.lexicalAbs, baseCwdReal, undefined, { allowSafeCredentialPaths: false })
+      } catch {
+        sensitive = true
+      }
+    }
+    if (sensitive) {
+      sensitiveCount++
+      continue
+    }
+    const inCwd = isStrictlyInside(baseCwdReal, violation.lexicalAbs, { allowSame: false })
+    const relFrom = inCwd ? baseCwdReal : repoRootReal
+    const relativePosix = relative(relFrom, violation.lexicalAbs).split(sep).join('/')
+    const display = inCwd ? relativePosix : `<repo>/${relativePosix}`
+    try {
+      const redacted = redact(display)
+      if (typeof redacted === 'string') displayPaths.push(redacted)
+      else redactionFailed = true
+    } catch {
+      redactionFailed = true
+    }
+  }
+  if (redactionFailed) {
+    return {
+      status: 'ok',
+      violation: {
+        detectedAt: now(),
+        paths: [],
+        totalCount,
+        sensitiveCount: totalCount,
+        truncated: false,
+        ...(headChanged ? { headChanged: true } : {}),
+      },
+    }
+  }
+  const truncated = displayPaths.length > WRITE_SET_VIOLATION_MAX_PATHS
+  const paths = truncated ? displayPaths.slice(0, WRITE_SET_VIOLATION_MAX_PATHS) : displayPaths
+  return {
+    status: 'ok',
+    violation: {
+      detectedAt: now(),
+      paths,
+      totalCount,
+      sensitiveCount,
+      truncated,
+      ...(headChanged ? { headChanged: true } : {}),
+    },
   }
 }
 

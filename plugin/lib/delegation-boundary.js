@@ -8,9 +8,11 @@
  * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
  */
-import { lstatSync } from 'node:fs'
-import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { createHash } from 'node:crypto'
+import { lstatSync, readFileSync, statSync } from 'node:fs'
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path'
 import { REVIEW_STAGE_ROLES, ROLES } from '../config.js'
+import { isSensitivePath } from '../guard/path-guard.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { normalizeSpecRef } from './role-prompt.js'
 
@@ -401,6 +403,74 @@ export function validateAgySpecRef(workspaceCwd, specRef) {
   return { ok: true }
 }
 
+export const SPEC_FILE_MAX_BYTES = 2 * 1024 * 1024
+
+/**
+ * Resolve an explicit `specRef` once at the delegation boundary: collapse to a
+ * single line, reject `~` home paths, expand symlinks left-to-right, reject
+ * sensitive paths (fail-closed), and derive the platform-normalized canonical
+ * key plus a workspace-relative (or basename-only) display path.
+ */
+export function resolveSpecRefTarget(workspaceCwd, rawSpecRef) {
+  const trimmed = normalizeSpecRef(rawSpecRef)
+  if (trimmed === '') {
+    return { ok: false, code: 'INVALID_ARGS', reason: 'specRef 必须是非空字符串' }
+  }
+  if (trimmed === '~' || trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return { ok: false, code: 'INVALID_ARGS', reason: `specRef 禁止使用 ~ 家目录路径（当前：${trimmed}）；请使用工作区相对路径` }
+  }
+  let workspaceReal
+  let targetReal
+  try {
+    workspaceReal = resolveRealWithTail(workspaceCwd)
+    targetReal = resolveRealWithTail(trimmed, { baseDir: workspaceReal })
+  } catch (error) {
+    return { ok: false, code: 'INVALID_ARGS', reason: `specRef 路径无法解析：${error instanceof Error ? error.message : String(error)}` }
+  }
+  let sensitive
+  try {
+    sensitive = isSensitivePath(targetReal, workspaceReal, undefined, { allowSafeCredentialPaths: false })
+  } catch {
+    // Fail-closed when the sensitive-path guard itself is unavailable.
+    sensitive = true
+  }
+  if (sensitive) {
+    return { ok: false, code: 'SENSITIVE_PATH', reason: 'specRef 命中敏感路径守卫，拒绝访问' }
+  }
+  const caseFold = process.platform === 'darwin' || process.platform === 'win32'
+  const canonicalKey = caseFold ? targetReal.toLowerCase() : targetReal
+  const displayPath = isStrictlyInside(workspaceReal, targetReal, { allowSame: false })
+    ? relative(workspaceReal, targetReal).split(sep).join('/')
+    : basename(targetReal)
+  return { ok: true, targetReal, canonicalKey, displayPath }
+}
+
+/**
+ * Hash a resolved regular spec file once at the boundary: regular file only,
+ * <= 2 MiB, 64-char lowercase hex sha256; every failure is
+ * `SPEC_FILE_UNREADABLE`.
+ */
+export function hashSpecFile(targetReal) {
+  let st
+  try {
+    st = statSync(targetReal)
+  } catch {
+    return { ok: false, code: 'SPEC_FILE_UNREADABLE', reason: '规格文件不存在或不可访问' }
+  }
+  if (!st.isFile()) {
+    return { ok: false, code: 'SPEC_FILE_UNREADABLE', reason: 'specRef 必须指向普通文件' }
+  }
+  if (st.size > SPEC_FILE_MAX_BYTES) {
+    return { ok: false, code: 'SPEC_FILE_UNREADABLE', reason: `规格文件超过 ${SPEC_FILE_MAX_BYTES} 字节上限` }
+  }
+  try {
+    const sha256 = createHash('sha256').update(readFileSync(targetReal)).digest('hex')
+    return { ok: true, sha256 }
+  } catch {
+    return { ok: false, code: 'SPEC_FILE_UNREADABLE', reason: '规格文件不可读' }
+  }
+}
+
 /**
  * Model descriptor for a role, recorded in `easydevStateStore` and echoed in the
  * delegation tool result to reflect which model a delegation actually used.
@@ -611,7 +681,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'easydev_todo',
-    description: 'Session-scoped todo list: init for >=3-step tasks, update incrementally, get after compaction. Pass todoId to delegate_*; separate todoIds for parallel non-dev shards. Mark an item done only after verification or review passes; ALWAYS batch-update remaining completed items via op:"update" before reporting completion.',
+    description: 'Session-scoped todo list: init for >=3-step tasks, update incrementally, get after compaction. Pass todoId to delegate_*; separate ids for parallel shards. Mark an item done only after verification or review passes; ALWAYS batch-update remaining completed items via op:"update" before reporting completion.',
     parameters: {
       type: 'object',
       required: ['op'],
@@ -619,11 +689,11 @@ export function buildDelegationTools(delegation) {
         op: {
           type: 'string',
           enum: ['init', 'add', 'update', 'get'],
-          description: 'init (create/replace), add, update, or get.',
+          description: 'init/add/update/get.',
         },
         replace: {
           type: 'boolean',
-          description: 'For init: required to replace a list with open tasks.',
+          description: 'init: allow replace.',
         },
         items: {
           type: 'array',
@@ -633,23 +703,23 @@ export function buildDelegationTools(delegation) {
             properties: {
               title: { type: 'string', description: 'Task title (1..240).' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
-              note: { type: 'string', description: 'Optional 1-line note (<=500).' },
+              note: { type: 'string', description: 'Note (<=500).' },
               writeSet: {
                 type: 'array',
                 minItems: 1,
                 maxItems: WRITE_SET_MAX_ITEMS,
                 items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-                description: 'See delegate_dev.writeSet (inherited via todoId).',
+                description: 'See delegate_dev.writeSet.',
               },
               dependsOn: {
                 type: 'array',
                 maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
                 items: { type: 'string' },
-                description: 'Optional prerequisite todoIds.',
+                description: 'Prereq todoIds.',
               },
             },
           },
-          description: 'For init/add: new tasks.',
+          description: 'init/add items.',
         },
         updates: {
           type: 'array',
@@ -657,24 +727,28 @@ export function buildDelegationTools(delegation) {
             type: 'object',
             required: ['id'],
             properties: {
-              id: { type: 'string', description: 'Target task id (e.g. "t1").' },
+              id: { type: 'string', description: 'Target id.' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
               title: { type: 'string' },
               note: { type: 'string' },
               writeSet: {
                 type: ['array', 'null'],
                 items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-                description: 'Updated paths (see delegate_dev.writeSet; null clears).',
+                description: 'See delegate_dev.writeSet; null clears.',
               },
               dependsOn: {
                 type: ['array', 'null'],
                 maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
                 items: { type: 'string' },
-                description: 'Updated prerequisite todoIds (null or [] clears).',
+                description: 'Prereqs (null clears).',
+              },
+              decision: {
+                type: 'string',
+                description: 'Decision (user|parent|default: summary) clearing blockedQuestions/violation.',
               },
             },
           },
-          description: 'For update: item patches.',
+          description: 'update patches.',
         },
         id: { type: 'string', description: 'Single-item id.' },
         title: { type: 'string', description: 'Single-item title.' },
@@ -683,17 +757,21 @@ export function buildDelegationTools(delegation) {
           enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'],
           description: 'Single-item status.',
         },
-        note: { type: 'string', description: 'Single-item note (<=500).' },
+        note: { type: 'string', description: 'Item note (<=500).' },
         writeSet: {
           type: ['array', 'null'],
           items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-          description: 'Single-item; see delegate_dev.writeSet (null clears).',
+          description: 'See delegate_dev.writeSet; null clears.',
         },
         dependsOn: {
           type: ['array', 'null'],
           maxItems: TODO_DEPENDS_ON_MAX_ITEMS,
           items: { type: 'string' },
-          description: 'Single-item prerequisites.',
+          description: 'Item deps.',
+        },
+        decision: {
+          type: 'string',
+          description: 'Item decision (user|parent|default: summary) clearing blockedQuestions/violation.',
         },
       },
     },

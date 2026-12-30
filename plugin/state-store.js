@@ -38,12 +38,36 @@ export const TODO_GC_GRACE_MS = 24 * 60 * 60 * 1000
 const SUBAGENT_PREFIX = 'subagent-'
 const AGY_PREFIX = 'agy-'
 const TODO_PREFIX = 'todo-'
+export const SPEC_PREFIX = 'spec-'
 const SAFE_RECORD_KEY_SEGMENT_RE = /^[a-zA-Z0-9_-]+$/u
 
 function todoStorageKey(sessionId) {
   const trimmed = sessionId.trim()
   if (SAFE_RECORD_KEY_SEGMENT_RE.test(trimmed)) return `${TODO_PREFIX}${trimmed}`
   return `${TODO_PREFIX}h-${createHash('sha256').update(trimmed).digest('hex').slice(0, 32)}`
+}
+
+/**
+ * Storage key for a session-scoped spec approval record: the path key is
+ * hashed away so the key never leaks directory structure and stays strictly
+ * isolated per parent session.
+ */
+export function specStorageKey(sessionId, canonicalPathKey) {
+  const digest = createHash('sha256').update(`${sessionId}\0${canonicalPathKey}`).digest('hex').slice(0, 32)
+  return `${SPEC_PREFIX}${digest}`
+}
+
+/** Optional spec-fingerprint fields persisted on subagent- / agy- records. */
+function specRecordFields(record) {
+  const pick = value => (typeof value === 'string' && value.trim().length > 0 ? value.trim() : null)
+  const specRef = pick(record.specRef)
+  const specPathKey = pick(record.specPathKey)
+  const specSha256 = pick(record.specSha256)
+  return {
+    ...(specRef ? { specRef } : {}),
+    ...(specPathKey ? { specPathKey } : {}),
+    ...(specSha256 ? { specSha256 } : {}),
+  }
 }
 
 export const TERMINAL_AGY_STATUSES = Object.freeze(new Set([
@@ -338,6 +362,7 @@ export function createStateStore(ctx, options = {}) {
         const normalizedCwd = typeof record.cwd === 'string' && record.cwd.trim().length > 0
           ? record.cwd.trim()
           : null
+        const specFields = specRecordFields(record)
         const payload = {
           childId: record.childId,
           parentSessionId: record.parentSessionId ?? null,
@@ -351,6 +376,7 @@ export function createStateStore(ctx, options = {}) {
           ...(normalizedName ? { name: normalizedName } : {}),
           ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
           ...(normalizedTodoId ? { todoId: normalizedTodoId } : {}),
+          ...specFields,
           ...(record.preDevSnapshot && typeof record.preDevSnapshot === 'object' ? { preDevSnapshot: record.preDevSnapshot } : {}),
           createdAt: ts,
           updatedAt: ts,
@@ -390,6 +416,7 @@ export function createStateStore(ctx, options = {}) {
           if (!Object.hasOwn(extra, 'errorCode')) delete record.errorCode
           if (!Object.hasOwn(extra, 'failureKind')) delete record.failureKind
           if (!Object.hasOwn(extra, 'retryAfterMs')) delete record.retryAfterMs
+          if (!Object.hasOwn(extra, 'writeSetViolation')) delete record.writeSetViolation
         }
         // The recovery budget (`empty_reply` and `provider_transient` share the
         // 1/1 `send_message` cap) survives error and cold-resume states and
@@ -437,6 +464,7 @@ export function createStateStore(ctx, options = {}) {
           updatedAt: ts,
           endedAt: null,
           ...(normalizedTodoId ? { todoId: normalizedTodoId } : {}),
+          ...specRecordFields(record),
           ...(Number.isInteger(record.round) && record.round > 1
             ? { round: record.round, continuedFrom: record.continuedFrom ?? null }
             : {}),
@@ -532,14 +560,49 @@ export function createStateStore(ctx, options = {}) {
       })
     },
 
+    // --- Spec Approval Records (`spec-`) ---
+
+    async getSpecApproval(sessionId, canonicalPathKey) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+      if (typeof canonicalPathKey !== 'string' || canonicalPathKey.length === 0) return undefined
+      return readJson(specStorageKey(sessionId, canonicalPathKey))
+    },
+
+    async upsertSpecApproval(sessionId, canonicalPathKey, record) {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) {
+        throw new TypeError('upsertSpecApproval requires a non-empty sessionId')
+      }
+      if (typeof canonicalPathKey !== 'string' || canonicalPathKey.length === 0) {
+        throw new TypeError('upsertSpecApproval requires a non-empty canonicalPathKey')
+      }
+      const key = specStorageKey(sessionId, canonicalPathKey)
+      return withKeyLock(key, async () => {
+        const existing = await readJson(key)
+        const ts = now()
+        const createdAt = Number.isFinite(existing?.createdAt) ? existing.createdAt : ts
+        const next = {
+          ...existing,
+          ...record,
+          sessionId,
+          specPathKey: canonicalPathKey,
+          createdAt,
+          updatedAt: ts,
+        }
+        return writeJson(key, next)
+      })
+    },
+
     // --- Lazy GC ---
 
     async runLazyGc({ force = false } = {}) {
       const ts = now()
-      if (!force && ts - lastGcAt < gcIntervalMs) return { subagentsRemoved: 0, agyRemoved: 0, todosRemoved: 0 }
+      if (!force && ts - lastGcAt < gcIntervalMs) {
+        return { subagentsRemoved: 0, agyRemoved: 0, todosRemoved: 0, specsRemoved: 0 }
+      }
       let subagentsRemoved = 0
       let agyRemoved = 0
       let todosRemoved = 0
+      let specsRemoved = 0
 
       // 1. Subagent records: NEVER delete active/completed records for live or
       // archived sessions. Only delete `aborted` records, or records whose session
@@ -617,8 +680,27 @@ export function createStateStore(ctx, options = {}) {
         }
       }
 
+      // 4. Spec approval records: session-scoped fingerprints expire after 7
+      // days of inactivity (never tied to session lifecycle proofs).
+      const specKeys = await listKeys(SPEC_PREFIX)
+      for (const key of specKeys) {
+        try {
+          await withKeyLock(key, async () => {
+            const rec = await readJson(key)
+            if (!rec) return
+            const age = ts - (rec.updatedAt ?? rec.createdAt ?? 0)
+            if (age >= SEVEN_DAYS_MS) {
+              await deleteKey(key)
+              specsRemoved++
+            }
+          })
+        } catch (error) {
+          ctx.logger?.warn?.(`easydev state-store: GC skipped ${key}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+
       lastGcAt = ts
-      return { subagentsRemoved, agyRemoved, todosRemoved }
+      return { subagentsRemoved, agyRemoved, todosRemoved, specsRemoved }
     },
 
     /** Release the opened DSH domain (if any). Idempotent. */

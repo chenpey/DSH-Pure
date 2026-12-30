@@ -24,10 +24,12 @@ import {
   ROLE_TOOL_ALLOWLISTS,
   buildDelegationTools,
   findWriteSetConflicts,
+  hashSpecFile,
   makeJsonToolResult,
   makeToolError,
   resolveDelegationScope,
   resolveRoleForArgs,
+  resolveSpecRefTarget,
   validateAgySpecRef,
 } from './lib/delegation-boundary.js'
 import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
@@ -37,7 +39,15 @@ import { registerTodoFeed } from './lib/todo-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
 import { createTodoManager } from './lib/todo-manager.js'
-import { capturePreDevSnapshot, captureReviewDiffSnapshot, executeGitRead, isSafeSingleGitRef } from './lib/git-snapshot.js'
+import {
+  auditWriteSetChanges,
+  capturePreDevSnapshot,
+  captureReviewDiffSnapshot,
+  captureWriteSetBaseline,
+  executeGitRead,
+  isSafeSingleGitRef,
+  resolveGitRepoRoot,
+} from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
 
 export const name = 'easydev-role-delegation'
@@ -46,6 +56,75 @@ export const name = 'easydev-role-delegation'
 export const inject = ['tools', 'easydevConfig', 'easydevStateStore', 'easydevService']
 export const DEFAULT_MAX_FAILOVER_ATTEMPTS = 4
 export { DEFAULT_MAX_ACTIVE_SHARDS, REVIEW_ROLES, ROLE_TOOL_ALLOWLISTS, resolveRoleForArgs }
+
+// Bounded timeout for the lightweight pre-check probe that decides whether an
+// ejected binding recovered once its 5-minute probe window is due.
+export const DEFAULT_ROUTE_PROBE_TIMEOUT_MS = 20_000
+
+/**
+ * Pre-check probe for an ejected binding via the Host `llm.stream` service.
+ * This is a real but tiny model request (`ping`, `maxTokens` 32) containing no
+ * session or user content, so its cost is negligible; it never writes to the
+ * session log.
+ *
+ * Returns `'ok'` | `'failed'` | `'unsupported'` and never throws:
+ *  - `'unsupported'`: the binding cannot be probed (`agy`/`inherit`/`auto`, a
+ *    missing provider/model, no `llm.stream` service, or a `NO_ADAPTER` failure
+ *    code). Callers fall back to "real dispatch after the window is half-open".
+ *  - `'ok'`: a finish chunk with a non-error/non-aborted kind arrived.
+ *  - `'failed'`: error/aborted finish, stream ended without a finish, any
+ *    thrown error, or the timeout elapsed.
+ */
+export async function probeBindingViaLlm(binding, { llm, timeoutMs = DEFAULT_ROUTE_PROBE_TIMEOUT_MS, maxTokens = 32 } = {}) {
+  const provider = typeof binding?.provider === 'string' ? binding.provider.trim() : ''
+  const model = typeof binding?.model === 'string' ? binding.model.trim() : ''
+  if (!provider || !model) return 'unsupported'
+  if (provider === 'agy' || provider === 'inherit' || provider === 'auto') return 'unsupported'
+  if (!llm || typeof llm.stream !== 'function') return 'unsupported'
+  const controller = new AbortController()
+  let timer = null
+  const timeoutPromise = new Promise(resolve => {
+    timer = setTimeout(() => {
+      controller.abort()
+      resolve('failed')
+    }, timeoutMs)
+    timer.unref?.()
+  })
+  const probe = (async () => {
+    try {
+      const stream = await llm.stream({
+        provider,
+        model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+        maxTokens,
+        signal: controller.signal,
+      })
+      let outcome = null
+      for await (const chunk of stream) {
+        if (chunk?.type !== 'finish') continue
+        const reason = chunk.reason ?? {}
+        if (reason.failure?.code === 'NO_ADAPTER') {
+          outcome = 'unsupported'
+          break
+        }
+        outcome = reason.kind === 'error' || reason.kind === 'aborted' ? 'failed' : 'ok'
+        break
+      }
+      // A stream that ends without any finish chunk counts as a failed probe.
+      return outcome ?? 'failed'
+    } catch (error) {
+      const code = error?.code ?? error?.info?.code
+      return code === 'NO_ADAPTER' ? 'unsupported' : 'failed'
+    }
+  })()
+  try {
+    return await Promise.race([probe, timeoutPromise])
+  } catch {
+    return 'failed'
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 export function createRoleDelegation(ctx, internals = {}) {
   let handles = internals.activeHandles ?? null
@@ -62,6 +141,12 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
   const routeBreaker = internals.routeBreaker ?? createRouteBreaker({ now })
   const canAttempt = typeof internals.canAttempt === 'function' ? internals.canAttempt : null
+  const probeBinding = typeof internals.probeBinding === 'function'
+    ? internals.probeBinding
+    : binding => probeBindingViaLlm(binding, {
+      llm: getService(ctx, 'llm'),
+      timeoutMs: internals.probeTimeoutMs ?? DEFAULT_ROUTE_PROBE_TIMEOUT_MS,
+    })
   const snapshotFn = typeof internals.capturePreDevSnapshot === 'function' ? internals.capturePreDevSnapshot : capturePreDevSnapshot
   const reviewDiffFn = typeof internals.captureReviewDiffSnapshot === 'function' ? internals.captureReviewDiffSnapshot : captureReviewDiffSnapshot
   const gitReadFn = typeof internals.executeGitRead === 'function' ? internals.executeGitRead : executeGitRead
@@ -132,11 +217,167 @@ export function createRoleDelegation(ctx, internals = {}) {
     // timeout / empty reply) may trip the breaker; business or context errors
     // (max_tokens, tool errors, ...) must leave the model pool untouched.
     if (isFailoverError(envelope)) {
-      routeBreaker.recordFailure(binding, envelope, now(), { asyncSettlement: true })
+      routeBreaker.recordFailure(binding, envelope, now())
     }
   }
 
-  const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled: onDshSettled })
+  // --- G3 dev writeSet windows (per parent session) ---------------------------
+  // Each in-flight dev turn registers `{ id, cwd, repoRoot, writeSet, startedAt,
+  // endedAt }`; settlement extracts time-overlapping siblings on the same
+  // canonical `repoRoot` as `peerWriteSets` and drops the session table once no
+  // dev turn is in flight (O(concurrent shards), settlement order independent).
+  const devShardWindows = new Map()
+  let pendingDevWindowSeq = 0
+
+  const registerDevWindow = (parentSessionId, { id, cwd, repoRoot, writeSet, replacesId = null }) => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return null
+    if (typeof id !== 'string' || id.length === 0) return null
+    let map = devShardWindows.get(parentSessionId)
+    if (!map) {
+      map = new Map()
+      devShardWindows.set(parentSessionId, map)
+    }
+    if (typeof replacesId === 'string' && replacesId !== id) map.delete(replacesId)
+    const window = {
+      id,
+      cwd,
+      repoRoot: repoRoot ?? null,
+      writeSet: Array.isArray(writeSet) && writeSet.length > 0 ? writeSet : null,
+      startedAt: now(),
+      endedAt: null,
+    }
+    map.set(id, window)
+    return window
+  }
+
+  const rekeyDevWindow = (parentSessionId, window, id) => {
+    if (!window || typeof id !== 'string' || id.length === 0 || window.id === id) return
+    const map = devShardWindows.get(parentSessionId)
+    if (map?.get(window.id) === window) {
+      map.delete(window.id)
+      window.id = id
+      map.set(id, window)
+    }
+  }
+
+  const releaseDevWindow = (parentSessionId, window) => {
+    if (!window) return
+    const map = devShardWindows.get(parentSessionId)
+    if (map?.get(window.id) === window) {
+      map.delete(window.id)
+      if (map.size === 0) devShardWindows.delete(parentSessionId)
+    }
+  }
+
+  /**
+   * G3 settlement audit: diff the dev turn's net worktree changes against its
+   * per-turn baseline (fail-open on non-git), attribute overlapping sibling dev
+   * writeSets, then close this window. Returns the violation (or `null`).
+   */
+  const auditDevWriteSet = async ({ parentSessionId, id, cwd, writeSet, baseline }) => {
+    const map = devShardWindows.get(parentSessionId)
+    const self = map?.get(id) ?? null
+    const repoRoot = baseline?.repoRoot ?? null
+    const peers = []
+    if (map && self) {
+      for (const peer of map.values()) {
+        if (peer.id === id) continue
+        if (peer.repoRoot !== repoRoot) continue
+        if (peer.endedAt === null || peer.endedAt >= self.startedAt) peers.push(peer)
+      }
+    }
+    let violation = null
+    if (baseline && Array.isArray(writeSet) && writeSet.length > 0) {
+      const audit = await auditWriteSetChanges({
+        cwd,
+        writeSet,
+        baseline,
+        peerWriteSets: peers,
+        options: { warn: message => ctx.logger?.warn?.(`easydev role-delegation: ${message}`) },
+      })
+      if (audit?.status === 'ok' && audit.violation) violation = audit.violation
+    }
+    if (self) self.endedAt = now()
+    if (map && [...map.values()].every(window => window.endedAt !== null)) devShardWindows.delete(parentSessionId)
+    return violation
+  }
+
+  /**
+   * G4 designReview settlement: recompute the spec file's on-disk sha256 and
+   * persist the session-scoped `spec-` approval record. A file deleted or
+   * modified during the review is always `rejected/modified_during_review`.
+   */
+  const handleDesignReviewSettled = async ({ parentSessionId, runId, status, source, specContext, structured = null, blockedQuestions = [] }) => {
+    if (!specContext || typeof specContext.sha256 !== 'string' || specContext.sha256 === '') return
+    const postHash = hashSpecFile(specContext.targetReal)
+    const modifiedDuringReview = !postHash.ok || postHash.sha256 !== specContext.sha256
+    let record
+    if (modifiedDuringReview) {
+      record = {
+        specRef: specContext.specRef,
+        sha256: specContext.sha256,
+        status: 'rejected',
+        source,
+        verdict: 'modified_during_review',
+        runId,
+      }
+    } else if (source === 'agy_design_review') {
+      if (status !== 'completed') return
+      const approved = structured?.ok === true
+        && structured?.shape?.ok === true
+        && structured.value?.verdict === 'approve'
+        && blockedQuestions.length === 0
+      record = {
+        specRef: specContext.specRef,
+        sha256: specContext.sha256,
+        status: approved ? 'approved' : 'rejected',
+        source,
+        verdict: approved ? 'approve' : (typeof structured?.value?.verdict === 'string' ? structured.value.verdict : null),
+        runId,
+      }
+    } else {
+      // DSH designReview has no structured verdict: a completed review with an
+      // unchanged spec file is the approval baseline.
+      if (status !== 'completed') return
+      record = {
+        specRef: specContext.specRef,
+        sha256: specContext.sha256,
+        status: 'approved',
+        source,
+        verdict: null,
+        runId,
+      }
+    }
+    try {
+      await getStore().upsertSpecApproval(parentSessionId, specContext.specPathKey, record)
+    } catch (error) {
+      ctx.logger?.warn?.(`easydev role-delegation: failed to persist spec approval for ${specContext.specPathKey}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  const dsh = createDshSubagentProvider({
+    ctx,
+    getStore,
+    getHandles,
+    getEasyDevService,
+    presetId,
+    onRunSettled: onDshSettled,
+    onDevDispatch: payload => registerDevWindow(payload.parentSessionId, payload),
+    onDevSettled: ({ parentSessionId, id, cwd, writeSet, baseline }) => auditDevWriteSet({
+      parentSessionId,
+      id,
+      cwd,
+      writeSet,
+      baseline,
+    }),
+    onDesignReviewSettled: ({ parentSessionId, childId, status, specContext }) => handleDesignReviewSettled({
+      parentSessionId,
+      runId: childId,
+      status,
+      source: 'dsh_design_review',
+      specContext,
+    }),
+  })
   /**
    * Current concrete binding of a role for a follow-up round: config saved
    * since the previous round (model / `totalTimeoutSec`) takes effect on the
@@ -178,8 +419,39 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!code) return
     const envelope = { code, message: '' }
     if (isFailoverError(envelope)) {
-      routeBreaker.recordFailure(binding, envelope, now(), { asyncSettlement: true })
+      routeBreaker.recordFailure(binding, envelope, now())
     }
+  }
+
+  // G3/G4 agy settlement hook: runs inside `agy-provider.settle()` before the
+  // terminal payload is published and persisted, so `wait_agent` never returns
+  // an un-audited result and the store already carries `writeSetViolation`.
+  const onAgyBeforeSettle = async (handle, pendingResult) => {
+    const outcome = {}
+    if (handle.role === 'dev') {
+      const violation = await auditDevWriteSet({
+        parentSessionId: handle.parentSessionId,
+        id: handle.runId,
+        cwd: handle.cwd,
+        writeSet: handle.writeSet,
+        baseline: handle.writeSetBaseline,
+      })
+      if (violation) {
+        outcome.writeSetViolation = violation
+        outcome.suppressNextRequiredStep = true
+      }
+    } else if (handle.role === 'designReview' && handle.specContext) {
+      await handleDesignReviewSettled({
+        parentSessionId: handle.parentSessionId,
+        runId: handle.runId,
+        status: handle.status,
+        source: 'agy_design_review',
+        specContext: handle.specContext,
+        structured: pendingResult?.structured ?? null,
+        blockedQuestions: Array.isArray(pendingResult?.blockedQuestions) ? pendingResult.blockedQuestions : [],
+      })
+    }
+    return outcome
   }
 
   const agy = createAgySubagentProvider({
@@ -189,6 +461,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     clientFactory: internals.agyClientFactory,
     roleConfigFor,
     onRunSettled: onAgySettled,
+    onBeforeSettle: onAgyBeforeSettle,
   })
 
   const todoManager = createTodoManager({
@@ -395,11 +668,126 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   /**
-   * `provider: 'auto'`: resolve the route on this call, filter out vetoed or
-   * cooling-down bindings (failing open when every candidate is cooling down),
-   * and try up to `maxFailoverAttempts` bindings in configured order.
+   * G4 pre-dispatch approval gate for `delegate_dev(specRef)`: the spec file must
+   * have an `approved` session-scoped `spec-` record whose sha256 still matches
+   * the bytes on disk. Runs after the provider-specific `precheckAgySpecRef`
+   * and strictly before snapshots/shard-slot reservation.
    */
-  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, captureSnapshots = null) => {
+  const precheckSpecApproval = async (agent, role, args, parentSessionId) => {
+    if (role !== 'dev') return null
+    if (typeof args?.specRef !== 'string' || args.specRef.trim() === '') return null
+    const scope = resolveDelegationScope(agent, role, args)
+    if (!scope.ok) return makeToolError(scope.reason, scope.code)
+    const target = resolveSpecRefTarget(scope.cwd, scope.specRef)
+    if (!target.ok) return makeToolError(target.reason, target.code)
+    const hashed = hashSpecFile(target.targetReal)
+    if (!hashed.ok) return makeToolError(hashed.reason, hashed.code)
+    let record
+    try {
+      record = await getStore().getSpecApproval(parentSessionId, target.canonicalKey)
+    } catch (error) {
+      return makeToolError(
+        `读取规格过审记录失败：${error instanceof Error ? error.message : String(error)}`,
+        'STORAGE_ERROR',
+      )
+    }
+    if (!record || record.status !== 'approved') {
+      return makeToolError(
+        `规格文件 ${target.displayPath} 尚未通过设计审查；请先经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审后再派发 delegate_dev。`,
+        'SPEC_NOT_APPROVED',
+      )
+    }
+    if (record.sha256 !== hashed.sha256) {
+      return makeToolError(
+        `规格文件 ${target.displayPath} 在设计过审后被修改（sha256 不一致）；请经 delegate_review(stage:"design", specRef) 或 send_message 续审刷新指纹后再派发 delegate_dev。`,
+        'SPEC_MODIFIED_AFTER_REVIEW',
+      )
+    }
+    return null
+  }
+
+  /**
+   * Build the `designReview` spec fingerprint context for one dispatch: a
+   * sensitive path rejects the dispatch (`SENSITIVE_PATH`), while a missing or
+   * unreadable spec file never blocks dispatch (`sha256: null` — no approvable
+   * fingerprint can be produced from it).
+   */
+  const resolveDesignReviewSpecContext = (agent, role, args) => {
+    if (role !== 'designReview') return { specContext: null, error: null }
+    if (typeof args?.specRef !== 'string' || args.specRef.trim() === '') return { specContext: null, error: null }
+    const scope = resolveDelegationScope(agent, role, args)
+    if (!scope.ok) return { specContext: null, error: makeToolError(scope.reason, scope.code) }
+    const target = resolveSpecRefTarget(scope.cwd, scope.specRef)
+    if (!target.ok) return { specContext: null, error: makeToolError(target.reason, target.code) }
+    const hashed = hashSpecFile(target.targetReal)
+    return {
+      specContext: {
+        specRef: target.displayPath,
+        specPathKey: target.canonicalKey,
+        targetReal: target.targetReal,
+        sha256: hashed.ok ? hashed.sha256 : null,
+      },
+      error: null,
+    }
+  }
+
+  /**
+   * Build the provider `extra` for one concrete binding: the agy side gets a
+   * fresh G3 baseline for scoped dev shards (DSH captures its own before
+   * `startActivation`), and both providers receive the designReview
+   * `specContext`.
+   */
+  const buildDispatchExtra = async ({ binding, agent, role, args, parentSessionId, preDevSnapshot, reviewDiff, specContext }) => {
+    const extra = { preDevSnapshot, reviewDiff }
+    if (specContext) extra.specContext = specContext
+    let devWindow = null
+    if (role === 'dev' && binding.provider === 'agy') {
+      const scope = resolveDelegationScope(agent, role, args)
+      if (scope.ok && Array.isArray(scope.writeSet) && scope.writeSet.length > 0) {
+        const baseline = await captureWriteSetBaseline(scope.cwd, {
+          warn: message => ctx.logger?.warn?.(`easydev role-delegation: ${message}`),
+        })
+        devWindow = registerDevWindow(parentSessionId, {
+          id: `pending-dev-${++pendingDevWindowSeq}`,
+          cwd: scope.cwd,
+          repoRoot: baseline?.repoRoot ?? null,
+          writeSet: scope.writeSet,
+        })
+        extra.writeSetBaseline = baseline
+      } else if (scope.ok) {
+        // Unscoped dev shards are not audited, but still register a
+        // sibling-attribution window (attributed by its cwd) so concurrent
+        // scoped shards in the same repo never blame its changes.
+        devWindow = registerDevWindow(parentSessionId, {
+          id: `pending-dev-${++pendingDevWindowSeq}`,
+          cwd: scope.cwd,
+          repoRoot: await resolveGitRepoRoot(scope.cwd),
+        })
+      }
+    }
+    return { extra, devWindow }
+  }
+
+  /**
+   * Reconcile a pending agy dev window with the dispatched run: keep it (re-keyed
+   * to the runId) on success, drop it when the dispatch returned an error.
+   */
+  const reconcileDevWindow = (parentSessionId, devWindow, result) => {
+    if (!devWindow) return
+    if (result?.isError) releaseDevWindow(parentSessionId, devWindow)
+    else rekeyDevWindow(parentSessionId, devWindow, result?.value?.runId)
+  }
+
+  /**
+   * `provider: 'auto'`: resolve the route on this call, run a bounded
+   * pre-check probe when the currently resolved preferred candidate is ejected
+   * and its probe window is due, then filter out vetoed or blocked bindings
+   * (failing open when every candidate is blocked) and try up to
+   * `maxFailoverAttempts` bindings in configured order. The probe decides
+   * recovery before selection; it is never the real dispatch and its failure
+   * never fails this call.
+   */
+  const dispatchRoutedRole = async (agent, effectiveRole, roleCfg, args, signal, parentSessionId, maxActiveShards, incomingWriteSet, captureSnapshots = null, specContext = null) => {
     const startedAt = now()
     const cfg = getConfig()
     const plan = resolveRouting({
@@ -421,7 +809,24 @@ export function createRoleDelegation(ctx, internals = {}) {
       })
       return makeToolError(plan.message, `ROUTING_${plan.code}`)
     }
-    const selection = routeBreaker.selectCandidates(plan.trace.ordered, { nowMs: startedAt, canAttempt })
+    // Pre-check probe: only the currently resolved preferred candidate, only
+    // when ejected and its probe window is due, only once (single flight).
+    const preferred = plan.trace.ordered[0]
+    const probeAt = now()
+    if (preferred && routeBreaker.probeDue(preferred, probeAt) && routeBreaker.beginProbe(preferred, probeAt)) {
+      let outcome = 'unsupported'
+      try {
+        outcome = await probeBinding(preferred)
+      } catch {
+        outcome = 'unsupported'
+      }
+      try {
+        if (outcome === 'ok') routeBreaker.completeProbe(preferred, { ok: true, nowMs: now() })
+        else if (outcome === 'failed') routeBreaker.completeProbe(preferred, { ok: false, nowMs: now() })
+        else routeBreaker.releaseProbe(preferred)
+      } catch { /* a probe bookkeeping failure must never fail the dispatch */ }
+    }
+    const selection = routeBreaker.selectCandidates(plan.trace.ordered, { nowMs: now(), canAttempt })
     if (selection.candidates.length === 0) {
       getAuditLog()?.recordRouting?.({
         sessionId: parentSessionId,
@@ -450,6 +855,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     // Lazy and memoized: the snapshots are only captured after the agy specRef
     // precheck passes for some candidate, and every candidate shares the result.
     let snapshots = null
+    // G4 approval gate: runs once, after the routed agy candidate's own
+    // `precheckAgySpecRef` (original INVALID_ARGS precedence preserved) and
+    // strictly before snapshots/shard-slot reservation.
+    let specApprovalChecked = false
+    let specApprovalError = null
     for (const binding of candidates) {
       const attemptStart = now()
       if (binding.provider === 'agy') {
@@ -468,6 +878,24 @@ export function createRoleDelegation(ctx, internals = {}) {
           })
           return agySpecError
         }
+      }
+      if (!specApprovalChecked) {
+        specApprovalChecked = true
+        specApprovalError = await precheckSpecApproval(agent, effectiveRole, args, parentSessionId)
+      }
+      if (specApprovalError) {
+        attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code: failureCodeOf(specApprovalError), latencyMs: 0 })
+        getAuditLog()?.recordRouting?.({
+          sessionId: parentSessionId,
+          role: effectiveRole,
+          logicalModel: plan.trace.logicalModel,
+          attempts,
+          resolved: null,
+          failoverCount,
+          totalLatencyMs: Math.max(0, now() - startedAt),
+          status: 'error',
+        })
+        return specApprovalError
       }
       if (snapshots === null) {
         snapshots = captureSnapshots ? await captureSnapshots() : { err: null, preDevSnapshot: null, reviewDiff: null }
@@ -500,8 +928,22 @@ export function createRoleDelegation(ctx, internals = {}) {
         })
         return slotError
       }
+      let devWindow = null
       try {
-        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending, { preDevSnapshot: snapshots.preDevSnapshot, reviewDiff: snapshots.reviewDiff })
+        const built = await buildDispatchExtra({
+          binding,
+          agent,
+          role: effectiveRole,
+          args,
+          parentSessionId,
+          preDevSnapshot: snapshots.preDevSnapshot,
+          reviewDiff: snapshots.reviewDiff,
+          specContext,
+        })
+        devWindow = built.devWindow
+        const result = await dispatchWithBinding(agent, effectiveRole, binding, args, signal, releasePending, built.extra)
+        reconcileDevWindow(parentSessionId, devWindow, result)
+        devWindow = null
         const latencyMs = Math.max(0, now() - attemptStart)
         if (!result?.isError) {
           // Both agy and dsh_subagent settle asynchronously and call routeBreaker.recordSuccess
@@ -554,6 +996,8 @@ export function createRoleDelegation(ctx, internals = {}) {
         failoverCount++
         failures.push(`${binding.provider}/${binding.model} → ${describeFailure(result)}`)
       } catch (error) {
+        releaseDevWindow(parentSessionId, devWindow)
+        devWindow = null
         const latencyMs = Math.max(0, now() - attemptStart)
         const code = failureCodeOf(error)
         if (!isFailoverError(error)) {
@@ -619,24 +1063,40 @@ export function createRoleDelegation(ctx, internals = {}) {
       return makeToolError('name must be 1-32 lower-case letters, digits or hyphens, starting with a letter, and must not be "lead"', 'INVALID_ARGS')
     }
 
-    // Single-source-of-truth convenience (P3): when delegate_dev specifies todoId
-    // without an explicit writeSet, inherit writeSet from the matching todo item.
+    // Review baseRef shape validation is pure (no git call), so it stays ahead of
+    // the todo gate, routing and snapshot capture to keep its INVALID_ARGS precedence.
+    const rawBaseRef = args?.baseRef
+    const hasExplicitBaseRef = rawBaseRef !== undefined && rawBaseRef !== null && rawBaseRef !== ''
+    if (REVIEW_ROLES.has(effectiveRole) && hasExplicitBaseRef && !isSafeSingleGitRef(rawBaseRef)) {
+      return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
+    }
+
+    // G1/G2/G3 dispatch gate and dev writeSet inheritance share ONE todo read:
+    // only an explicit non-empty `todoId` triggers it (quick/normal paths with no
+    // todoId do zero extra reads and checks); storage failures fail closed.
     let effectiveArgs = args
-    if (
-      effectiveRole === 'dev'
-      && (args?.writeSet === undefined || args?.writeSet === null)
-      && typeof args?.todoId === 'string'
-      && args.todoId.trim().length > 0
-    ) {
+    const explicitTodoId = typeof args?.todoId === 'string' && args.todoId.trim().length > 0 ? args.todoId.trim() : null
+    let todoRecord = null
+    if (explicitTodoId !== null) {
       try {
-        const todoRecord = await getStore().getTodoList(parentSessionId)
-        const todoItem = Array.isArray(todoRecord?.items)
-          ? todoRecord.items.find(item => item.id === args.todoId.trim())
-          : null
-        if (Array.isArray(todoItem?.writeSet) && todoItem.writeSet.length > 0) {
-          effectiveArgs = { ...args, writeSet: todoItem.writeSet }
-        }
-      } catch { /* best-effort inheritance; dispatch continues without todo writeSet */ }
+        todoRecord = (await getStore().getTodoList(parentSessionId)) ?? null
+      } catch (error) {
+        return makeToolError(
+          `读取任务清单失败：${error instanceof Error ? error.message : String(error)}`,
+          'STORAGE_ERROR',
+        )
+      }
+      const todoItem = Array.isArray(todoRecord?.items)
+        ? todoRecord.items.find(item => item.id === explicitTodoId)
+        : null
+      if (
+        effectiveRole === 'dev'
+        && (args?.writeSet === undefined || args?.writeSet === null)
+        && Array.isArray(todoItem?.writeSet)
+        && todoItem.writeSet.length > 0
+      ) {
+        effectiveArgs = { ...args, writeSet: todoItem.writeSet }
+      }
     }
 
     if (roleCfg.provider === 'agy') {
@@ -644,15 +1104,19 @@ export function createRoleDelegation(ctx, internals = {}) {
       if (agySpecError) return agySpecError
     }
 
+    // G1/G2/G3 gate: strictly before snapshots, shard-slot reservation and any
+    // provider start. The already-read `todoRecord` is reused (single read).
+    if (explicitTodoId !== null) {
+      const gate = await todoManager.checkDispatchGates(parentSessionId, explicitTodoId, effectiveRole, { todoRecord })
+      if (!gate.ok) return makeToolError(gate.reason, gate.code)
+    }
+
     const incomingDevScope = resolveIncomingDevScope(agent, effectiveRole, effectiveArgs)
 
-    // Review baseRef shape validation is pure (no git call), so it stays ahead of
-    // routing and snapshot capture to keep its INVALID_ARGS precedence.
-    const rawBaseRef = args?.baseRef
-    const hasExplicitBaseRef = rawBaseRef !== undefined && rawBaseRef !== null && rawBaseRef !== ''
-    if (REVIEW_ROLES.has(effectiveRole) && hasExplicitBaseRef && !isSafeSingleGitRef(rawBaseRef)) {
-      return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
-    }
+    // G4 designReview spec fingerprint context: rejects SENSITIVE_PATH/INVALID_ARGS
+    // before snapshots and slots; a missing spec file never blocks designReview.
+    const { specContext, error: designReviewSpecError } = resolveDesignReviewSpecContext(agent, effectiveRole, effectiveArgs)
+    if (designReviewSpecError) return designReviewSpecError
 
     // Adapted lazily: snapshots run only after the provider-specific boundary
     // prechecks pass (agy specRef above, routed candidates inside
@@ -707,8 +1171,13 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
 
     if (roleCfg.provider === 'auto') {
-      return dispatchRoutedRole(agent, effectiveRole, roleCfg, effectiveArgs, signal, parentSessionId, maxActiveShards, incomingDevScope, captureSnapshots)
+      return dispatchRoutedRole(agent, effectiveRole, roleCfg, effectiveArgs, signal, parentSessionId, maxActiveShards, incomingDevScope, captureSnapshots, specContext)
     }
+
+    // G4 dev approval gate: after the direct agy `precheckAgySpecRef` above and
+    // strictly before snapshots / shard-slot reservation.
+    const specApprovalError = await precheckSpecApproval(agent, effectiveRole, effectiveArgs, parentSessionId)
+    if (specApprovalError) return specApprovalError
 
     const captured = await captureSnapshots()
     if (captured.err) return captured.err
@@ -716,8 +1185,22 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slotError) return slotError
+    let devWindow = null
     try {
-      const result = await dispatchWithBinding(agent, effectiveRole, roleCfg, effectiveArgs, signal, releasePending, { preDevSnapshot, reviewDiff })
+      const built = await buildDispatchExtra({
+        binding: roleCfg,
+        agent,
+        role: effectiveRole,
+        args: effectiveArgs,
+        parentSessionId,
+        preDevSnapshot,
+        reviewDiff,
+        specContext,
+      })
+      devWindow = built.devWindow
+      const result = await dispatchWithBinding(agent, effectiveRole, roleCfg, effectiveArgs, signal, releasePending, built.extra)
+      reconcileDevWindow(parentSessionId, devWindow, result)
+      devWindow = null
       recordDispatchSuccess({
         sessionId: parentSessionId,
         result,
@@ -731,6 +1214,9 @@ export function createRoleDelegation(ctx, internals = {}) {
         try { await todoManager.markInProgressIfPending(parentSessionId, effectiveArgs.todoId) } catch { /* best-effort */ }
       }
       return result
+    } catch (error) {
+      releaseDevWindow(parentSessionId, devWindow)
+      throw error
     } finally {
       releasePending?.()
     }
@@ -763,8 +1249,41 @@ export function createRoleDelegation(ctx, internals = {}) {
       : null
     const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slotError) return slotError
+    let devWindow = null
     try {
-      const result = await agy.continue(agent, args, releasePending)
+      // G3/G4 follow-up context: a dev continuation captures a fresh per-turn
+      // baseline (the previous round's baseline is stale), a designReview
+      // continuation recomputes the current on-disk sha256. Both ride the
+      // internal `extra` (4th arg) into the new agy handle.
+      const extra = {}
+      if (continueMeta?.role === 'dev' && typeof continueMeta.cwd === 'string' && continueMeta.cwd.length > 0) {
+        if (Array.isArray(continueMeta.writeSet) && continueMeta.writeSet.length > 0) {
+          const baseline = await captureWriteSetBaseline(continueMeta.cwd, {
+            warn: message => ctx.logger?.warn?.(`easydev role-delegation: ${message}`),
+          })
+          devWindow = registerDevWindow(parentSessionId, {
+            id: `pending-dev-${++pendingDevWindowSeq}`,
+            cwd: continueMeta.cwd,
+            repoRoot: baseline?.repoRoot ?? null,
+            writeSet: continueMeta.writeSet,
+          })
+          extra.writeSetBaseline = baseline
+        } else {
+          devWindow = registerDevWindow(parentSessionId, {
+            id: `pending-dev-${++pendingDevWindowSeq}`,
+            cwd: continueMeta.cwd,
+            repoRoot: await resolveGitRepoRoot(continueMeta.cwd),
+          })
+        }
+      }
+      if (continueMeta?.role === 'designReview' && continueMeta.specContext) {
+        const specContext = continueMeta.specContext
+        const hashed = hashSpecFile(specContext.targetReal)
+        extra.specContext = { ...specContext, sha256: hashed.ok ? hashed.sha256 : null }
+      }
+      const result = await agy.continue(agent, args, releasePending, Object.keys(extra).length > 0 ? extra : null)
+      reconcileDevWindow(parentSessionId, devWindow, result)
+      devWindow = null
       recordDispatchSuccess({
         sessionId: parentSessionId,
         result,
@@ -774,6 +1293,9 @@ export function createRoleDelegation(ctx, internals = {}) {
         trigger: 'followup',
       })
       return result
+    } catch (error) {
+      releaseDevWindow(parentSessionId, devWindow)
+      throw error
     } finally {
       releasePending?.()
     }
@@ -893,6 +1415,8 @@ export function createRoleDelegation(ctx, internals = {}) {
     recordDshEmptyReplyRecovery,
     hasPendingDshEmptyReplyNotices: parentSessionId => dsh.hasPendingEmptyReplyNotices(parentSessionId),
     drainDshEmptyReplyNoticeText: parentSessionId => dsh.drainEmptyReplyNoticeText(parentSessionId),
+    hasPendingWriteSetNotices: parentSessionId => dsh.hasPendingWriteSetNotices(parentSessionId),
+    drainWriteSetNoticeText: parentSessionId => dsh.drainWriteSetNoticeText(parentSessionId),
     listDshEmptyReplyRows: parentSessionId => dsh.listEmptyReplyFailedRows(parentSessionId),
     dispatchRole,
     handleGetConfig,

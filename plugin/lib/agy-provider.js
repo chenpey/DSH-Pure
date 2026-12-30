@@ -269,6 +269,7 @@ export function createAgyProvider(options = {}) {
     composeRecoveryPrompt = null,
     sanitizeText = null,
     onRunSettled = null,
+    onBeforeSettle = null,
     overflowDir = defaultOverflowDir(),
   } = options
 
@@ -288,7 +289,11 @@ export function createAgyProvider(options = {}) {
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
   const NON_RESUMABLE_FAILURE_CODES = new Set(['AGY_TOOL_DENIED', 'AGY_EMPTY_OUTPUT', 'AGY_MODE_DRIFT'])
-  const isSettled = handle => handle.result !== null
+  // A handle is settled only once its terminal payload is published: while
+  // `handle.settling` is in flight (`onBeforeSettle` + `updateAgyRun`), every
+  // terminal collector treats it as still in flight and waits for
+  // `handle.settled`, so `wait_agent` never returns an un-audited result.
+  const isSettled = handle => handle.finalized === true
   const isHandleResumable = handle => (
     isSettled(handle)
     && typeof handle.acpSessionId === 'string'
@@ -465,8 +470,9 @@ export function createAgyProvider(options = {}) {
     try { Promise.resolve(client?.dispose?.()).catch(() => {}) } catch { /* best-effort */ }
   }
 
-  const settle = (handle, forcedStatus = null, extraWarning = null, { deferDispose = false } = {}) => {
-    if (isSettled(handle)) return
+  const settle = (handle, forcedStatus = null, extraWarning = null, { deferDispose = false, skipAsyncHooks = false } = {}) => {
+    if (handle.settling || handle.finalized) return
+    handle.settling = true
     clearTimeout(handle.deadlineTimer)
     handle.deadlineTimer = null
     if (!deferDispose && handle.forceKillTimer !== null) {
@@ -483,16 +489,20 @@ export function createAgyProvider(options = {}) {
       handle.status = 'failed'
       handle.failureCode = deniedPermissionCountOf(handle) > 0 ? 'AGY_TOOL_DENIED' : 'AGY_EMPTY_OUTPUT'
     }
-    handle.result = buildPayload(handle)
-    if (extraWarning && !handle.result.warnings.includes(extraWarning)) handle.result.warnings.push(extraWarning)
+    // Built into a local `pending` payload (never assigned to `handle.result`
+    // before `onBeforeSettle` and `updateAgyRun` finish): `isSettled` stays
+    // false until `publish` runs in `finally`.
+    const pending = buildPayload(handle)
+    handle.pendingResult = pending
+    if (extraWarning && !pending.warnings.includes(extraWarning)) pending.warnings.push(extraWarning)
 
     if (reviewRoleSet.has(handle.role) && handle.hasSpecRef === true) {
-      const structured = handle.result.structured
+      const structured = pending.structured
       if (structured.ok && Array.isArray(structured.value?.findings)) {
         const count = structured.value.findings.filter(f => f?.specScope === 'out-of-spec').length
         if (count > 0) {
-          handle.result.outOfSpecCount = count
-          handle.result.outOfSpecNotice = `${count} 条 out-of-spec 发现：超出冻结规格范围，禁止直接扩写分支，请记入残余边界或上呈用户决策。`
+          pending.outOfSpecCount = count
+          pending.outOfSpecNotice = `${count} 条 out-of-spec 发现：超出冻结规格范围，禁止直接扩写分支，请记入残余边界或上呈用户决策。`
         }
       }
     }
@@ -500,62 +510,87 @@ export function createAgyProvider(options = {}) {
     // Only a COMPLETED design needs a design review; a failed/canceled/timed_out
     // design produced nothing to review. `dev` keeps the hint unconditionally: partial edits
     // may still have landed on disk, so they must be reviewed.
-    if (handle.mode === 'design' && handle.status === 'completed') handle.result.nextRequiredStep = 'delegate_review(stage:"design")'
-    else if (handle.mode === 'dev') handle.result.nextRequiredStep = 'delegate_review(stage:"dev")'
+    if (handle.mode === 'design' && handle.status === 'completed') pending.nextRequiredStep = 'delegate_review(stage:"design")'
+    else if (handle.mode === 'dev') pending.nextRequiredStep = 'delegate_review(stage:"dev")'
 
     // Release the child process once all payload fields are computed, unless
     // deferred to allow a graceful `session/cancel` window before forceKill.
     if (!deferDispose) disposeClient(handle.client)
-    // Settled-before-release invariant: never release the session lock before
-    // `handle.result` is materialized.
-    if (isSettled(handle)) releaseSession(handle.sessionKey, handle.sessionClaim)
 
-    // Release the shard slot immediately at terminal settlement, while keeping
-    // the settled handle reachable for terminal wait / idempotent cancel.
-    try {
-      const store = typeof getStore === 'function' ? getStore() : null
-      Promise.resolve(store?.updateAgyRun?.(handle.runId, {
-        status: handle.status,
-        endedAt: handle.settledAt,
-        effectModel: handle.effectModel ?? null,
-        effectThoughtLevel: handle.effectThoughtLevel ?? null,
-        toolCallCount: handle.result.toolCallCount,
-        deniedPermissionCount: handle.result.deniedPermissionCount,
-        ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
-        ...(Array.isArray(handle.result.blockedQuestions) && handle.result.blockedQuestions.length > 0
-          ? { blockedQuestions: handle.result.blockedQuestions }
-          : {}),
-        ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
-        ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
-        ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
-        ...(handle.autoRecovered ? { autoRecovered: true } : {}),
-      }))
-        .catch(error => {
-          handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
-        })
-    } catch (error) {
-      handle.result.warnings.push(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
+    const buildStorePatch = () => ({
+      status: handle.status,
+      endedAt: handle.settledAt,
+      effectModel: handle.effectModel ?? null,
+      effectThoughtLevel: handle.effectThoughtLevel ?? null,
+      toolCallCount: pending.toolCallCount,
+      deniedPermissionCount: pending.deniedPermissionCount,
+      ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
+      ...(Array.isArray(pending.blockedQuestions) && pending.blockedQuestions.length > 0
+        ? { blockedQuestions: pending.blockedQuestions }
+        : {}),
+      ...(handle.failureCode ? { errorCode: handle.failureCode } : {}),
+      ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
+      ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
+      ...(handle.autoRecovered ? { autoRecovered: true } : {}),
+      ...(pending.writeSetViolation ? { writeSetViolation: pending.writeSetViolation } : {}),
+    })
+
+    const publish = () => {
+      if (handle.finalized) return
+      handle.result = pending
+      handle.pendingResult = null
+      handle.finalized = true
+      // Settled-before-release invariant: never release the session lock before
+      // the terminal payload is published.
+      releaseSession(handle.sessionKey, handle.sessionClaim)
+      if (typeof onRunSettled === 'function') {
+        try {
+          onRunSettled({
+            runId: handle.runId,
+            role: handle.role,
+            provider: 'agy',
+            model: handle.model,
+            status: handle.status,
+            errorCode: handle.failureCode ?? null,
+            warnings: handle.result?.warnings ?? [],
+          })
+        } catch { /* best-effort */ }
+      }
+      handle.resolveSettled(handle.result)
+      pruneSettledHandles()
     }
+    handle.publishSettle = publish
 
-    if (typeof onRunSettled === 'function') {
+    const store = typeof getStore === 'function' ? getStore() : null
+    if (skipAsyncHooks) {
+      // Teardown path (`disposeAll`): finalize synchronously so unload never
+      // leaves a dangling `handle.settled` promise; persistence is best-effort.
       try {
-        onRunSettled({
-          runId: handle.runId,
-          role: handle.role,
-          provider: 'agy',
-          model: handle.model,
-          status: handle.status,
-          errorCode: handle.failureCode ?? null,
-          warnings: handle.result?.warnings ?? [],
-        })
+        Promise.resolve(store?.updateAgyRun?.(handle.runId, buildStorePatch())).catch(() => {})
       } catch { /* best-effort */ }
+      publish()
+      return
     }
-
-    handle.resolveSettled(handle.result)
-    pruneSettledHandles()
+    void (async () => {
+      try {
+        if (typeof onBeforeSettle === 'function') {
+          const hookPatch = await onBeforeSettle(handle, pending)
+          if (hookPatch && typeof hookPatch === 'object') {
+            if (hookPatch.writeSetViolation) pending.writeSetViolation = hookPatch.writeSetViolation
+            if (hookPatch.suppressNextRequiredStep === true) delete pending.nextRequiredStep
+          }
+        }
+        await store?.updateAgyRun?.(handle.runId, buildStorePatch())
+      } catch (error) {
+        const message = safeText(`更新运行存储失败：${error instanceof Error ? error.message : String(error)}`)
+        if (Array.isArray(pending.warnings) && !pending.warnings.includes(message)) pending.warnings.push(message)
+      } finally {
+        publish()
+      }
+    })()
   }
 
-  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null }) => {
+  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null, specContext = null, writeSetBaseline = null }) => {
     // A follow-up round (`send_message` / `handleAgyContinue`) resumes the same
     // agy conversation: its role, mode, cwd, writeSet scope, name and slug must
     // come from the settled source handle, never from the caller.
@@ -566,6 +601,10 @@ export function createAgyProvider(options = {}) {
       roleSlug = continueFrom.roleSlug
       hasSpecRef = continueFrom.hasSpecRef === true
     }
+    // A caller-refreshed `specContext` / `writeSetBaseline` (new round sha256 /
+    // fresh per-turn git baseline) wins over the settled source handle's copy.
+    const effectiveSpecContext = specContext ?? (continueFrom ? (continueFrom.specContext ?? null) : null)
+    const effectiveWriteSetBaseline = writeSetBaseline ?? (continueFrom ? (continueFrom.writeSetBaseline ?? null) : null)
     const cwdRes = resolveWorkspaceCwd(agent, continueFrom ? continueFrom.cwd : args?.cwd)
     if (!cwdRes?.ok) return makeToolError(cwdRes?.reason ?? 'Invalid cwd', 'INVALID_CWD')
     const cwd = cwdRes.cwd
@@ -598,6 +637,15 @@ export function createAgyProvider(options = {}) {
         ...(todoId ? { todoId } : {}),
         ...(round > 1 ? { round, continuedFrom } : {}),
         ...(preDevSnapshot ? { preDevSnapshot } : {}),
+        ...(effectiveSpecContext
+          ? {
+              ...(effectiveSpecContext.specRef ? { specRef: effectiveSpecContext.specRef } : {}),
+              ...(effectiveSpecContext.specPathKey ? { specPathKey: effectiveSpecContext.specPathKey } : {}),
+              ...(typeof effectiveSpecContext.sha256 === 'string' && effectiveSpecContext.sha256 !== ''
+                ? { specSha256: effectiveSpecContext.sha256 }
+                : {}),
+            }
+          : {}),
       })
     } catch (error) {
       return makeToolError(`预登记 agy 运行记录失败：${error instanceof Error ? error.message : String(error)}`, 'STORAGE_ERROR')
@@ -632,7 +680,8 @@ export function createAgyProvider(options = {}) {
     const handle = {
       runId, name: resolvedName, role, roleSlug: slug, mode: runMode, model, cwd, parentSessionId,
       status: 'running', client, startedAt, settledAt: null, deadlineAt: null,
-      result: null, settled: settledPromise, resolveSettled,
+      result: null, pendingResult: null, settling: false, finalized: false, publishSettle: null,
+      settled: settledPromise, resolveSettled,
       collected: false,
       effectModel: null, effectThoughtLevel: null,
       warnings: [], overrideStatus: null, cancelRequested: false, failureCode: null,
@@ -650,6 +699,10 @@ export function createAgyProvider(options = {}) {
       preDevSnapshot: preDevSnapshot ?? null,
       reviewDiffPath,
       roundText: null,
+      // G4 spec fingerprint context (`designReview`) and G3 per-turn git
+      // baseline (`dev`): persisted/injected by the caller, never by the model.
+      specContext: effectiveSpecContext,
+      writeSetBaseline: effectiveWriteSetBaseline,
       // Aggregation & bounded read-only shell allowlist auto-recovery state.
       priorToolCallCount: 0,
       priorDeniedPermissionCount: 0,
@@ -758,6 +811,7 @@ export function createAgyProvider(options = {}) {
           handle.status = 'canceled'
           handle.settledAt = now()
           handle.result = buildPayload(handle)
+          handle.finalized = true
           disposeClient(client)
           releaseSession(handle.sessionKey, handle.sessionClaim)
           try {
@@ -775,6 +829,7 @@ export function createAgyProvider(options = {}) {
           handle.failureCode = 'AGY_TIMEOUT'
           handle.settledAt = now()
           handle.result = buildPayload(handle)
+          handle.finalized = true
           releaseSession(handle.sessionKey, handle.sessionClaim)
           handle.forceKillTimer = unrefTimer(setTimeout(() => {
             handle.forceKillTimer = null
@@ -1263,7 +1318,7 @@ export function createAgyProvider(options = {}) {
     return null
   }
 
-  const handleAgyContinue = async ({ agent, args, roleConfigFor, onHandleRegistered = null } = {}) => {
+  const handleAgyContinue = async ({ agent, args, roleConfigFor, onHandleRegistered = null, extra = null } = {}) => {
     const argsError = validateAgyContinueArgs(args)
     if (argsError !== null) return argsError
     const sourceRunId = args.runId
@@ -1353,6 +1408,11 @@ export function createAgyProvider(options = {}) {
         continueFrom: latest,
         sessionKey: acpSessionId,
         sessionClaim,
+        // Caller-refreshed context (`role-delegation.handleAgyContinue`): a new
+        // round sha256 for `designReview`, a fresh baseline for `dev`. Only the
+        // internal caller supplies `extra`; role/writeSet stay bound to `latest`.
+        specContext: extra?.specContext ?? latest.specContext ?? null,
+        writeSetBaseline: extra?.writeSetBaseline ?? null,
       })
       // A dispatch that never registered a handle (cwd/storage/startup failure)
       // releases the claim here; a registered handle releases it at settlement.
@@ -1462,8 +1522,8 @@ export function createAgyProvider(options = {}) {
     pruneSettledHandles()
     for (const handle of handles.values()) {
       if (handle.parentSessionId !== parentSessionId) continue
-      if (!isSettled(handle) && !TERMINAL_STATUSES.has(handle.status)) return true
-      if (isSettled(handle) && handle.collected !== true) return true
+      if (!isSettled(handle)) return true
+      if (handle.collected !== true) return true
     }
     return false
   }
@@ -1514,7 +1574,7 @@ export function createAgyProvider(options = {}) {
     const source = handles.get(runId.trim())
     if (!source || source.parentSessionId !== parentSessionId) return null
     const writeSet = Array.isArray(source.writeSet) && source.writeSet.length > 0 ? source.writeSet : null
-    return { role: source.role ?? null, writeSet, cwd: source.cwd ?? null }
+    return { role: source.role ?? null, writeSet, cwd: source.cwd ?? null, specContext: source.specContext ?? null }
   }
 
   const getContinueWriteSet = (parentSessionId, runId) => {
@@ -1542,7 +1602,9 @@ export function createAgyProvider(options = {}) {
     const active = []
     for (const handle of handles.values()) {
       if (handle.parentSessionId !== parentSessionId) continue
-      if (!isSettled(handle) && !TERMINAL_STATUSES.has(handle.status)) active.push(handle)
+      // Not-yet-finalized handles (including a terminal status still awaiting
+      // `onBeforeSettle`/store) are in flight: wait for their `settled`.
+      if (!isSettled(handle)) active.push(handle)
     }
     if (active.length === 0) {
       return { timedOut: false, results: [], remaining: 0, running: [] }
@@ -1592,10 +1654,19 @@ export function createAgyProvider(options = {}) {
         disposeClient(handle.client)
         continue
       }
+      if (handle.settling) {
+        // A terminal settlement is already in flight (async onBeforeSettle /
+        // store write): finalize synchronously so unload never leaves a
+        // dangling `handle.settled` promise.
+        try { handle.client?.forceKill() } catch { /* best-effort */ }
+        disposeClient(handle.client)
+        handle.publishSettle?.()
+        continue
+      }
       handle.overrideStatus = 'failed'
       try { handle.client.cancel() } catch { /* best-effort */ }
       try { handle.client.forceKill() } catch { /* best-effort */ }
-      settle(handle, 'failed', '插件卸载，运行已终止')
+      settle(handle, 'failed', '插件卸载，运行已终止', { skipAsyncHooks: true })
     }
   }
 

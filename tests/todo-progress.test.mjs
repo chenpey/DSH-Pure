@@ -1,6 +1,9 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { apply as applyConfig, DEFAULT_CONFIG, normalizeEasyDevConfig } from '../plugin/config.js'
 import { createEasyDevService } from '../plugin/easydev-service.js'
 import { OWN_TOOLS } from '../plugin/policy.js'
@@ -65,6 +68,7 @@ function makeHarness({
   now = () => 1_000_000,
   config = DEFAULT_CONFIG,
   agyClientFactory,
+  maxActiveShards,
 } = {}) {
   const services = new Map()
   const ctx = {
@@ -86,11 +90,36 @@ function makeHarness({
     activeHandles: store.activeHandles,
     now,
     ...(agyClientFactory ? { agyClientFactory } : {}),
+    ...(maxActiveShards !== undefined ? { maxActiveShards } : {}),
   })
   return { ctx, store, svc, delegation, storage }
 }
 
+const makeAgentIn = (id, cwd) => ({ id, session: { id, header: { cwd }, events: [] } })
+
 const makeAgent = id => ({ id, session: { id, header: { cwd: process.cwd() }, events: [] } })
+
+async function waitUntil(condition, label, { timeoutMs = 5000, intervalMs = 5 } = {}) {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const value = await condition()
+    if (value) return value
+    if (Date.now() > deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, intervalMs))
+  }
+}
+
+async function waitForSubagent(store, childId, predicate = rec => rec != null && rec.status !== 'active', opts) {
+  try {
+    return await waitUntil(async () => {
+      const rec = await store.getSubagent(childId)
+      return predicate(rec) ? rec : null
+    }, `subagent ${childId} terminal record`, opts)
+  } catch (error) {
+    const rec = await store.getSubagent(childId)
+    throw new Error(`${error.message} (last record=${JSON.stringify(rec ?? null)})`)
+  }
+}
 
 test('easydev_todo is main-session only (in OWN_TOOLS, excluded from all subagent ROLE_TOOL_ALLOWLISTS)', () => {
   assert.ok(OWN_TOOLS.includes('easydev_todo'))
@@ -1134,8 +1163,7 @@ test('DSH empty-reply recovery survives restart: failureKind persists for list_a
   })
   assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
   resolvers.get(dispatched.value.childId)({ stopReason: 'error', errorMessage: 'PI_AI_ERROR: OpenCode Go: an empty reply' })
-  await new Promise(resolve => setTimeout(resolve, 15))
-  const failedRec = await first.store.getSubagent(dispatched.value.childId)
+  const failedRec = await waitForSubagent(first.store, dispatched.value.childId)
   assert.equal(failedRec.status, 'failed')
   assert.equal(failedRec.failureKind, 'empty_reply')
 
@@ -1263,4 +1291,488 @@ test('needs_decision: completed run with blockedQuestions projects needs_decisio
   const failedReminder = await delegation.getTodoSyncReminder(agent.id)
   assert.match(failedReminder, /分片失败：t1/u)
   assert.equal(failedReminder.includes('待决策'), false)
+})
+
+// --- G1: blockedQuestions acceptance & dispatch gates -----------------------
+
+test('G1 E2E: agy blockedQuestions blocks done/downstream/cross-role across later running/failed/timed_out rounds until decision, convergence, or old-record rules', async t => {
+  let clock = 1_000_000
+  const clients = []
+  const agyClientFactory = () => {
+    const client = createFakeAgyClient()
+    clients.push(client)
+    return client
+  }
+  const { delegation, store } = makeHarness({
+    now: () => clock,
+    agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const agent = makeAgent('sess-g1')
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '待决策项', status: 'pending' }, // t1
+      { title: '待决策下游', status: 'pending', dependsOn: ['t1'] }, // t2
+      { title: '历史已完成无问题', status: 'done' }, // t3
+      { title: '历史已完成下游', status: 'pending', dependsOn: ['t3'] }, // t4
+      { title: '续聊收敛项', status: 'pending' }, // t5
+      { title: '续聊收敛下游', status: 'pending', dependsOn: ['t5'] }, // t6
+      { title: '跳过项', status: 'pending' }, // t7
+      { title: '跳过下游', status: 'pending', dependsOn: ['t7'] }, // t8
+      { title: '旧库已完成带未裁决', status: 'done' }, // t9
+      { title: '旧库下游', status: 'pending', dependsOn: ['t9'] }, // t10
+    ],
+  })
+
+  const blockedJson = extra => JSON.stringify({
+    summary: 'v1',
+    recommendation: 'ok',
+    blockedQuestions: [{ question: '选方案 A 还是 B？' }],
+    ...extra,
+  })
+  const cleanJson = JSON.stringify({ summary: 'clean', recommendation: 'go' })
+  const dispatchDesign = async (todoId, prompt) => {
+    const res = await delegation.dispatchRole(agent, 'design', { prompt, todoId })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return { res, client: clients[clients.length - 1] }
+  }
+  const settle = async (runId, client, text, stopReason = 'end_turn') => {
+    client.finish(text, stopReason)
+    const waited = await delegation.handleAgyWait(agent, { runId })
+    assert.equal(waited.value.terminal, true)
+    return waited
+  }
+
+  // 1. agy settlement carrying blockedQuestions -> needs_decision projection.
+  const { res: r1, client: c1 } = await dispatchDesign('t1', 'Design v1')
+  await settle(r1.value.runId, c1, blockedJson())
+  let snap = await delegation.getTodoSnapshot(agent.id)
+  let t1 = snap.items.find(i => i.id === 't1')
+  assert.equal(t1.displayState, 'needs_decision')
+  assert.equal(t1.unresolvedDecisionCount, 1)
+  assert.equal(t1.runs[0].blockedQuestionCount, 1)
+
+  // 2. Marking done / downstream dependsOn dispatch / same-item cross-role
+  //    dispatch are all blocked with UNRESOLVED_DECISIONS.
+  const doneBlocked = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'done' })
+  assert.equal(doneBlocked.isError, true)
+  assert.equal(doneBlocked.error.info.code, 'UNRESOLVED_DECISIONS')
+  const downstreamBlocked = await delegation.dispatchRole(agent, 'design', { prompt: 'downstream', todoId: 't2' })
+  assert.equal(downstreamBlocked.isError, true)
+  assert.equal(downstreamBlocked.error.info.code, 'UNRESOLVED_DECISIONS')
+  const crossRoleBlocked = await delegation.dispatchRole(agent, 'dev', { prompt: 'cross role', todoId: 't1' })
+  assert.equal(crossRoleBlocked.isError, true)
+  assert.equal(crossRoleBlocked.error.info.code, 'UNRESOLVED_DECISIONS')
+
+  // 3. blocked / skipped status updates are never blocked by the done gate.
+  const markBlocked = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'blocked' })
+  assert.equal(markBlocked.isError, false)
+  assert.equal(markBlocked.value.items.find(i => i.id === 't1').status, 'blocked')
+  const backToProgress = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'in_progress' })
+  assert.equal(backToProgress.isError, false)
+
+  // 4. Later running / failed / timed_out rounds on the same todoId must never
+  //    mask the earlier unresolved completed round.
+  const { res: r2, client: c2 } = await dispatchDesign('t1', 'Design retry running')
+  snap = await delegation.getTodoSnapshot(agent.id)
+  assert.equal(snap.items.find(i => i.id === 't1').displayState, 'running')
+  const doneDuringRunning = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'done' })
+  assert.equal(doneDuringRunning.isError, true)
+  assert.equal(doneDuringRunning.error.info.code, 'UNRESOLVED_DECISIONS')
+  await settle(r2.value.runId, c2, '', 'error')
+  const doneAfterFailed = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'done' })
+  assert.equal(doneAfterFailed.isError, true)
+  assert.equal(doneAfterFailed.error.info.code, 'UNRESOLVED_DECISIONS')
+
+  clock += 1000
+  await store.reserveAgyRun({
+    runId: 'agy-design-timeout-round',
+    parentSessionId: agent.id,
+    role: 'design',
+    model: 'des-high',
+    todoId: 't1',
+    createdAt: clock,
+  })
+  await store.updateAgyRun('agy-design-timeout-round', { status: 'timed_out', endedAt: clock, errorCode: 'AGY_TIMEOUT' })
+  const doneAfterTimeout = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'done' })
+  assert.equal(doneAfterTimeout.isError, true)
+  assert.equal(doneAfterTimeout.error.info.code, 'UNRESOLVED_DECISIONS')
+
+  // 5. Invalid decision formats are rejected at the boundary (table-driven).
+  for (const badDecision of [
+    '',
+    '   ',
+    'boss: 越权来源',
+    'user 缺冒号',
+    'user:',
+    'user:    ',
+    `default: ${'长'.repeat(501)}`,
+    'user: \u0001',
+    123,
+    { source: 'user', summary: 'x' },
+  ]) {
+    const res = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'done', decision: badDecision })
+    assert.equal(res.isError, true, `invalid decision ${JSON.stringify(badDecision)} must be rejected`)
+    assert.equal(res.error.info.code, 'INVALID_ARGS')
+  }
+  const afterInvalid = await delegation.getTodoSnapshot(agent.id)
+  const t1AfterInvalid = afterInvalid.items.find(i => i.id === 't1')
+  assert.equal(t1AfterInvalid.status, 'in_progress', 'rejected decision must never flip status')
+  assert.equal(Object.hasOwn(t1AfterInvalid, 'decision'), false)
+
+  // 6. Atomic decision + done in one update, with secret redaction.
+  const token = 'ghp_' + 'a'.repeat(36)
+  clock += 1000
+  const decided = await delegation.handleTodo(agent, {
+    op: 'update',
+    id: 't1',
+    status: 'done',
+    decision: `user: 选方案 A ${token}`,
+  })
+  assert.equal(decided.isError, false, JSON.stringify(decided.error ?? {}))
+  const t1Decided = decided.value.items.find(i => i.id === 't1')
+  assert.equal(t1Decided.status, 'done')
+  assert.equal(t1Decided.decision.source, 'user')
+  assert.equal(t1Decided.decision.runId, r1.value.runId)
+  assert.equal(t1Decided.decision.resolvedAt, clock)
+  assert.equal(t1Decided.decision.summary.includes(token), false, 'decision summary must be redacted')
+  assert.match(t1Decided.decision.summary, /\[REDACTED:GitHub Token\]/u)
+  const doneSnap = await delegation.getTodoSnapshot(agent.id)
+  assert.equal(doneSnap.items.find(i => i.id === 't1').displayState, 'done')
+  assert.equal(doneSnap.items.find(i => i.id === 't1').decision.summary.includes(token), false)
+
+  // Downstream is now unblocked.
+  const { res: rDown, client: cDown } = await dispatchDesign('t2', 'downstream after decision')
+  await settle(rDown.value.runId, cDown, cleanJson)
+
+  // 7. skipped clears the item's unresolved state and unblocks downstream.
+  const { res: r7, client: c7 } = await dispatchDesign('t7', 'Design skip target')
+  await settle(r7.value.runId, c7, blockedJson())
+  const skipped = await delegation.handleTodo(agent, { op: 'update', id: 't7', status: 'skipped' })
+  assert.equal(skipped.isError, false, JSON.stringify(skipped.error ?? {}))
+  assert.equal(skipped.value.items.find(i => i.id === 't7').status, 'skipped')
+  snap = await delegation.getTodoSnapshot(agent.id)
+  assert.equal(snap.items.find(i => i.id === 't7').displayState, 'skipped')
+  assert.equal(snap.items.find(i => i.id === 't7').unresolvedDecisionCount, 0)
+  const { res: r8, client: c8 } = await dispatchDesign('t8', 'downstream after skipped')
+  await settle(r8.value.runId, c8, cleanJson)
+
+  // 8. send_message continuation is allowed and a clean follow-up round
+  //    converges automatically (no decision needed).
+  const { res: r5, client: c5 } = await dispatchDesign('t5', 'Design converge target')
+  await settle(r5.value.runId, c5, blockedJson())
+  clock += 5000
+  const continued = await delegation.handleAgyContinue(agent, { runId: r5.value.runId, prompt: '按方案 A 收敛' })
+  assert.equal(continued.isError, false, JSON.stringify(continued.error ?? {}))
+  assert.equal((await store.getAgyRun(continued.value.runId)).todoId, 't5')
+  const c5b = clients[clients.length - 1]
+  await settle(continued.value.runId, c5b, cleanJson)
+  const converged = await delegation.getTodoSnapshot(agent.id)
+  const t5 = converged.items.find(i => i.id === 't5')
+  assert.equal(t5.displayState, 'awaiting_review')
+  assert.equal(t5.unresolvedDecisionCount, 0)
+  assert.equal(Object.hasOwn(t5, 'decision'), false)
+  const doneAfterConverge = await delegation.handleTodo(agent, { op: 'update', id: 't5', status: 'done' })
+  assert.equal(doneAfterConverge.isError, false, JSON.stringify(doneAfterConverge.error ?? {}))
+  const { res: r6, client: c6 } = await dispatchDesign('t6', 'downstream after convergence')
+  await settle(r6.value.runId, c6, cleanJson)
+
+  // 9. Legacy completed record without decision and without blockedQuestions
+  //    (historical item) never blocks downstream.
+  await store.reserveAgyRun({
+    runId: 'agy-legacy-clean',
+    parentSessionId: agent.id,
+    role: 'design',
+    model: 'des-high',
+    todoId: 't3',
+    createdAt: clock - 5000,
+  })
+  await store.updateAgyRun('agy-legacy-clean', { status: 'completed', endedAt: clock - 5000 })
+  const { res: r4, client: c4 } = await dispatchDesign('t4', 'downstream after legacy clean')
+  await settle(r4.value.runId, c4, cleanJson)
+
+  // 10. Legacy done item whose latest completed run carries blockedQuestions and
+  //     no decision is still blocked downstream.
+  await store.reserveAgyRun({
+    runId: 'agy-legacy-blocked',
+    parentSessionId: agent.id,
+    role: 'design',
+    model: 'des-high',
+    todoId: 't9',
+    createdAt: clock - 4000,
+  })
+  await store.updateAgyRun('agy-legacy-blocked', {
+    status: 'completed',
+    endedAt: clock - 4000,
+    blockedQuestions: [{ question: '旧库未裁决问题' }],
+  })
+  const legacyBlocked = await delegation.dispatchRole(agent, 'design', { prompt: 'downstream of legacy blocked', todoId: 't10' })
+  assert.equal(legacyBlocked.isError, true)
+  assert.equal(legacyBlocked.error.info.code, 'UNRESOLVED_DECISIONS')
+})
+
+// --- G2: dependsOn pre-dispatch gate ---------------------------------------
+
+test('G2 E2E: explicit todoId dependsOn gate blocks all 5 roles before snapshots/slots, allows satisfied/concurrent/continue paths, and maps upstream gates', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-g2-'))
+  t.after(() => rmSync(wsDir, { recursive: true, force: true }))
+
+  const makeResolvers = () => {
+    const resolvers = new Map()
+    const subagents = {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    }
+    return { resolvers, subagents }
+  }
+  const settleDsh = async (store, childId, resolvers, payload = { stopReason: 'completed' }) => {
+    resolvers.get(childId)(payload)
+    return waitForSubagent(store, childId)
+  }
+
+  // A. maxActiveShards=1 fully occupied: dependency failure must win over the
+  //    concurrency cap, and no run/todo state may change.
+  const { resolvers, subagents } = makeResolvers()
+  const { delegation, store } = makeHarness({ subagents, maxActiveShards: 1 })
+  const parent = makeAgentIn('sess-g2-main', wsDir)
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [
+      { title: 'done dep', status: 'done' }, // t1
+      { title: 'skipped dep', status: 'skipped' }, // t2
+      { title: 'pending dep', status: 'pending' }, // t3
+      { title: 'in_progress dep', status: 'in_progress' }, // t4
+      { title: 'blocked dep', status: 'blocked' }, // t5
+      { title: 'waiting task', status: 'pending', dependsOn: ['t1', 't2', 't3', 't4', 't5'] }, // t6
+      { title: 'ready task', status: 'pending' }, // t7
+    ],
+  })
+  const hold = await delegation.dispatchRole(parent, 'scout', { prompt: 'hold the only slot' })
+  assert.equal(hold.isError, false, JSON.stringify(hold.error ?? {}))
+  const subagentCountBefore = (await store.listSubagentsByParent(parent.id)).length
+  const agyCountBefore = (await store.listAgyRunsByParent(parent.id)).length
+  const todoBefore = await store.getTodoList(parent.id)
+
+  const roleCalls = [
+    ['scout', { prompt: 'scout gate' }],
+    ['design', { prompt: 'design gate' }],
+    ['dev', { prompt: 'dev gate' }],
+    ['review', { stage: 'dev', prompt: 'review gate' }],
+    ['research', { prompt: 'research gate' }],
+  ]
+  for (const [role, args] of roleCalls) {
+    const res = await delegation.dispatchRole(parent, role, { ...args, todoId: 't6' })
+    assert.equal(res.isError, true, `${role} with explicit todoId must be gated`)
+    assert.equal(res.error.info.code, 'DEPENDENCY_NOT_SATISFIED', `${role} must fail the dependency gate before CONCURRENCY_LIMIT_REACHED`)
+  }
+  // Each non-terminal dependency status independently blocks the dispatch.
+  for (const depId of ['t3', 't4', 't5']) {
+    await delegation.handleTodo(parent, { op: 'update', id: 't6', dependsOn: [depId] })
+    const res = await delegation.dispatchRole(parent, 'scout', { prompt: `dep ${depId}`, todoId: 't6' })
+    assert.equal(res.isError, true)
+    assert.equal(res.error.info.code, 'DEPENDENCY_NOT_SATISFIED', `dependency ${depId} must be reported as unsatisfied`)
+  }
+  await delegation.handleTodo(parent, { op: 'update', id: 't6', dependsOn: ['t1', 't2', 't3', 't4', 't5'] })
+  assert.equal((await store.listSubagentsByParent(parent.id)).length, subagentCountBefore, 'blocked dispatches must not create subagent records')
+  assert.equal((await store.listAgyRunsByParent(parent.id)).length, agyCountBefore, 'blocked dispatches must not create agy records')
+  const todoAfter = await store.getTodoList(parent.id)
+  assert.deepEqual(todoAfter.items.map(i => [i.id, i.status]), todoBefore.items.map(i => [i.id, i.status]), 'blocked dispatches must not mutate todo status')
+  assert.equal(store.activeHandles.size, 1, 'blocked dispatches must not take a slot')
+
+  // Satisfy the pending/in_progress/blocked deps -> ready.
+  await settleDsh(store, hold.value.childId, resolvers)
+  await delegation.handleTodo(parent, {
+    op: 'update',
+    updates: [
+      { id: 't3', status: 'done' },
+      { id: 't4', status: 'skipped' },
+      { id: 't5', status: 'done' },
+    ],
+  })
+  const ready = await delegation.dispatchRole(parent, 'design', { prompt: 'ready dispatch', todoId: 't6' })
+  assert.equal(ready.isError, false, JSON.stringify(ready.error ?? {}))
+  await settleDsh(store, ready.value.childId, resolvers)
+
+  // No todo list or unknown todoId is a no-op.
+  const noTodoParent = makeAgentIn('sess-g2-notodo', wsDir)
+  const noList = await delegation.dispatchRole(noTodoParent, 'scout', { prompt: 'no list', todoId: 't1' })
+  assert.equal(noList.isError, false, JSON.stringify(noList.error ?? {}))
+  await settleDsh(store, noList.value.childId, resolvers)
+  const unknownId = await delegation.dispatchRole(parent, 'scout', { prompt: 'unknown todo id', todoId: 't99' })
+  assert.equal(unknownId.isError, false, JSON.stringify(unknownId.error ?? {}))
+  await settleDsh(store, unknownId.value.childId, resolvers)
+
+  // B. Parallel dev shards with mutually exclusive writeSets sharing one ready todoId both pass.
+  const parallelHarness = makeHarness({ subagents: makeResolvers().subagents, maxActiveShards: 2 })
+  const parallelParent = makeAgentIn('sess-g2-parallel', wsDir)
+  await parallelHarness.delegation.handleTodo(parallelParent, {
+    op: 'init',
+    items: [{ title: 'ready shared todoId', status: 'pending' }],
+  })
+  const devA = await parallelHarness.delegation.dispatchRole(parallelParent, 'dev', {
+    prompt: 'shard A', writeSet: ['src/a.js'], todoId: 't1',
+  })
+  assert.equal(devA.isError, false, JSON.stringify(devA.error ?? {}))
+  const devB = await parallelHarness.delegation.dispatchRole(parallelParent, 'dev', {
+    prompt: 'shard B', writeSet: ['src/b.js'], todoId: 't1',
+  })
+  assert.equal(devB.isError, false, JSON.stringify(devB.error ?? {}))
+  assert.notEqual(devB.error?.info?.code, 'DEPENDENCY_NOT_SATISFIED')
+
+  // C. Dangling dependency in a persisted legacy todo record -> DEPENDENCY_NOT_SATISFIED.
+  const danglingStorage = createMemoryStorage()
+  danglingStorage.map.set('todo-sess-g2-dangling', {
+    sessionId: 'sess-g2-dangling',
+    version: 1,
+    nextSeq: 3,
+    createdAt: 1,
+    updatedAt: 1,
+    items: [
+      { id: 't1', title: 'dangling dep', status: 'pending', dependsOn: ['t-missing'], createdAt: 1, updatedAt: 1 },
+      { id: 't2', title: 'normal deps', status: 'pending', dependsOn: ['t1'], createdAt: 1, updatedAt: 1 },
+    ],
+  })
+  const danglingHarness = makeHarness({ storage: danglingStorage, subagents: makeResolvers().subagents })
+  const danglingParent = makeAgentIn('sess-g2-dangling', wsDir)
+  const danglingRes = await danglingHarness.delegation.dispatchRole(danglingParent, 'scout', { prompt: 'dangling', todoId: 't1' })
+  assert.equal(danglingRes.isError, true)
+  assert.equal(danglingRes.error.info.code, 'DEPENDENCY_NOT_SATISFIED')
+  const blockedByPendingDep = await danglingHarness.delegation.dispatchRole(danglingParent, 'scout', { prompt: 'pending dep', todoId: 't2' })
+  assert.equal(blockedByPendingDep.isError, true)
+  assert.equal(blockedByPendingDep.error.info.code, 'DEPENDENCY_NOT_SATISFIED')
+
+  // D. Upstream unresolved decision / writeSet violation map to their own codes.
+  const upstreamHarness = makeHarness({ subagents: makeResolvers().subagents })
+  const upstreamParent = makeAgentIn('sess-g2-upstream', wsDir)
+  await upstreamHarness.delegation.handleTodo(upstreamParent, {
+    op: 'init',
+    items: [
+      { title: 'upstream unresolved', status: 'pending' }, // t1
+      { title: 'upstream violation', status: 'pending' }, // t2
+      { title: 'downstream unresolved', status: 'pending', dependsOn: ['t1'] }, // t3
+      { title: 'downstream violation', status: 'pending', dependsOn: ['t2'] }, // t4
+    ],
+  })
+  await upstreamHarness.store.reserveAgyRun({
+    runId: 'agy-g2-unresolved',
+    parentSessionId: upstreamParent.id,
+    role: 'design',
+    model: 'm',
+    todoId: 't1',
+    createdAt: 1000,
+  })
+  await upstreamHarness.store.updateAgyRun('agy-g2-unresolved', {
+    status: 'completed',
+    endedAt: 1000,
+    blockedQuestions: [{ question: '未裁决？' }],
+  })
+  await upstreamHarness.store.reserveAgyRun({
+    runId: 'agy-g2-violation',
+    parentSessionId: upstreamParent.id,
+    role: 'dev',
+    model: 'm',
+    todoId: 't2',
+    createdAt: 2000,
+  })
+  await upstreamHarness.store.updateAgyRun('agy-g2-violation', {
+    status: 'completed',
+    endedAt: 2000,
+    writeSetViolation: { detectedAt: 2000, paths: ['src/out.js'], totalCount: 1, sensitiveCount: 0, truncated: false },
+  })
+  const upstreamUnresolved = await upstreamHarness.delegation.dispatchRole(upstreamParent, 'scout', { prompt: 'down1', todoId: 't3' })
+  assert.equal(upstreamUnresolved.isError, true)
+  assert.equal(upstreamUnresolved.error.info.code, 'UNRESOLVED_DECISIONS')
+  const upstreamViolation = await upstreamHarness.delegation.dispatchRole(upstreamParent, 'scout', { prompt: 'down2', todoId: 't4' })
+  assert.equal(upstreamViolation.isError, true)
+  assert.equal(upstreamViolation.error.info.code, 'WRITESET_VIOLATION')
+
+  // E. send_message (agy handleAgyContinue + DSH reserveDshSendMessage/cold
+  //    resume) never applies the G2 dependency gate.
+  const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
+  const agyClients = []
+  const resumeHarness = makeHarness({
+    subagents: makeResolvers().subagents,
+    maxActiveShards: 3,
+    agyClientFactory: () => {
+      const client = createFakeAgyClient()
+      agyClients.push(client)
+      return client
+    },
+    config: normalizeEasyDevConfig({
+      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => resumeHarness.delegation.abortAgyRuns())
+  const resumeParent = makeAgentIn('sess-g2-resume', wsDir)
+  await resumeHarness.delegation.handleTodo(resumeParent, {
+    op: 'init',
+    items: [
+      { title: 'agy continue target', status: 'pending' }, // t1
+      { title: 'unsatisfied dep', status: 'pending' }, // t2
+      { title: 'dsh continue target', status: 'pending' }, // t3
+    ],
+  })
+  const agyRun = await resumeHarness.delegation.dispatchRole(resumeParent, 'design', { prompt: 'agy design', todoId: 't1' })
+  assert.equal(agyRun.isError, false, JSON.stringify(agyRun.error ?? {}))
+  agyClients[0].finish('{"summary":"round1","recommendation":"ok"}')
+  await resumeHarness.delegation.handleAgyWait(resumeParent, { runId: agyRun.value.runId })
+  await resumeHarness.delegation.handleTodo(resumeParent, { op: 'update', id: 't1', dependsOn: ['t2'] })
+  const middleware = createUnifiedControlMiddleware({ delegation: resumeHarness.delegation })
+  const agyContinueRes = await middleware(
+    { name: 'send_message', arguments: { agent: agyRun.value.runId, message: '继续收敛' }, agent: resumeParent },
+    async () => ({ isError: false, value: { messageId: 'unexpected-agy-fallthrough' } }),
+  )
+  assert.equal(agyContinueRes.isError, false, JSON.stringify(agyContinueRes.error ?? {}))
+  assert.equal(agyClients.length, 2, 'agy send_message must start a follow-up round despite unsatisfied deps')
+  agyClients[1].finish('{"summary":"converged","recommendation":"ok"}')
+  await resumeHarness.delegation.handleAgyWait(resumeParent, { runId: agyContinueRes.value.messageId })
+
+  const resumeResolvers = new Map()
+  const resumeSubagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resumeResolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const dshHarness = makeHarness({ subagents: resumeSubagents, maxActiveShards: 2 })
+  const dshParent = makeAgentIn('sess-g2-dsh-resume', wsDir)
+  await dshHarness.delegation.handleTodo(dshParent, {
+    op: 'init',
+    items: [
+      { title: 'dsh continue target', status: 'pending' }, // t1
+      { title: 'dsh unsatisfied dep', status: 'pending' }, // t2
+    ],
+  })
+  const dshRun = await dshHarness.delegation.dispatchRole(dshParent, 'dev', {
+    prompt: 'dsh dev', name: 'dev-g2', writeSet: ['src/dsh.js'], todoId: 't1',
+  })
+  assert.equal(dshRun.isError, false, JSON.stringify(dshRun.error ?? {}))
+  await settleDsh(dshHarness.store, dshRun.value.childId, resumeResolvers)
+  await dshHarness.delegation.handleTodo(dshParent, { op: 'update', id: 't1', dependsOn: ['t2'] })
+  const dshMiddleware = createUnifiedControlMiddleware({ delegation: dshHarness.delegation })
+  let nextCalls = 0
+  const dshSendRes = await dshMiddleware(
+    { name: 'send_message', arguments: { agent: 'dev-g2', message: 'cold resume' }, agent: dshParent },
+    async () => {
+      nextCalls++
+      await dshHarness.delegation.onSubagentStart({ childId: dshRun.value.childId, parentSessionId: dshParent.id })
+      return { isError: false, value: { messageId: 'msg-dsh-1' } }
+    },
+  )
+  assert.equal(dshSendRes.isError, false, JSON.stringify(dshSendRes.error ?? {}))
+  assert.equal(nextCalls, 1, 'DSH send_message cold resume must not be blocked by G2')
+  assert.equal((await dshHarness.store.getSubagent(dshRun.value.childId)).status, 'active')
+  await dshHarness.delegation.onSubagentEnd({ childId: dshRun.value.childId, stopReason: 'completed' })
+  assert.equal((await dshHarness.store.getSubagent(dshRun.value.childId)).status, 'completed')
 })

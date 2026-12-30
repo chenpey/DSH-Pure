@@ -14,11 +14,12 @@
 
 - **权限策略**：Host 强制钉死 ACP `mode: 'default'`，由 `session/request_permission` 回调裁决：
   - 只读角色：拒绝 `edit`/`delete`/`move`；`execute` 始终仅放行 `plugin/guard/readonly-shell.js` 可证明只读（含 `rg --files`、常用 `git` 只读查看参数及尾部字面 `2>/dev/null`）且通过 `commandCheck` 的命令（macOS 下另叠加 `sandbox-exec` OS 只读沙箱作为写操作纵深防御）；
-  - `dev`（`workspace-write`）：编辑须落在 `cwd` 内（`/tmp` 等 `cwd` 之外路径一律拒绝）且（给定时）命中 `writeSet`（硬拦截精确文件与目录子树，含声明目录下的新建文件；写集契约见 [roles.md#开发角色](roles.md#开发角色)），命令经 `commandCheck` 审核；
+  - `dev`（`workspace-write`）：编辑须落在 `cwd` 内（`/tmp` 等 `cwd` 之外路径一律拒绝）且（给定时）命中 `writeSet`（硬拦截精确文件与目录子树，含声明目录下的新建文件；写集契约见 [roles.md#开发角色](roles.md#开发角色)），命令经 `commandCheck` 审核；`execute` 命令写入不在权限回调内逐路径拦截，由 G3 在结算时以加固只读 git 事后硬核对 `writeSet` 越界（见下方「写集越界事后核对」）；
   - `read`/`search` 允许工作区及内置技能只读目录（`PACKAGE_ROOT/skills/`）；`fetch` 仅对 `research` 角色放行，其余角色连同工作区外路径、`BypassSandbox` 与未知工具一律拒绝。
   - **材料落盘边界**：交给 `agy` 只读角色（`design`/`review`/`review*`/`scout`/`research`）的材料必须落在工作区内（如 `scratch/<task-id>/`，交付前清理或 `.gitignore` 忽略）；`read`/`search` 白名单 = `cwd` 内 + 内置只读技能目录（`PACKAGE_ROOT/skills/`）+ 本次审查由宿主放行的 spill diff 补丁（`extraReadRoots`，唯一无需主代理搬入工作区的例外）；工作区外路径（`/tmp`、`$TMPDIR` 其它目录等）会被 `read` 权限拒绝（`path_outside_workspace`）并**立即终止本轮且不可续聊**（空文本结算为 `AGY_TOOL_DENIED`，`isHandleResumable` 为 false，只能新起分片）。
 - **简报与降级**：派发 `review`/`design` 时在 brief 直接附变更文件列表与 `git diff --stat`（或精简 diff），减少只读角色用 shell 探路。`agy` CLI 不可用时按 [能力降级](workspace.md#能力降级与审查包) 处置或改配 DSH provider / `'inherit'`。**涉密或禁外发仓禁配 `agy`**。
-- **规格与并发**：`delegate_dev` / `delegate_review` 可传 `specRef`（`delegate_dev` 另支持 `writeSet`），Host 在 brief 头部注入约束；`agy` 角色在派发边界前置校验 `specRef` 须位于当前工作区内（工作区外路径直接返回 `INVALID_ARGS`，避免运行中途 `AGY_TOOL_DENIED`）。`agy` 与 DSH 子代理共享 `workflow.maxActiveShards` 在途硬上限，退避遵 [parallel.md](parallel.md#并行执行)。
+- **规格与并发**：`delegate_dev` / `delegate_review` 可传 `specRef`（`delegate_dev` 另支持 `writeSet`），Host 在 brief 头部注入约束；`agy` 角色在派发边界前置校验 `specRef` 须位于当前工作区内（工作区外路径直接返回 `INVALID_ARGS`，避免运行中途 `AGY_TOOL_DENIED`）。`delegate_dev(specRef)` 另过 G4 指纹门禁：本会话设计审须已 `approved` 且磁盘 `sha256` 一致，否则返回 `SPEC_NOT_APPROVED` / `SPEC_MODIFIED_AFTER_REVIEW`（文件缺失/目录/超 2 MiB `SPEC_FILE_UNREADABLE`，敏感路径 `SENSITIVE_PATH`）；`delegate_review(stage: "design", specRef)` 仅 `status: "completed"`、`structured.ok === true`、`structured.shape?.ok === true`、`structured.value.verdict === "approve"` 且 `blockedQuestions` 为空才写 `approved` 指纹，`revise`/`block`/残缺 JSON/审中改写或删除文件记 `rejected`（`modified_during_review`）阻断 `delegate_dev(specRef)`。`agy` 与 DSH 子代理共享 `workflow.maxActiveShards` 在途硬上限，退避遵 [parallel.md](parallel.md#并行执行)。
+- **写集越界事后核对（G3）**：`dev`（`writeSet` 非空）结算时 Host 在 `settle()` 终态发布前以加固只读 git 比对子代理发起的净变更，越出 `writeSet` 即向 `agy-` 记录写入 `writeSetViolation`（`{ detectedAt, paths, totalCount, sensitiveCount, truncated, headChanged? }`；敏感路径只计 `sensitiveCount`、脱敏失败 fail-closed 零路径泄露；非 git/命令失败 fail-open；既有未变脏文件与并发兄弟 dev 写集不误报），并从终态移除 `nextRequiredStep`。关联 `todoId` 且越界未核销时阻断标 `done`、同 `todoId` 的 `delegate_review(stage: "dev")` 与下游派发（`WRITESET_VIOLATION`）；无 `todoId` 仅持久化标记 + 提示，不硬锁 review。主代理核查 `git diff` 回滚/确认后，以 `easydev_todo(op: "update")` 的 `decision` 留痕核销解锁。
 
 ## 等待、取消与追问
 
@@ -35,13 +36,13 @@
 - 终态含 `status`（`completed`/`failed`/`canceled`/`timed_out`）、`text`、`warnings` 与容错提取的 `structured: { ok, value?, error? }`（`ok` 仅代表 JSON 解析成功）。
 - **两级截断与落盘**：终态超 **16 KiB** 时标 `truncated: true`：① 若 `structured.ok === true`，先置空重复的 `text` 完整保留 `structured.value`；② 仍超预算或非结构化时省略 `structured`、截断 `text` 并将完整内容落盘返回 `overflowPath` 与 `overflowBytes`——**主代理必须用内置 `read` 分段读取 `overflowPath` 拿完整输出，严禁凭截断前缀拼凑规格**。
 - **空输出与自动恢复**：`completed` 但 `text` 为空时改判 `status: 'failed'`（`AGY_TOOL_DENIED` 或 `AGY_EMPTY_OUTPUT`，附 `lastDenied` 与 `warnings`）。首轮因只读 shell 白名单摩擦触发 `AGY_TOOL_DENIED` 且未超时时，Host 自动在同会话发起最多 2 次纠偏续轮（恢复成功标 `autoRecovered: true`；越界/写操作/`BypassSandbox`/高危命令不重试）。
-- **后置提醒**：`design` 终态仅在 `status === 'completed'` 时附 `nextRequiredStep: 'delegate_review(stage:"design")'`；`dev` 终态无条件附 `nextRequiredStep: 'delegate_review(stage:"dev")'`。
+- **后置提醒**：`design` 终态仅在 `status === 'completed'` 时附 `nextRequiredStep: 'delegate_review(stage:"design")'`；`dev` 终态附 `nextRequiredStep: 'delegate_review(stage:"dev")'`（G3 检出 `writeSet` 越界时移除，见 [权限与执行边界](#权限与执行边界)）。
 
 ## 产物映射与审查对接
 
 - **`design` 落盘**：按 [设计产物](design.md#设计产物) 从 `structured.value` 落 `design.md`（首行 `版本: vN｜冻结时间: <时间>`）：先核必填字段齐全且 `open_questions` 已裁决清零，顶部落《冻结施工规格》（`title`、`summary`、`recommendation`、`non_goals`、`validation_boundary`、`change_manifest`、`design`、`test_plan`、`decisions`、`risks`、`references`），`alternatives` 沉入文末 `## 附录：已排除备选方案（施工忽略，严禁实现）`；缺必填节不代写。
 - **`review` 映射**：审查模板运行时通过 `{{REVIEW_BAR}}` 注入 [审查标准](review-bar.md) 原文，主代理只落盘不改写：
-  - `verdict` → 结论（`verdict: "approve"` 且 `summary` 以 `[条件放行]` 起头时按确定性局部 `P2` 条件放行原地修验直交，免开二审）；
+  - `verdict` → 结论（`verdict: "approve"` 且 `summary` 以 `[条件放行]` 起头时按确定性局部 `P2` 条件放行原地修验直交，免开二审）；设计审（`stage: "design"` 带 `specRef`）另有 G4 过审联动：仅 `status: "completed"`、`verdict: "approve"`、`findings`/`unknowns` 等 schema 齐全（`structured.shape?.ok === true`）且无 `blockedQuestions` 才记 `approved` 指纹，供 `delegate_dev(specRef)` 放行，其余写 `rejected` 并保持阻断；升版或条件放行补丁后对原审 `send_message` 续审，Host 在新轮按当前磁盘重算 `sha256` 刷新指纹（`extra` 透传），通过即放行；
   - `findings` → `confidence: "high"` 确定发现（附 `reachability`/`e2eImpact`；P3 默认静默，仅 `specScope: "out-of-spec"`、brief 显式要求建议/精简或设计阶段反膨胀例外时保留；精简模式按 `category: "simplification"` 末行汇总 `精简：约可净减 N 行`）；
   - `unknowns` → 潜在 P0/P1 待验证风险（≤2 条）；`coverage` → 覆盖账；
   - 带 `specRef` 且 `out-of-spec` 发现 `N > 0` 时终态附 `outOfSpecCount` 与 `outOfSpecNotice`。

@@ -31,11 +31,15 @@ export const MAX_TODO_ITEMS = 50
 export const MAX_TODO_DEPENDS_ON = TODO_DEPENDS_ON_MAX_ITEMS
 export const MAX_TODO_TITLE_CHARS = 240
 export const MAX_TODO_NOTE_CHARS = 500
+export const DECISION_SOURCES = Object.freeze(['user', 'parent', 'default'])
+export const MAX_DECISION_SUMMARY_CHARS = 500
 export const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000
 
 const FAILED_RUN_STATUSES = new Set(['failed', 'timed_out', 'interrupted'])
 const ACTIVE_RUN_STATUSES = new Set(['running', 'starting'])
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu
+const DECISION_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/gu
+const DECISION_RE = /^(user|parent|default)\s*[:：]\s*(.+)$/u
 
 let cachedRedactionPack
 function defaultSanitizeText(text) {
@@ -65,6 +69,30 @@ function normalizeNote(raw) {
     return { ok: false, reason: `任务 note 不能超过 ${MAX_TODO_NOTE_CHARS} 字符` }
   }
   return { ok: true, provided: true, value: cleaned }
+}
+
+/**
+ * Parse an optional `decision` argument on the tool boundary:
+ * `"user|parent|default: <summary>"`. Control characters are stripped, the
+ * summary must be 1..500 chars, and it is redacted via `safeText` before it
+ * can ever be persisted.
+ */
+export function normalizeDecision(raw, safeText) {
+  if (raw === undefined) return { ok: true, provided: false, value: null }
+  if (typeof raw !== 'string') {
+    return { ok: false, reason: 'decision 必须是 "user|parent|default: <摘要>" 字符串' }
+  }
+  const cleaned = raw.replace(DECISION_CONTROL_RE, ' ').trim()
+  const match = DECISION_RE.exec(cleaned)
+  if (!match) {
+    return { ok: false, reason: 'decision 必须匹配 "user|parent|default: <摘要>" 格式（来源仅允许 user / parent / default）' }
+  }
+  const summary = match[2].trim()
+  if (summary.length === 0 || summary.length > MAX_DECISION_SUMMARY_CHARS) {
+    return { ok: false, reason: `decision 摘要必须为 1..${MAX_DECISION_SUMMARY_CHARS} 字符` }
+  }
+  const redacted = typeof safeText === 'function' ? safeText(summary) : defaultSanitizeText(summary)
+  return { ok: true, provided: true, value: { source: match[1], summary: redacted } }
 }
 
 function normalizeStatus(raw, defaultValue = null) {
@@ -238,6 +266,53 @@ function summarizeItems(items) {
   return summary
 }
 
+/**
+ * Latest completed run carrying unresolved `blockedQuestions` for an item.
+ *
+ * `runs` is canonicalized to `createdAt asc, id asc` with `aborted` filtered
+ * out; the latest `completed` run decides, so later `running`/`starting`/
+ * `failed`/`timed_out`/`interrupted` rounds never mask an earlier unresolved
+ * completed round, while a newer clean `completed` round converges it.
+ */
+export function getUnresolvedDecisionRun(item, runs) {
+  if (item?.status === 'skipped') return null
+  if (!Array.isArray(runs) || runs.length === 0) return null
+  const sorted = runs
+    .filter(run => run.status !== 'aborted')
+    .sort((a, b) => {
+      const diff = (a.createdAt ?? 0) - (b.createdAt ?? 0)
+      if (diff !== 0) return diff
+      return String(a.id ?? '').localeCompare(String(b.id ?? ''))
+    })
+  let latestCompletedRun = null
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    if (sorted[i].status === 'completed') {
+      latestCompletedRun = sorted[i]
+      break
+    }
+  }
+  if (!latestCompletedRun) return null
+  if ((latestCompletedRun.blockedQuestionCount ?? 0) <= 0) return null
+  if (item?.decision?.runId === latestCompletedRun.id) return null
+  return latestCompletedRun
+}
+
+/**
+ * Non-aborted dev runs carrying a `writeSetViolation` that has not been
+ * resolved by a later `decision` (`run.endedAt ?? run.createdAt` must be
+ * strictly newer than `item.decision.resolvedAt`).
+ */
+export function getUnresolvedWriteSetViolationRuns(item, runs) {
+  if (!Array.isArray(runs) || runs.length === 0) return []
+  const resolvedAt = item?.decision?.resolvedAt ?? -1
+  return runs.filter(run => (
+    run.role === 'dev'
+    && run.status !== 'aborted'
+    && Boolean(run.writeSetViolation)
+    && (run.endedAt ?? run.createdAt ?? 0) > resolvedAt
+  ))
+}
+
 function isFailedRunSuperseded(failedRun, runs) {
   // Parallel `dev` shards share a todoId and role, so a sibling dev shard's
   // completion must never mask another shard's failure until the lead accepts
@@ -265,10 +340,10 @@ function deriveDisplayState(item, runs) {
   ))
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const latestRunStatus = latestRun ? latestRun.status : null
-  // shortcut: done 项上的未裁决问题只经 items[].runs[] 计数可见，待 P2 裁决生命周期落地后改为验收门控。
   const decisionEligible = item.status !== 'done' && item.status !== 'skipped' && item.status !== 'blocked'
-  const unresolvedDecisionCount = decisionEligible && latestRunStatus === 'completed'
-    ? (latestRun.blockedQuestionCount ?? 0)
+  const unresolvedDecisionRun = getUnresolvedDecisionRun(item, runs)
+  const unresolvedDecisionCount = decisionEligible && unresolvedDecisionRun
+    ? (unresolvedDecisionRun.blockedQuestionCount ?? 0)
     : 0
 
   let displayState
@@ -276,7 +351,7 @@ function deriveDisplayState(item, runs) {
   else if (item.status === 'skipped') displayState = 'skipped'
   else if (item.status === 'blocked') displayState = 'blocked'
   else if (activeRunCount > 0) displayState = 'running'
-  else if (latestRunStatus === 'completed' && unresolvedDecisionCount > 0) displayState = 'needs_decision'
+  else if (unresolvedDecisionRun) displayState = 'needs_decision'
   else if (latestRunStatus === 'completed') displayState = 'awaiting_review'
   else if (latestRunStatus !== null && FAILED_RUN_STATUSES.has(latestRunStatus)) displayState = 'shard_failed'
   else if (item.status === 'in_progress') displayState = 'in_progress'
@@ -313,6 +388,107 @@ export function createTodoManager({
   const resolveTodoCwd = agent => {
     const resolved = resolveWorkspaceCwd(agent, undefined)
     return resolved.ok ? resolved.cwd : process.cwd()
+  }
+
+  /**
+   * Project stored subagent/agy records into per-todo run views. Shared by
+   * `getSnapshot` and the write/dispatch gates so both see identical run
+   * predicates (`blockedQuestionCount` / `writeSetViolation` / status).
+   */
+  const buildRunsByTodoId = (sessionId, subagents, agyRuns) => {
+    const activeDshIds = getActiveDshIds() ?? new Set()
+    const startingDshIds = getStartingDshIds() ?? new Set()
+    const activeAgyMap = getActiveAgyHandles(sessionId) ?? new Map()
+    const runsByTodoId = new Map()
+    const pushRun = (todoId, run) => {
+      let list = runsByTodoId.get(todoId)
+      if (!list) {
+        list = []
+        runsByTodoId.set(todoId, list)
+      }
+      list.push(run)
+    }
+
+    for (const rec of (subagents ?? [])) {
+      if (!rec || rec.status === 'aborted') continue
+      if (typeof rec.todoId !== 'string' || rec.todoId.trim() === '') continue
+      const todoId = rec.todoId.trim()
+      let status = rec.status
+      if (status === 'active') {
+        if (activeDshIds.has(rec.childId)) status = 'running'
+        else if (startingDshIds.has(rec.childId)) status = 'starting'
+        else status = 'interrupted'
+      }
+      const createdAt = Number.isFinite(rec.createdAt) ? rec.createdAt : null
+      const endedAt = ACTIVE_RUN_STATUSES.has(status) || status === 'interrupted'
+        ? null
+        : (Number.isFinite(rec.updatedAt) ? rec.updatedAt : null)
+      const errorCode = typeof rec.errorCode === 'string' && rec.errorCode !== ''
+        ? safeText(rec.errorCode)
+        : (typeof rec.stopReason === 'string' && rec.stopReason !== '' && rec.stopReason !== 'completed'
+            ? safeText(rec.stopReason)
+            : null)
+      pushRun(todoId, {
+        id: rec.childId,
+        provider: 'dsh_subagent',
+        role: rec.role ?? '',
+        status,
+        createdAt,
+        endedAt,
+        ...(errorCode ? { errorCode } : {}),
+        ...(rec.writeSetViolation ? { writeSetViolation: rec.writeSetViolation } : {}),
+      })
+    }
+
+    for (const rec of (agyRuns ?? [])) {
+      if (!rec || rec.status === 'aborted') continue
+      if (typeof rec.todoId !== 'string' || rec.todoId.trim() === '') continue
+      const todoId = rec.todoId.trim()
+      const live = activeAgyMap.get(rec.runId) ?? null
+      let status = rec.status
+      if (status === 'running') {
+        status = live ? 'running' : 'interrupted'
+      }
+      const createdAt = Number.isFinite(rec.createdAt) ? rec.createdAt : null
+      const endedAt = status === 'running' || status === 'interrupted'
+        ? null
+        : (Number.isFinite(rec.endedAt) ? rec.endedAt : null)
+      const errorCode = typeof rec.errorCode === 'string' && rec.errorCode !== ''
+        ? safeText(rec.errorCode)
+        : (typeof rec.stopReason === 'string' && rec.stopReason !== '' ? safeText(rec.stopReason) : null)
+      const blockedQuestionCount = Array.isArray(rec.blockedQuestions) ? rec.blockedQuestions.length : 0
+      pushRun(todoId, {
+        id: rec.runId,
+        provider: 'agy',
+        role: rec.role ?? '',
+        status,
+        ...(Number.isInteger(rec.round) && rec.round > 1 ? { round: rec.round } : {}),
+        createdAt,
+        endedAt,
+        ...(live ? { elapsedSec: live.elapsedSec, toolCallCount: live.toolCallCount } : {}),
+        ...(errorCode ? { errorCode } : {}),
+        ...(blockedQuestionCount > 0 ? { blockedQuestionCount } : {}),
+        ...(rec.writeSetViolation ? { writeSetViolation: rec.writeSetViolation } : {}),
+      })
+    }
+
+    for (const list of runsByTodoId.values()) {
+      list.sort((a, b) => {
+        const diff = (a.createdAt ?? 0) - (b.createdAt ?? 0)
+        if (diff !== 0) return diff
+        return String(a.id).localeCompare(String(b.id))
+      })
+    }
+    return runsByTodoId
+  }
+
+  const readSessionRuns = async sessionId => {
+    const store = getStore()
+    const [subagents, agyRuns] = await Promise.all([
+      store.listSubagentsByParent(sessionId),
+      store.listAgyRunsByParent(sessionId),
+    ])
+    return buildRunsByTodoId(sessionId, subagents, agyRuns)
   }
 
   const formatToolResponse = async (sessionId, record, cwd) => {
@@ -491,7 +667,7 @@ export function createTodoManager({
       const rawUpdates = Array.isArray(args.updates)
         ? args.updates
         : (args.id !== undefined
-            ? [{ id: args.id, status: args.status, title: args.title, note: args.note, writeSet: args.writeSet, dependsOn: args.dependsOn }]
+            ? [{ id: args.id, status: args.status, title: args.title, note: args.note, writeSet: args.writeSet, dependsOn: args.dependsOn, decision: args.decision }]
             : null)
       if (!Array.isArray(rawUpdates) || rawUpdates.length === 0 || rawUpdates.length > MAX_TODO_ITEMS) {
         return makeToolError('update 需要非空 updates 数组（或单条 id + 更新字段）', 'INVALID_ARGS')
@@ -547,10 +723,28 @@ export function createTodoManager({
           patch.hasDependsOn = true
           hasChange = true
         }
+        if (entry.decision !== undefined) {
+          const decision = normalizeDecision(entry.decision, safeText)
+          if (!decision.ok) return makeToolError(`updates[${i}]: ${decision.reason}`, 'INVALID_ARGS')
+          patch.decision = decision.value
+          hasChange = true
+        }
         if (!hasChange) {
-          return makeToolError(`updates[${i}] (${idRes.todoId}) 至少需要 status / title / note / writeSet / dependsOn 之一`, 'INVALID_ARGS')
+          return makeToolError(`updates[${i}] (${idRes.todoId}) 至少需要 status / title / note / writeSet / dependsOn / decision 之一`, 'INVALID_ARGS')
         }
         normalized.push(patch)
+      }
+      const gatePatches = normalized.filter(patch => patch.status === 'done' || patch.decision)
+      let runsByTodoId = null
+      if (gatePatches.length > 0) {
+        try {
+          runsByTodoId = await readSessionRuns(sessionId)
+        } catch (error) {
+          return makeToolError(
+            `读取会话运行记录失败：${error instanceof Error ? error.message : String(error)}`,
+            'STORAGE_ERROR',
+          )
+        }
       }
       try {
         const outcome = await store.mutateTodoList(sessionId, existing => {
@@ -566,6 +760,30 @@ export function createTodoManager({
               return {
                 write: false,
                 result: makeToolError(`未找到任务 id: ${patch.id}`, 'TODO_ITEM_NOT_FOUND'),
+              }
+            }
+          }
+          for (const patch of gatePatches) {
+            if (patch.status !== 'done' || patch.decision) continue
+            const item = byId.get(patch.id)
+            const runs = runsByTodoId.get(patch.id) ?? []
+            const effectiveItem = { ...item, status: patch.status }
+            if (getUnresolvedDecisionRun(effectiveItem, runs)) {
+              return {
+                write: false,
+                result: makeToolError(
+                  `任务 ${patch.id} 存在未裁决的 blockedQuestions，不能标记 done；请先用 easydev_todo(op:"update", decision:"user|parent|default: <摘要>") 留痕裁决，或先 send_message 续聊收敛。`,
+                  'UNRESOLVED_DECISIONS',
+                ),
+              }
+            }
+            if (getUnresolvedWriteSetViolationRuns(effectiveItem, runs).length > 0) {
+              return {
+                write: false,
+                result: makeToolError(
+                  `任务 ${patch.id} 存在未核销的写集越界（writeSetViolation），不能标记 done；请核对 git diff 并回滚/确认后用 easydev_todo(op:"update", decision:"parent: <摘要>") 核销。`,
+                  'WRITESET_VIOLATION',
+                ),
               }
             }
           }
@@ -591,6 +809,22 @@ export function createTodoManager({
             if (patch.hasDependsOn) {
               if (patch.dependsOn) next.dependsOn = patch.dependsOn
               else delete next.dependsOn
+            }
+            if (patch.decision) {
+              const runs = runsByTodoId.get(item.id) ?? []
+              const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+              const unresolvedRun = getUnresolvedDecisionRun(item, runs)
+              const violationRuns = getUnresolvedWriteSetViolationRuns(item, runs)
+              const runId = unresolvedRun?.id
+                ?? (violationRuns.length > 0 ? violationRuns[violationRuns.length - 1].id : null)
+                ?? latestRun?.id
+                ?? null
+              next.decision = {
+                runId,
+                source: patch.decision.source,
+                summary: patch.decision.summary,
+                resolvedAt: ts,
+              }
             }
             return next
           })
@@ -636,89 +870,8 @@ export function createTodoManager({
       store.listAgyRunsByParent(sessionId),
     ])
 
-    const activeDshIds = getActiveDshIds() ?? new Set()
-    const startingDshIds = getStartingDshIds() ?? new Set()
-    const activeAgyMap = getActiveAgyHandles(sessionId) ?? new Map()
     const nowMs = now()
-
-    const runsByTodoId = new Map()
-    const pushRun = (todoId, run) => {
-      let list = runsByTodoId.get(todoId)
-      if (!list) {
-        list = []
-        runsByTodoId.set(todoId, list)
-      }
-      list.push(run)
-    }
-
-    for (const rec of (subagents ?? [])) {
-      if (!rec || rec.status === 'aborted') continue
-      if (typeof rec.todoId !== 'string' || rec.todoId.trim() === '') continue
-      const todoId = rec.todoId.trim()
-      let status = rec.status
-      if (status === 'active') {
-        if (activeDshIds.has(rec.childId)) status = 'running'
-        else if (startingDshIds.has(rec.childId)) status = 'starting'
-        else status = 'interrupted'
-      }
-      const createdAt = Number.isFinite(rec.createdAt) ? rec.createdAt : null
-      const endedAt = ACTIVE_RUN_STATUSES.has(status) || status === 'interrupted'
-        ? null
-        : (Number.isFinite(rec.updatedAt) ? rec.updatedAt : null)
-      const errorCode = typeof rec.errorCode === 'string' && rec.errorCode !== ''
-        ? safeText(rec.errorCode)
-        : (typeof rec.stopReason === 'string' && rec.stopReason !== '' && rec.stopReason !== 'completed'
-            ? safeText(rec.stopReason)
-            : null)
-      pushRun(todoId, {
-        id: rec.childId,
-        provider: 'dsh_subagent',
-        role: rec.role ?? '',
-        status,
-        createdAt,
-        endedAt,
-        ...(errorCode ? { errorCode } : {}),
-      })
-    }
-
-    for (const rec of (agyRuns ?? [])) {
-      if (!rec || rec.status === 'aborted') continue
-      if (typeof rec.todoId !== 'string' || rec.todoId.trim() === '') continue
-      const todoId = rec.todoId.trim()
-      const live = activeAgyMap.get(rec.runId) ?? null
-      let status = rec.status
-      if (status === 'running') {
-        status = live ? 'running' : 'interrupted'
-      }
-      const createdAt = Number.isFinite(rec.createdAt) ? rec.createdAt : null
-      const endedAt = status === 'running' || status === 'interrupted'
-        ? null
-        : (Number.isFinite(rec.endedAt) ? rec.endedAt : null)
-      const errorCode = typeof rec.errorCode === 'string' && rec.errorCode !== ''
-        ? safeText(rec.errorCode)
-        : (typeof rec.stopReason === 'string' && rec.stopReason !== '' ? safeText(rec.stopReason) : null)
-      const blockedQuestionCount = Array.isArray(rec.blockedQuestions) ? rec.blockedQuestions.length : 0
-      pushRun(todoId, {
-        id: rec.runId,
-        provider: 'agy',
-        role: rec.role ?? '',
-        status,
-        ...(Number.isInteger(rec.round) && rec.round > 1 ? { round: rec.round } : {}),
-        createdAt,
-        endedAt,
-        ...(live ? { elapsedSec: live.elapsedSec, toolCallCount: live.toolCallCount } : {}),
-        ...(errorCode ? { errorCode } : {}),
-        ...(blockedQuestionCount > 0 ? { blockedQuestionCount } : {}),
-      })
-    }
-
-    for (const list of runsByTodoId.values()) {
-      list.sort((a, b) => {
-        const diff = (a.createdAt ?? 0) - (b.createdAt ?? 0)
-        if (diff !== 0) return diff
-        return String(a.id).localeCompare(String(b.id))
-      })
-    }
+    const runsByTodoId = buildRunsByTodoId(sessionId, subagents, agyRuns)
 
     const rawItems = Array.isArray(todoRecord?.items) ? todoRecord.items : []
     const items = rawItems.map(item => {
@@ -728,6 +881,7 @@ export function createTodoManager({
       const stale = item.status === 'in_progress'
         && activeRunCount === 0
         && (nowMs - refTime) >= staleThresholdMs
+      const hasWriteSetViolation = getUnresolvedWriteSetViolationRuns(item, runs).length > 0
       return {
         id: item.id,
         title: safeText(item.title ?? ''),
@@ -735,11 +889,13 @@ export function createTodoManager({
         ...(typeof item.note === 'string' && item.note !== '' ? { note: safeText(item.note) } : {}),
         ...(Array.isArray(item.writeSet) && item.writeSet.length > 0 ? { writeSet: item.writeSet } : {}),
         ...(Array.isArray(item.dependsOn) && item.dependsOn.length > 0 ? { dependsOn: item.dependsOn } : {}),
+        ...(item.decision ? { decision: item.decision } : {}),
         createdAt: item.createdAt ?? null,
         updatedAt: item.updatedAt ?? null,
         displayState,
         activeRunCount,
         hasFailedRuns,
+        hasWriteSetViolation,
         latestRunStatus,
         unresolvedDecisionCount,
         stale,
@@ -800,11 +956,13 @@ export function createTodoManager({
     if (open.length === 0) return null
     const needsDecision = []
     const awaitingReview = []
+    const writeSetViolations = []
     const shardFailed = []
     const staleItems = []
     const otherOpen = []
     for (const item of open) {
       if (item.displayState === 'needs_decision') needsDecision.push(item.id)
+      else if (item.hasWriteSetViolation) writeSetViolations.push(item.id)
       else if (item.displayState === 'awaiting_review') awaitingReview.push(item.id)
       else if (item.displayState === 'shard_failed') shardFailed.push(item.id)
       else if (item.stale) staleItems.push(item.id)
@@ -813,10 +971,103 @@ export function createTodoManager({
     const parts = []
     if (needsDecision.length > 0) parts.push(`待决策：${needsDecision.join(', ')}`)
     if (awaitingReview.length > 0) parts.push(`待验收：${awaitingReview.join(', ')}`)
+    if (writeSetViolations.length > 0) parts.push(`写集越界：${writeSetViolations.join(', ')}`)
     if (shardFailed.length > 0) parts.push(`分片失败：${shardFailed.join(', ')}`)
     if (staleItems.length > 0) parts.push(`可能未同步：${staleItems.join(', ')}`)
     if (otherOpen.length > 0) parts.push(`未完成：${otherOpen.join(', ')}`)
     return `[easydev_todo] 尚有 ${open.length}/${snap.items.length} 项未关闭（${parts.join('；')}）。验收通过或状态变化后请及时调用 easydev_todo(op:"update") 同步，交付前清零已完成项。`
+  }
+
+  /**
+   * Dispatch-time gate (G1/G2/G3) for any `delegate_*` call with an explicit
+   * `todoId`. Reads the session todo list at most once (a pre-read record can
+   * be reused via `options.todoRecord` to merge with dev writeSet inheritance)
+   * and validates `dependsOn` plus the item's own unresolved decisions /
+   * unverified writeSet violations.
+   * Returns `{ ok: true }` or `{ ok: false, code, reason }`.
+   */
+  const checkDispatchGates = async (sessionId, todoId, role, options = {}) => {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return { ok: true }
+    if (typeof todoId !== 'string' || todoId.trim() === '') return { ok: true }
+    const targetId = todoId.trim()
+    const store = getStore()
+    let todoRecord = options?.todoRecord
+    if (todoRecord === undefined) {
+      try {
+        todoRecord = await store.getTodoList(sessionId)
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'STORAGE_ERROR',
+          reason: `读取任务清单失败：${error instanceof Error ? error.message : String(error)}`,
+        }
+      }
+    }
+    const items = Array.isArray(todoRecord?.items) ? todoRecord.items : []
+    if (items.length === 0) return { ok: true }
+    const itemsById = new Map(items.map(item => [item.id, item]))
+    const item = itemsById.get(targetId)
+    if (!item) return { ok: true }
+
+    let runsByTodoId
+    try {
+      runsByTodoId = await readSessionRuns(sessionId)
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'STORAGE_ERROR',
+        reason: `读取会话运行记录失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+
+    const deps = Array.isArray(item.dependsOn) ? item.dependsOn : []
+    const unsatisfied = []
+    for (const depId of deps) {
+      const dep = itemsById.get(depId)
+      const depRuns = runsByTodoId.get(depId) ?? []
+      if (dep && getUnresolvedDecisionRun(dep, depRuns)) {
+        return {
+          ok: false,
+          code: 'UNRESOLVED_DECISIONS',
+          reason: `前置任务 ${depId} 存在未裁决的 blockedQuestions；请先用 easydev_todo(op:"update", id:"${depId}", decision:"parent: <摘要>") 留痕裁决后再派发。`,
+        }
+      }
+      if (dep && getUnresolvedWriteSetViolationRuns(dep, depRuns).length > 0) {
+        return {
+          ok: false,
+          code: 'WRITESET_VIOLATION',
+          reason: `前置任务 ${depId} 存在未核销的写集越界（writeSetViolation）；请核对 git diff 并用 easydev_todo(op:"update", id:"${depId}", decision:"parent: <摘要>") 核销后再派发。`,
+        }
+      }
+      if (!dep || (dep.status !== 'done' && dep.status !== 'skipped')) {
+        unsatisfied.push(`${depId}(${dep ? dep.status : 'missing'})`)
+      }
+    }
+    if (unsatisfied.length > 0) {
+      return {
+        ok: false,
+        code: 'DEPENDENCY_NOT_SATISFIED',
+        reason: `前置依赖未满足：${unsatisfied.join(', ')}（需为 done 或 skipped）；请先完成前置任务或将其标为 skipped 后再派发。`,
+      }
+    }
+
+    const itemRuns = runsByTodoId.get(targetId) ?? []
+    const unresolvedRun = getUnresolvedDecisionRun(item, itemRuns)
+    if (unresolvedRun && role !== unresolvedRun.role) {
+      return {
+        ok: false,
+        code: 'UNRESOLVED_DECISIONS',
+        reason: `任务 ${targetId} 存在未裁决的 blockedQuestions（角色 ${String(unresolvedRun.role)}），跨角色推进前需先留痕裁决。`,
+      }
+    }
+    if (role === 'review' && getUnresolvedWriteSetViolationRuns(item, itemRuns).length > 0) {
+      return {
+        ok: false,
+        code: 'WRITESET_VIOLATION',
+        reason: `任务 ${targetId} 存在未核销的写集越界（writeSetViolation），阻断同 todoId 的代码审查；请先核对并核销。`,
+      }
+    }
+    return { ok: true }
   }
 
   return {
@@ -824,5 +1075,6 @@ export function createTodoManager({
     getSnapshot,
     markInProgressIfPending,
     getSyncReminder,
+    checkDispatchGates,
   }
 }
