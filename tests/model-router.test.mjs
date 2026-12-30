@@ -14,6 +14,7 @@ import {
   matchTimeWindow,
   nextSwitchAt,
   parseHhMm,
+  QUOTA_RATE_LIMIT_RE,
   resolveRouting,
   ROUTING_TIME_ZONE,
 } from '../plugin/lib/model-router.js'
@@ -468,6 +469,20 @@ test('isFailoverError classifies quota/unavailability failures case-insensitivel
   for (const status of ['500', '502', '503', '504']) {
     assert.equal(isFailoverError(envelope(`upstream returned HTTP ${status}`)), true, `HTTP ${status}`)
   }
+  // Cloudflare/gateway 5xx (520-526), the bare `SERVER` settlement code and the
+  // 521 "connection was refused" prose belong to the failover class as well.
+  for (const message of [
+    'HTTP 521 Web server is down',
+    'HTTP 523 Origin is unreachable',
+    '523: {"code":null,"message":"Open Design: Cloudflare DNS resolved the origin address, but the origin server is not reachable. (HTTP 523, https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-523/)","param":null,"type":"api_error"}',
+    'upstream returned HTTP 520',
+    'upstream returned HTTP 525',
+    'dial tcp 10.0.0.1:443: connection refused',
+  ]) {
+    assert.equal(isFailoverError(envelope(message)), true, message)
+  }
+  assert.equal(isFailoverError({ code: 'SERVER', message: '' }), true, 'bare SERVER settlement code matches on its own line')
+  assert.equal(isFailoverError({ code: 'SERVER', message: 'upstream failed' }), true, 'SERVER code matches as a standalone line')
   assert.equal(isFailoverError(envelope('socket hang up (ECONNRESET)')), true)
   assert.equal(isFailoverError(envelope('connect ETIMEDOUT')), true)
   assert.equal(isFailoverError(envelope('request timeout after 1200s')), true)
@@ -498,11 +513,64 @@ test('isFailoverError classifies quota/unavailability failures case-insensitivel
   assert.equal(isFailoverError(envelope('failed', 'concurrency_limit_reached')), false, 'blacklist is case-insensitive too')
 
   // Unlisted failures default to no failover.
+  assert.equal(isFailoverError(envelope('gateway returned HTTP 501 Not Implemented')), false, '501 stays outside the 5xx failover class')
+  assert.equal(isFailoverError(envelope('gateway returned HTTP 505 HTTP Version Not Supported')), false, '505 stays outside the 5xx failover class')
+  assert.equal(isFailoverError(envelope('the server error in prose without code')), false, 'a prose "server" without a 5xx status never matches')
   assert.equal(isFailoverError(envelope('model returned malformed output')), false)
   assert.equal(isFailoverError(envelope('prompt rejected by policy')), false)
   assert.equal(isFailoverError(null), false)
   assert.equal(isFailoverError(undefined), false)
   assert.equal(isFailoverError(''), false)
+})
+
+test('isFailoverError classifies Open Design 400 [code=upstream_error] and the shared quota/rate-limit wording', () => {
+  const envelope = (message, code) => ({
+    isError: true,
+    content: [{ type: 'text', text: `Error: ${message}` }],
+    error: { message, info: { name: 'EasyDevDelegationError', ...(code ? { code } : {}) } },
+  })
+
+  // Open Design amr-link relay failures arrive as HTTP 400 [code=upstream_error]:
+  // a server-side transient, so the next candidate may survive it.
+  for (const message of [
+    '400 [code=upstream_error] The request could not be completed.',
+    '400: {"message":"[code=upstream_error]"}',
+  ]) {
+    assert.equal(isFailoverError(envelope(message)), true, message)
+  }
+  // Open Code Go / Open Design quota + rate-limit wording without a numeric 429.
+  for (const message of [
+    'GoUsageLimitError',
+    'FreeUsageLimitError: Monthly usage limit reached',
+    'Too Many Requests',
+    'concurrency limit reached',
+    'available balance',
+    'out of budget',
+    'insufficient balance',
+    'rate_limit_error',
+    'out of credits',
+    'balance depleted',
+  ]) {
+    assert.equal(isFailoverError(envelope(message)), true, message)
+  }
+  assert.equal(isFailoverError({ code: 'QUOTA', message: 'quota exhausted' }), true)
+
+  // `QUOTA_RATE_LIMIT_RE` is exported as a stateless shared rule (no `g` flag):
+  // repeated `.test` calls on the same string must keep returning true.
+  assert.equal(QUOTA_RATE_LIMIT_RE instanceof RegExp, true)
+  assert.equal(QUOTA_RATE_LIMIT_RE.global, false)
+  assert.equal(QUOTA_RATE_LIMIT_RE.test('GoUsageLimitError'), true)
+  assert.equal(QUOTA_RATE_LIMIT_RE.test('GoUsageLimitError'), true)
+
+  // Never fail over: a plain HTTP 400 (no [code=upstream_error]) and output/context
+  // limit wording that merely contains "limit exceeded".
+  assert.equal(isFailoverError(envelope('HTTP 400 invalid parameters')), false, 'plain HTTP 400 must stay a request-shape error')
+  assert.equal(isFailoverError(envelope('400: HTTP 400 invalid request body')), false)
+  assert.equal(isFailoverError(envelope('context window limit exceeded')), false, 'context window limit must not fail over')
+  assert.equal(isFailoverError(envelope('output token limit exceeded (max_tokens)')), false, 'max_tokens wording must not fail over')
+  // The blacklist still wins over the new white-list patterns.
+  assert.equal(isFailoverError(envelope('400 [code=upstream_error]', 'CONCURRENCY_LIMIT_REACHED')), false, 'blacklist beats [code=upstream_error]')
+  assert.equal(isFailoverError(envelope('GoUsageLimitError', 'WRITESET_CONFLICT')), false, 'blacklist beats quota wording')
 })
 
 test('route-breaker: parseRetryAfterMs parses seconds and clamps to [1s, 300s]', () => {
@@ -521,6 +589,53 @@ test('route-breaker: classifyFailoverTier distinguishes auth, rate_limit, and tr
   assert.equal(rl.retryAfterMs, 25_000)
   assert.equal(classifyFailoverTier({ message: 'HTTP 503 Service Unavailable' }).kind, 'transient')
   assert.equal(classifyFailoverTier({ code: 'AGY_TIMEOUT' }).kind, 'transient')
+})
+
+test('route-breaker: shared quota/rate-limit wording maps to rate_limit and a short Retry-After never shortens the async transient cooldown', () => {
+  for (const message of ['GoUsageLimitError', 'too many requests', 'usage limit reached', 'concurrency limit reached']) {
+    assert.equal(classifyFailoverTier({ message }).kind, 'rate_limit', message)
+  }
+
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'opencode-go', model: 'cand-a' }
+  const b = { backend: 'dsh', provider: 'opencode-go', model: 'cand-b' }
+  const c = { backend: 'dsh', provider: 'opencode-go', model: 'cand-c' }
+  const d = { backend: 'dsh', provider: 'opencode-go', model: 'cand-d' }
+  const e = { backend: 'dsh', provider: 'opencode-go', model: 'cand-e' }
+  const f = { backend: 'dsh', provider: 'opencode-go', model: 'cand-f' }
+
+  // 1. One quota/rate-limit failure opens the 60s cooldown immediately — no 2nd failure needed.
+  const single = breaker.recordFailure(a, { code: 'RATE_LIMIT', message: '429: Too Many Requests' })
+  assert.equal(single.cooldownMs, 60_000)
+  assert.equal(breaker.isCoolingDown(a), true, 'a single rate_limit failure must open the breaker')
+  const quota = breaker.recordFailure(b, { message: 'GoUsageLimitError: Monthly usage limit reached' })
+  assert.equal(quota.cooldownMs, 60_000)
+  assert.equal(breaker.isCoolingDown(b), true, 'GoUsageLimitError must land in the rate_limit tier, not transient')
+
+  // 2. A Retry-After hint is passed through and clamped to [1s, 300s].
+  const passThrough = breaker.recordFailure(c, { message: '429: Too Many Requests', retryAfterMs: 120_000 })
+  assert.equal(passThrough.cooldownMs, 120_000)
+  assert.equal(breaker.isCoolingDown(c, clock + 119_000), true, 'Retry-After: 120s keeps the model cooling at +119s')
+  assert.equal(breaker.isCoolingDown(c, clock + 121_000), false, 'the Retry-After cooldown ends after 120s')
+  clock += 121_000
+  const clamped = breaker.recordFailure(d, { message: '429: Too Many Requests', retryAfterMs: 999_999 })
+  assert.equal(clamped.cooldownMs, 300_000, 'a Retry-After above the ceiling is truncated to 300s')
+  assert.equal(breaker.isCoolingDown(d, clock + 120_000), true)
+  assert.equal(breaker.isCoolingDown(d, clock + 300_001), false)
+
+  // 3. Transient (2-failure async tier): a short Retry-After never shortens the 90s base,
+  //    while a longer one still extends it.
+  breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock, { asyncSettlement: true })
+  const shortTransient = breaker.recordFailure(e, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 1_000 }, clock, { asyncSettlement: true })
+  assert.equal(shortTransient.cooldownMs, 90_000, 'Retry-After: 1s must not shorten the 90s async transient cooldown')
+  assert.equal(breaker.isCoolingDown(e, clock + 89_000), true)
+  assert.equal(breaker.isCoolingDown(e, clock + 90_001), false)
+  breaker.recordFailure(f, { message: 'HTTP 503 Service Unavailable' }, clock, { asyncSettlement: true })
+  const longTransient = breaker.recordFailure(f, { message: 'HTTP 503 Service Unavailable', retryAfterMs: 150_000 }, clock, { asyncSettlement: true })
+  assert.equal(longTransient.cooldownMs, 150_000, 'a longer Retry-After extends the transient cooldown')
+  assert.equal(breaker.isCoolingDown(f, clock + 149_000), true)
+  assert.equal(breaker.isCoolingDown(f, clock + 150_001), false)
 })
 
 test('route-breaker: tiered cooldowns, half-open recovery, fail-open, and canAttempt veto', () => {

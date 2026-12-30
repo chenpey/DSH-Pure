@@ -38,15 +38,30 @@ import {
 
 const WRITE_TOOLS = new Set(['write', 'edit'])
 
-// Empty reply / PI_AI_ERROR is the one failure class the control plane offers a
-// bounded recovery for: `MAX_DSH_EMPTY_REPLY_RECOVERIES` is the number of
-// follow-up `send_message` rounds a single `subagent-*` record may consume.
+// Empty reply / PI_AI_ERROR and model-service/gateway `provider_transient`
+// failures are the two recoverable classes the control plane offers a bounded
+// recovery for: `MAX_DSH_EMPTY_REPLY_RECOVERIES` is the number of follow-up
+// `send_message` rounds a single `subagent-*` record may consume, SHARED by
+// both classes.
 export const MAX_DSH_EMPTY_REPLY_RECOVERIES = 1
 const EMPTY_REPLY_ERROR_CODES = new Set(['PI_AI_ERROR', 'EMPTY_REPLY'])
 // Shared by the message -> errorCode derivation and the `failureKind`
 // classification below so both always agree on what an empty reply looks like.
 const EMPTY_REPLY_MESSAGE_RE = /pi_ai_error|an empty reply|empty reply/iu
-// User cancels and turn/step limits are never vendor empty replies.
+// `provider_transient`: gateway 5xx (Cloudflare 520-526 included: 500/502/503/504
+// + 520-526, never 501/505), timeouts and transport drops. 4xx (401/403/400/404
+// and even 429) deliberately stay out of the recovery class — except the Open
+// Design relay error below.
+const PROVIDER_TRANSIENT_ERROR_CODES = new Set(['server', 'timeout', 'transport', 'stream_closed'])
+const PROVIDER_TRANSIENT_STATUS_RE = /^5(?:0[0234]|2[0-6])$/u
+const PROVIDER_TRANSIENT_MESSAGE_RE = /^(?:5(?:0[0234]|2[0-6]))\b|\bHTTP\s*5(?:0[0234]|2[0-6])\b/iu
+// Open Design's amr-link wraps relay/upstream failures as HTTP 400 with
+// `[code=upstream_error]`: a server-side transient, never a request-shape error.
+const UPSTREAM_RELAY_ERROR_RE = /\[code=upstream_error\]/iu
+// `errorCode` is the only free-form token echoed into the recovery notice, so
+// it is whitelisted here; the raw `errorMessage` never reaches the model.
+const SAFE_RECOVERY_CODE_RE = /^[A-Za-z0-9_-]{1,40}$/u
+// User cancels and turn/step limits are never recoverable provider failures.
 const NON_RECOVERABLE_DSH_STOP_REASONS = new Set(['aborted', 'interrupted', 'canceled', 'cancelled', 'user', 'max_turns', 'max_tokens'])
 // shortcut: 100 parent sessions x 20 notices, in-memory only; move to a
 // store-backed outbox only if one host process ever hosts more parents.
@@ -123,35 +138,72 @@ function extractDshFailureDetail(payload, rejectedError = null) {
     }
   }
   // Single trust boundary: `failureKind` is normalized here once and every
-  // downstream module trusts it verbatim.
+  // downstream module trusts it verbatim. `retryAfterMs` / `httpStatus` are
+  // persistence and backoff helpers of the same normalization.
   const stopLower = rawStop === undefined ? '' : rawStop.toLowerCase()
   const isEmptyReply = (errorCode !== null && EMPTY_REPLY_ERROR_CODES.has(errorCode))
     || (errorMessage !== '' && EMPTY_REPLY_MESSAGE_RE.test(errorMessage))
-  const failureKind = rawStop !== 'completed' && !NON_RECOVERABLE_DSH_STOP_REASONS.has(stopLower) && isEmptyReply
-    ? 'empty_reply'
+  const rawRetryAfter = payload?.providerRetryAfterMs ?? payload?.error?.providerRetryAfterMs
+  const retryAfterMs = typeof rawRetryAfter === 'number' && Number.isFinite(rawRetryAfter) && rawRetryAfter > 0
+    ? rawRetryAfter
     : null
-  return { stopReason: rawStop, errorCode, errorMessage, failureKind }
+  const rawStatus = payload?.status ?? payload?.error?.status ?? payload?.error?.info?.status
+  let httpStatus = Number.isInteger(rawStatus) ? rawStatus : null
+  if (httpStatus === null && errorMessage !== '') {
+    const matched = /^(5\d{2})\b/u.exec(errorMessage) ?? /\bHTTP\s*(5\d{2})\b/iu.exec(errorMessage)
+    if (matched) httpStatus = Number(matched[1])
+  }
+  const isProviderTransient = (errorCode !== null && PROVIDER_TRANSIENT_ERROR_CODES.has(errorCode.toLowerCase()))
+    || (httpStatus !== null && PROVIDER_TRANSIENT_STATUS_RE.test(String(httpStatus)))
+    || (errorMessage !== '' && PROVIDER_TRANSIENT_MESSAGE_RE.test(errorMessage))
+    || (errorMessage !== '' && UPSTREAM_RELAY_ERROR_RE.test(errorMessage))
+  const failureKind = rawStop === 'completed' || NON_RECOVERABLE_DSH_STOP_REASONS.has(stopLower)
+    ? null
+    : (isEmptyReply ? 'empty_reply' : (isProviderTransient ? 'provider_transient' : null))
+  return { stopReason: rawStop, errorCode, errorMessage, failureKind, retryAfterMs, httpStatus }
+}
+
+// Persisted only alongside a `provider_transient` failure: the backoff hint the
+// later recovery `send_message` reads back from the record.
+function transientRetryAfterField(detail) {
+  return detail.failureKind === 'provider_transient' && detail.retryAfterMs !== null
+    ? { retryAfterMs: detail.retryAfterMs }
+    : {}
 }
 
 /**
- * Role-split control-plane guidance for one empty-reply settlement. Only
- * normalized safe fields (`name`, `role`, `errorCode`, `recoveryAttempts`) may
- * appear here — the raw `errorMessage` is never echoed into the model content.
+ * Role-split control-plane guidance for one recoverable settlement
+ * (`empty_reply` / `provider_transient`). Only normalized safe fields (`name`,
+ * `role`, `errorCode`, `recoveryAttempts`, `failureKind`) may appear here — the
+ * raw `errorMessage` is never echoed into the model content.
  */
-function formatEmptyReplyNotice({ name, role, errorCode, recoveryAttempts }) {
-  const target = `DSH 子代理 ${name}（role=${role}）因模型空回复（${errorCode || 'EMPTY_REPLY'}）失败`
+function formatRecoveryNotice({ name, role, errorCode, recoveryAttempts, failureKind }) {
+  const transient = failureKind === 'provider_transient'
+  const label = typeof errorCode === 'string' && SAFE_RECOVERY_CODE_RE.test(errorCode)
+    ? errorCode
+    : (transient ? 'HTTP 5xx' : 'EMPTY_REPLY')
+  const target = transient
+    ? `DSH 子代理 ${name}（role=${role}）因模型服务/网关暂时故障（${label}，如 52x/超时）失败`
+    : `DSH 子代理 ${name}（role=${role}）因模型空回复（${label}）失败`
   const budget = `${recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}`
   if (recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES) {
+    // Both failure kinds share the same stop guidance; only the target wording differs.
+    const exhaustTarget = transient
+      ? `DSH 子代理 ${name}（role=${role}）因模型服务/网关故障（${label}）失败`
+      : target
     if (role === 'dev') {
-      return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续并禁止重派新分片；转主代理直接核对 git diff 与测试结果后按规程降级收尾，后续 delegate_review(stage:"dev") 照常执行。`
+      return `[easydev_recovery] ${exhaustTarget}，恢复预算 ${budget} 已耗尽：立即停续并禁止重派新分片；转主代理直接核对 git diff 与测试结果后按规程降级收尾，后续 delegate_review(stage:"dev") 照常执行。`
     }
     if (role === 'scout') {
-      return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；可由主代理在只读范围核对或至多新起 1 次 scout 分片。`
+      return `[easydev_recovery] ${exhaustTarget}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；可由主代理在只读范围核对或至多新起 1 次 scout 分片。`
     }
     if (role === 'research') {
-      return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；至多再新起 1 次 delegate_research 分片，仍失败/无外网则暂停报用户，禁止主代理自行联网替代。`
+      return `[easydev_recovery] ${exhaustTarget}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；至多再新起 1 次 delegate_research 分片，仍失败/无外网则暂停报用户，禁止主代理自行联网替代。`
     }
-    return `[easydev_recovery] ${target}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；至多再新起 1 次同角色独立分片；该分片仍失败或无法派发则暂停并按 AGENTS.md §1 交用户决定，获授权自查须标「自查（非独立）」，禁止未授权由主代理直接替代。`
+    return `[easydev_recovery] ${exhaustTarget}，恢复预算 ${budget} 已耗尽：立即停续，禁止再次 send_message；至多再新起 1 次同角色独立分片；该分片仍失败或无法派发则暂停并按 AGENTS.md §1 交用户决定，获授权自查须标「自查（非独立）」，禁止未授权由主代理直接替代。`
+  }
+  if (transient) {
+    return `[easydev_recovery] ${target}，恢复预算 ${budget}。不要立即重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"上一轮因模型服务/网关暂时故障中断，请基于已有上下文继续完成原任务并输出结论，勿重复已完成的步骤。") 续做原任务（插件会在恢复 send_message 前自动短退避）；若宿主拒绝续聊或续轮再次失败，立即停止续轮并按耗尽口径降级。`
   }
   return role === 'dev'
     ? `[easydev_recovery] ${target}；恢复预算 ${budget}。禁止重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"仅汇总已完成改动、验证结果与未竟事项，禁止再修改文件或重跑全套命令。") 催收汇总；若宿主拒绝续聊或续轮再次空回复，立即停续并转主代理核对工作区与测试结果，后续 delegate_review(stage:"dev") 照常执行。`
@@ -265,8 +317,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // Always cleared in `finally` so early returns (e.g. CHILD_ID_MISMATCH) never leak.
   const startingChildIds = new Set()
   // Parent session id -> FIFO of unread `[easydev_recovery]` notices, queued
-  // once per empty-reply settlement and drained by `wait_agent`. Bounded: a
-  // parent may stop waiting altogether.
+  // once per recoverable (`empty_reply` / `provider_transient`) settlement and
+  // drained by `wait_agent`. Bounded: a parent may stop waiting altogether.
   const pendingEmptyReplyNotices = new Map()
 
   const enqueueEmptyReplyNotice = (parentSessionId, notice) => {
@@ -293,7 +345,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     }
   }
 
-  const reportTurnSettledOnce = (childId, source, { status, stopReason, errorCode, errorMessage, failureKind = null }, payload = null) => {
+  const reportTurnSettledOnce = (childId, source, { status, stopReason, errorCode, errorMessage, failureKind = null, retryAfterMs = null }, payload = null) => {
     const turn = activeTurns.get(childId)
     if (!turn) return
     activeTurns.delete(childId)
@@ -302,12 +354,13 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       ctx.logger?.debug?.(
         `easydev role-delegation: dsh settlement probe childId=${childId} source=${source} status=${status} stopReason=${String(stopReason ?? '')} errorCode=${String(errorCode ?? '')} payloadKeys=[${payloadKeys}]`,
       )
-      if (failureKind === 'empty_reply') {
+      if (failureKind === 'empty_reply' || failureKind === 'provider_transient') {
         enqueueEmptyReplyNotice(handleParents.get(childId), {
           childId,
           name: handleNames.get(childId) ?? childId,
           role: turn.role,
           errorCode,
+          failureKind,
         })
       }
     }
@@ -323,6 +376,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           stopReason,
           errorCode,
           errorMessage,
+          retryAfterMs,
         })
       } catch {}
     }
@@ -758,7 +812,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           reportTurnSettledOnce(
             effectiveChildId,
             'activation.result',
-            { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind },
+            { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
             childResult,
           )
           try {
@@ -766,6 +820,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
               ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
               ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
               ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
+              ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
             })
           } catch {} finally {
             getHandles().delete(effectiveChildId)
@@ -780,13 +835,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           reportTurnSettledOnce(
             effectiveChildId,
             'activation.result.reject',
-            { status: 'failed', stopReason: detail.stopReason ?? 'error', errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind },
+            { status: 'failed', stopReason: detail.stopReason ?? 'error', errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
             rejectedError,
           )
           try {
             await store.updateSubagentStatus(effectiveChildId, 'failed', {
               ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
               ...(detail.failureKind ? { failureKind: detail.failureKind } : {}),
+              ...transientRetryAfterField(detail),
             })
           } catch {} finally {
             getHandles().delete(effectiveChildId)
@@ -995,7 +1051,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     reportTurnSettledOnce(
       childId,
       'subagent/end',
-      { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind },
+      { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
       payload,
     )
     getHandles().delete(childId)
@@ -1010,6 +1066,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
           ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
           ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
+          ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
         })
       }
     } catch { /* best-effort */ }
@@ -1054,6 +1111,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       role: best.role ?? null,
       status: best.status ?? null,
       failureKind: best.failureKind ?? null,
+      retryAfterMs: best.retryAfterMs ?? null,
       emptyReplyRecoveries: best.emptyReplyRecoveries ?? 0,
       writeSet: Array.isArray(best.writeSet) && best.writeSet.length > 0 ? best.writeSet : null,
       cwd: best.writeSetCwd ?? best.cwd ?? null,
@@ -1064,7 +1122,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
 
   /**
    * Whether `parentSessionId` still has an unread `[easydev_recovery]` notice
-   * queued by an empty-reply settlement.
+   * queued by a recoverable (`empty_reply` / `provider_transient`) settlement.
    */
   const hasPendingEmptyReplyNotices = parentSessionId => (
     (pendingEmptyReplyNotices.get(parentSessionId)?.length ?? 0) > 0
@@ -1073,7 +1131,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   /**
    * Drain `parentSessionId`'s queued recovery notices into model-facing text.
    * `recoveryAttempts` is read from the persisted record at drain time (single
-   * source of truth), never tracked in memory.
+   * source of truth, shared by `empty_reply` and `provider_transient`), never
+   * tracked in memory.
    */
   const drainEmptyReplyNoticeText = async parentSessionId => {
     const queue = pendingEmptyReplyNotices.get(parentSessionId)
@@ -1091,19 +1150,22 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       records = batch.map(() => undefined)
     }
     return batch
-      .map((notice, index) => formatEmptyReplyNotice({
+      .map((notice, index) => formatRecoveryNotice({
         name: notice.name,
         role: notice.role,
         errorCode: notice.errorCode,
         recoveryAttempts: records[index]?.emptyReplyRecoveries ?? 0,
+        // Entries queued before `provider_transient` existed default to empty_reply.
+        failureKind: notice.failureKind ?? 'empty_reply',
       }))
       .join('\n')
   }
 
   /**
-   * Persisted empty-reply failures of `parentSessionId` that are no longer
-   * tracked by a live handle, for `list_agents` row annotation (covers parents
-   * woken by the host's own failure notice and cross-restart cold reads).
+   * Persisted recoverable failures (`empty_reply` / `provider_transient`) of
+   * `parentSessionId` that are no longer tracked by a live handle, for
+   * `list_agents` row annotation (covers parents woken by the host's own failure
+   * notice and cross-restart cold reads).
    * A host row is named, so only the newest non-aborted record of that name
    * speaks for it (same rule as `resolveSubagentForSendMessage`): a shard that
    * replaced an older same-name failure never inherits its annotation.
@@ -1126,7 +1188,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const handlesMap = getHandles()
     const rows = []
     for (const best of latestByName.values()) {
-      if (best.status !== 'failed' || best.failureKind !== 'empty_reply') continue
+      if (best.status !== 'failed') continue
+      if (best.failureKind !== 'empty_reply' && best.failureKind !== 'provider_transient') continue
       if (handlesMap.has(best.childId)) continue
       const recoveryAttempts = best.emptyReplyRecoveries ?? 0
       rows.push({
@@ -1134,6 +1197,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         name: best.name,
         role: best.role ?? null,
         errorCode: best.errorCode ?? null,
+        failureKind: best.failureKind,
         recoveryAttempts,
         exhausted: recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES,
       })

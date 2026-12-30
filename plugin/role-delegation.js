@@ -111,9 +111,9 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   // User/control stopReasons must never trip the model circuit breaker.
-  const NON_BREAKER_DSH_STOP_REASONS = new Set(['aborted', 'interrupted', 'canceled', 'cancelled', 'user', 'max_turns'])
+  const NON_BREAKER_DSH_STOP_REASONS = new Set(['aborted', 'interrupted', 'canceled', 'cancelled', 'user', 'max_turns', 'max_tokens'])
 
-  const onDshSettled = ({ provider, model, status, stopReason, errorCode, errorMessage }) => {
+  const onDshSettled = ({ provider, model, status, stopReason, errorCode, errorMessage, retryAfterMs = null }) => {
     if (!provider || provider === 'inherit' || provider === 'auto') return
     const binding = { provider, model: model ?? '' }
     if (status === 'completed') {
@@ -126,6 +126,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const envelope = {
       code: errorCode || stopReason || 'DSH_RUNTIME_ERROR',
       message: errorMessage || '',
+      ...(Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? { retryAfterMs } : {}),
     }
     // Same gate as onAgySettled: only provider-level failures (quota / 5xx /
     // timeout / empty reply) may trip the breaker; business or context errors
@@ -832,9 +833,12 @@ export function createRoleDelegation(ctx, internals = {}) {
       : null
     const slot = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slot.slotError) return slot
-    // Recovery accounting only applies to a settled empty-reply failure; the
-    // count is persisted by `recordDshEmptyReplyRecovery` once the host accepts.
-    const recoveryTarget = target.status === 'failed' && target.failureKind === 'empty_reply'
+    // Recovery accounting only applies to a settled recoverable failure
+    // (`empty_reply` / `provider_transient`, sharing the 1/1 `send_message`
+    // budget); the count is persisted by `recordDshEmptyReplyRecovery` once the
+    // host accepts.
+    const recoveryTarget = target.status === 'failed'
+      && (target.failureKind === 'empty_reply' || target.failureKind === 'provider_transient')
       ? {
           childId: target.childId,
           parentSessionId,
@@ -842,6 +846,8 @@ export function createRoleDelegation(ctx, internals = {}) {
           name: target.name,
           provider: target.provider,
           model: target.model,
+          failureKind: target.failureKind,
+          retryAfterMs: target.retryAfterMs ?? null,
           nextCount: (target.emptyReplyRecoveries ?? 0) + 1,
         }
       : null
@@ -849,10 +855,11 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   /**
-   * Persist one consumed empty-reply recovery round after the host accepted
-   * `send_message`: drop the unread `[easydev_recovery]` notice for that child,
-   * atomically bump `emptyReplyRecoveries`, and audit the recovery dispatch.
-   * Never called when a reservation was refused or the host rejected the call.
+   * Persist one consumed recovery round after the host accepted `send_message`:
+   * drop the unread `[easydev_recovery]` notice for that child, atomically bump
+   * `emptyReplyRecoveries` (the shared 1/1 budget of `empty_reply` and
+   * `provider_transient`), and audit the recovery dispatch. Never called when a
+   * reservation was refused or the host rejected the call.
    */
   const recordDshEmptyReplyRecovery = async ({ childId, parentSessionId, role, provider, model, nextCount }) => {
     dsh.clearPendingEmptyReplyNotice(childId)

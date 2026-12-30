@@ -34,6 +34,33 @@ const MAX_WAIT_TIMEOUT_MS = 3_600_000
 export const DEFAULT_AGY_WAIT_TIMEOUT_MS = 180_000
 const LIST_AGENT_RUNNING = 'running'
 const LIST_AGENT_INACTIVE = 'inactive'
+// `errorCode` echoed into a `list_agents` row description is whitelisted exactly
+// like the recovery notice label.
+const SAFE_RECOVERY_CODE_RE = /^[A-Za-z0-9_-]{1,40}$/u
+
+/**
+ * Default recovery backoff: resolves after `ms`, or rejects with an AbortError
+ * as soon as `signal` aborts. Either way the caller's `finally` releases the
+ * pending shard reservation and the recovery budget stays untouched.
+ */
+function defaultSleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    const abortError = () => Object.assign(new Error('easydev recovery backoff aborted'), { name: 'AbortError' })
+    if (signal?.aborted) {
+      reject(abortError())
+      return
+    }
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(abortError())
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
 
 /** Rich agy payloads waiting for the `tools/post-execute` content phase, keyed by call execution. */
 const richPayloads = new WeakMap()
@@ -211,13 +238,15 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
   }
 }
 
-export function createUnifiedControlMiddleware({ delegation }) {
+export function createUnifiedControlMiddleware({ delegation, sleep }) {
+  const doSleep = typeof sleep === 'function' ? sleep : defaultSleep
   /**
    * Annotate non-running DSH rows whose latest persisted record is a settled
-   * empty-reply failure. Only the model-facing `description` grows: `value`
-   * keeps the host's strict `{ running, limit, agents: [{ name, status, description? }] }`
-   * shape and its `status` enum. Storage failures already degrade to "no rows"
-   * inside the provider, leaving the native `list_agents` result untouched.
+   * recoverable (`empty_reply` / `provider_transient`) failure. Only the
+   * model-facing `description` grows: `value` keeps the host's strict
+   * `{ running, limit, agents: [{ name, status, description? }] }` shape and its
+   * `status` enum. Storage failures already degrade to "no rows" inside the
+   * provider, leaving the native `list_agents` result untouched.
    */
   const annotateDshEmptyReplyRows = async (dshResult, parentSessionId) => {
     if (typeof delegation.listDshEmptyReplyRows !== 'function') return dshResult
@@ -235,7 +264,10 @@ export function createUnifiedControlMiddleware({ delegation }) {
       const meta = byName.get(row.name)
       if (!meta) return row
       annotated = true
-      const suffix = `emptyReply=${meta.errorCode || 'EMPTY_REPLY'}, recovery=${meta.recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}${meta.exhausted ? ', exhausted' : ''}`
+      const recovery = `recovery=${meta.recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}${meta.exhausted ? ', exhausted' : ''}`
+      const suffix = meta.failureKind === 'provider_transient'
+        ? `providerError=${typeof meta.errorCode === 'string' && SAFE_RECOVERY_CODE_RE.test(meta.errorCode) ? meta.errorCode : 'HTTP_5XX'}, ${recovery}`
+        : `emptyReply=${meta.errorCode || 'EMPTY_REPLY'}, ${recovery}`
       const description = typeof row.description === 'string' && row.description !== ''
         ? `${row.description}, ${suffix}`
         : suffix
@@ -267,6 +299,14 @@ export function createUnifiedControlMiddleware({ delegation }) {
         const { slotError, releasePending, recoveryTarget } = await delegation.reserveDshSendMessage(exec.agent, args.agent)
         if (slotError) return slotError
         try {
+          // A `provider_transient` recovery waits a short bounded backoff (5s-30s,
+          // default 15s; `Retry-After: 120` is clamped to 30s) before the follow-up
+          // turn. The sleep sits inside this `try` so an aborted sleep still
+          // releases the reservation and never consumes the recovery budget.
+          if (recoveryTarget?.failureKind === 'provider_transient') {
+            const delayMs = Math.min(Math.max(recoveryTarget.retryAfterMs ?? 15000, 5000), 30000)
+            await doSleep(delayMs, exec?.signal)
+          }
           const res = await next()
           // Only a host-accepted follow-up consumes the recovery budget: a
           // refused slot/writeSet, a thrown call or `isError` never counts.

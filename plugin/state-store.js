@@ -389,9 +389,11 @@ export function createStateStore(ctx, options = {}) {
           if (!Object.hasOwn(extra, 'stopReason')) delete record.stopReason
           if (!Object.hasOwn(extra, 'errorCode')) delete record.errorCode
           if (!Object.hasOwn(extra, 'failureKind')) delete record.failureKind
+          if (!Object.hasOwn(extra, 'retryAfterMs')) delete record.retryAfterMs
         }
-        // The empty-reply recovery budget survives error and cold-resume states
-        // (1/1 cap memory) and resets only on a completed turn.
+        // The recovery budget (`empty_reply` and `provider_transient` share the
+        // 1/1 `send_message` cap) survives error and cold-resume states and
+        // resets only on a completed turn.
         if (status === 'completed' && !Object.hasOwn(extra, 'emptyReplyRecoveries')) {
           delete record.emptyReplyRecoveries
         }

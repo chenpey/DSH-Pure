@@ -250,18 +250,33 @@ const NON_FAILOVER_CODES = Object.freeze([
   'UNKNOWN_ROLE',
   'SUBAGENTS_UNAVAILABLE',
 ])
+// Quota / rate-limit class wording, shared by `isFailoverError` and the
+// `route-breaker.js` `rate_limit` tier so one rule decides both. No `g` flag:
+// a stateful regex would alternate `.test` results. `usage[ _-]?limit` covers
+// `GoUsageLimitError`, `FreeUsageLimitError` and "Monthly usage limit reached";
+// bare "limit reached/exceeded" is deliberately absent so `max_tokens` and
+// context-window wording never match.
+export const QUOTA_RATE_LIMIT_RE = /\b429\b|quota|rate[ _-]?limit|usage[ _-]?limit|insufficient|too many (?:requests|concurrent)|concurrency[ _-]?limit|available balance|out of (?:budget|credits?|balance)|balance[ _-]?(?:exhausted|depleted)/iu
 // Quota/unavailability class failures are worth another candidate. Matched
 // case-insensitively; `MODEL_NOT_AUTHORIZED` means "this candidate is not
 // delegatable", `AGY_START_FAILED` is the only switchable agy failure (runtime
 // failures settle asynchronously after a success envelope).
 const FAILOVER_PATTERNS = Object.freeze([
-  /\b429\b/u,
-  /quota/u,
-  /rate[ _-]?limit/u,
-  /insufficient/u,
+  QUOTA_RATE_LIMIT_RE,
+  // Open Design amr-link wraps relay/upstream failures as HTTP 400 with
+  // `[code=upstream_error]`: a server-side transient, not a request-shape 400.
+  /\[code=upstream_error\]/u,
   /unavailable/u,
   /overloaded/u,
-  /\b50[0234]\b/u,
+  // 500/502/503/504 plus the Cloudflare gateway 5xx family 520-526 (521/523
+  // included; 501/505 are deliberately absent).
+  /\b5(?:0[0234]|2[0-6])\b/u,
+  // Bare `SERVER` settlement code: `failureText` joins code and message with
+  // `\n`, so `^server$` only matches a standalone code line, never the word
+  // "server" inside prose.
+  /^server$/mu,
+  // 521 wording: "connection was refused" / "connection refused".
+  /connection.{0,12}refused/u,
   /econnreset/u,
   /etimedout/u,
   /timeout/u,

@@ -5056,6 +5056,7 @@ test('DSH empty-reply recovery boundaries: non-recoverable stop reasons, blocked
           { name: 'scout-b4', status: 'inactive' },
           { name: 'scout-b5', status: 'inactive' },
           { name: 'scout-b6', status: 'inactive' },
+          { name: 'scout-b7', status: 'inactive' },
           { name: 'scout-int', status: 'inactive' },
         ],
       },
@@ -5064,13 +5065,16 @@ test('DSH empty-reply recovery boundaries: non-recoverable stop reasons, blocked
   )
 
   // 1. Table-driven: non-empty-reply or non-recoverable stop reasons never classify and never queue a notice.
+  // 5xx / gateway failures are `provider_transient` (covered by the dedicated recovery tests below);
+  // 4xx, context and tool errors stay non-recoverable with no failureKind at all.
   const cases = [
     { payload: { stopReason: 'aborted' }, label: 'aborted' },
     { payload: { stopReason: 'interrupted' }, label: 'interrupted' },
     { payload: { stopReason: 'canceled' }, label: 'canceled' },
     { payload: { stopReason: 'max_turns' }, label: 'max_turns' },
     { payload: { stopReason: 'max_tokens' }, label: 'max_tokens' },
-    { payload: { stopReason: 'error', errorMessage: 'HTTP 503 Service Unavailable' }, label: '5xx' },
+    { payload: { stopReason: 'error', errorMessage: 'HTTP 400 Bad Request' }, label: '4xx-400' },
+    { payload: { stopReason: 'error', errorMessage: 'HTTP 401 Unauthorized' }, label: '4xx-401' },
     { payload: { stopReason: 'error', errorMessage: 'context length exceeded' }, label: 'context' },
   ]
   for (const [idx, c] of cases.entries()) {
@@ -5259,6 +5263,503 @@ test('DSH empty-reply recovery: a notice queued while wait_agent drains survives
   const secondNotice = secondDecision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
   assert.ok(secondNotice, 'a settlement queued during drain must survive for the next wait_agent')
   assert.match(secondNotice.text, /scout-n2/u)
+})
+
+// --- provider_transient (5xx / gateway transient) bounded recovery ----------
+
+// Real Open Design outage payload: Cloudflare 523 with `Retry-After: 120`.
+const CLOUDFLARE_523_MESSAGE = '523: {"code":null,"message":"Open Design: Cloudflare DNS resolved the origin address, but the origin server is not reachable. (HTTP 523, https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-5xx-errors/error-523/)","param":null,"type":"api_error"}'
+
+function makeDshRecoveryHarness(models = [{ provider: 'p', model: 'm' }]) {
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => models,
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  return { resolvers, subagents }
+}
+
+test('DSH provider_transient recovery: 521/523 settlements persist failureKind/retryAfterMs, deliver one notice, annotate list_agents and consume the shared 1/1 budget', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { resolvers, subagents } = makeDshRecoveryHarness()
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog })
+  // The recovery backoff itself is asserted by the dedicated test below; a no-op
+  // sleep keeps this end-to-end flow instant.
+  const middleware = createUnifiedControlMiddleware({ delegation, sleep: async () => {} })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-provider-transient', session: { id: 'sess-provider-transient', header: { cwd: process.cwd() }, events: [] } }
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const drainNotice = async timedOut => {
+    const res = await middleware(waitExec, async () => ({ isError: false, value: { timedOut }, content: [{ type: 'text', text: timedOut ? 'timed out' : 'failed notice' }] }))
+    assertHostControlValue('wait_agent', res.value)
+    const decision = await contentMiddleware(waitExec, res, async () => ({ kind: 'accept' }))
+    return decision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
+  }
+  const settle = async (role, opts, payload) => {
+    const dispatched = await delegation.dispatchRole(parent, role, opts)
+    assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+    resolvers.get(dispatched.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return { record: await store.getSubagent(dispatched.value.childId), childId: dispatched.value.childId }
+  }
+
+  // 1. Flat shape: top-level `errorCode: 'SERVER'` + `providerRetryAfterMs: 120000`.
+  const flat = await settle('dev', { prompt: 'Patch', name: 'dev-523', writeSet: ['src/a.js'] }, {
+    stopReason: 'error',
+    errorCode: 'SERVER',
+    errorMessage: CLOUDFLARE_523_MESSAGE,
+    providerRetryAfterMs: 120000,
+  })
+  assert.equal(flat.record.status, 'failed')
+  assert.equal(flat.record.errorCode, 'SERVER')
+  assert.equal(flat.record.failureKind, 'provider_transient', 'flat SERVER + 523 message must classify as provider_transient')
+  assert.equal(flat.record.retryAfterMs, 120000, 'providerRetryAfterMs must persist as retryAfterMs')
+  // dev notice: shared continuation wording, never the empty-reply summary-only nudge, never the raw message/URL.
+  const devNotice = await drainNotice(true)
+  assert.ok(devNotice, 'timedOut wait_agent still delivers the queued provider_transient notice')
+  assert.match(devNotice.text, /dev-523/u)
+  assert.match(devNotice.text, /模型服务\/网关暂时故障/u)
+  assert.match(devNotice.text, /恢复预算 0\/1/u)
+  assert.match(devNotice.text, /继续完成原任务/u)
+  assert.match(devNotice.text, /send_message\(agent:"dev-523"/u)
+  assert.equal(devNotice.text.includes('仅汇总'), false, 'provider_transient must not reuse the dev empty-reply summary-only wording')
+  assert.equal(devNotice.text.includes('禁止再修改文件'), false)
+  assert.equal(devNotice.text.includes('developers.cloudflare.com'), false, 'raw errorMessage must never reach the model')
+  assert.equal(devNotice.text.includes('https://'), false)
+  assert.equal(await drainNotice(false), null, 'the notice drains exactly once')
+
+  // 2. Nested shape: `error: { code, status, message }`.
+  const nested = await settle('scout', { prompt: 'Scan', name: 'scout-nested-523' }, {
+    stopReason: 'error',
+    error: { code: 'SERVER', status: 523, message: 'origin server is not reachable' },
+  })
+  assert.equal(nested.record.failureKind, 'provider_transient')
+  assert.equal(Object.hasOwn(nested.record, 'retryAfterMs'), false, 'no providerRetryAfterMs -> no persisted retryAfterMs')
+  const nestedNotice = await drainNotice(false)
+  assert.ok(nestedNotice)
+  assert.match(nestedNotice.text, /scout-nested-523/u)
+  assert.match(nestedNotice.text, /SERVER/u)
+  assert.match(nestedNotice.text, /继续完成原任务/u)
+  assert.equal(await drainNotice(false), null)
+
+  // 3. Message-only shape: `523: {...}` with no structured code falls back to HTTP 5xx label.
+  const messageOnly = await settle('scout', { prompt: 'Scan 2', name: 'scout-msg-523' }, {
+    stopReason: 'error',
+    errorMessage: CLOUDFLARE_523_MESSAGE,
+  })
+  assert.equal(messageOnly.record.failureKind, 'provider_transient')
+  const msgNotice = await drainNotice(false)
+  assert.ok(msgNotice)
+  assert.match(msgNotice.text, /HTTP 5xx/u)
+  assert.match(msgNotice.text, /继续完成原任务/u)
+  assert.equal(await drainNotice(false), null)
+
+  // 4. list_agents annotates provider_transient rows with providerError= and keeps emptyReply= for empty_reply rows.
+  const emptyReply = await settle('scout', { prompt: 'Empty', name: 'scout-empty-row' }, { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' })
+  assert.equal(emptyReply.record.failureKind, 'empty_reply')
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({
+      isError: false,
+      value: {
+        running: 0,
+        limit: 6,
+        agents: [
+          { name: 'dev-523', status: 'inactive', description: 'dev' },
+          { name: 'scout-nested-523', status: 'inactive' },
+          { name: 'scout-msg-523', status: 'inactive' },
+          { name: 'scout-empty-row', status: 'inactive' },
+          { name: 'unrelated', status: 'inactive' },
+        ],
+      },
+      content: [],
+    }),
+  )
+  assertHostControlValue('list_agents', listed.value)
+  const rowOf = name => listed.value.agents.find(row => row.name === name)
+  assert.match(rowOf('dev-523').description, /providerError=SERVER, recovery=0\/1/u)
+  assert.match(rowOf('scout-nested-523').description, /providerError=SERVER, recovery=0\/1/u)
+  assert.match(rowOf('scout-msg-523').description, /providerError=HTTP_5XX, recovery=0\/1/u)
+  assert.match(rowOf('scout-empty-row').description, /emptyReply=EMPTY_REPLY, recovery=0\/1/u)
+  assert.equal(Object.hasOwn(rowOf('unrelated'), 'description'), false)
+  assert.ok(await drainNotice(false), 'the empty_reply notice is still delivered')
+
+  // 5. Host-accepted recovery send_message consumes the shared 1/1 budget, audits trigger=recovery and clears the unread notice.
+  const sendTarget = await settle('scout', { prompt: 'Send', name: 'scout-pt-send' }, { stopReason: 'error', errorCode: 'SERVER' })
+  const sendRes = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-pt-send', message: '继续' }, agent: parent },
+    async () => ({ isError: false, value: { messageId: 'msg-pt-1' } }),
+  )
+  assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+  assert.equal((await store.getSubagent(sendTarget.childId)).emptyReplyRecoveries, 1)
+  const recoveryEvents = auditLog.recent({ sessionId: parent.id, kind: 'dispatch' }).filter(ev => ev.trigger === 'recovery')
+  assert.equal(recoveryEvents.length, 1)
+  assert.equal(recoveryEvents[0].dispatchId, sendTarget.childId)
+  assert.equal(recoveryEvents[0].role, 'scout')
+  assert.equal(await drainNotice(false), null, 'accepted recovery send_message clears the unread notice')
+})
+
+test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() only for provider_transient, refused/rejected sends keep the budget, exhaustion and shared budget cap at 1/1', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { resolvers, subagents } = makeDshRecoveryHarness()
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog, maxActiveShards: 2 })
+  const sleepCalls = []
+  const order = []
+  const middleware = createUnifiedControlMiddleware({
+    delegation,
+    sleep: async (ms, signal) => { sleepCalls.push({ ms, signal }); order.push('sleep') },
+  })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-pt-backoff', session: { id: 'sess-pt-backoff', header: { cwd: process.cwd() }, events: [] } }
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const drainNotice = async () => {
+    const res = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'wait' }] }))
+    const decision = await contentMiddleware(waitExec, res, async () => ({ kind: 'accept' }))
+    return decision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
+  }
+  const listAgents = names => middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: names.map(name => ({ name, status: 'inactive' })) }, content: [] }),
+  )
+  const settle = async (role, opts, payload) => {
+    const dispatched = await delegation.dispatchRole(parent, role, opts)
+    assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+    resolvers.get(dispatched.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return { record: await store.getSubagent(dispatched.value.childId), childId: dispatched.value.childId }
+  }
+  const send = (name, nextImpl = null) => middleware(
+    { name: 'send_message', arguments: { agent: name, message: '继续' }, agent: parent },
+    async () => {
+      order.push('next')
+      return nextImpl ? nextImpl() : { isError: false, value: { messageId: `msg-${name}` } }
+    },
+  )
+  const recoveryEvents = () => auditLog.recent({ sessionId: parent.id, kind: 'dispatch' }).filter(ev => ev.trigger === 'recovery')
+
+  // 1. Retry-After: 120s is clamped to the 30s ceiling and the sleep runs before next().
+  const longTarget = await settle('scout', { prompt: 'Long', name: 'scout-pt-120s' }, { stopReason: 'error', errorCode: 'SERVER', providerRetryAfterMs: 120000 })
+  assert.ok(await drainNotice())
+  order.length = 0
+  const longSend = await send('scout-pt-120s')
+  assert.equal(longSend.isError, false, JSON.stringify(longSend.error ?? {}))
+  assert.deepEqual(sleepCalls.map(call => call.ms), [30000], 'Retry-After: 120 is clamped to the 30s ceiling')
+  assert.deepEqual(order, ['sleep', 'next'], 'the backoff runs before next()')
+  assert.equal((await store.getSubagent(longTarget.childId)).emptyReplyRecoveries, 1)
+
+  // 2. No Retry-After -> 15s default; a tiny Retry-After is raised to the 5s floor.
+  const defaulted = await settle('scout', { prompt: 'Default', name: 'scout-pt-default' }, { stopReason: 'error', errorCode: 'SERVER' })
+  assert.ok(await drainNotice())
+  assert.equal((await send('scout-pt-default')).isError, false)
+  assert.equal(sleepCalls.at(-1).ms, 15000, 'no Retry-After falls back to the 15s default')
+  const shortTarget = await settle('scout', { prompt: 'Short', name: 'scout-pt-1s' }, { stopReason: 'error', errorCode: 'SERVER', providerRetryAfterMs: 1000 })
+  assert.ok(await drainNotice())
+  assert.equal((await send('scout-pt-1s')).isError, false)
+  assert.equal(sleepCalls.at(-1).ms, 5000, 'a short Retry-After is raised to the 5s floor')
+  assert.equal((await store.getSubagent(defaulted.childId)).emptyReplyRecoveries, 1)
+  assert.equal((await store.getSubagent(shortTarget.childId)).emptyReplyRecoveries, 1)
+
+  // 3. Ordinary send_message and empty_reply recovery never sleep.
+  await settle('scout', { prompt: 'Plain', name: 'scout-plain' }, { stopReason: 'completed' })
+  const sleepCountBeforePlain = sleepCalls.length
+  assert.equal((await send('scout-plain')).isError, false)
+  assert.equal(sleepCalls.length, sleepCountBeforePlain, 'an ordinary send_message never sleeps')
+  const emptyTarget = await settle('scout', { prompt: 'Empty', name: 'scout-er' }, { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' })
+  assert.ok(await drainNotice())
+  const sleepCountBeforeEmpty = sleepCalls.length
+  assert.equal((await send('scout-er')).isError, false)
+  assert.equal(sleepCalls.length, sleepCountBeforeEmpty, 'an empty_reply recovery never sleeps')
+  assert.equal((await store.getSubagent(emptyTarget.childId)).emptyReplyRecoveries, 1)
+
+  // 4. Host rejection: no budget consumed, no abort/recovery audit, the queued notice stays pending.
+  const rejectedTarget = await settle('scout', { prompt: 'Rejected', name: 'scout-pt-rej' }, { stopReason: 'error', errorCode: 'SERVER' })
+  const rejected = await send('scout-pt-rej', () => ({ isError: true, error: { info: { code: 'HOST_DENIED' }, message: 'send_message denied' } }))
+  assert.equal(rejected.isError, true)
+  assert.equal((await store.getSubagent(rejectedTarget.childId)).emptyReplyRecoveries, undefined, 'host rejection must not consume the shared budget')
+  assert.equal(recoveryEvents().length, 4, 'only the four accepted recovery sends are audited')
+  const stillPending = await drainNotice()
+  assert.ok(stillPending, 'a rejected send_message leaves the provider_transient notice pending')
+  assert.match(stillPending.text, /scout-pt-rej/u)
+
+  // 5. Refused reservation (dev writeSet conflict) never sleeps and never consumes the budget.
+  const conflictTarget = await settle('dev', { prompt: 'Conflict', name: 'dev-pt-conflict', writeSet: ['src/shared.js'] }, { stopReason: 'error', errorCode: 'SERVER' })
+  assert.ok(await drainNotice())
+  const hold = await delegation.dispatchRole(parent, 'dev', { prompt: 'Hold writeSet', name: 'dev-pt-hold', writeSet: ['src/shared.js'] })
+  assert.equal(hold.isError, false, JSON.stringify(hold.error ?? {}))
+  const sleepCountBeforeConflict = sleepCalls.length
+  let conflictNextCalls = 0
+  const conflictSend = await middleware(
+    { name: 'send_message', arguments: { agent: 'dev-pt-conflict', message: '继续' }, agent: parent },
+    async () => { conflictNextCalls++; return { isError: false, value: { messageId: 'should-not-happen' } } },
+  )
+  assert.equal(conflictSend.isError, true)
+  assert.equal(conflictSend.error.info.code, 'WRITESET_CONFLICT')
+  assert.equal(conflictNextCalls, 0, 'a refused reservation must not reach the host')
+  assert.equal(sleepCalls.length, sleepCountBeforeConflict, 'a refused reservation never sleeps')
+  assert.equal((await store.getSubagent(conflictTarget.childId)).emptyReplyRecoveries, undefined, 'a refused reservation must not consume the budget')
+  resolvers.get(hold.value.childId)({ stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+
+  // 6. Resumed turn fails with provider_transient again -> 1/1 exhausted stop notice and `exhausted` row.
+  const exhaustTarget = await settle('dev', { prompt: 'Exhaust', name: 'dev-pt-ex', writeSet: ['src/ex.js'] }, { stopReason: 'error', errorCode: 'SERVER', providerRetryAfterMs: 120000 })
+  const firstNotice = await drainNotice()
+  assert.ok(firstNotice)
+  assert.match(firstNotice.text, /恢复预算 0\/1/u)
+  assert.equal((await send('dev-pt-ex')).isError, false)
+  assert.equal((await store.getSubagent(exhaustTarget.childId)).emptyReplyRecoveries, 1)
+  await delegation.onSubagentStart({ childId: exhaustTarget.childId, parentSessionId: parent.id })
+  await delegation.onSubagentEnd({ childId: exhaustTarget.childId, stopReason: 'error', errorCode: 'SERVER', errorMessage: CLOUDFLARE_523_MESSAGE })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const exhaustRec = await store.getSubagent(exhaustTarget.childId)
+  assert.equal(exhaustRec.status, 'failed')
+  assert.equal(exhaustRec.failureKind, 'provider_transient')
+  assert.equal(exhaustRec.emptyReplyRecoveries, 1)
+  assert.equal(Object.hasOwn(exhaustRec, 'retryAfterMs'), false, 'cold resume clears the stale retryAfterMs')
+  const exhaustedNotice = await drainNotice()
+  assert.ok(exhaustedNotice, 'the 2nd provider_transient failure queues the exhausted notice')
+  assert.match(exhaustedNotice.text, /dev-pt-ex/u)
+  assert.match(exhaustedNotice.text, /模型服务\/网关故障/u)
+  assert.match(exhaustedNotice.text, /恢复预算 1\/1 已耗尽/u)
+  assert.match(exhaustedNotice.text, /停续/u)
+  assert.equal(exhaustedNotice.text.includes('send_message'), false, 'the exhausted notice must not instruct a recovery send_message')
+  assert.match(exhaustedNotice.text, /delegate_review\(stage:"dev"\)/u)
+  const exhaustListed = await listAgents(['dev-pt-ex'])
+  assertHostControlValue('list_agents', exhaustListed.value)
+  assert.match(exhaustListed.value.agents[0].description, /providerError=SERVER, recovery=1\/1, exhausted/u)
+
+  // 7. Shared 1/1 budget: a consumed empty_reply recovery leaves no credit for a later provider_transient failure.
+  const sharedTarget = await settle('scout', { prompt: 'Shared', name: 'scout-shared' }, { stopReason: 'error', errorMessage: 'OpenCode Go: an empty reply' })
+  const emptyNotice = await drainNotice()
+  assert.ok(emptyNotice)
+  assert.match(emptyNotice.text, /恢复预算 0\/1/u)
+  assert.equal((await send('scout-shared')).isError, false)
+  assert.equal((await store.getSubagent(sharedTarget.childId)).emptyReplyRecoveries, 1)
+  await delegation.onSubagentStart({ childId: sharedTarget.childId, parentSessionId: parent.id })
+  await delegation.onSubagentEnd({ childId: sharedTarget.childId, stopReason: 'error', errorCode: 'SERVER', errorMessage: CLOUDFLARE_523_MESSAGE })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const sharedRec = await store.getSubagent(sharedTarget.childId)
+  assert.equal(sharedRec.failureKind, 'provider_transient')
+  assert.equal(sharedRec.emptyReplyRecoveries, 1)
+  const sharedNotice = await drainNotice()
+  assert.ok(sharedNotice, 'a provider_transient failure after a consumed empty_reply recovery still notifies')
+  assert.match(sharedNotice.text, /scout-shared/u)
+  assert.match(sharedNotice.text, /恢复预算 1\/1 已耗尽/u, 'empty_reply and provider_transient share the 1/1 budget')
+  assert.equal(sharedNotice.text.includes('0/1'), false, 'no fresh 0/1 recovery credit after the shared budget was consumed')
+  const sharedListed = await listAgents(['scout-shared'])
+  assertHostControlValue('list_agents', sharedListed.value)
+  assert.match(sharedListed.value.agents[0].description, /providerError=SERVER, recovery=1\/1, exhausted/u)
+})
+
+test('DSH provider_transient settlement opens the 90s async route breaker on the 2nd consecutive 521/523 failure', async () => {
+  let clock = 1_000_000
+  const { resolvers, subagents } = makeDshRecoveryHarness([
+    { provider: 'opencode-go', model: 'cand-primary' },
+    { provider: 'opendesign', model: 'cand-fallback' },
+  ])
+  const { store, delegation } = makeHarness({
+    subagents,
+    now: () => clock,
+    config: ROUTED_CONFIG(undefined, [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ]),
+  })
+  const parent = { id: 'sess-pt-breaker', session: { id: 'sess-pt-breaker', header: { cwd: process.cwd() }, events: [] } }
+  const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+
+  // 1. One async 521 failure classifies as provider_transient but never opens the breaker alone.
+  const first = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 1', writeSet: ['src/pt-1.js'] })
+  assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+  assert.equal(first.value.model, 'opencode-go/cand-primary')
+  resolvers.get(first.value.childId)({
+    stopReason: 'error',
+    errorMessage: '521 Web server is down: connection was refused',
+    providerRetryAfterMs: 120000,
+  })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  const firstRec = await store.getSubagent(first.value.childId)
+  assert.equal(firstRec.failureKind, 'provider_transient')
+  assert.equal(firstRec.retryAfterMs, 120000)
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'a single async transient failure must not open the breaker')
+
+  // 2. Second consecutive failure settles with the bare SERVER code only (^server$ m flag): the 90s async cooldown opens.
+  const second = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard 2', writeSet: ['src/pt-2.js'] })
+  assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
+  assert.equal(second.value.model, 'opencode-go/cand-primary')
+  resolvers.get(second.value.childId)({ stopReason: 'error', errorCode: 'SERVER' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal((await store.getSubagent(second.value.childId)).failureKind, 'provider_transient')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, '2nd consecutive async 5xx/gateway failure must open the breaker')
+
+  // 3. The async transient cooldown is 90s: still cooling at +60s, over at +90s.
+  clock += 60_000
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, 'async transient cooldown outlasts the 30s sync window')
+  clock += 30_001
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'the async transient cooldown is 90s')
+})
+
+test('DSH Open Design 400 [code=upstream_error] settles as provider_transient and recovers, while a plain HTTP 400 stays unrecoverable', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { resolvers, subagents } = makeDshRecoveryHarness()
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog })
+  const sleepCalls = []
+  const middleware = createUnifiedControlMiddleware({ delegation, sleep: async ms => { sleepCalls.push(ms) } })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-upstream-400', session: { id: 'sess-upstream-400', header: { cwd: process.cwd() }, events: [] } }
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const drainNotice = async timedOut => {
+    const res = await middleware(waitExec, async () => ({ isError: false, value: { timedOut }, content: [{ type: 'text', text: timedOut ? 'timed out' : 'failed notice' }] }))
+    assertHostControlValue('wait_agent', res.value)
+    const decision = await contentMiddleware(waitExec, res, async () => ({ kind: 'accept' }))
+    return decision.content?.find?.(part => part.text?.includes('[easydev_recovery]')) ?? null
+  }
+  const settle = async (opts, payload) => {
+    const dispatched = await delegation.dispatchRole(parent, 'scout', opts)
+    assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+    resolvers.get(dispatched.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return { record: await store.getSubagent(dispatched.value.childId), childId: dispatched.value.childId }
+  }
+
+  // 1. Open Design amr-link wraps relay/upstream failures as HTTP 400 [code=upstream_error]:
+  //    the INVALID_REQUEST errorCode must not hide the transient class.
+  const upstream = await settle({ prompt: 'Relay outage', name: 'scout-upstream-400' }, {
+    stopReason: 'error',
+    errorCode: 'INVALID_REQUEST',
+    errorMessage: '400 [code=upstream_error] The request could not be completed.',
+  })
+  assert.equal(upstream.record.status, 'failed')
+  assert.equal(upstream.record.errorCode, 'INVALID_REQUEST')
+  assert.equal(upstream.record.failureKind, 'provider_transient', '400 [code=upstream_error] must classify as provider_transient')
+  assert.equal(Object.hasOwn(upstream.record, 'retryAfterMs'), false, 'no providerRetryAfterMs -> no persisted retryAfterMs')
+
+  // 2. wait_agent (timedOut included) delivers exactly one [easydev_recovery] notice pointing at the scout.
+  const notice = await drainNotice(true)
+  assert.ok(notice, 'timedOut wait_agent still delivers the queued provider_transient notice')
+  assert.match(notice.text, /scout-upstream-400/u)
+  assert.match(notice.text, /模型服务\/网关暂时故障/u)
+  assert.match(notice.text, /继续完成原任务/u)
+  assert.equal(await drainNotice(false), null, 'the notice drains exactly once')
+
+  // 3. list_agents annotates the failed row through the existing providerError= line.
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'scout-upstream-400', status: 'inactive' }] }, content: [] }),
+  )
+  assertHostControlValue('list_agents', listed.value)
+  assert.match(listed.value.agents[0].description, /providerError=INVALID_REQUEST, recovery=0\/1/u)
+
+  // 4. The recovery send_message runs the shared 5-30s backoff once (15s default: no Retry-After)
+  //    and consumes the 1/1 budget only after the host accepts it.
+  const sendRes = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-upstream-400', message: '继续' }, agent: parent },
+    async () => ({ isError: false, value: { messageId: 'msg-upstream-1' } }),
+  )
+  assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+  assert.deepEqual(sleepCalls, [15000], 'provider_transient recovery backs off 15s by default')
+  assert.equal((await store.getSubagent(upstream.childId)).emptyReplyRecoveries, 1)
+
+  // 5. A plain HTTP 400 stays a request-shape error: no failureKind, no notice, no recovery backoff.
+  const plain = await settle({ prompt: 'Bad request', name: 'scout-plain-400' }, {
+    stopReason: 'error',
+    errorMessage: 'HTTP 400 invalid request body',
+  })
+  assert.equal(plain.record.status, 'failed')
+  assert.equal(plain.record.failureKind ?? null, null, 'a plain HTTP 400 must stay outside the recoverable classes')
+  assert.equal(await drainNotice(false), null, 'a plain HTTP 400 never queues a recovery notice')
+  assert.deepEqual(sleepCalls, [15000], 'a plain HTTP 400 never triggers a recovery backoff')
+})
+
+test('DSH 429/quota async settlement opens the rate_limit breaker on a single failure, reroutes the next auto dispatch, honors Retry-After and ignores max_tokens', async () => {
+  let clock = 1_000_000
+  const { resolvers, subagents } = makeDshRecoveryHarness([
+    { provider: 'opencode-go', model: 'cand-primary' },
+    { provider: 'opendesign', model: 'cand-fallback' },
+  ])
+  const { store, delegation } = makeHarness({
+    subagents,
+    now: () => clock,
+    config: ROUTED_CONFIG(undefined, [
+      { provider: 'opencode-go', model: 'cand-primary' },
+      { provider: 'opendesign', model: 'cand-fallback' },
+    ]),
+  })
+  const parent = { id: 'sess-rl-breaker', session: { id: 'sess-rl-breaker', header: { cwd: process.cwd() }, events: [] } }
+  const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+  const fallbackBinding = { backend: 'dsh', provider: 'opendesign', model: 'cand-fallback' }
+  const dispatch = async (prompt, writeSet) => {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt, writeSet })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    return res
+  }
+  const settle = async (res, payload) => {
+    resolvers.get(res.value.childId)(payload)
+    await new Promise(resolve => setTimeout(resolve, 15))
+    return store.getSubagent(res.value.childId)
+  }
+
+  // 1. `stopReason: 'max_tokens'` is an output-truncation stop, never a provider failure.
+  const truncated = await dispatch('Truncated output', ['src/rl-0.js'])
+  assert.equal(truncated.value.model, 'opencode-go/cand-primary')
+  const truncatedRec = await settle(truncated, { stopReason: 'max_tokens' })
+  assert.equal(truncatedRec.status, 'failed')
+  assert.equal(truncatedRec.failureKind ?? null, null, 'max_tokens is not a recoverable provider class')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'max_tokens must not trip the breaker')
+  assert.equal(delegation.routeBreaker.isCoolingDown(fallbackBinding), false)
+
+  // 2. A single 429 async settlement cools the candidate immediately (rate_limit tier, 60s default):
+  //    429/QUOTA are never retried on the subagent side, so no failureKind/notice either.
+  const limited = await dispatch('Rate limited', ['src/rl-1.js'])
+  assert.equal(limited.value.model, 'opencode-go/cand-primary')
+  const limitedRec = await settle(limited, { stopReason: 'error', errorCode: 'RATE_LIMIT', errorMessage: '429: Too Many Requests' })
+  assert.equal(limitedRec.status, 'failed')
+  assert.equal(limitedRec.failureKind ?? null, null, '429 must not enter the send_message recovery class')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, 'one 429 async failure must open the breaker immediately')
+
+  // 3. The next `provider: 'auto'` delegation skips the cooling candidate and lands on the fallback.
+  const rerouted = await dispatch('After rate limit', ['src/rl-2.js'])
+  assert.equal(rerouted.value.model, 'opendesign/cand-fallback', 'the next auto dispatch must avoid the cooling model')
+  assert.equal(delegation.routeBreaker.isCoolingDown(fallbackBinding), false)
+
+  // 4. GoUsageLimitError with no structured code (message-only wording) also lands in rate_limit:
+  //    a single failure cools the fallback through the shared quota/rate-limit wording.
+  const quotaRec = await settle(rerouted, {
+    stopReason: 'error',
+    errorMessage: 'GoUsageLimitError: Monthly usage limit reached',
+  })
+  assert.equal(quotaRec.status, 'failed')
+  assert.equal(quotaRec.errorCode ?? null, null, 'GoUsageLimitError carries no structured code')
+  assert.equal(quotaRec.failureKind ?? null, null, 'quota failures must not enter the send_message recovery class')
+  assert.equal(delegation.routeBreaker.isCoolingDown(fallbackBinding), true, 'GoUsageLimitError must cool the model on a single failure')
+  const bothCooling = await dispatch('Both cooling', ['src/rl-3.js'])
+  assert.equal(bothCooling.isError, false)
+  resolvers.get(bothCooling.value.childId)({ stopReason: 'completed' })
+  await new Promise(resolve => setTimeout(resolve, 15))
+
+  // 5. Retry-After passthrough: providerRetryAfterMs: 120000 stretches the rate_limit cooldown to 120s.
+  clock += 121_000
+  const retryLimited = await dispatch('Retry-After', ['src/rl-4.js'])
+  assert.equal(retryLimited.value.model, 'opencode-go/cand-primary', 'both 60s cooldowns are over, so the preferred candidate is back')
+  const retryBase = clock
+  const retryRec = await settle(retryLimited, {
+    stopReason: 'error',
+    errorCode: 'RATE_LIMIT',
+    errorMessage: '429: Too Many Requests',
+    providerRetryAfterMs: 120000,
+  })
+  assert.equal(retryRec.status, 'failed')
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true)
+  clock = retryBase + 61_000
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), true, 'a 120s Retry-After keeps the model cooling past the 60s default')
+  clock = retryBase + 121_000
+  assert.equal(delegation.routeBreaker.isCoolingDown(primaryBinding), false, 'the Retry-After cooldown ends after 120s')
 })
 
 // --- Capability-aware reasoning-effort degrade -------------------------------

@@ -4,16 +4,20 @@
  *
  * Designed for single-user / low-concurrency delegation (up to 6 active shards):
  *  - `auth` (`MODEL_NOT_AUTHORIZED`): 1 failure -> 30m cooldown.
- *  - `rate_limit` (`429`, `quota`, `rate_limit`, `insufficient`): 1 failure ->
- *    60s cooldown (or parsed `Retry-After`, clamped to `maxRetryAfterMs`).
+ *  - `rate_limit` (`429`, `quota`, `rate_limit`, `insufficient`, plus the rest of
+ *    `QUOTA_RATE_LIMIT_RE` such as `usage limit` / `too many requests` /
+ *    `concurrency limit`): 1 failure -> 60s cooldown (or parsed `Retry-After`,
+ *    clamped to `maxRetryAfterMs`).
  *  - `transient` (`5xx`, `timeout`, `overloaded`, `unavailable`, `ECONNRESET`,
- *    `AGY_START_FAILED`, `AGY_TIMEOUT`): 2 consecutive failures -> 30s cooldown.
+ *    `AGY_START_FAILED`, `AGY_TIMEOUT`): 2 consecutive failures -> 30s cooldown
+ *    (90s for async settlements); a `Retry-After` here can only extend it.
  *  - Half-open probe: once `cooldownUntil <= nowMs`, the binding is eligible
  *    again; a single success resets its failure count and cooldown.
  *  - Fail-open: if every available candidate is currently in cooldown, all
  *    candidates are returned in configured order so a recovered upstream is
  *    never permanently masked.
  */
+import { QUOTA_RATE_LIMIT_RE } from './model-router.js'
 
 export const DEFAULT_BREAKER_OPTIONS = Object.freeze({
   authCooldownMs: 30 * 60_000,
@@ -26,7 +30,8 @@ export const DEFAULT_BREAKER_OPTIONS = Object.freeze({
 })
 
 const AUTH_RE = /model_not_authorized/iu
-const RATE_LIMIT_RE = /\b429\b|quota|rate[ _-]?limit|insufficient/iu
+// Same rule as `isFailoverError` so a failure that can fail over is tiered consistently.
+const RATE_LIMIT_RE = QUOTA_RATE_LIMIT_RE
 const RETRY_AFTER_TEXT_RE = /retry[-_ ]after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?/iu
 
 /** Extract a clamped Retry-After duration in ms from an error/result envelope, or null. */
@@ -138,7 +143,9 @@ export function createRouteBreaker(options = {}) {
       const baseTransientCooldown = failureOpts?.asyncSettlement === true
         ? cfg.asyncTransientCooldownMs
         : cfg.transientCooldownMs
-      cooldownMs = tier.retryAfterMs ?? baseTransientCooldown
+      cooldownMs = tier.retryAfterMs !== null
+        ? Math.max(baseTransientCooldown, tier.retryAfterMs)
+        : baseTransientCooldown
     }
     const prevUntil = prev?.cooldownUntil ?? 0
     const next = {
