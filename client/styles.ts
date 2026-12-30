@@ -764,7 +764,8 @@ select.easydev-input { appearance: auto; cursor: pointer; }
 /* Rings are the sole non-dot states: a quiet track behind one arc that turns
    once per 1.5s, or a static warn ring for a finished shard awaiting review. */
 .easydev-todo-dock-dot--ongoing,
-.easydev-todo-dock-dot--awaiting {
+.easydev-todo-dock-dot--awaiting,
+.easydev-todo-dock-dot--decision {
   width: 14px;
   height: 14px;
   border: 1.5px solid color-mix(in srgb, currentColor 22%, transparent);
@@ -790,6 +791,13 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   border-color: currentColor;
 }
 .easydev-todo-dock-dot--awaiting::after { content: none; }
+/* Amber ring with a solid core: an unanswered decision, distinct from the
+   hollow awaiting-review ring and the solid red blocked/failed dot. */
+.easydev-todo-dock-dot--decision {
+  color: var(--dsw-alias-state-warn-primary, #d97706);
+  border-color: currentColor;
+}
+.easydev-todo-dock-dot--decision::after { inset: 28%; }
 /* Figma strip is single-line; long items ellipsize with no inline expand. */
 .easydev-todo-dock-content {
   min-width: 0;

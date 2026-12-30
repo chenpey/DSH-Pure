@@ -265,18 +265,24 @@ function deriveDisplayState(item, runs) {
   ))
   const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
   const latestRunStatus = latestRun ? latestRun.status : null
+  // shortcut: done 项上的未裁决问题只经 items[].runs[] 计数可见，待 P2 裁决生命周期落地后改为验收门控。
+  const decisionEligible = item.status !== 'done' && item.status !== 'skipped' && item.status !== 'blocked'
+  const unresolvedDecisionCount = decisionEligible && latestRunStatus === 'completed'
+    ? (latestRun.blockedQuestionCount ?? 0)
+    : 0
 
   let displayState
   if (item.status === 'done') displayState = 'done'
   else if (item.status === 'skipped') displayState = 'skipped'
   else if (item.status === 'blocked') displayState = 'blocked'
   else if (activeRunCount > 0) displayState = 'running'
+  else if (latestRunStatus === 'completed' && unresolvedDecisionCount > 0) displayState = 'needs_decision'
   else if (latestRunStatus === 'completed') displayState = 'awaiting_review'
   else if (latestRunStatus !== null && FAILED_RUN_STATUSES.has(latestRunStatus)) displayState = 'shard_failed'
   else if (item.status === 'in_progress') displayState = 'in_progress'
   else displayState = 'pending'
 
-  return { displayState, activeRunCount, hasFailedRuns, latestRunStatus }
+  return { displayState, activeRunCount, hasFailedRuns, latestRunStatus, unresolvedDecisionCount }
 }
 
 export function createTodoManager({
@@ -691,6 +697,7 @@ export function createTodoManager({
       const errorCode = typeof rec.errorCode === 'string' && rec.errorCode !== ''
         ? safeText(rec.errorCode)
         : (typeof rec.stopReason === 'string' && rec.stopReason !== '' ? safeText(rec.stopReason) : null)
+      const blockedQuestionCount = Array.isArray(rec.blockedQuestions) ? rec.blockedQuestions.length : 0
       pushRun(todoId, {
         id: rec.runId,
         provider: 'agy',
@@ -701,6 +708,7 @@ export function createTodoManager({
         endedAt,
         ...(live ? { elapsedSec: live.elapsedSec, toolCallCount: live.toolCallCount } : {}),
         ...(errorCode ? { errorCode } : {}),
+        ...(blockedQuestionCount > 0 ? { blockedQuestionCount } : {}),
       })
     }
 
@@ -715,7 +723,7 @@ export function createTodoManager({
     const rawItems = Array.isArray(todoRecord?.items) ? todoRecord.items : []
     const items = rawItems.map(item => {
       const runs = runsByTodoId.get(item.id) ?? []
-      const { displayState, activeRunCount, hasFailedRuns, latestRunStatus } = deriveDisplayState(item, runs)
+      const { displayState, activeRunCount, hasFailedRuns, latestRunStatus, unresolvedDecisionCount } = deriveDisplayState(item, runs)
       const refTime = Number.isFinite(item.updatedAt) ? item.updatedAt : (todoRecord?.updatedAt ?? nowMs)
       const stale = item.status === 'in_progress'
         && activeRunCount === 0
@@ -733,6 +741,7 @@ export function createTodoManager({
         activeRunCount,
         hasFailedRuns,
         latestRunStatus,
+        unresolvedDecisionCount,
         stale,
         runs,
       }
@@ -789,17 +798,20 @@ export function createTodoManager({
     if (!snap || !Array.isArray(snap.items) || snap.items.length === 0) return null
     const open = snap.items.filter(item => NON_TERMINAL_TODO_STATUSES.has(item.status))
     if (open.length === 0) return null
+    const needsDecision = []
     const awaitingReview = []
     const shardFailed = []
     const staleItems = []
     const otherOpen = []
     for (const item of open) {
-      if (item.displayState === 'awaiting_review') awaitingReview.push(item.id)
+      if (item.displayState === 'needs_decision') needsDecision.push(item.id)
+      else if (item.displayState === 'awaiting_review') awaitingReview.push(item.id)
       else if (item.displayState === 'shard_failed') shardFailed.push(item.id)
       else if (item.stale) staleItems.push(item.id)
       else otherOpen.push(item.id)
     }
     const parts = []
+    if (needsDecision.length > 0) parts.push(`待决策：${needsDecision.join(', ')}`)
     if (awaitingReview.length > 0) parts.push(`待验收：${awaitingReview.join(', ')}`)
     if (shardFailed.length > 0) parts.push(`分片失败：${shardFailed.join(', ')}`)
     if (staleItems.length > 0) parts.push(`可能未同步：${staleItems.join(', ')}`)

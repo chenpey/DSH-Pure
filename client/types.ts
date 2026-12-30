@@ -107,6 +107,8 @@ export interface TodoRunSummary {
   elapsedSec?: number
   toolCallCount?: number
   errorCode?: string | null
+  /** Completed agy runs only: how many `blockedQuestions` the run reported. */
+  blockedQuestionCount?: number
 }
 
 /** One todo item with read-time projected shard status. */
@@ -117,10 +119,11 @@ export interface TodoItemView {
   note?: string
   createdAt: number | null
   updatedAt: number | null
-  displayState: 'pending' | 'in_progress' | 'running' | 'awaiting_review' | 'shard_failed' | 'blocked' | 'done' | 'skipped'
+  displayState: 'pending' | 'in_progress' | 'running' | 'awaiting_review' | 'needs_decision' | 'shard_failed' | 'blocked' | 'done' | 'skipped'
   activeRunCount: number
   hasFailedRuns: boolean
   latestRunStatus: string | null
+  unresolvedDecisionCount: number
   stale: boolean
   runs: TodoRunSummary[]
 }

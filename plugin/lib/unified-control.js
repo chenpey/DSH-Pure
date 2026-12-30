@@ -65,6 +65,51 @@ function buildAgyWaitResult(exec, { aborted, timedOut, results, remaining, runni
   return agyControlResult(exec, { timedOut: payload.timedOut }, payload)
 }
 
+const DECISION_NOTICE_MAX_RUNS = 3
+const DECISION_NOTICE_MAX_QUESTIONS_PER_RUN = 2
+const DECISION_NOTICE_QUESTION_MAX_CHARS = 80
+const DECISION_NOTICE_MAX_CHARS = 1200
+const DECISION_NOTICE_ACTIONS = '处置：①可逆且等于该项 default、不动契约/可见行为/成本量级 → 自行裁决并 send_message 续聊原 run；②其余与进度同轮上呈用户（≤3 条、带 [推荐] 与未答默认）；③裁决留痕后再做 nextRequiredStep 或标 done。'
+
+const collapseNoticeWhitespace = text => text.replace(/\s+/gu, ' ').trim()
+
+const clipDecisionQuestion = question => {
+  const collapsed = collapseNoticeWhitespace(question)
+  return collapsed.length > DECISION_NOTICE_QUESTION_MAX_CHARS
+    ? `${collapsed.slice(0, DECISION_NOTICE_QUESTION_MAX_CHARS)}…`
+    : collapsed
+}
+
+const joinDecisionEntries = (entries, maxEntries) => {
+  const shown = entries.slice(0, maxEntries)
+  return entries.length > maxEntries
+    ? [...shown, `等 ${entries.length} 条`].join('；')
+    : shown.join('；')
+}
+
+/**
+ * Model-facing `[easydev_decision]` notice for a `wait_agent` batch carrying
+ * `blockedQuestions`: lists at most 3 runs × 2 questions per run (excess folds
+ * into `等 n 条`, n = the full list length), clips each question to 80 chars
+ * + `…`, and appends the fixed disposition tail. Returns `null` when no run in
+ * the payload carries questions.
+ */
+function buildDecisionNotice(payload) {
+  const runs = (Array.isArray(payload.agyResults) ? payload.agyResults : [])
+    .filter(run => Array.isArray(run?.blockedQuestions) && run.blockedQuestions.length > 0)
+  if (runs.length === 0) return null
+  const totalQuestions = runs.reduce((sum, run) => sum + run.blockedQuestions.length, 0)
+  const runEntries = runs.map(run => {
+    const questions = run.blockedQuestions.map(entry => clipDecisionQuestion(entry.question))
+    const role = collapseNoticeWhitespace(run.role)
+    return `${run.runId}/${role}：${joinDecisionEntries(questions, DECISION_NOTICE_MAX_QUESTIONS_PER_RUN)}`
+  })
+  const notice = `[easydev_decision] 本批 ${runs.length} 个 run 存在待决策问题（共 ${totalQuestions} 条），未裁决前不得进入下一步或交付：${joinDecisionEntries(runEntries, DECISION_NOTICE_MAX_RUNS)}。${DECISION_NOTICE_ACTIONS}`
+  return notice.length > DECISION_NOTICE_MAX_CHARS
+    ? `${notice.slice(0, DECISION_NOTICE_MAX_CHARS - 1)}…`
+    : notice
+}
+
 /**
  * `tools/post-execute` middleware installing the agy payload recorded by the
  * execute middleware as this call's model-facing content. Runs for the four
@@ -138,11 +183,15 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
         : { kind: 'accept', content, additionalContexts: decision.additionalContexts }
     }
 
+    const decisionNotice = exec?.name === 'wait_agent' && result?.isError !== true
+      ? buildDecisionNotice(payload)
+      : null
     const recoveryNotice = recoverySessionId === null ? null : await drainRecoveryNotice(recoverySessionId)
     const todoReminder = await maybeTodoReminder(exec, result)
     const additions = {
-      ...(todoReminder ? { todoReminder } : {}),
+      ...(decisionNotice ? { decisionNotice } : {}),
       ...(recoveryNotice ? { dshRecoveryNotice: recoveryNotice } : {}),
+      ...(todoReminder ? { todoReminder } : {}),
     }
     const enrichedPayload = Object.keys(additions).length > 0 ? { ...payload, ...additions } : payload
     let text

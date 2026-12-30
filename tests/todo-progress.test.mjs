@@ -1184,3 +1184,83 @@ test('DSH empty-reply recovery survives restart: failureKind persists for list_a
   const otherRec = await second.store.getSubagent('dev-other-fail')
   assert.equal(Object.hasOwn(otherRec, 'failureKind'), false)
 })
+
+test('needs_decision: completed run with blockedQuestions projects needs_decision + sync bucket, converges on follow-up, and yields to shard_failed', async () => {
+  let clock = 1_000_000
+  const { store, delegation } = makeHarness({ now: () => clock })
+  const agent = makeAgent('sess-needs-decision')
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: '待决策项', status: 'in_progress' },
+      { title: '并行待验收项', status: 'in_progress' },
+    ],
+  })
+
+  // t2 stays awaiting_review so the sync-reminder bucket order (待决策 before 待验收) is observable.
+  clock = 1_000_500
+  await store.reserveAgyRun({ runId: 'agy-dec-review-ok', parentSessionId: agent.id, role: 'standaloneReview', model: 'm', todoId: 't2', createdAt: clock })
+  await store.updateAgyRun('agy-dec-review-ok', { status: 'completed', endedAt: clock })
+
+  // t1: completed agy run carrying one blocked question.
+  clock = 1_001_000
+  await store.reserveAgyRun({ runId: 'agy-dec-r1', parentSessionId: agent.id, role: 'design', model: 'm', todoId: 't1', createdAt: clock })
+  await store.updateAgyRun('agy-dec-r1', {
+    status: 'completed',
+    endedAt: clock,
+    blockedQuestions: [{ question: '方案 A 还是 B？' }],
+  })
+
+  const snap = await delegation.getTodoSnapshot(agent.id)
+  const t1 = snap.items.find(i => i.id === 't1')
+  const t2 = snap.items.find(i => i.id === 't2')
+  assert.equal(t1.displayState, 'needs_decision')
+  assert.equal(t1.unresolvedDecisionCount, 1)
+  assert.equal(t1.runs[0].blockedQuestionCount, 1)
+  assert.equal(Object.hasOwn(t2.runs[0], 'blockedQuestionCount'), false, 'run without blockedQuestions omits blockedQuestionCount')
+  assert.equal(t2.unresolvedDecisionCount, 0)
+
+  const pendingReminder = await delegation.getTodoSyncReminder(agent.id)
+  assert.equal(typeof pendingReminder, 'string')
+  assert.match(pendingReminder, /^\[easydev_todo\] 尚有 2\/2 项未关闭（待决策：t1；待验收：t2）/u)
+  assert.ok(
+    pendingReminder.indexOf('待决策：t1') < pendingReminder.indexOf('待验收：t2'),
+    '待决策 bucket must precede 待验收 in the sync reminder',
+  )
+
+  // 续聊收敛: a clean completed follow-up run clears needs_decision and the counts.
+  clock = 1_002_000
+  await store.reserveAgyRun({ runId: 'agy-dec-r2', parentSessionId: agent.id, role: 'design', model: 'm', todoId: 't1', createdAt: clock })
+  await store.updateAgyRun('agy-dec-r2', { status: 'completed', endedAt: clock })
+
+  const converged = await delegation.getTodoSnapshot(agent.id)
+  const convergedT1 = converged.items.find(i => i.id === 't1')
+  assert.equal(convergedT1.displayState, 'awaiting_review')
+  assert.equal(convergedT1.unresolvedDecisionCount, 0)
+  assert.equal(convergedT1.runs.length, 2)
+  assert.equal(convergedT1.runs[0].blockedQuestionCount, 1, 'audit count stays on the historical completed run')
+  assert.equal(Object.hasOwn(convergedT1.runs[1], 'blockedQuestionCount'), false)
+  const convergedReminder = await delegation.getTodoSyncReminder(agent.id)
+  assert.match(convergedReminder, /待验收：t1, t2/u)
+  assert.equal(convergedReminder.includes('待决策'), false)
+
+  // 失败分片优先: a failed follow-up run (even carrying blockedQuestions) projects shard_failed, not needs_decision.
+  clock = 1_003_000
+  await store.reserveAgyRun({ runId: 'agy-dec-r3', parentSessionId: agent.id, role: 'design', model: 'm', todoId: 't1', createdAt: clock })
+  await store.updateAgyRun('agy-dec-r3', {
+    status: 'failed',
+    stopReason: 'AGY_TIMEOUT',
+    endedAt: clock,
+    blockedQuestions: [{ question: '超时也带问题' }],
+  })
+
+  const failed = await delegation.getTodoSnapshot(agent.id)
+  const failedT1 = failed.items.find(i => i.id === 't1')
+  assert.equal(failedT1.displayState, 'shard_failed')
+  assert.equal(failedT1.unresolvedDecisionCount, 0)
+  assert.equal(failedT1.runs[2].blockedQuestionCount, 1)
+  const failedReminder = await delegation.getTodoSyncReminder(agent.id)
+  assert.match(failedReminder, /分片失败：t1/u)
+  assert.equal(failedReminder.includes('待决策'), false)
+})

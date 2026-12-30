@@ -509,6 +509,7 @@ const todoItem = (overrides) => ({
   updatedAt: 2000,
   activeRunCount: 0,
   latestRunStatus: null,
+  unresolvedDecisionCount: 0,
   hasFailedRuns: false,
   stale: false,
   runs: [],
@@ -857,10 +858,55 @@ test('todo dock: matches the official card geometry above the composer, collapse
         .evaluate(el => getComputedStyle(el, '::after').animationName)
       assert.equal(reducedAnimation, 'none', 'reduced motion must stop the ongoing ring')
 
+      // A completed run carrying unanswered decisions projects `needs_decision`:
+      // the row must announce 待决策 and paint the dedicated decision marker.
+      const withDecision = [
+        ...items,
+        todoItem({
+          id: 't8',
+          title: '待裁决问题',
+          status: 'in_progress',
+          displayState: 'needs_decision',
+          latestRunStatus: 'completed',
+          unresolvedDecisionCount: 1,
+        }),
+      ]
+      const decisionPoll = page.waitForResponse(
+        res => res.url().endsWith('/rpc') && (res.request().postData() ?? '').includes('"todo/get"'),
+      )
+      harness.setTodoSnapshot('session-A', {
+        version: 2, nextSeq: 9, updatedAt: 4000, items: withDecision, summary: todoSummary(withDecision),
+      })
+      await decisionPoll
+      const decisionRow = page.locator('.easydev-todo-dock-item[data-todo-id="t8"]')
+      await decisionRow.waitFor()
+      const decisionGlyph = decisionRow.locator('.easydev-todo-dock-glyph')
+      assert.equal(await decisionGlyph.getAttribute('aria-label'), '待决策')
+      assert.equal(await decisionGlyph.getAttribute('title'), '待决策')
+      assert.equal(
+        await decisionRow.locator('.easydev-todo-dock-dot--decision').count(),
+        1,
+        'a needs_decision row must use the dedicated decision marker',
+      )
+
       // Collapsing again hides the list and its overflow hint.
       await header.click()
       assert.equal(await page.locator('.easydev-todo-dock-list').count(), 0)
       assert.equal(await page.locator('[data-testid="easydev-todo-dock-more"]').count(), 0)
+
+      // The collapsed header carries the 待决策 segment between 已完成 and 待验收.
+      const decisionProgress = await page.locator('.easydev-todo-dock-progress').textContent()
+      assert.equal(
+        decisionProgress,
+        '1 已完成\u2002·\u20021 待决策\u2002·\u20021 待验收\u2002·\u20021 进行中\u2002·\u20021 已阻塞\u2002·\u20021 分片失败\u2002·\u20021 待处理\u2002·\u20021 已跳过',
+      )
+      const doneIndex = decisionProgress.indexOf('已完成')
+      const decisionIndex = decisionProgress.indexOf('待决策')
+      const awaitingIndex = decisionProgress.indexOf('待验收')
+      assert.ok(
+        doneIndex < decisionIndex && decisionIndex < awaitingIndex,
+        '待决策 must sit after 已完成 and before 待验收',
+      )
     })
   } finally {
     await harness.close()

@@ -41,3 +41,4 @@ license: LicenseRef-MITNC-1.1
 - 外部或用户转贴的复核、审计边界见 `AGENTS.md` §1（不能替代独立审查 `delegate_review`）。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`/`extend`）；到顶退出 `3` 即停报用户。
 - 任务达到 ≥3 步且可用 `easydev_todo` 时建会话任务清单，委派分片时显式传 `todoId`（派发时自动推进 `pending → in_progress`；并行非 `dev` 分片如多片审查/探查独立跟踪时各自使用独立 `todoId`），验收通过后再标 `done`；**汇报最终交付前须先批量 `easydev_todo(op:"update")` 清零全部已完成项**。
+- 终态带 `blockedQuestions`（或子代理报「需决策/停写待裁决」）即未收敛：先按 [待决策闭环](references/roles.md#待决策闭环) 裁决或上呈（选项式见 [clarify](references/clarify.md#选项式澄清)），再做 `nextRequiredStep`/续聊/标 `done`。

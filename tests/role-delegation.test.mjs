@@ -4466,6 +4466,129 @@ test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut
   assert.deepEqual(afterDoneDecision, { kind: 'accept' })
 })
 
+test('createUnifiedControlContentMiddleware injects [easydev_decision] decisionNotice on wait_agent agyResults with blockedQuestions, folds/truncates, and omits it otherwise', async t => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { agyClientFactory, clients } = makeAgyClientFactory()
+  const { delegation } = makeHarness({
+    subagents,
+    agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+      },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = { id: 'sess-wait-decision', session: { id: 'sess-wait-decision', header: { cwd: process.cwd() }, events: [] } }
+
+  await delegation.handleTodo(parent, { op: 'init', items: [{ title: '待裁决任务', status: 'pending' }] })
+
+  // 1. 4 settled agy runs with blockedQuestions: notice carries runId/role/questions,
+  // folds questions per run (>2), truncates a long question (80 chars + …) and folds >3 runs.
+  const longQuestion = `是否按方案 A 落地？${'细'.repeat(100)}`
+  const outputs = [
+    [{ question: longQuestion }],
+    [{ question: '使用  哪个  默认值？' }, { question: '是否需要兼容旧格式？' }, { question: '谁来验收？' }],
+    [{ question: '可逆项直接按默认值走？' }],
+    [{ question: '第四条问题不应列出' }],
+  ]
+  const runIds = []
+  for (const [idx, blockedQuestions] of outputs.entries()) {
+    const started = await delegation.dispatchRole(parent, 'design', {
+      prompt: `Design decision ${idx}`,
+      ...(idx === 0 ? { todoId: 't1' } : {}),
+    })
+    assert.equal(started.isError, false, JSON.stringify(started.error ?? {}))
+    runIds.push(started.value.runId)
+    clients[idx].finish(JSON.stringify({ summary: 'ok', blockedQuestions }))
+  }
+  await new Promise(r => setTimeout(r, 25))
+
+  const agyExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const agyRes = await middleware(agyExec, async () => ({ isError: false, value: { timedOut: true } }))
+  assert.equal(agyRes.isError, false)
+  assertHostControlValue('wait_agent', agyRes.value)
+  assert.deepEqual(agyRes.value, { timedOut: false }, 'decisionNotice must never touch the strict host value')
+  const activeDecision = await contentMiddleware(agyExec, agyRes, async () => ({ kind: 'accept' }))
+  assert.equal(activeDecision.kind, 'accept')
+  const payload = JSON.parse(activeDecision.content[0].text)
+  assert.equal(payload.agyResults.length, 4)
+  const notice = payload.decisionNotice
+  assert.equal(typeof notice, 'string')
+  assert.match(notice, /^\[easydev_decision\] 本批 4 个 run 存在待决策问题（共 6 条），未裁决前不得进入下一步或交付：/u)
+  const clippedQuestion = `${longQuestion.slice(0, 80)}…`
+  assert.ok(notice.includes(`${runIds[0]}/design：${clippedQuestion}`), 'long question must truncate to 80 chars + ellipsis')
+  assert.equal(notice.includes(longQuestion), false)
+  assert.ok(
+    notice.includes(`${runIds[1]}/design：使用 哪个 默认值？；是否需要兼容旧格式？；等 3 条`),
+    `collapsed whitespace + per-run question fold expected, got: ${notice}`,
+  )
+  assert.equal(notice.includes('谁来验收？'), false, 'questions beyond the per-run cap are folded away')
+  assert.ok(notice.includes(`${runIds[2]}/design：可逆项直接按默认值走？`))
+  assert.equal(notice.includes(runIds[3]), false, 'runs beyond the 3-run cap are folded away')
+  assert.ok(notice.includes(`；等 4 条。处置：`), `run-list fold expected, got: ${notice}`)
+  assert.ok(notice.endsWith('③裁决留痕后再做 nextRequiredStep 或标 done。'))
+  const payloadKeys = Object.keys(payload)
+  assert.ok(
+    payloadKeys.indexOf('decisionNotice') !== -1 && payloadKeys.indexOf('decisionNotice') < payloadKeys.indexOf('todoReminder'),
+    'additions key order must be decisionNotice before dshRecoveryNotice before todoReminder',
+  )
+  assert.match(payload.todoReminder, /^\[easydev_todo\] 尚有 1\/1 项未关闭/u)
+
+  // 2. A settled agy run without blockedQuestions never injects decisionNotice.
+  const cleanStart = await delegation.dispatchRole(parent, 'design', { prompt: 'Design without questions' })
+  assert.equal(cleanStart.isError, false, JSON.stringify(cleanStart.error ?? {}))
+  clients[4].finish(JSON.stringify({ summary: 'ok', recommendation: 'go' }))
+  await new Promise(r => setTimeout(r, 25))
+  const cleanExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const cleanRes = await middleware(cleanExec, async () => ({ isError: false, value: { timedOut: true } }))
+  assert.deepEqual(cleanRes.value, { timedOut: false })
+  const cleanDecision = await contentMiddleware(cleanExec, cleanRes, async () => ({ kind: 'accept' }))
+  const cleanPayload = JSON.parse(cleanDecision.content[0].text)
+  assert.equal(cleanPayload.agyResults.length, 1)
+  assert.equal(Object.hasOwn(cleanPayload, 'decisionNotice'), false, 'no blockedQuestions must not inject decisionNotice')
+
+  // 3. DSH-only wait_agent never injects decisionNotice.
+  const dshOnlyExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const dshOnlyResult = { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh shard completed' }] }
+  const dshOnlyDecision = await contentMiddleware(dshOnlyExec, dshOnlyResult, async () => ({ kind: 'accept' }))
+  assert.equal(dshOnlyDecision.kind, 'accept')
+  assert.equal(dshOnlyDecision.content[0].text, 'dsh shard completed')
+  assert.equal(dshOnlyDecision.content.some(part => part.text.includes('[easydev_decision]')), false)
+
+  // 4. timedOut:true with no agyResults (mixed wait: active agy run + active DSH shard) never injects decisionNotice.
+  const activeAgy = await delegation.dispatchRole(parent, 'design', { prompt: 'Design left active' })
+  assert.equal(activeAgy.isError, false, JSON.stringify(activeAgy.error ?? {}))
+  const activeDsh = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev shard', name: 'dev-mix' })
+  assert.equal(activeDsh.isError, false, JSON.stringify(activeDsh.error ?? {}))
+  const timeoutExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const timeoutRes = await middleware(timeoutExec, async () => ({ isError: false, value: { timedOut: true } }))
+  assert.equal(timeoutRes.isError, false)
+  assertHostControlValue('wait_agent', timeoutRes.value)
+  assert.deepEqual(timeoutRes.value, { timedOut: true })
+  const timeoutDecision = await contentMiddleware(timeoutExec, timeoutRes, async () => ({ kind: 'accept' }))
+  const timeoutPayload = JSON.parse(timeoutDecision.content[0].text)
+  assert.equal(timeoutPayload.timedOut, true)
+  assert.equal(Object.hasOwn(timeoutPayload, 'agyResults'), false)
+  assert.equal(Object.hasOwn(timeoutPayload, 'decisionNotice'), false, 'timedOut without agyResults must not inject decisionNotice')
+
+  // Settle the DSH shard so no pending activation lingers past the test.
+  resolvers.get(activeDsh.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 20))
+})
+
 test('DSH async settlement feeds routeBreaker with 90s cooldown, per-turn dedup, non-breaker stopReason filter, errorCode extraction, and debug probe', async () => {
   let clock = 1_000_000
   const resolvers = new Map()

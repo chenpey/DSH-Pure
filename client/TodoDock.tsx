@@ -28,6 +28,7 @@ const DISPLAY_STATE_LABEL: Record<string, string> = {
   in_progress: '进行中',
   running: '分片运行中',
   awaiting_review: '待验收',
+  needs_decision: '待决策',
   shard_failed: '分片失败',
   blocked: '已阻塞',
   done: '已完成',
@@ -167,6 +168,7 @@ function dockMarkerModifier(displayState: string): string {
     case 'in_progress':
     case 'running': return 'ongoing'
     case 'awaiting_review': return 'awaiting'
+    case 'needs_decision': return 'decision'
     default: return 'idle'
   }
 }
@@ -180,6 +182,7 @@ function dockMarkerModifier(displayState: string): string {
  */
 function dockProgressLabel(items: readonly TodoItemView[]): string {
   let done = 0
+  let decision = 0
   let awaiting = 0
   let active = 0
   let blocked = 0
@@ -189,6 +192,7 @@ function dockProgressLabel(items: readonly TodoItemView[]): string {
   for (const item of items) {
     switch (item.displayState) {
       case 'done': done += 1; break
+      case 'needs_decision': decision += 1; break
       case 'awaiting_review': awaiting += 1; break
       case 'running':
       case 'in_progress': active += 1; break
@@ -201,6 +205,7 @@ function dockProgressLabel(items: readonly TodoItemView[]): string {
   }
   return [
     ...(done > 0 ? [`${done} 已完成`] : []),
+    ...(decision > 0 ? [`${decision} 待决策`] : []),
     ...(awaiting > 0 ? [`${awaiting} 待验收`] : []),
     ...(active > 0 ? [`${active} 进行中`] : []),
     ...(blocked > 0 ? [`${blocked} 已阻塞`] : []),

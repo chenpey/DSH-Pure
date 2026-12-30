@@ -643,10 +643,12 @@ test('always-on persona and delegation tool schema byte budgets and single-sourc
     /`W>=2` parallel `dev` shards/,
     /BEFORE calling `wait_agent`/,
     /`delegate_review` with stage: "dev" is REQUIRED before reporting completion/,
+    /blockedQuestions/,
+    /NOT converged/,
   ]) {
     assert.match(persona, anchor, `persona must keep the anchor ${anchor}`)
   }
-  for (const restated of ['{ timedOut }', 'agyResults', 'easydev_get_config', 'PI_AI_ERROR']) {
+  for (const restated of ['{ timedOut }', 'agyResults', 'easydev_get_config', 'PI_AI_ERROR', 'easydev_decision']) {
     assert.equal(persona.includes(restated), false, `persona must not restate ${restated}`)
   }
 
@@ -687,6 +689,37 @@ test('always-on persona and delegation tool schema byte budgets and single-sourc
   }
   assert.match(todo.description, /done only after verification or review passes/u)
   assert.match(todo.description, /batch-update .* via op:"update" before reporting completion/u)
+})
+
+test('pending-decision closure across persona, skill, roles and dock', () => {
+  const skill = readFileSync(join(ROOT, 'skills', 'easydev', 'SKILL.md'), 'utf8')
+  assert.ok(skill.includes('终态带 `blockedQuestions`'), 'SKILL.md must mark blockedQuestions terminal results as unconverged')
+  assert.ok(skill.includes('references/roles.md#待决策闭环'), 'SKILL.md must link to the roles.md pending-decision closure section')
+
+  const rolesDoc = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'roles.md'), 'utf8')
+  assert.ok(rolesDoc.includes('## 待决策闭环'), 'roles.md must document the pending-decision closure section')
+  assert.ok(rolesDoc.includes('未裁决即未收敛'), 'roles.md must keep the single-source convergence rule')
+  assert.ok(rolesDoc.includes('[easydev_decision]'), 'roles.md must name the runtime decision notice marker')
+
+  const dock = readFileSync(join(ROOT, 'client', 'TodoDock.tsx'), 'utf8')
+  assert.ok(dock.includes("needs_decision: '待决策'"), 'TodoDock must label needs_decision as 待决策')
+  assert.ok(dock.includes("return 'decision'"), 'TodoDock must map needs_decision to the decision dock marker')
+
+  const styles = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
+  assert.ok(styles.includes('.easydev-todo-dock-dot--decision'), 'styles.ts must style the decision dock dot')
+
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  assert.ok(bundle.includes('待决策'), 'bundle.js must stay in sync with the 待决策 label')
+  assert.ok(bundle.includes('easydev-todo-dock-dot--decision'), 'bundle.js must stay in sync with the decision dock dot class')
+
+  const unifiedControl = readFileSync(join(ROOT, 'plugin', 'lib', 'unified-control.js'), 'utf8')
+  assert.ok(unifiedControl.includes('[easydev_decision]'), 'unified-control.js must emit the [easydev_decision] notice')
+  assert.ok(unifiedControl.includes('decisionNotice'), 'unified-control.js must expose decisionNotice in the model-facing payload')
+
+  const todoManager = readFileSync(join(ROOT, 'plugin', 'lib', 'todo-manager.js'), 'utf8')
+  for (const token of ['needs_decision', 'unresolvedDecisionCount', 'blockedQuestionCount']) {
+    assert.ok(todoManager.includes(token), `todo-manager.js must project ${token}`)
+  }
 })
 
 test('persona, rules, easydev references and allowlists enforce research-before-design and web tool containment', async () => {
