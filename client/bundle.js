@@ -1424,7 +1424,7 @@ window.__ModuleLoader__.load({
               ...typeof result.after === "string" && result.after !== "" ? { current: result.after, latest: result.after } : {},
               hasUpdate: false
             });
-            setNotice({ kind: "success", text: "插件已是最新版本，无需重启。", persistent: true });
+            setNotice({ kind: "success", text: "插件已是最新版本，无需重复更新。", persistent: true });
           } else {
             const next = await rpc.checkUpdate({ refresh: true });
             if (next) setUpdate(next);

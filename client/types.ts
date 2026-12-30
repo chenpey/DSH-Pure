@@ -37,7 +37,7 @@ export interface UpdateCheckResult {
  * `update/run`: run the installed `easydev-update` script once (update files +
  * sync rules), exactly like the terminal command. The new code loads only
  * after a DSH restart, so the client prompts 「插件已更新，必须重启 DSH，新版本才会
- * 生效。」 on `updated` and 「插件已是最新版本，无需重启。」 on `up-to-date`.
+ * 生效。」 on `updated` and 「插件已是最新版本，无需重复更新。」 on `up-to-date`.
  */
 export interface UpdateRunResult {
   status: 'updated' | 'up-to-date'

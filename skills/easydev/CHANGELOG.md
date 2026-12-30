@@ -2,6 +2,13 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.6 更新说明（2026-12-30）
+
+按小版本（修订）升级：`@local/easydev` 0.44.5→0.44.6。仅一处提示文案调整，RPC/更新流程/工具集/配置 schema/规则与权限面均不变。
+
+- **up-to-date 提示文案（`client/RoleModelSettings.tsx`、`client/types.ts`，重建 `client/bundle.js`）**：点「直接更新」但版本未变化时的提示由「插件已是最新版本，无需重启。」改为「插件已是最新版本，无需重复更新。」；`updated` 成功提示「插件已更新，必须重启 DSH，新版本才会生效。」、失败提示与横幅文案均不变。
+- **测试 / 文档 / 版本**：`tests/browser/ui.test.mjs` up-to-date 用例断言改为新文案；`README.md`、`DETAIL.md`、`SpecDesign.md` 同步新文案；`package.json`（0.44.5→0.44.6）、`package-lock.json`、`README.md` 与 `SpecDesign.md` 版本同步。`npm test`、`npm run check:client`、`npm run test:browser` 通过。
+
 ## 0.44.5 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.4→0.44.5。设置页一键更新简化为「跑一次终端命令 + 成功后提示必须重启 DSH」，移除 0.44.4 的 `pendingRestart` 持久重启状态与相关文案；工具集、配置 schema、规则与权限面均不变。

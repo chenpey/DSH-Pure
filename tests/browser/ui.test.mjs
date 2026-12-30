@@ -353,7 +353,7 @@ test('settings page: 直接更新 reports the latest version without a restart p
     await withPage(harness, {}, async page => {
       await page.goto(`${harness.url}/?panel=settings`)
       await page.getByRole('button', { name: '直接更新' }).click()
-      await page.getByText('插件已是最新版本，无需重启。').first().waitFor()
+      await page.getByText('插件已是最新版本，无需重复更新。').first().waitFor()
       assert.equal(await page.getByTestId('easydev-update-banner').count(), 0, 'the banner closes once the run reports up-to-date')
       assert.equal(await page.getByText('插件已更新，必须重启 DSH，新版本才会生效。').count(), 0)
     })
