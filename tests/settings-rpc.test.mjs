@@ -152,7 +152,7 @@ test('models/list forwards refresh and rejects a non-boolean refresh', async () 
 
 test('update/check routes to the Host update checker and reuses one bound checker per apply', async () => {
   const seen = []
-  const answer = { current: '0.33.1', latest: '0.34.0', hasUpdate: true, checkedAt: 42 }
+  const answer = { current: '0.33.1', installed: '', latest: '0.34.0', hasUpdate: true, restartRequired: false, checkedAt: 42 }
   const handler = createSettingsRpcHandler({
     async checkUpdate(options) {
       seen.push(options)

@@ -6,11 +6,23 @@
  * read-only comparison (the settings card's update button uses the separate
  * `plugin/lib/update-run.js` flow); it never installs or reloads anything.
  *
+ * Two versions are compared, never persisted:
+ *  - `current`   — the RUNNING version, read once at module import from this
+ *                  module's own `PACKAGE_ROOT/package.json`. EasyDev is mounted
+ *                  through DSH's session preset and cannot be hot-swapped, so a
+ *                  pnpm update that overwrites the same hoisted path must never
+ *                  change what the live process reports as its version.
+ *  - `installed` — the version present in the profile on disk (injected by the
+ *                  settings RPC); `''` when unreadable.
+ * `hasUpdate` compares the published manifest against `installed` when known,
+ * else `current`; `restartRequired` is derived live from
+ * `installed > current`, so a page reload keeps prompting until DSH restarts.
+ *
  * The check reads the published `package.json` of the EasyDev repo (a plain
- * static file, no API rate limit) and compares its `version` with the installed
- * package version. Every failure path — offline Host, GitHub hiccup, non-JSON
- * body, malformed version — degrades to `{ latest: null, hasUpdate: false,
- * error }`, never a throw: a reminder must never turn into an error banner.
+ * static file, no API rate limit). Every failure path — offline Host, GitHub
+ * hiccup, non-JSON body, malformed version — degrades to
+ * `{ installed, restartRequired, latest: null, hasUpdate: false, error }`, never
+ * a throw: a reminder must never turn into an error banner.
  *
  * Pure Node built-ins only, so both the root-realm settings RPC and tests can
  * import it without Cordis or any Host service.
@@ -20,6 +32,24 @@ import { join } from 'node:path'
 import { PACKAGE_ROOT } from './shared.js'
 
 export const UPDATE_MANIFEST_URL = 'https://raw.githubusercontent.com/chenpey/easydev/main/package.json'
+
+/**
+ * The version loaded into this process. Read once at import: the profile is a
+ * hoisted layout where a pnpm update overwrites `node_modules/@local/easydev`
+ * in place, so re-reading disk on every check would report the new version
+ * before DSH has actually restarted into it.
+ */
+export const RUNNING_VERSION = readRunningVersion()
+
+function readRunningVersion() {
+  try {
+    const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'))
+    return typeof manifest?.version === 'string' ? manifest.version.trim() : ''
+  } catch {
+    // A packaging error (missing/unreadable package.json): stay silent.
+    return ''
+  }
+}
 
 // The reminder should appear soon after a release is published (raw.githubusercontent.com
 // reflects a push immediately), so the Host-side cache is a single minute: one
@@ -42,6 +72,13 @@ function parseVersion(value) {
   }
 }
 
+/** Normalize a version string; anything missing or malformed becomes `''`. */
+function normalizeVersion(value) {
+  if (typeof value !== 'string') return ''
+  const trimmed = value.trim()
+  return VERSION_RE.test(trimmed) ? trimmed : ''
+}
+
 /**
  * Order two `x.y.z[-pre]` versions: release triples numerically, and a
  * prerelease below its own release (`0.34.0-rc.1 < 0.34.0`). Throws `TypeError`
@@ -62,8 +99,7 @@ export function compareVersions(a, b) {
 }
 
 function defaultReadLocalVersion() {
-  const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'))
-  return String(manifest?.version ?? '')
+  return RUNNING_VERSION
 }
 
 function shortMessage(error) {
@@ -76,12 +112,16 @@ function shortMessage(error) {
  *
  * `internals`: `fetch` (default `globalThis.fetch`, resolved per call so a host
  * or test can swap it), `now` (default `Date.now`), `ttlMs`, `manifestUrl`,
- * `timeoutMs`, `readLocalVersion`.
+ * `timeoutMs`, `readLocalVersion` (default: the running version), and
+ * `readInstalledVersion` (default `() => ''`: the version installed in the
+ * profile on disk).
  *
- * `check({ refresh })` returns `{ current, latest, hasUpdate, checkedAt, error? }`.
+ * `check({ refresh })` returns
+ * `{ current, installed, latest, hasUpdate, restartRequired, checkedAt, error? }`.
  * Both successful and failed answers are cached on this instance for `ttlMs`, so
  * a briefly offline Host neither re-asks GitHub on every card mount nor loses
- * the cached "no update" answer; `{ refresh: true }` bypasses and rewrites it.
+ * the cached "no update" answer (or its `installed`/`restartRequired` frame);
+ * `{ refresh: true }` bypasses and rewrites it.
  */
 export function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS
@@ -89,18 +129,30 @@ export function createUpdateChecker(internals = {}) {
   const manifestUrl = internals.manifestUrl ?? UPDATE_MANIFEST_URL
   const now = internals.now ?? Date.now
   const readLocalVersion = internals.readLocalVersion ?? defaultReadLocalVersion
+  const readInstalledVersion = internals.readInstalledVersion ?? (() => '')
   let cached = null
 
-  const failed = (checkedAt, current, error) => ({ current, latest: null, hasUpdate: false, checkedAt, error })
-
   const probe = async checkedAt => {
-    let current
+    let current = ''
     try {
-      current = readLocalVersion()
+      current = normalizeVersion(readLocalVersion())
     } catch (error) {
       // A packaging error (missing/unreadable package.json): stay silent.
-      return failed(checkedAt, '', shortMessage(error))
+      return { current: '', installed: '', latest: null, hasUpdate: false, restartRequired: false, checkedAt, error: shortMessage(error) }
     }
+    let installed = ''
+    try {
+      installed = normalizeVersion(readInstalledVersion())
+    } catch {
+      // A broken profile read is treated like an unreadable install.
+      installed = ''
+    }
+    // Live-derived restart flag: `installed` is strictly newer than the module
+    // actually running in this process.
+    const restartRequired = installed !== '' && current !== '' && compareVersions(installed, current) > 0
+    // Every failure path keeps `current`/`installed`/`restartRequired`.
+    const failed = error => ({ current, installed, latest: null, hasUpdate: false, restartRequired, checkedAt, error })
+
     // `internals.fetch` is optional; `globalThis.fetch` is read HERE, at call
     // time, so replacing it later (host runtime or test) takes effect.
     const fetchImpl = internals.fetch ?? ((url, init) => globalThis.fetch(url, init))
@@ -110,22 +162,28 @@ export function createUpdateChecker(internals = {}) {
         headers: { accept: 'application/json' },
       })
       if (!response?.ok) {
-        return failed(checkedAt, current, `manifest request failed with HTTP ${response?.status ?? 'error'}`)
+        return failed(`manifest request failed with HTTP ${response?.status ?? 'error'}`)
       }
       let manifest
       try {
         manifest = await response.json()
       } catch (error) {
-        return failed(checkedAt, current, `manifest is not valid JSON: ${shortMessage(error)}`)
+        return failed(`manifest is not valid JSON: ${shortMessage(error)}`)
       }
       const latest = typeof manifest?.version === 'string' ? manifest.version.trim() : ''
       if (!VERSION_RE.test(latest)) {
-        return failed(checkedAt, current, 'manifest version is missing or not a valid x.y.z version')
+        return failed('manifest version is missing or not a valid x.y.z version')
       }
-      return { current, latest, hasUpdate: compareVersions(latest, current) > 0, checkedAt }
+      // Compare a pending release against what is actually installed on disk
+      // once known; `current` only stands in when the profile is unreadable.
+      const baseline = installed !== '' ? installed : current
+      if (baseline === '') {
+        return failed('local EasyDev version is missing or not a valid x.y.z version')
+      }
+      return { current, installed, latest, hasUpdate: compareVersions(latest, baseline) > 0, restartRequired, checkedAt }
     } catch (error) {
-      // Offline host, DNS failure, abort timeout, invalid local version, ...
-      return failed(checkedAt, current, shortMessage(error))
+      // Offline host, DNS failure, abort timeout, ...
+      return failed(shortMessage(error))
     }
   }
 
@@ -137,7 +195,7 @@ export function createUpdateChecker(internals = {}) {
       cached = result
       return result
     },
-    /** Drop the cached comparison after an in-page update so the next check reads the new installed version. */
+    /** Drop the cached comparison after an in-page update so the next check re-reads the installed version. */
     invalidate() {
       cached = null
     },

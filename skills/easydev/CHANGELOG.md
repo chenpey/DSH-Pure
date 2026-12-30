@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.7 更新说明（2026-12-30）
+
+按小版本（修订）升级：`@local/easydev` 0.44.6→0.44.7。修复设置页点「直接更新」后、未重启 DSH 前「当前版本」被磁盘新版覆盖而误显示已是最新的问题，并把重启提示与 up-to-date 提示统一收进设置 tab 顶部更新横幅槽位；工具集、配置 schema、规则与权限面均不变。
+
+- **`update/check` 版本口径与实时推导（`plugin/lib/update-check.js`、`plugin/settings-rpc.js`、`plugin/lib/update-run.js`）**：运行版本改为模块 import 时从 `PACKAGE_ROOT/package.json` 读一次并缓存为常量 `RUNNING_VERSION`（`defaultReadLocalVersion` 返回它；hoisted 同路径下更新后不再随磁盘变化）；`createUpdateChecker` 新增可注入 `readInstalledVersion`（默认 `() => ''`）；结果形状扩展为 `{ current, installed, latest, hasUpdate, restartRequired, checkedAt, error? }`——`current` 为运行版本，`installed` 为 profile 磁盘已安装版本（读不到/非法为 `''`），`hasUpdate` 与 `installed`（为空时回退 `current`）比较、严格更大才 true，`restartRequired` 实时推导为 `installed > current`，网络/HTTP/非法 manifest 等失败分支同样返回 `installed` 与 `restartRequired`（离线仍提示重启），永不抛错、版本串非法不抛错、仍不落盘任何重启状态（`pendingRestart` 不变量保持）。`settings-rpc.js` 删除「磁盘优先」的 `readLocalVersion` 覆盖，改为注入 `resolveProfileDir({ ctx })` + `readInstalledVersion(dir)`（目录不可解析/读取失败 → `''`），保留 `runUpdate` 后 `checker.invalidate()`。
+- **设置页横幅三态与更新流程（`client/SettingsStatusBanners.tsx`、`client/RoleModelSettings.tsx`、`client/types.ts`，重建 `client/bundle.js`）**：`UpdateBanner` 在 `.easydev-page` 首个子元素的同一槽位（`data-testid="easydev-update-banner"` + `data-state`）渲染三态——`restart-required`（`restartRequired && installed`，优先级最高）「已安装版本 X，重启 DSH 生效」（无「直接更新」按钮、无命令行）；`up-to-date`（不落盘的本地标志）「插件已是最新版本，无需重复更新。」；`update-available` 维持原版本提示（当前=运行版本）+「直接更新」按钮 + 终端命令 + 失败行。`handleUpdate` 点更新后统一 `update/check { refresh: true }` 刷新（`updated` 不再写普通 notice「插件已更新，必须重启 DSH，新版本才会生效。」，重启提示由横幅承担；`up-to-date` 不再写普通 notice，改设本地 `upToDate` 标志交给横幅，新一轮更新开始时清掉、`restartRequired` 优先；刷新 check 失败/异常保留已有 `update` 状态且不误报更新失败），保留 `updateError` 横幅内展示、按钮恢复与 `updateBusyRef` 并发锁。
+- **测试（红→绿）**：`tests/update-check.test.mjs` 按新结果形状补齐断言并新增 installed 驱动 `hasUpdate`/`restartRequired`、离线仍提示重启、installed 读不到/非法/抛错回退 `current`、profile 磁盘更新后 `current` 不变 / `installed` 变化 / `restartRequired` 翻转 / manifest 更高时 `hasUpdate` 仍 true 的 applied 用例与 `no persisted restart state` 断言；`tests/browser/harness.mjs` 的 `updateState` 支持 `installed`/`restartRequired` 并复刻 Host 语义在 `runUpdate` 后重算；`tests/browser/ui.test.mjs` 按新文案/新位置重写横幅三态、无按钮/无命令行、reload 仍显示重启横幅、up-to-date 横幅位与失败用例；`tests/settings-rpc.test.mjs` 同步 `update/check` 返回形状。`node --test tests/update-check.test.mjs` 改前 **8 fail / 4 pass** → 改后 **12/12** 通过；`tests/browser/ui.test.mjs` 更新用例在旧 `client/bundle.js` 上 **5/5 fail** → 重建后 **5/5** 通过；`npm test` **592/592** 通过、`npm run test:browser` **20/20** 通过、`npm run check:client` 通过。
+- **文档 / 版本**：`README.md`、`DETAIL.md`、`SpecDesign.md` 校准「当前=运行版本」、`update/check` 新字段语义与横幅三态文案/放置；`package.json`（0.44.6→0.44.7）、`package-lock.json`、`README.md` 与 `SpecDesign.md` 的「当前版本」同步。
+
 ## 0.44.6 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.5→0.44.6。仅一处提示文案调整，RPC/更新流程/工具集/配置 schema/规则与权限面均不变。

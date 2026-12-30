@@ -8,6 +8,7 @@ import { createModelCatalog } from '../../plugin/lib/model-catalog.js'
 import { registerAgyFeed } from '../../plugin/lib/agy-feeds.js'
 import { registerTodoFeed } from '../../plugin/lib/todo-feeds.js'
 import { createSettingsRpcHandler } from '../../plugin/settings-rpc.js'
+import { compareVersions } from '../../plugin/lib/update-check.js'
 
 const BROWSER_DIR = dirname(fileURLToPath(import.meta.url))
 const BUNDLE_PATH = join(resolve(BROWSER_DIR, '../..'), 'client', 'bundle.js')
@@ -104,6 +105,28 @@ const EMPTY_TODO_SNAPSHOT = Object.freeze({
   summary: { total: 0, pending: 0, inProgress: 0, blocked: 0, done: 0, skipped: 0, activeRuns: 0, failedItems: 0 },
 })
 
+/**
+ * Mirror the Host's `update/check` derivation: `hasUpdate` compares the manifest
+ * against the installed version (falling back to the running one) and
+ * `restartRequired` is true when the installed version is strictly newer than
+ * the running version. Malformed fixtures stay quiet instead of throwing.
+ */
+function deriveUpdateState(state) {
+  const installed = typeof state.installed === 'string' ? state.installed : ''
+  const current = typeof state.current === 'string' ? state.current : ''
+  const latest = typeof state.latest === 'string' && state.latest !== '' ? state.latest : null
+  const baseline = installed !== '' ? installed : current
+  let hasUpdate = false
+  let restartRequired = false
+  try {
+    hasUpdate = latest !== null && baseline !== '' && compareVersions(latest, baseline) > 0
+    restartRequired = installed !== '' && current !== '' && compareVersions(installed, current) > 0
+  } catch {
+    // A fixture with a non-version string: keep the conservative defaults.
+  }
+  return { ...state, installed, latest, hasUpdate, restartRequired }
+}
+
 export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {}, update = {}, runUpdate } = {}) {
   let config = normalizeEasyDevConfig(initialConfig)
   const agyState = new Map(Object.entries(structuredClone(agyRuns)))
@@ -111,7 +134,13 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
   const agyListCalls = []
   const todoGetCalls = []
   let rpcFault = null
-  let updateState = { current: '0.33.1', latest: '0.33.1', hasUpdate: false, checkedAt: 42, ...update }
+  let updateState = deriveUpdateState({
+    current: '0.33.1',
+    installed: '',
+    latest: '0.33.1',
+    checkedAt: 42,
+    ...update,
+  })
   const updateRunCalls = []
 
   const fakeCtx = {
@@ -134,13 +163,13 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
         ? await runUpdate(updateState)
         : { status: 'up-to-date', before: updateState.current, after: updateState.current }
       if (result?.status === 'updated') {
-        // Mirror the Host: the installed version on disk is now the latest one,
-        // so a later update/check re-reads it and reports no pending update.
-        updateState = {
+        // Mirror the Host: a pnpm update replaces the profile's installed version
+        // on disk while the running version stays put, so `installed` moves to
+        // the new version and `restartRequired` is re-derived live.
+        updateState = deriveUpdateState({
           ...updateState,
-          ...(typeof result.after === 'string' && result.after !== '' ? { current: result.after, latest: result.after } : {}),
-          hasUpdate: false,
-        }
+          ...(typeof result.after === 'string' && result.after !== '' ? { installed: result.after } : {}),
+        })
       }
       return result
     },

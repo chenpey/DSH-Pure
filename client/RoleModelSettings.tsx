@@ -7,9 +7,10 @@
  * configuration on mount so the form is visible immediately; the model catalog
  * and the update banner load independently and never block editing or saving.
  * Updating from the banner runs the installed update script once (same as the
- * terminal command) and then shows 「插件已更新，必须重启 DSH，新版本才会生效。」 —
- * preset-mounted EasyDev needs a full DSH restart, so nothing is persisted
- * across reloads.
+ * terminal command) and then re-runs `update/check`; the top banner carries the
+ * restart prompt 「已安装版本 X，重启 DSH 生效」 (derived live from the disk
+ * vs running version, nothing persisted across reloads), while an up-to-date
+ * run shows 「插件已是最新版本，无需重复更新。」 in that same banner slot.
  *
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
  * review), 独立审查 (standaloneReview) — plus the workflow card (review rounds +
@@ -107,6 +108,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // Host-reported update state (`update/check` + `update/run`); `null` until it answers.
   const [update, setUpdate] = useState<UpdateCheckResult | null>(null)
   const [updating, setUpdating] = useState(false)
+  // Local-only flag: the last 「直接更新」 run reported up-to-date. Rendered by
+  // `UpdateBanner` in the same top slot; never persisted.
+  const [upToDate, setUpToDate] = useState(false)
   const [updateError, setUpdateError] = useState<string | null>(null)
   const updateBusyRef = useRef(false)
   const [saving, setSaving] = useState(false)
@@ -217,24 +221,38 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     updateBusyRef.current = true
     setUpdating(true)
     setUpdateError(null)
+    setUpToDate(false)
     try {
       // The in-page equivalent of running the terminal update command once.
       const result = await rpc.runUpdate()
-      if (result?.status === 'updated') {
-        setUpdate(prev => (prev === null ? prev : { ...prev, hasUpdate: false }))
-        setNotice({ kind: 'success', text: '插件已更新，必须重启 DSH，新版本才会生效。', persistent: true })
-      } else if (result?.status === 'up-to-date') {
-        setUpdate(prev => (prev === null
-          ? prev
-          : {
-              ...prev,
-              ...(typeof result.after === 'string' && result.after !== '' ? { current: result.after, latest: result.after } : {}),
-              hasUpdate: false,
-            }))
-        setNotice({ kind: 'success', text: '插件已是最新版本，无需重复更新。', persistent: true })
-      } else {
+      if (result?.status === 'up-to-date') setUpToDate(true)
+      const installedAfter = result?.status === 'updated' && typeof result.after === 'string' && result.after !== ''
+        ? result.after
+        : ''
+      let refreshed = false
+      try {
+        // `updated` and `up-to-date` both re-read the live comparison: the Host
+        // derives `installed`/`restartRequired` from the profile on disk vs the
+        // running module version, so the restart prompt is carried by the banner
+        // (not by an ordinary notice) and survives a page reload.
         const next = await rpc.checkUpdate({ refresh: true })
-        if (next) setUpdate(next)
+        if (next) {
+          setUpdate(next)
+          refreshed = true
+        }
+      } catch {
+        // A failed refresh must never discard the last known update state.
+      }
+      // The files are on disk even if that follow-up check failed: fall back to
+      // the install result so the banner still says 「已安装版本 X，重启 DSH 生效」
+      // instead of leaving the stale update-available prompt clickable.
+      if (!refreshed && installedAfter !== '') {
+        setUpdate(prev => {
+          if (prev === null) return prev
+          return prev.current === installedAfter
+            ? { ...prev, installed: installedAfter, restartRequired: false, hasUpdate: false }
+            : { ...prev, installed: installedAfter, restartRequired: true, hasUpdate: false }
+        })
       }
     } catch (err: any) {
       setUpdateError(err?.message ?? String(err))
@@ -568,7 +586,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     <div className="easydev-page">
       {/* Top of the settings tab, above the hero card: an available update is
           the one message that concerns the whole page, not the form below. */}
-      <UpdateBanner update={update} updating={updating} error={updateError} onUpdate={handleUpdate} />
+      <UpdateBanner update={update} upToDate={upToDate} updating={updating} error={updateError} onUpdate={handleUpdate} />
 
       <div className="easydev-hero">
         <div className="easydev-hero-main">

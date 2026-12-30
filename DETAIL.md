@@ -22,7 +22,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 ```
 
 - 每次启动会自动同步托管版 `$DSH_HOME/AGENTS.md`（不覆盖用户自定义文件）；更新时同步清理遮蔽内置技能的旧副本，全程自动备份、支持回滚。
-- 也可以在插件页 EasyDev 配置卡顶部的更新横幅点击「直接更新」一键更新并同步规则（等同于终端运行 `dsh plugin --profile desktop exec easydev-update`）；完成后收起横幅并提示「插件已更新，必须重启 DSH，新版本才会生效。」；已是最新时提示「插件已是最新版本，无需重复更新。」。
+- 也可以在插件页 EasyDev 配置卡顶部的更新横幅点击「直接更新」一键更新并同步规则（等同于终端运行 `dsh plugin --profile desktop exec easydev-update`）；更新后横幅切换为「已安装版本 X，重启 DSH 生效」（只要磁盘已装版本比运行版本新就一直显示，刷新页面后由后端比较重新推导），点更新但版本未变化时同一横幅位置显示「插件已是最新版本，无需重复更新。」。
 - 卸载默认 `--check` 预览、`--apply` 执行，一次性清理配置、缓存、状态与托管规则。
 
 安装、更新或卸载后必须重启 DSH，新版本才会生效。更多用法与省钱路由模板见 [README.md](./README.md)，完整技术规格见 [SpecDesign.md](./SpecDesign.md)。

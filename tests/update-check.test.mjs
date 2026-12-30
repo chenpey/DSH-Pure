@@ -30,6 +30,12 @@ function fakeFetch(handler) {
   return { calls, fetch }
 }
 
+function bumpPatch(version) {
+  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(version)
+  assert.ok(match, `expected a release triple, got ${version}`)
+  return `${match[1]}.${match[2]}.${Number(match[3]) + 1}`
+}
+
 test('compareVersions orders release triples and ranks a prerelease below its own release', async () => {
   const { compareVersions } = await import('../plugin/lib/update-check.js')
   const cases = [
@@ -45,14 +51,17 @@ test('compareVersions orders release triples and ranks a prerelease below its ow
   }
 })
 
-test('update check reports a newer manifest version against the installed package version', async () => {
-  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+test('update check reports a newer manifest version against the running version', async () => {
+  const { createUpdateChecker, RUNNING_VERSION } = await import('../plugin/lib/update-check.js')
   const { calls, fetch } = fakeFetch(() => manifestResponse('999.0.0'))
   const checker = createUpdateChecker({ fetch, now: () => 1_000 })
   const result = await checker.check()
+  assert.equal(RUNNING_VERSION, LOCAL_VERSION)
   assert.equal(result.current, LOCAL_VERSION)
+  assert.equal(result.installed, '')
   assert.equal(result.latest, '999.0.0')
   assert.equal(result.hasUpdate, true)
+  assert.equal(result.restartRequired, false)
   assert.equal(result.checkedAt, 1_000)
   assert.equal(result.error, undefined)
   assert.equal(calls.length, 1)
@@ -64,8 +73,11 @@ test('update check stays quiet for an equal or older manifest version', async ()
   for (const remote of [LOCAL_VERSION, '0.0.1']) {
     const { fetch } = fakeFetch(() => manifestResponse(remote))
     const result = await createUpdateChecker({ fetch, now: () => 5 }).check()
+    assert.equal(result.current, LOCAL_VERSION, remote)
+    assert.equal(result.installed, '', remote)
     assert.equal(result.latest, remote)
     assert.equal(result.hasUpdate, false, remote)
+    assert.equal(result.restartRequired, false, remote)
     assert.equal(result.error, undefined, remote)
   }
 })
@@ -84,8 +96,82 @@ test('a failed or invalid manifest fetch degrades to hasUpdate:false with an err
     assert.equal(result.hasUpdate, false, `${label}: ${JSON.stringify(result)}`)
     assert.equal(result.latest, null, label)
     assert.equal(result.current, LOCAL_VERSION, label)
+    assert.equal(result.installed, '', label)
+    assert.equal(result.restartRequired, false, label)
     assert.equal(typeof result.error, 'string', label)
     assert.ok(result.error.length > 0, label)
+  }
+})
+
+test('the installed version drives hasUpdate and restartRequired, even when offline', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  const next = bumpPatch(LOCAL_VERSION)
+  const higher = bumpPatch(next)
+
+  // Disk already holds the latest release while the process still runs the older
+  // module: no further update, but a restart is required.
+  const installedLatest = await createUpdateChecker({
+    fetch: fakeFetch(() => manifestResponse(next)).fetch,
+    readInstalledVersion: () => next,
+    now: () => 1,
+  }).check()
+  assert.deepEqual(
+    {
+      current: installedLatest.current,
+      installed: installedLatest.installed,
+      latest: installedLatest.latest,
+      hasUpdate: installedLatest.hasUpdate,
+      restartRequired: installedLatest.restartRequired,
+    },
+    { current: LOCAL_VERSION, installed: next, latest: next, hasUpdate: false, restartRequired: true },
+  )
+
+  // A newer manifest still compares against the installed version, so the update
+  // offering stays visible alongside the restart reminder.
+  const installedBehind = await createUpdateChecker({
+    fetch: fakeFetch(() => manifestResponse(higher)).fetch,
+    readInstalledVersion: () => next,
+    now: () => 1,
+  }).check()
+  assert.equal(installedBehind.current, LOCAL_VERSION)
+  assert.equal(installedBehind.installed, next)
+  assert.equal(installedBehind.latest, higher)
+  assert.equal(installedBehind.hasUpdate, true)
+  assert.equal(installedBehind.restartRequired, true)
+
+  // Offline Host: the failed answer still carries installed + restartRequired so
+  // the settings banner can keep prompting for the restart.
+  const offline = await createUpdateChecker({
+    fetch: async () => { throw new Error('getaddrinfo ENOTFOUND raw.githubusercontent.com') },
+    readInstalledVersion: () => next,
+    now: () => 1,
+  }).check()
+  assert.equal(offline.current, LOCAL_VERSION)
+  assert.equal(offline.installed, next)
+  assert.equal(offline.latest, null)
+  assert.equal(offline.hasUpdate, false)
+  assert.equal(offline.restartRequired, true)
+  assert.equal(typeof offline.error, 'string')
+})
+
+test('an unreadable or invalid installed version falls back to the running version compare', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  const next = bumpPatch(LOCAL_VERSION)
+  const cases = [
+    ['default', {}],
+    ['empty', { readInstalledVersion: () => '' }],
+    ['invalid', { readInstalledVersion: () => 'not-a-version' }],
+    ['non-string', { readInstalledVersion: () => null }],
+    ['throwing', { readInstalledVersion: () => { throw new Error('EACCES: permission denied') } }],
+  ]
+  for (const [label, internals] of cases) {
+    const { fetch } = fakeFetch(() => manifestResponse(next))
+    const result = await createUpdateChecker({ fetch, now: () => 3, ...internals }).check()
+    assert.equal(result.current, LOCAL_VERSION, label)
+    assert.equal(result.installed, '', label)
+    assert.equal(result.restartRequired, false, label)
+    assert.equal(result.hasUpdate, true, label)
+    assert.equal(result.error, undefined, label)
   }
 })
 
@@ -134,7 +220,14 @@ test('settings RPC routes update/check to the Host update checker and validates 
   const service = {
     checkUpdate(options) {
       seen.push(options)
-      return Promise.resolve({ current: LOCAL_VERSION, latest: '999.0.0', hasUpdate: true, checkedAt: 42 })
+      return Promise.resolve({
+        current: LOCAL_VERSION,
+        installed: '',
+        latest: '999.0.0',
+        hasUpdate: true,
+        restartRequired: false,
+        checkedAt: 42,
+      })
     },
   }
   const handler = createSettingsRpcHandler(service)
@@ -184,6 +277,9 @@ test('the applied /easydev channel answers update/check from the real manifest e
     assert.equal(registered.length, 1)
     const answer = await registered[0].handler('update/check', {}, rpcSignal(), ownerPeer)
     assert.equal(answer.ok, true)
+    assert.equal(answer.value.current, LOCAL_VERSION)
+    assert.equal(typeof answer.value.installed, 'string')
+    assert.equal(typeof answer.value.restartRequired, 'boolean')
     assert.equal(answer.value.hasUpdate, true)
     assert.equal(answer.value.latest, '999.0.0')
     assert.deepEqual(seen, [UPDATE_MANIFEST_URL])
@@ -192,10 +288,12 @@ test('the applied /easydev channel answers update/check from the real manifest e
   }
 })
 
-test('applied /easydev update/check reads the installed version from the profile on disk', async () => {
+test('applied /easydev update/check keeps current on the running version and derives installed / restartRequired from the profile on disk', async () => {
   const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { apply: applySettingsRpc } = await import('../plugin/settings-rpc.js')
+  const next = bumpPatch(LOCAL_VERSION)
+  const higher = bumpPatch(next)
   const root = mkdtempSync(join(tmpdir(), 'easydev-update-check-'))
   const profileDir = join(root, 'profile')
   const packageDir = join(profileDir, 'node_modules', '@local', 'easydev')
@@ -209,7 +307,7 @@ test('applied /easydev update/check reads the installed version from the profile
     join(packageDir, 'package.json'),
     JSON.stringify({ name: '@local/easydev', version }),
   )
-  writeInstalled('0.44.3')
+  writeInstalled(LOCAL_VERSION)
   const registered = []
   const services = new Map([
     ['profileContext', { dir: profileDir }],
@@ -224,27 +322,57 @@ test('applied /easydev update/check reads the installed version from the profile
     logger: { warn() {} },
   }
   const original = globalThis.fetch
-  globalThis.fetch = async () => manifestResponse('0.44.4')
+  let manifestVersion = next
+  globalThis.fetch = async () => manifestResponse(manifestVersion)
   try {
     applySettingsRpc(ctx)
     const handler = registered[0].handler
     const before = await handler('update/check', {}, rpcSignal(), ownerPeer)
     assert.equal(before.ok, true)
-    assert.deepEqual({ current: before.value.current, hasUpdate: before.value.hasUpdate }, { current: '0.44.3', hasUpdate: true })
+    assert.deepEqual(
+      {
+        current: before.value.current,
+        installed: before.value.installed,
+        latest: before.value.latest,
+        hasUpdate: before.value.hasUpdate,
+        restartRequired: before.value.restartRequired,
+      },
+      { current: LOCAL_VERSION, installed: LOCAL_VERSION, latest: next, hasUpdate: true, restartRequired: false },
+    )
 
     // pnpm update swaps the installed package on disk: the next (uncached) check
-    // must read the new version without waiting for a DSH restart.
-    writeInstalled('0.44.4')
+    // keeps `current` on the loaded module version, moves `installed` to the new
+    // version and flips the derived restart flag.
+    writeInstalled(next)
     const after = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
     assert.equal(after.ok, true)
-    assert.deepEqual({ current: after.value.current, hasUpdate: after.value.hasUpdate }, { current: '0.44.4', hasUpdate: false })
+    assert.deepEqual(
+      {
+        current: after.value.current,
+        installed: after.value.installed,
+        latest: after.value.latest,
+        hasUpdate: after.value.hasUpdate,
+        restartRequired: after.value.restartRequired,
+      },
+      { current: LOCAL_VERSION, installed: next, latest: next, hasUpdate: false, restartRequired: true },
+    )
+
+    // A newer published release than the installed one is still offered.
+    manifestVersion = higher
+    const ahead = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
+    assert.equal(ahead.ok, true)
+    assert.equal(ahead.value.current, LOCAL_VERSION)
+    assert.equal(ahead.value.installed, next)
+    assert.equal(ahead.value.latest, higher)
+    assert.equal(ahead.value.hasUpdate, true)
+    assert.equal(ahead.value.restartRequired, true)
   } finally {
     globalThis.fetch = original
     rmSync(root, { recursive: true, force: true })
   }
 })
 
-test('applied /easydev update/check reports only the version comparison (no persisted restart state)', async () => {
+test('applied /easydev update/check reports only the live comparison (no persisted restart state)', async () => {
   const { apply: applySettingsRpc } = await import('../plugin/settings-rpc.js')
   const registered = []
   const services = new Map([
@@ -265,6 +393,7 @@ test('applied /easydev update/check reports only the version comparison (no pers
     const answer = await registered[0].handler('update/check', {}, rpcSignal(), ownerPeer)
     assert.equal(answer.ok, true)
     assert.equal(answer.value.hasUpdate, true)
+    assert.equal(Object.hasOwn(answer.value, 'restartRequired'), true)
     assert.equal(Object.hasOwn(answer.value, 'pendingRestart'), false, 'update/check must not carry persisted restart state')
   } finally {
     globalThis.fetch = original

@@ -7,8 +7,9 @@
  * `easydev-sync --apply`. EasyDev is mounted through DSH's session preset, which
  * HMR cannot replace in-process (`unmanaged-plugin`), so the new version only
  * takes effect after a full DSH restart. Nothing is recorded in Host memory:
- * the client simply prompts 「插件已更新，必须重启 DSH，新版本才会生效。」 after a
- * successful run, and `update/check` re-reads the installed version from disk.
+ * `update/check` compares the profile-installed version against the running
+ * module version and derives `restartRequired` live, so the settings banner
+ * keeps prompting 「已安装版本 X，重启 DSH 生效」 across reloads until DSH restarts.
  *
  * Pure Node built-ins plus local helpers only: the root-scoped settings RPC
  * imports it without Cordis or preset-isolated services.

@@ -8,24 +8,67 @@ import type { UpdateCheckResult } from './types.ts'
 /**
  * Update banner from `update/check` / `update/run`; the settings page renders
  * it above the hero card (top of the tab), not among the status banners below.
- * A successful update is reported by the settings page's ordinary notice
- * （「插件已更新，必须重启 DSH，新版本才会生效。」）— nothing is persisted across reloads.
+ * Three states share this one slot (`data-state`):
+ *  - `restart-required`: disk already holds a newer version than the running
+ *    module — prompt 「已安装版本 X，重启 DSH 生效」 with no button or command;
+ *    derived live on every check, so it survives reloads until DSH restarts.
+ *  - `up-to-date`: the user just pressed 「直接更新」 and nothing changed during
+ *    this card session (`upToDate` flag, never persisted).
+ *  - `update-available`: a newer release exists, with the 「直接更新」 button,
+ *    the copyable terminal command, and any failed-update error line.
  */
 export function UpdateBanner({
   update,
+  upToDate = false,
   updating = false,
   error = null,
   onUpdate,
 }: {
   update: UpdateCheckResult | null
+  upToDate?: boolean
   updating?: boolean
   error?: string | null
   onUpdate?: () => void
 }) {
   if (!update) return null
+  if (update.restartRequired === true && update.installed) {
+    return (
+      <div
+        className="easydev-alert easydev-alert--warn easydev-update-banner"
+        role="status"
+        data-testid="easydev-update-banner"
+        data-state="restart-required"
+      >
+        <div className="easydev-update-banner-main">
+          <span className="easydev-update-banner-copy">
+            已安装版本 {update.installed}，重启 DSH 生效
+          </span>
+        </div>
+      </div>
+    )
+  }
+  if (upToDate) {
+    return (
+      <div
+        className="easydev-alert easydev-alert--success easydev-update-banner"
+        role="status"
+        data-testid="easydev-update-banner"
+        data-state="up-to-date"
+      >
+        <div className="easydev-update-banner-main">
+          <span className="easydev-update-banner-copy">插件已是最新版本，无需重复更新。</span>
+        </div>
+      </div>
+    )
+  }
   if (!update.hasUpdate || !update.latest) return null
   return (
-    <div className="easydev-alert easydev-alert--warn easydev-update-banner" role="status" data-testid="easydev-update-banner">
+    <div
+      className="easydev-alert easydev-alert--warn easydev-update-banner"
+      role="status"
+      data-testid="easydev-update-banner"
+      data-state="update-available"
+    >
       <div className="easydev-update-banner-main">
         <span className="easydev-update-banner-copy">
           EasyDev 有新版本 {update.latest}（当前 {update.current}），在终端运行下面命令获取更新：

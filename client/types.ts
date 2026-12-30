@@ -20,15 +20,20 @@ export interface HostSettingsRpcClient {
 }
 
 /**
- * `update/check`: Host version comparison. `latest === null` with `error` means
- * the check itself failed (the card stays silent about it); `hasUpdate` is only
- * ever true for a strictly newer published version. `current` is read from the
- * installed package on disk each check.
+ * `update/check`: live Host version comparison (nothing persisted). `latest ===
+ * null` with `error` means the check itself failed (the card stays silent about
+ * it); `hasUpdate` is only ever true for a strictly newer published version
+ * compared against `installed` (falling back to `current` when unknown).
+ * `current` is the running (module-loaded) version and never changes while the
+ * Host is up; `installed` is the version present in the profile on disk (`''`
+ * when unreadable); `restartRequired` is derived live from `installed > current`.
  */
 export interface UpdateCheckResult {
   current: string
+  installed?: string
   latest: string | null
   hasUpdate: boolean
+  restartRequired?: boolean
   checkedAt: number
   error?: string
 }
@@ -36,8 +41,9 @@ export interface UpdateCheckResult {
 /**
  * `update/run`: run the installed `easydev-update` script once (update files +
  * sync rules), exactly like the terminal command. The new code loads only
- * after a DSH restart, so the client prompts 「插件已更新，必须重启 DSH，新版本才会
- * 生效。」 on `updated` and 「插件已是最新版本，无需重复更新。」 on `up-to-date`.
+ * after a DSH restart; the client then re-runs `update/check` and lets the top
+ * banner carry the restart prompt 「已安装版本 X，重启 DSH 生效」 (derived from
+ * the disk-vs-running comparison, nothing persisted).
  */
 export interface UpdateRunResult {
   status: 'updated' | 'up-to-date'
