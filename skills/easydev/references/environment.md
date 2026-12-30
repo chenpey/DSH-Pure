@@ -4,7 +4,7 @@
 
 ## 模型与运行配置
 
-角色配置由 `plugin/config.js`（`.volatile()` 热更新）统一管理，入口为 **DSH 插件页 → EasyDev 详情 → 模型与运行配置**（`plugins.bundle.config`）或 `easydev-config` 命令：
+角色配置由 `plugin/config.js`（`.volatile()` 原地更新，不重载插件）统一管理，入口为 **DSH 插件页 → EasyDev 详情 → 模型与运行配置**（`plugins.bundle.config`）或 `easydev-config` 命令：
 
 - 默认值：7 个角色档位全部 `{ provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' }`（跟随主会话模型，无需额外安装或授权）；审查类推荐改配成与主代理不同的模型以获得独立评审。
 - DSH 子代理路径（`provider: 'inherit'` 或 DSH provider id）：`{ provider, model, reasoningEffort }`，不含 `totalTimeoutSec`；非 inherit 模型路由在派发前自动预检 Host `subagentModelSelection` 白名单。

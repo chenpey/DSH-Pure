@@ -138,8 +138,9 @@ export function createRoleDelegation(ctx, internals = {}) {
 
   const dsh = createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, onRunSettled: onDshSettled })
   /**
-   * Current concrete binding of a role for a follow-up round: hot-reloaded
-   * model / `totalTimeoutSec` take effect on the next round, and a
+   * Current concrete binding of a role for a follow-up round: config saved
+   * since the previous round (model / `totalTimeoutSec`) takes effect on the
+   * next round, and a
    * `provider: 'auto'` role re-resolves its route for the current time window.
    * The continuation must stay on agy, so the agy entry matching the source
    * run's model wins (round 1 may have failed over past `ordered[0]`), else the

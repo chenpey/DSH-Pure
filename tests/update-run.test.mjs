@@ -55,10 +55,10 @@ function makeProfileFixture() {
 }
 
 function freshState() {
-  return { inFlight: false, pendingRestart: null }
+  return { inFlight: false }
 }
 
-test('update runner installs a newer EasyDev, sets pendingRestart, and keeps the notice on later checks', async () => {
+test('update runner installs a newer EasyDev and reports the new version, like the terminal command', async () => {
   const fixture = makeProfileFixture()
   try {
     const state = freshState()
@@ -66,22 +66,11 @@ test('update runner installs a newer EasyDev, sets pendingRestart, and keeps the
       profileDir: fixture.profileDir,
       pnpmPath: fixture.pnpmPath,
       env: { ...process.env, UPDATE_TEST_MODE: 'update', UPDATE_TEST_PROBE: fixture.probePath },
-      now: () => 1234,
       state,
     })
-    const checkBefore = { current: '0.44.3', latest: '0.44.4', hasUpdate: true, checkedAt: 10 }
-    assert.equal(updater.decorateCheck(checkBefore), checkBefore, 'no pending notice before the update')
 
     const result = await updater.runUpdate()
-    const pendingRestart = { from: '0.44.3', to: '0.44.4', updatedAt: 1234 }
-    assert.deepEqual(result, {
-      status: 'updated',
-      from: '0.44.3',
-      to: '0.44.4',
-      restartRequired: true,
-      pendingRestart,
-    })
-    assert.deepEqual(state.pendingRestart, pendingRestart)
+    assert.deepEqual(result, { status: 'updated', before: '0.44.3', after: '0.44.4' })
     assert.equal(state.inFlight, false)
     assert.equal(existsSync(join(fixture.profileDir, 'package.json.lock')), false, 'the profile lock is released')
 
@@ -90,22 +79,15 @@ test('update runner installs a newer EasyDev, sets pendingRestart, and keeps the
     assert.equal(probe.npmExecPath, fixture.pnpmPath)
     assert.equal(probe.electronRunAsNode, '1')
 
-    // Later checks (including a page reload or an offline check) keep the notice.
-    assert.deepEqual(updater.decorateCheck(checkBefore), { ...checkBefore, pendingRestart })
-    assert.deepEqual(updater.decorateCheck({ current: '0.44.4', latest: null, hasUpdate: false, checkedAt: 20, error: 'offline' }), {
-      current: '0.44.4', latest: null, hasUpdate: false, checkedAt: 20, error: 'offline', pendingRestart,
-    })
-    assert.deepEqual(updater.getPendingRestart(), pendingRestart)
-
-    // A second in-page update is refused before touching the profile again.
-    await assert.rejects(() => updater.runUpdate(), /请先重启 DSH 使新版本生效/u)
-    assert.equal(state.inFlight, false)
+    // Nothing is kept in Host memory: the updater exposes only the run itself,
+    // so a later check re-reads the installed version from disk instead.
+    assert.deepEqual(Object.keys(updater), ['runUpdate'])
   } finally {
     fixture.cleanup()
   }
 })
 
-test('update runner reports up-to-date without setting a restart notice', async () => {
+test('update runner reports up-to-date without touching the installed files', async () => {
   const fixture = makeProfileFixture()
   try {
     const state = freshState()
@@ -116,11 +98,8 @@ test('update runner reports up-to-date without setting a restart notice', async 
       state,
     })
     const result = await updater.runUpdate()
-    assert.deepEqual(result, { status: 'up-to-date', current: '0.44.3' })
-    assert.equal(state.pendingRestart, null)
+    assert.deepEqual(result, { status: 'up-to-date', before: '0.44.3', after: '0.44.3' })
     assert.equal(state.inFlight, false)
-    const check = { current: '0.44.3', latest: '0.44.3', hasUpdate: false, checkedAt: 1 }
-    assert.equal(updater.decorateCheck(check), check)
   } finally {
     fixture.cleanup()
   }
@@ -137,7 +116,6 @@ test('update runner surfaces command failure and releases its lock/in-flight fla
       state,
     })
     await assert.rejects(() => updater.runUpdate(), /更新 EasyDev 失败：.*fake update failure/su)
-    assert.equal(state.pendingRestart, null)
     assert.equal(state.inFlight, false)
     assert.equal(existsSync(join(fixture.profileDir, 'package.json.lock')), false)
   } finally {

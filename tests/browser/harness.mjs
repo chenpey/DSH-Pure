@@ -132,15 +132,14 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
       updateRunCalls.push('run')
       const result = typeof runUpdate === 'function'
         ? await runUpdate(updateState)
-        : { status: 'up-to-date', current: updateState.current }
-      if (result?.status === 'updated' && result.pendingRestart) {
-        // Mirror the Host process-memory state so a page reload still gets the notice.
+        : { status: 'up-to-date', before: updateState.current, after: updateState.current }
+      if (result?.status === 'updated') {
+        // Mirror the Host: the installed version on disk is now the latest one,
+        // so a later update/check re-reads it and reports no pending update.
         updateState = {
           ...updateState,
-          current: result.to ?? result.pendingRestart.to,
-          latest: result.to ?? result.pendingRestart.to,
+          ...(typeof result.after === 'string' && result.after !== '' ? { current: result.after, latest: result.after } : {}),
           hasUpdate: false,
-          pendingRestart: structuredClone(result.pendingRestart),
         }
       }
       return result

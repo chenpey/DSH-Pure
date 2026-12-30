@@ -2,8 +2,9 @@
  * Auto-dismiss timing for the transient save notices (`notice` in
  * `RoleModelSettings.tsx`) rendered by `SettingsStatusBanners.tsx`.
  *
- * Only transient save results auto-hide; persistent save warnings (e.g. Host
- * lacks `configEditor`, or edits landed during an in-flight save) and
+ * Only transient save results auto-hide; persistent notices (e.g. Host lacks
+ * `configEditor`, edits landed during an in-flight save, or 「插件已更新，必须重启
+ * DSH，新版本才会生效。」 after an in-page update) and
  * state-derived warnings (agy 不可用、模型目录加载失败、子智能体授权关闭 …)
  * stay on screen until cleared by a subsequent edit/save/reload or until the
  * underlying condition clears.

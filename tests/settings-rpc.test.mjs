@@ -560,10 +560,8 @@ test('update/run routes to the Host updater, stays owner-only and rejects unexpe
   const calls = []
   const result = {
     status: 'updated',
-    from: '0.44.3',
-    to: '0.44.4',
-    restartRequired: true,
-    pendingRestart: { from: '0.44.3', to: '0.44.4', updatedAt: 1234 },
+    before: '0.44.3',
+    after: '0.44.4',
   }
   const handler = createSettingsRpcHandler({
     async runUpdate() {

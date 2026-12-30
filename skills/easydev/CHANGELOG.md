@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.44.5 更新说明（2026-12-30）
+
+按小版本（修订）升级：`@local/easydev` 0.44.4→0.44.5。设置页一键更新简化为「跑一次终端命令 + 成功后提示必须重启 DSH」，移除 0.44.4 的 `pendingRestart` 持久重启状态与相关文案；工具集、配置 schema、规则与权限面均不变。
+
+- **一键更新简化并对齐 EasyDSH 0.15.2（`plugin/lib/update-run.js`、`plugin/settings-rpc.js`、`client/SettingsStatusBanners.tsx`、`client/RoleModelSettings.tsx`、`client/types.ts`、`client/styles.ts`、`scripts/easydev-update.mjs`，重建 `client/bundle.js`）**：`update/run` 只做一次与终端 `dsh plugin --profile desktop exec easydev-update` 等价的更新（pnpm update + 新版 `easydev-sync --apply`），返回 `{ status: 'updated' | 'up-to-date', before, after }`；移除 Host 进程内存的 `pendingRestart` 状态、`decorateCheck`/`getPendingRestart`、重复更新的 `restart-required` 拒绝，以及前端持久重启提示分支与 `.easydev-restart-notice` 样式（Host 仅保留进程内 `inFlight` 锁防并发）。横幅文案对齐 EasyDSH：「EasyDev 有新版本 X（当前 Y），在终端运行下面命令获取更新：」+ 末行可整行复制的终端命令，右侧按钮「直接更新」（更新中「正在更新插件…」并禁用）；成功后收起横幅并提示「插件已更新，必须重启 DSH，新版本才会生效。」，已是最新时收起横幅并提示「插件已是最新版本，无需重启。」；失败仍在横幅内显示 Host 错误并可重试；CLI 输出保持「必须重启 DSH，新版本才会生效。」。
+- **去除「热更新」表述（`client/RoleModelSettings.tsx`、`README.md`、`DETAIL.md`、`SpecDesign.md`、`skills/easydev/README.md`、`skills/easydev/references/environment.md`、`roles.md`、`plugin/role-delegation.js` 注释）**：配置卡说明句改为「保存后立即应用到当前 Host，不撤除正在运行的子代理限制」；保存成功提示改为「配置已保存，已应用到当前 Host，后续派发即用新配置」；未持久化告警改为「重启 DSH 后不会保留」；文档统一表述为「保存后对后续派发生效（不重启插件；只有插件版本更新才必须重启 DSH）」。
+- **`update/check` 版本读取源修正（`plugin/settings-rpc.js`）**：`createUpdateChecker` 注入 `readLocalVersion`，优先读取 profile 磁盘上 `node_modules/@local/easydev/package.json` 的版本（读不到时回退加载包的 `PACKAGE_ROOT/package.json`），修复 pnpm isolated 布局更新后刷新页面仍读到旧 `PACKAGE_ROOT` 版本、更新横幅重现的问题；`tests/update-check.test.mjs` 新增模拟包目录切换用例。
+- **测试**：`tests/update-run.test.mjs` 去掉 pendingRestart/decorateCheck/重复更新拒绝断言并改断言 `{ status, before, after }`；`tests/update-check.test.mjs` 改为断言 `update/check` 不带任何持久重启状态并新增 profile 读盘版本用例；`tests/settings-rpc.test.mjs`、`tests/browser/harness.mjs` 同步新返回结构（更新成功后 `update/check` 读到磁盘新版本）；`tests/browser/ui.test.mjs` 断言横幅文案与按钮对齐 EasyDSH、点击后仅出现「插件已更新，必须重启 DSH，新版本才会生效。」提示且刷新后不保留，并新增 up-to-date 提示用例；`npm test` **590/590** 通过、`npm run check:client` 通过、`npm run test:browser` **19/19** 通过。
+- **文档 / 版本**：`README.md`、`DETAIL.md`、`SpecDesign.md` 校准为「直接更新 = 终端命令一次，成功后提示必须重启 DSH」；`package.json`（0.44.4→0.44.5）、`package-lock.json`、`README.md` 与 `SpecDesign.md` 版本同步。
+
 ## 0.44.4 更新说明（2026-12-30）
 
 按小版本（修订）升级：`@local/easydev` 0.44.3→0.44.4。工具集、配置 schema、规则与权限面不变；新增设置页「一键更新到 X」与持久重启提示，配套 EasyDSH 0.15.1 的「自写插件」列表排除 `@local/easydev`，由 EasyDev 自己的页面独立管理更新提醒。真实起因：EasyDev 通过 DSH 会话预设加载（HMR 报 `unmanaged-plugin`），经 EasyDSH 通用热重载更新后虽然磁盘已是新版，但 Host 进程仍运行旧模块，且旧版页面只提示「在终端运行 easydev-update」、不持续提示重启，容易误以为刷新页面即可生效。

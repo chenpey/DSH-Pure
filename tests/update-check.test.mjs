@@ -192,9 +192,60 @@ test('the applied /easydev channel answers update/check from the real manifest e
   }
 })
 
-test('applied /easydev update/check keeps pendingRestart on every check until the process state clears', async () => {
+test('applied /easydev update/check reads the installed version from the profile on disk', async () => {
+  const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
   const { apply: applySettingsRpc } = await import('../plugin/settings-rpc.js')
-  const { defaultUpdateState } = await import('../plugin/lib/update-run.js')
+  const root = mkdtempSync(join(tmpdir(), 'easydev-update-check-'))
+  const profileDir = join(root, 'profile')
+  const packageDir = join(profileDir, 'node_modules', '@local', 'easydev')
+  mkdirSync(packageDir, { recursive: true })
+  writeFileSync(join(profileDir, 'package.json'), JSON.stringify({
+    name: 'dsh-profile-desktop',
+    private: true,
+    dsh: { profile: { bundles: ['@local/easydev'] } },
+  }))
+  const writeInstalled = version => writeFileSync(
+    join(packageDir, 'package.json'),
+    JSON.stringify({ name: '@local/easydev', version }),
+  )
+  writeInstalled('0.44.3')
+  const registered = []
+  const services = new Map([
+    ['profileContext', { dir: profileDir }],
+    ['connection', { rpc: { handle(channel, handler) { registered.push({ channel, handler }); return () => {} } } }],
+  ])
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    inject(names, callback) { callback(ctx) },
+    effect() {},
+    on() {},
+    logger: { warn() {} },
+  }
+  const original = globalThis.fetch
+  globalThis.fetch = async () => manifestResponse('0.44.4')
+  try {
+    applySettingsRpc(ctx)
+    const handler = registered[0].handler
+    const before = await handler('update/check', {}, rpcSignal(), ownerPeer)
+    assert.equal(before.ok, true)
+    assert.deepEqual({ current: before.value.current, hasUpdate: before.value.hasUpdate }, { current: '0.44.3', hasUpdate: true })
+
+    // pnpm update swaps the installed package on disk: the next (uncached) check
+    // must read the new version without waiting for a DSH restart.
+    writeInstalled('0.44.4')
+    const after = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
+    assert.equal(after.ok, true)
+    assert.deepEqual({ current: after.value.current, hasUpdate: after.value.hasUpdate }, { current: '0.44.4', hasUpdate: false })
+  } finally {
+    globalThis.fetch = original
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('applied /easydev update/check reports only the version comparison (no persisted restart state)', async () => {
+  const { apply: applySettingsRpc } = await import('../plugin/settings-rpc.js')
   const registered = []
   const services = new Map([
     ['connection', { rpc: { handle(channel, handler) { registered.push({ channel, handler }); return () => {} } } }],
@@ -207,35 +258,15 @@ test('applied /easydev update/check keeps pendingRestart on every check until th
     on() {},
     logger: { warn() {} },
   }
-  const previous = defaultUpdateState.pendingRestart
   const original = globalThis.fetch
-  let calls = 0
-  globalThis.fetch = async () => {
-    calls += 1
-    // Second call is offline: the persistent restart notice must survive it.
-    if (calls > 1) throw new Error('offline')
-    return manifestResponse('999.0.0')
-  }
+  globalThis.fetch = async () => manifestResponse('999.0.0')
   try {
-    defaultUpdateState.pendingRestart = { from: '0.44.2', to: '0.44.3', updatedAt: 77 }
     applySettingsRpc(ctx)
-    const handler = registered[0].handler
-    const online = await handler('update/check', {}, rpcSignal(), ownerPeer)
-    assert.equal(online.ok, true)
-    assert.equal(online.value.hasUpdate, true)
-    assert.deepEqual(online.value.pendingRestart, { from: '0.44.2', to: '0.44.3', updatedAt: 77 })
-    const offline = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
-    assert.equal(offline.ok, true)
-    assert.equal(offline.value.latest, null)
-    assert.deepEqual(offline.value.pendingRestart, { from: '0.44.2', to: '0.44.3', updatedAt: 77 })
-
-    // Simulating the next DSH process: empty in-memory state -> notice disappears.
-    defaultUpdateState.pendingRestart = null
-    const afterRestart = await handler('update/check', { refresh: true }, rpcSignal(), ownerPeer)
-    assert.equal(afterRestart.ok, true)
-    assert.equal(Object.hasOwn(afterRestart.value, 'pendingRestart'), false)
+    const answer = await registered[0].handler('update/check', {}, rpcSignal(), ownerPeer)
+    assert.equal(answer.ok, true)
+    assert.equal(answer.value.hasUpdate, true)
+    assert.equal(Object.hasOwn(answer.value, 'pendingRestart'), false, 'update/check must not carry persisted restart state')
   } finally {
-    defaultUpdateState.pendingRestart = previous
     globalThis.fetch = original
   }
 })

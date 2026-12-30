@@ -230,7 +230,7 @@ test('transient save notices auto-dismiss after a TTL while persistent and state
   assert.match(settings, /noticeFading=\{noticeAutoDismisses\(notice\) && fadingNotice === notice\}/u)
   // Both non-persisted and editedDuringSave save warnings are marked persistent
   // so they never auto-hide and falsely flip the hero chip to 已与 Host 同步.
-  assert.match(settings, /Host 未提供 configEditor，重启后不会保留。', persistent: true/u)
+  assert.match(settings, /Host 未提供 configEditor，重启 DSH 后不会保留。', persistent: true/u)
   assert.match(settings, /text: persisted \? `\$\{head\}。` : `\$\{head\}；\$\{editorWarn\}`,\s*persistent: true,/u)
 
   // Only the transient save notice fades: state-derived warnings and errors

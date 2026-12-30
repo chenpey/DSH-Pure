@@ -64,7 +64,7 @@ test('settings page: load, edit, save via real Settings RPC, and persist across 
       await designRounds.fill('4')
       const saveBtn = page.getByRole('button', { name: '保存更改' })
       await saveBtn.click()
-      await page.getByText('配置已保存并热更新').first().waitFor()
+      await page.getByText('配置已保存，已应用到当前 Host').first().waitFor()
       assert.equal(harness.getConfig().workflow.defaultDesignRounds, 4)
 
       await page.reload()
@@ -273,15 +273,19 @@ test('settings page: update banner offers one-click update and keeps the copyabl
       await page.goto(`${harness.url}/?panel=settings`)
       const banner = page.getByTestId('easydev-update-banner')
       await banner.waitFor()
-      const button = page.getByRole('button', { name: '更新到 0.34.6' })
+      const button = page.getByRole('button', { name: '直接更新' })
       await button.waitFor()
       assert.equal(await button.isEnabled(), true)
       assert.equal(await banner.locator('code').innerText(), 'dsh plugin --profile desktop exec easydev-update')
       // The command starts on its own line and nothing trails it, so selecting that line copies runnable text.
       const text = (await banner.innerText()).trimEnd()
-      assert.match(text, /EasyDev 有新版本 0\.34\.6（当前 0\.34\.5）/u)
-      assert.match(text, /请重启 DSH 使新版本生效/u)
-      assert.match(text, /也可在终端运行下面命令获取更新：\n\s*dsh plugin --profile desktop exec easydev-update$/u)
+      // Banner copy stays minimal and mirrors EasyDSH: version notice + command
+      // hint on the left, 「直接更新」 on the right (no hot-update explanation).
+      assert.equal(
+        (await banner.locator('.easydev-update-banner-copy').innerText()).trim(),
+        'EasyDev 有新版本 0.34.6（当前 0.34.5），在终端运行下面命令获取更新：',
+      )
+      assert.match(text, /EasyDev 有新版本 0\.34\.6（当前 0\.34\.5），在终端运行下面命令获取更新：/u)
       const lines = text.split('\n').map(line => line.trim()).filter(Boolean)
       assert.equal(lines.at(-1), 'dsh plugin --profile desktop exec easydev-update')
 
@@ -310,57 +314,48 @@ test('settings page: update banner offers one-click update and keeps the copyabl
   }
 })
 
-test('settings page: update button installs, then keeps the restart notice across reloads until DSH restarts', async () => {
-  const pendingRestart = { from: '0.34.5', to: '0.34.6', updatedAt: 1234 }
+test('settings page: 直接更新 runs the update once and then prompts to restart DSH', async () => {
   const harness = await startHarness({
     update: { current: '0.34.5', latest: '0.34.6', hasUpdate: true, checkedAt: 42 },
-    runUpdate: async () => ({
-      status: 'updated',
-      from: '0.34.5',
-      to: '0.34.6',
-      restartRequired: true,
-      pendingRestart,
-    }),
+    runUpdate: async () => ({ status: 'updated', before: '0.34.5', after: '0.34.6' }),
   })
   try {
     await withPage(harness, {}, async page => {
       await page.goto(`${harness.url}/?panel=settings`)
-      const button = page.getByRole('button', { name: '更新到 0.34.6' })
-      await button.click()
-      await page.getByTestId('easydev-restart-notice').waitFor()
+      await page.getByRole('button', { name: '直接更新' }).click()
+      await page.getByText('插件已更新，必须重启 DSH，新版本才会生效。').first().waitFor()
       assert.deepEqual(harness.getUpdateRunCalls(), ['run'])
       assert.equal(await page.getByTestId('easydev-update-banner').count(), 0)
-      assert.equal(await page.getByRole('button', { name: /更新到/u }).count(), 0)
-      const notice = page.getByTestId('easydev-restart-notice')
-      const noticeText = await notice.innerText()
-      assert.match(noticeText, /EasyDev 已更新至 0\.34\.6（当前运行 0\.34\.5），请重启 DSH 使新版本生效/u)
-      assert.match(noticeText, /重启 DSH 桌面应用前此提示会一直保留/u)
+      assert.equal(await page.getByRole('button', { name: /直接更新/u }).count(), 0)
+      // Only the plain restart prompt: no persisted restart notice, no extra copy.
+      assert.equal(await page.getByTestId('easydev-restart-notice').count(), 0)
+      const pageText = await page.locator('.easydev-page').innerText()
+      assert.doesNotMatch(pageText, /一直保留|已更新至|不支持热更新|跨页面/u)
 
-      const placement = await page.evaluate(() => {
-        const root = document.querySelector('.easydev-page')
-        const noticeEl = root.querySelector('[data-testid="easydev-restart-notice"]')
-        if (!noticeEl) return null
-        const heroEl = root.querySelector('.easydev-hero')
-        return {
-          isFirstChild: root.firstElementChild === noticeEl,
-          bannerBottom: noticeEl.getBoundingClientRect().bottom,
-          heroTop: heroEl.getBoundingClientRect().top,
-        }
-      })
-      assert.ok(placement, 'restart notice must be a direct child of .easydev-page')
-      assert.equal(placement.isFirstChild, true, 'restart notice stays at the top of the settings tab')
-      assert.ok(placement.bannerBottom <= placement.heroTop + 1, 'restart notice must sit above the hero card')
-
-      // Reloading the page re-fetches update/check: the Host state keeps the notice.
+      // Nothing is persisted: a reload re-runs update/check against the installed
+      // version on disk (now the latest) and shows neither banner nor prompt.
       await page.reload()
-      await page.getByTestId('easydev-restart-notice').waitFor()
-      assert.match(await page.getByTestId('easydev-restart-notice').innerText(), /请重启 DSH 使新版本生效/u)
+      await page.locator('.easydev-hero').waitFor()
+      assert.equal(await page.getByTestId('easydev-update-banner').count(), 0)
+      assert.equal(await page.getByText('插件已更新，必须重启 DSH，新版本才会生效。').count(), 0)
+    })
+  } finally {
+    await harness.close()
+  }
+})
 
-      // Navigating to another panel and back also keeps it.
-      await page.getByRole('button', { name: '任务 Dock' }).click()
-      await page.getByRole('button', { name: '设置页' }).click()
-      await page.getByTestId('easydev-restart-notice').waitFor()
-      assert.match(await page.getByTestId('easydev-restart-notice').innerText(), /请重启 DSH 使新版本生效/u)
+test('settings page: 直接更新 reports the latest version without a restart prompt when nothing changed', async () => {
+  const harness = await startHarness({
+    update: { current: '0.34.5', latest: '0.34.6', hasUpdate: true, checkedAt: 42 },
+    runUpdate: async () => ({ status: 'up-to-date', before: '0.34.5', after: '0.34.5' }),
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      await page.getByRole('button', { name: '直接更新' }).click()
+      await page.getByText('插件已是最新版本，无需重启。').first().waitFor()
+      assert.equal(await page.getByTestId('easydev-update-banner').count(), 0, 'the banner closes once the run reports up-to-date')
+      assert.equal(await page.getByText('插件已更新，必须重启 DSH，新版本才会生效。').count(), 0)
     })
   } finally {
     await harness.close()
@@ -375,11 +370,11 @@ test('settings page: failed update keeps the update banner and shows the Host er
   try {
     await withPage(harness, {}, async page => {
       await page.goto(`${harness.url}/?panel=settings`)
-      await page.getByRole('button', { name: '更新到 0.34.6' }).click()
+      await page.getByRole('button', { name: '直接更新' }).click()
       const banner = page.getByTestId('easydev-update-banner')
       await banner.getByText('更新失败：更新 EasyDev 失败：模拟网络错误').waitFor()
-      assert.equal(await page.getByTestId('easydev-restart-notice').count(), 0)
-      assert.equal(await page.getByRole('button', { name: '更新到 0.34.6' }).isEnabled(), true, 'the button is re-enabled after failure')
+      assert.equal(await page.getByText('插件已更新，必须重启 DSH，新版本才会生效。').count(), 0)
+      assert.equal(await page.getByRole('button', { name: '直接更新' }).isEnabled(), true, 'the button is re-enabled after failure')
     })
   } finally {
     await harness.close()
@@ -1101,7 +1096,7 @@ test('RoleCard: concrete DSH provider with inherit/empty model shows explicit pl
       assert.ok(firstRouteKey, 'catalog must provide a concrete model option')
       await modelSelect.selectOption(firstRouteKey)
       await page.getByRole('button', { name: '保存更改' }).click()
-      await page.getByText('配置已保存并热更新').first().waitFor()
+      await page.getByText('配置已保存，已应用到当前 Host').first().waitFor()
       const saved = harness.getConfig().roles.dev
       assert.deepEqual({ provider: saved.provider, model: saved.model }, { provider: 'deepseek-account', model: 'deepseek-flash' })
     })

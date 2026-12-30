@@ -8,8 +8,8 @@ import type { UpdateCheckResult } from './types.ts'
 /**
  * Update banner from `update/check` / `update/run`; the settings page renders
  * it above the hero card (top of the tab), not among the status banners below.
- * A completed update switches to a persistent restart notice (`pendingRestart`)
- * that stays on screen across reloads until DSH restarts.
+ * A successful update is reported by the settings page's ordinary notice
+ * （「插件已更新，必须重启 DSH，新版本才会生效。」）— nothing is persisted across reloads.
  */
 export function UpdateBanner({
   update,
@@ -23,24 +23,12 @@ export function UpdateBanner({
   onUpdate?: () => void
 }) {
   if (!update) return null
-  if (update.pendingRestart) {
-    const { from, to } = update.pendingRestart
-    return (
-      <div className="easydev-alert easydev-alert--warn easydev-restart-notice" role="alert" data-testid="easydev-restart-notice">
-        <span>
-          EasyDev 已更新至 {to}{from ? `（当前运行 ${from}）` : ''}，请重启 DSH 使新版本生效。
-          <br />
-          重启 DSH 桌面应用前此提示会一直保留。
-        </span>
-      </div>
-    )
-  }
   if (!update.hasUpdate || !update.latest) return null
   return (
     <div className="easydev-alert easydev-alert--warn easydev-update-banner" role="status" data-testid="easydev-update-banner">
       <div className="easydev-update-banner-main">
         <span className="easydev-update-banner-copy">
-          EasyDev 有新版本 {update.latest}（当前 {update.current}）。点击「更新到 {update.latest}」将自动更新并同步内置规则，完成后请重启 DSH 使新版本生效。
+          EasyDev 有新版本 {update.latest}（当前 {update.current}），在终端运行下面命令获取更新：
         </span>
         <button
           type="button"
@@ -49,12 +37,10 @@ export function UpdateBanner({
           disabled={updating || typeof onUpdate !== 'function'}
           aria-busy={updating}
         >
-          {updating ? '正在更新…' : `更新到 ${update.latest}`}
+          {updating ? '正在更新插件…' : '直接更新'}
         </button>
       </div>
       <div className="easydev-update-banner-fallback">
-        <span>也可在终端运行下面命令获取更新：</span>
-        <br />
         <code>dsh plugin --profile desktop exec easydev-update</code>
       </div>
       {error ? <div className="easydev-update-banner-error" role="alert">更新失败：{error}</div> : null}

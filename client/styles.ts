@@ -250,7 +250,6 @@ export const EASYDEV_STYLES = `
   flex: 1 1 100%;
   font-weight: 500;
 }
-.easydev-restart-notice { font-weight: 500; }
 
 /* Sections */
 .easydev-section-head {

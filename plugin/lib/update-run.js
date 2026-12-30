@@ -1,17 +1,14 @@
 /**
  * EasyDev in-process update runner (`plugin/lib/update-run.js`).
  *
- * The settings card's `update/run` RPC updates the installed `@local/easydev`
- * package from GitHub and runs the freshly installed `easydev-sync --apply`.
- * EasyDev is mounted through DSH's session preset, which HMR cannot replace
- * in-process (`unmanaged-plugin`), so the new version only takes effect after
- * a full DSH restart. Therefore this module:
- *  - updates on disk only (no HMR trigger, no pluginManager call),
- *  - records completion in Host-process memory as `pendingRestart` (stored on
- *    `globalThis` under a symbol so it survives module re-instantiation in the
- *    same process) and exposes it on every `update/check` until DSH restarts,
- *  - delegates the update sequence to `scripts/easydev-update.mjs` so the
- *    settings card and the terminal CLI share one implementation.
+ * The settings card's `update/run` RPC is the in-page equivalent of running
+ * `dsh plugin --profile <profile> exec easydev-update` once: it updates the
+ * installed `@local/easydev` package from GitHub and runs the freshly installed
+ * `easydev-sync --apply`. EasyDev is mounted through DSH's session preset, which
+ * HMR cannot replace in-process (`unmanaged-plugin`), so the new version only
+ * takes effect after a full DSH restart. Nothing is recorded in Host memory:
+ * the client simply prompts 「插件已更新，必须重启 DSH，新版本才会生效。」 after a
+ * successful run, and `update/check` re-reads the installed version from disk.
  *
  * Pure Node built-ins plus local helpers only: the root-scoped settings RPC
  * imports it without Cordis or preset-isolated services.
@@ -29,10 +26,10 @@ export const UPDATE_TIMEOUT_MS = 180_000
 
 const UPDATE_STATE_SYMBOL = Symbol.for('easydev.updateState')
 /**
- * Process-memory state. Cleared when DSH restarts, which is exactly when the
- * newly installed code becomes active and the restart notice should vanish.
+ * Process-memory lock shared across module re-instantiations in the same Host
+ * process, so two in-page updates can never run at the same time.
  */
-export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, pendingRestart: null })
+export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false })
 
 const MAX_OUTPUT_CHARS = 2000
 const MAX_ANCESTOR_LEVELS = 8
@@ -347,9 +344,9 @@ export function runInstalledUpdate({
 }
 
 /**
- * Build the Host updater bound to one profile and process-memory state.
+ * Build the Host updater bound to one profile and the process-memory lock.
  * Injectable boundaries (`profileDir`, `pnpmPath`, `spawn`, `env`, `state`,
- * `now`, `isAlive`) keep tests local without touching a real profile.
+ * `isAlive`) keep tests local without touching a real profile.
  */
 export function createProfileUpdater({
   ctx,
@@ -360,7 +357,6 @@ export function createProfileUpdater({
   spawn,
   platform = process.platform,
   kill = process.kill,
-  now = Date.now,
   timeoutMs = UPDATE_TIMEOUT_MS,
   profileDir = undefined,
   pnpmPath = undefined,
@@ -374,20 +370,9 @@ export function createProfileUpdater({
     ? pnpmPath
     : resolveBundledPnpm({ env, execPath, exists }))
   return {
-    getPendingRestart() {
-      return state.pendingRestart === null ? null : { ...state.pendingRestart }
-    },
-    /** Attach the persistent pending-restart notice to an `update/check` result. */
-    decorateCheck(result) {
-      if (state.pendingRestart === null) return result
-      return { ...result, pendingRestart: { ...state.pendingRestart } }
-    },
     async runUpdate() {
       if (state.inFlight === true) {
         throw Object.assign(new Error('EasyDev 正在更新，请稍候再试。'), { code: 'update-in-progress' })
-      }
-      if (state.pendingRestart !== null) {
-        throw Object.assign(new Error('EasyDev 已在本机更新完成，请先重启 DSH 使新版本生效。'), { code: 'restart-required' })
       }
       const dir = resolveProfile()
       if (typeof dir !== 'string' || dir === '') {
@@ -424,23 +409,14 @@ export function createProfileUpdater({
           if (result?.code === 'update-timeout') throw new Error(`更新 EasyDev 超时：${detail}`)
           throw new Error(`更新 EasyDev 失败：${detail}`)
         }
-        const before = typeof result.before === 'string' ? result.before : ''
-        const after = typeof result.after === 'string' ? result.after : ''
-        if (before === after) {
-          return { status: 'up-to-date', current: after === '' ? null : after }
-        }
-        if (after === '') {
+        const before = typeof result.before === 'string' && result.before !== '' ? result.before : null
+        const after = typeof result.after === 'string' && result.after !== '' ? result.after : null
+        if (after === null) {
+          if (before === null) return { status: 'up-to-date', before: null, after: null }
           throw new Error('更新 EasyDev 后无法读取已安装版本，请检查 profile 的 node_modules/@local/easydev。')
         }
-        const pendingRestart = { from: before, to: after, updatedAt: now() }
-        state.pendingRestart = pendingRestart
-        return {
-          status: 'updated',
-          from: before,
-          to: after,
-          restartRequired: true,
-          pendingRestart: { ...pendingRestart },
-        }
+        if (before === after) return { status: 'up-to-date', before, after }
+        return { status: 'updated', before, after }
       } finally {
         state.inFlight = false
       }

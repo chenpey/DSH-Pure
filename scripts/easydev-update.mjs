@@ -90,7 +90,7 @@ if (after === '') {
   console.log(`EasyDev 版本未变化：${after}`)
 } else {
   console.log(`EasyDev 已更新：${before || '未知'} → ${after}`)
-  console.log('请重启 DSH 使新版本生效。')
+  console.log('必须重启 DSH，新版本才会生效。')
 }
 
 // The update may have changed the bundled rules: run the freshly installed sync

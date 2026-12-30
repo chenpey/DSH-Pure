@@ -22,9 +22,8 @@ export interface HostSettingsRpcClient {
 /**
  * `update/check`: Host version comparison. `latest === null` with `error` means
  * the check itself failed (the card stays silent about it); `hasUpdate` is only
- * ever true for a strictly newer published version. `pendingRestart` is Host
- * process state set after an in-page update and kept on every check until DSH
- * restarts (which loads the new code and clears the process memory).
+ * ever true for a strictly newer published version. `current` is read from the
+ * installed package on disk each check.
  */
 export interface UpdateCheckResult {
   current: string
@@ -32,24 +31,18 @@ export interface UpdateCheckResult {
   hasUpdate: boolean
   checkedAt: number
   error?: string
-  pendingRestart?: PendingRestartNotice
 }
 
-/** Persistent reminder returned after a successful in-page update. */
-export interface PendingRestartNotice {
-  from: string
-  to: string
-  updatedAt: number
-}
-
-/** `update/run`: update installed files + sync rules; the new code loads only after a DSH restart. */
+/**
+ * `update/run`: run the installed `easydev-update` script once (update files +
+ * sync rules), exactly like the terminal command. The new code loads only
+ * after a DSH restart, so the client prompts 「插件已更新，必须重启 DSH，新版本才会
+ * 生效。」 on `updated` and 「插件已是最新版本，无需重启。」 on `up-to-date`.
+ */
 export interface UpdateRunResult {
   status: 'updated' | 'up-to-date'
-  from?: string
-  to?: string
-  current?: string | null
-  restartRequired?: boolean
-  pendingRestart?: PendingRestartNotice
+  before: string | null
+  after: string | null
 }
 
 /** One in-flight agy run (`agy/list` → `running[]`). */

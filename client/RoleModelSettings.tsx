@@ -6,8 +6,10 @@
  * `config/save`, `models/list`, `update/check`, `update/run`). It loads the
  * configuration on mount so the form is visible immediately; the model catalog
  * and the update banner load independently and never block editing or saving.
- * Updating from the banner installs files and syncs rules; the notice then
- * stays until DSH restarts (preset-mounted EasyDev needs a full restart).
+ * Updating from the banner runs the installed update script once (same as the
+ * terminal command) and then shows 「插件已更新，必须重启 DSH，新版本才会生效。」 —
+ * preset-mounted EasyDev needs a full DSH restart, so nothing is persisted
+ * across reloads.
  *
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
  * review), 独立审查 (standaloneReview) — plus the workflow card (review rounds +
@@ -197,9 +199,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   // Update check: one background check per card mount (the Host caches the
   // comparison for 1 minute, so reopening the card is cheap). Deliberately no
   // polling and no re-check on 「重新加载」; a failed check stays silent — a
-  // reminder must never become an error banner or block the form. After an
-  // in-page update, every mount's `update/check` carries the Host's persistent
-  // `pendingRestart` notice until DSH restarts.
+  // reminder must never become an error banner or block the form.
   useEffect(() => {
     let alive = true
     rpc.checkUpdate()
@@ -218,23 +218,20 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     setUpdating(true)
     setUpdateError(null)
     try {
+      // The in-page equivalent of running the terminal update command once.
       const result = await rpc.runUpdate()
-      if (result?.status === 'updated' && result.pendingRestart) {
-        setUpdate(prev => ({
-          current: result.to ?? result.pendingRestart!.to,
-          latest: result.to ?? result.pendingRestart!.to,
-          hasUpdate: false,
-          checkedAt: prev?.checkedAt ?? Date.now(),
-          pendingRestart: result.pendingRestart,
-        }))
+      if (result?.status === 'updated') {
+        setUpdate(prev => (prev === null ? prev : { ...prev, hasUpdate: false }))
+        setNotice({ kind: 'success', text: '插件已更新，必须重启 DSH，新版本才会生效。', persistent: true })
       } else if (result?.status === 'up-to-date') {
         setUpdate(prev => (prev === null
           ? prev
           : {
               ...prev,
-              ...(typeof result.current === 'string' && result.current !== '' ? { current: result.current, latest: result.current } : {}),
+              ...(typeof result.after === 'string' && result.after !== '' ? { current: result.after, latest: result.after } : {}),
               hasUpdate: false,
             }))
+        setNotice({ kind: 'success', text: '插件已是最新版本，无需重启。', persistent: true })
       } else {
         const next = await rpc.checkUpdate({ refresh: true })
         if (next) setUpdate(next)
@@ -477,12 +474,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         const appliedNote = staged.applied.length > 0 ? '已把「添加条目」的选择写入路由规则。' : ''
         setNotice(
           persisted
-            ? { kind: 'success', text: `配置已保存并热更新，无需重启或重新加载。${appliedNote}` }
-            : { kind: 'warn', text: '配置已在内存热更新，但 Host 未提供 configEditor，重启后不会保留。', persistent: true },
+            ? { kind: 'success', text: `配置已保存，已应用到当前 Host，后续派发即用新配置。${appliedNote}` }
+            : { kind: 'warn', text: '配置已应用到内存，但 Host 未提供 configEditor，重启 DSH 后不会保留。', persistent: true },
         )
       } else {
         setNumericDrafts(remainingDrafts)
-        const editorWarn = 'Host 未提供 configEditor，重启后不会保留。'
+        const editorWarn = 'Host 未提供 configEditor，重启 DSH 后不会保留。'
         const head = remainingInvalid
           ? '保存期间有未完成的修改，请确认后再保存'
           : '已保存提交时的配置；保存期间产生的新修改尚未保存，请确认后再保存一次'
@@ -569,16 +566,15 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
 
   return (
     <div className="easydev-page">
-      {/* Top of the settings tab, above the hero card: an available update or
-          the persistent restart reminder is the one message that concerns the
-          whole page, not the form below. */}
+      {/* Top of the settings tab, above the hero card: an available update is
+          the one message that concerns the whole page, not the form below. */}
       <UpdateBanner update={update} updating={updating} error={updateError} onUpdate={handleUpdate} />
 
       <div className="easydev-hero">
         <div className="easydev-hero-main">
           <h4 className="easydev-title">模型与运行配置</h4>
           <p className="easydev-subtitle">
-            按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即热更新到当前 Host，不撤除正在运行的子代理限制。
+            按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即应用到当前 Host，不撤除正在运行的子代理限制。
           </p>
         </div>
       </div>

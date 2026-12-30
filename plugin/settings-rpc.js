@@ -11,23 +11,25 @@
  * registry instead of a root-realm `easydevStateStore` (which never exists here).
  *
  * `update/check` reports whether a newer EasyDev exists on GitHub
- * (`lib/update-check.js`) and attaches the Host's persistent `pendingRestart`
- * notice after an in-page update; `update/run` performs that update through
- * `lib/update-run.js` (pnpm update + freshly installed `easydev-sync --apply`).
- * EasyDev is preset-mounted, so the new version takes effect only after a full
- * DSH restart; the notice stays until then.
+ * (`lib/update-check.js`); `update/run` performs that update through
+ * `lib/update-run.js` (pnpm update + freshly installed `easydev-sync --apply`,
+ * the same sequence as the terminal `easydev-update` command). EasyDev is
+ * preset-mounted, so the new version takes effect only after a full DSH
+ * restart; the client prompts the user after a successful run.
  *
  * Only owner Peers may read or save configuration. All inputs are validated
  * here and again by `easydevConfig` before reaching storage.
  */
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { listAgyFeeds } from './lib/agy-feeds.js'
 import { listTodoFeeds } from './lib/todo-feeds.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 import { buildRoutingSummary } from './lib/model-router.js'
 import { createUpdateChecker } from './lib/update-check.js'
-import { createProfileUpdater } from './lib/update-run.js'
+import { createProfileUpdater, readInstalledVersion, resolveProfileDir } from './lib/update-run.js'
 import { getService } from './ctx-service.js'
-import { isPlainObject } from './lib/shared.js'
+import { isPlainObject, PACKAGE_ROOT } from './lib/shared.js'
 
 export const name = 'easydev-settings-rpc'
 // `connection` is resolved at call time / via optional ctx.inject so the
@@ -113,8 +115,8 @@ export function createSettingsRpcHandler(service) {
         if (payload?.refresh !== undefined && typeof payload.refresh !== 'boolean') {
           return failure('easydev/invalid-args', 'update/check payload.refresh must be a boolean')
         }
-        // Read-only comparison; `refresh: true` bypasses the in-process one-minute
-        // cache. `pendingRestart` (when present) is Host state independent of it.
+        // Read-only comparison; `refresh: true` bypasses the in-process
+        // one-minute cache.
         value = await service.checkUpdate({ refresh: payload?.refresh === true })
       } else if (method === 'update/run') {
         if (payload !== undefined && (!isPlainObject(payload) || Object.keys(payload).length > 0)) {
@@ -238,12 +240,33 @@ export function apply(ctx) {
   // TTL cache in `model-catalog.js` with the preset-scoped `easydevService`.
   // One update checker per apply(): its one-minute cache lives on the instance, so
   // the `check` method must stay bound to it (never passed unbound).
-  const checker = createUpdateChecker()
+  // Read the installed version from the profile on disk first: a pnpm update can
+  // swap `node_modules/@local/easydev` to a new `.pnpm` entry while this loaded
+  // module still resolves its own (old) PACKAGE_ROOT. Fall back to the loaded
+  // package manifest when no profile / installed package can be read.
+  const readLocalVersion = () => {
+    try {
+      const dir = resolveProfileDir({ ctx })
+      if (typeof dir === 'string' && dir !== '') {
+        const version = readInstalledVersion(dir)
+        if (version !== '') return version
+      }
+    } catch {
+      // fall through to the loaded package manifest
+    }
+    try {
+      const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'))
+      return String(manifest?.version ?? '')
+    } catch {
+      return ''
+    }
+  }
+  const checker = createUpdateChecker({ readLocalVersion })
   const updater = createProfileUpdater({ ctx })
   const handler = createSettingsRpcHandler({
     ...createModelCatalog(ctx),
     async checkUpdate(options) {
-      return updater.decorateCheck(await checker.check(options))
+      return checker.check(options)
     },
     async runUpdate() {
       try {

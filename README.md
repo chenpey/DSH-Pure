@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.44.4`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.44.5`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -24,9 +24,9 @@ dsh plugin --profile desktop exec easydev-update
 dsh plugin --profile desktop exec easydev-uninstall --apply
 ```
 
-安装、更新或卸载后重启 DSH，新会话生效。
+安装、更新或卸载后必须重启 DSH，新版本才会生效（EasyDev 不支持热更新）。
 
-- **一键更新与重启提示**：配置卡打开时后台比对 GitHub 版本，有新版本在设置 tab 最顶部（模型与运行配置卡之上）横幅提示，点击「更新到 X」即可自动完成更新与内置规则同步；EasyDev 通过 DSH 会话预设加载，更新完成后页面会持续显示「请重启 DSH 使新版本生效」直到重启 DSH，跨页面刷新/切换均保留该提示。也可在终端运行 `dsh plugin --profile desktop exec easydev-update`。
+- **一键更新与重启提示**：配置卡打开时后台比对 GitHub 版本，有新版本在设置 tab 最顶部（模型与运行配置卡之上）显示横幅（版本提示 + 终端命令 `dsh plugin --profile desktop exec easydev-update`），右侧提供「直接更新」按钮：点击等同于在终端运行一次该命令（更新安装文件并同步内置规则），完成后收起横幅并提示「插件已更新，必须重启 DSH，新版本才会生效。」；已是最新时提示「插件已是最新版本，无需重启。」。EasyDev 不支持热更新，必须重启 DSH 后新版本才会生效；Host 不保存待重启状态，刷新页面后提示即消失。
 - **规则安全同步**：每次加载自动更新带托管标记的 `$DSH_HOME/AGENTS.md`（写前备份到 `$DSH_HOME/.easydev-backups`），不覆盖自定义文件；手动同步或清理 `~/.agents/skills/` 中遮蔽内置技能的同名副本可用 `dsh plugin --profile desktop exec easydev-sync --apply`（`--check` 预览、`--rollback` 回滚）。
 - **干净卸载**：`easydev-uninstall --apply` 一并清理插件配置、运行状态、模型缓存、备份与托管规则。
 
@@ -37,7 +37,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 - **分工明确**：5 个权限隔离的角色，小改动由主代理直做，跨模块或高风险任务自动走独立设计与独立审查。
 - **强弱混搭**：设计、开发、审查各配最合适的模型（DSH 各供应商 + `agy`），并可按北京时间切低谷通道、遇限流或报错自动切备选。
 - **安全兜底**：纯 JS 运行期护栏毫秒级拦截危险命令与凭据文件，工具输出实时脱敏，并阻止占位符写回代码库。
-- **即装即用**：内置工程规范（同步 `AGENTS.md`）与深度调研技能；插件页热更新配置，输入框上方 Dock 看任务进度、侧边栏看 `agy` 进度。
+- **即装即用**：内置工程规范（同步 `AGENTS.md`）与深度调研技能；插件页直接保存配置到当前 Host（保存即对后续派发生效），输入框上方 Dock 看任务进度、侧边栏看 `agy` 进度。
 
 ## 核心功能
 
@@ -78,7 +78,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 - **全局规范**：自动同步托管版 `$DSH_HOME/AGENTS.md`，统一编码质量与测试纪律。
 - **内置技能（零复制挂载）**：`easydev` 按任务风险分流（`quick` / `normal` / `full`），编排设计、并发开发与独立审查；`easyresearch` 多路并行联网深度调研，输出带一手引用的报告。
-- **配置卡 & 面板监控**：插件页 → EasyDev 详情可热更新工作流并发上限、模型路由与 7 个角色档位；输入框上方 Dock 显示任务进度，侧边栏提供 `agy` 任务监控。
+- **配置卡 & 面板监控**：插件页 → EasyDev 详情可调整并保存工作流并发上限、模型路由与 7 个角色档位（保存后对后续派发生效）；输入框上方 Dock 显示任务进度，侧边栏提供 `agy` 任务监控。
 
 ## 怎么用
 
@@ -88,7 +88,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 ### 2. 配置角色模型（首次使用建议）
 
-打开 **DSH 插件页 → EasyDev 详情 → 模型与运行配置**，保存即热更新，无需重启。5 个委派角色对应 **7 个模型档位**——`delegate_review` 按 `stage` 再分 `designReview` / `review` / `standaloneReview` 三档，每档独立指定 Provider 与模型：
+打开 **DSH 插件页 → EasyDev 详情 → 模型与运行配置**，保存后立即对后续派发生效（保存配置不重启插件，也不需要重启 DSH；只有插件版本更新才必须重启 DSH）。5 个委派角色对应 **7 个模型档位**——`delegate_review` 按 `stage` 再分 `designReview` / `review` / `standaloneReview` 三档，每档独立指定 Provider 与模型：
 
 ![EasyDev 角色模型路由：主代理派发给 7 个角色档位，默认全部 inherit 跟随主代理；每个角色都可改配为 inherit / auto / agy / DSH 供应商模型](docs/role-models.svg)
 
@@ -100,7 +100,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
   - `auto`：走自定义分时路由——按北京时间选首选、失败自动切备选（规则见下文）。
   - `agy`：Antigravity 模型；先在终端 `agy acp --login` 登录，再点设置页「刷新模型列表」拉取目录。推理档位由模型名自带（如 `-high`），另可设超时 `totalTimeoutSec`（30–7200 秒）。
   - **DSH 供应商模型**：任意已在 DSH 授权的供应商 + 模型；先在 DSH「插件 → 子智能体」开启并勾选该模型授权，未授权项在下拉框中不可选。
-- **保存即生效**：配置写回 Host 后立即热更新；在途子代理继续用派发时的模型，不被打断。
+- **保存即生效**：配置写回 Host 后立即对后续派发生效（不重启插件）；在途子代理继续用派发时的模型，不被打断。
 - **推理档位按模型能力派发**：模型在权威模型目录里未声明所配的 `reasoningEffort`（或目录不可用、且模型是 `-eco` 裁剪变体）时，按默认档位派发（优先模型自带默认档位，否则省略档位、由宿主沿用适配器默认）并在派发回执与审计记录留痕（可选字段 `reasoningEffortDegraded`），**不自动切候选**；目录明确声明支持该档位时原样透传；能力未知且非 eco 变体时也原样透传（fail-open）。已保存的档位无需手工改。
 
 ### 3. 日常使用场景
