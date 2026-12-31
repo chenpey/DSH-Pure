@@ -155,6 +155,10 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
     if (typeof delegation?.getTodoSyncReminder !== 'function') return null
     const parentSessionId = parentSessionIdOf(exec)
     if (!parentSessionId) return null
+    // Auto-complete whitelisted-role settled items before building the reminder so
+    // finished items never linger in `[easydev_todo]`; failures are best-effort
+    // and must not affect the reminder or the `wait_agent` result.
+    try { await delegation.autoCompleteSettledTodos?.(parentSessionId) } catch { /* best-effort */ }
     try {
       const reminder = await delegation.getTodoSyncReminder(parentSessionId)
       return typeof reminder === 'string' && reminder.trim() !== '' ? reminder : null

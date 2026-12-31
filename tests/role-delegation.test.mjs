@@ -4472,13 +4472,26 @@ test('P2-1: agy specRef boundary rejects with INVALID_ARGS before reviewDiff cap
   }
 })
 
-test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut wait_agent for both agy and DSH and omits it when timedOut or all done', async t => {
+test('createUnifiedControlContentMiddleware auto-completes whitelisted-role settled todos before the todoReminder while review items stay awaiting and timedOut/isError never auto-complete', async t => {
   const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const { agyClientFactory, clients } = makeAgyClientFactory()
-  const { delegation } = makeHarness({
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const { delegation, store } = makeHarness({
+    subagents,
     agyClientFactory,
     config: normalizeEasyDevConfig({
-      roles: { design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+      },
     }),
   })
   t.after(() => delegation.abortAgyRuns())
@@ -4498,14 +4511,15 @@ test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut
   assert.equal(dshDecision.kind, 'accept')
   assert.equal(dshDecision.content.length, 2)
   assert.equal(dshDecision.content[0].text, 'dsh shard completed')
-  assert.match(dshDecision.content[1].text, /^\[easydev_todo\] 尚有 1\/1 项未关闭/u)
+  assert.match(dshDecision.content[1].text, /^\[easydev_todo\] 尚有 1\/1 项未关闭（未完成：t1）/u)
 
   // 2. DSH wait_agent (timedOut: true) does NOT append a reminder.
   const dshTimeoutResult = { isError: false, value: { timedOut: true }, content: [{ type: 'text', text: 'timed out' }] }
   const timeoutDecision = await contentMiddleware(dshExec, dshTimeoutResult, async () => ({ kind: 'accept' }))
   assert.deepEqual(timeoutDecision, { kind: 'accept' })
 
-  // 3. agy wait_agent (settled run) includes todoReminder in the JSON payload.
+  // 3. agy wait_agent (settled design run): `design` is whitelisted, so the item
+  //    is auto-completed to `done` before the reminder and drops out of it.
   const started = await delegation.dispatchRole(parent, 'design', { prompt: 'Design with todo', todoId: 't1' })
   assert.equal(started.isError, false)
   clients[0].finish(JSON.stringify({ summary: 'ok', recommendation: 'go' }))
@@ -4522,16 +4536,63 @@ test('createUnifiedControlContentMiddleware injects todoReminder on non-timedOut
     }
     await new Promise(r => setTimeout(r, 5))
   }
+  assert.equal((await delegation.getTodoSnapshot(parent.id)).items.find(i => i.id === 't1').displayState, 'awaiting_review')
+  const versionBeforeAgy = (await store.getTodoList(parent.id)).version
   const agyExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
   const agyRes = await middleware(agyExec, async () => ({ isError: false, value: { timedOut: true } }))
   const agyDecision = await contentMiddleware(agyExec, agyRes, async () => ({ kind: 'accept' }))
   assert.equal(agyDecision.kind, 'accept')
   const agyPayload = JSON.parse(agyDecision.content[0].text)
-  assert.match(agyPayload.todoReminder, /^\[easydev_todo\] 尚有 1\/1 项未关闭/u)
-  assert.match(agyPayload.todoReminder, /待验收：t1/u)
+  assert.equal(Object.hasOwn(agyPayload, 'todoReminder'), false, 'auto-completed design item must not linger in the todoReminder')
+  const afterAgy = await delegation.getTodoSnapshot(parent.id)
+  assert.equal(afterAgy.items.find(i => i.id === 't1').status, 'done')
+  assert.equal(afterAgy.items.find(i => i.id === 't1').displayState, 'done')
+  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeAgy + 1, 'wait_agent auto-complete bumps the todo version exactly once')
 
-  // 4. Once all todos are done, wait_agent omits todoReminder.
-  await delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+  // 4. Add a `review` completed item (t2) and a settled DSH `dev` item (t3).
+  await delegation.handleTodo(parent, {
+    op: 'add',
+    items: [
+      { title: '待验收审查项', status: 'in_progress' }, // t2
+      { title: '待同步开发项', status: 'pending' }, // t3
+    ],
+  })
+  await store.reserveAgyRun({ runId: 'agy-review-t2', parentSessionId: parent.id, role: 'review', model: 'm', todoId: 't2', createdAt: 1_000_100 })
+  await store.updateAgyRun('agy-review-t2', { status: 'completed', endedAt: 1_000_100 })
+  const dshRun = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev with todo', name: 'dev-wait', todoId: 't3' })
+  assert.equal(dshRun.isError, false, JSON.stringify(dshRun.error ?? {}))
+  resolvers.get(dshRun.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, dshRun.value.childId, rec => rec?.status === 'completed')
+  const beforeGated = await delegation.getTodoSnapshot(parent.id)
+  assert.equal(beforeGated.items.find(i => i.id === 't2').displayState, 'awaiting_review')
+  assert.equal(beforeGated.items.find(i => i.id === 't3').displayState, 'awaiting_review')
+
+  // 5. isError:true and timedOut:true wait_agent never auto-complete or remind.
+  const versionBeforeGated = (await store.getTodoList(parent.id)).version
+  const errorResult = { isError: true, value: { timedOut: false }, content: [{ type: 'text', text: 'wait failed' }] }
+  assert.deepEqual(await contentMiddleware(dshExec, errorResult, async () => ({ kind: 'accept' })), { kind: 'accept' })
+  assert.deepEqual(await contentMiddleware(dshExec, dshTimeoutResult, async () => ({ kind: 'accept' })), { kind: 'accept' })
+  const gatedSnap = await delegation.getTodoSnapshot(parent.id)
+  assert.equal(gatedSnap.items.find(i => i.id === 't3').status, 'in_progress', 'isError/timedOut must not auto-complete')
+  assert.equal(gatedSnap.items.find(i => i.id === 't3').displayState, 'awaiting_review')
+  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeGated, 'gated wait_agent must not write the todo list')
+
+  // 6. DSH wait_agent (timedOut: false): the whitelisted dev item auto-completes
+  //    while the completed review item stays awaiting_review in the reminder.
+  const autoDoneDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
+  assert.equal(autoDoneDecision.kind, 'accept')
+  assert.equal(autoDoneDecision.content.length, 2)
+  assert.match(autoDoneDecision.content[1].text, /^\[easydev_todo\] 尚有 1\/3 项未关闭（待验收：t2）/u)
+  assert.equal(autoDoneDecision.content[1].text.includes('t3'), false, 'auto-completed DSH dev item must not be listed')
+  const afterDsh = await delegation.getTodoSnapshot(parent.id)
+  assert.equal(afterDsh.items.find(i => i.id === 't3').status, 'done')
+  assert.equal(afterDsh.items.find(i => i.id === 't3').displayState, 'done')
+  assert.equal(afterDsh.items.find(i => i.id === 't2').status, 'in_progress')
+  assert.equal(afterDsh.items.find(i => i.id === 't2').displayState, 'awaiting_review')
+  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeGated + 1)
+
+  // 7. Once all todos are done (review item was never auto-completed), wait_agent omits todoReminder.
+  await delegation.handleTodo(parent, { op: 'update', id: 't2', status: 'done' })
   const afterDoneDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
   assert.deepEqual(afterDoneDecision, { kind: 'accept' })
 })

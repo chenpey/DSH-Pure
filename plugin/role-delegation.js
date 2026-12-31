@@ -1444,6 +1444,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     handleTodo: todoManager.handleTodo,
     getTodoSnapshot: sessionId => todoManager.getSnapshot(sessionId),
     getTodoSyncReminder: sessionId => todoManager.getSyncReminder(sessionId),
+    autoCompleteSettledTodos: sessionId => todoManager.autoCompleteSettled(sessionId),
     getStartingDshIds: () => dsh.getStartingChildIds(),
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,

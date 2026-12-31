@@ -34,6 +34,8 @@ export const MAX_TODO_NOTE_CHARS = 500
 export const DECISION_SOURCES = Object.freeze(['user', 'parent', 'default'])
 export const MAX_DECISION_SUMMARY_CHARS = 500
 export const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000
+/** Roles whose normal settlement may auto-complete the bound todo item; `review` is never auto-done. */
+export const AUTO_DONE_RUN_ROLES = Object.freeze(['scout', 'research', 'design', 'dev'])
 
 const FAILED_RUN_STATUSES = new Set(['failed', 'timed_out', 'interrupted'])
 const ACTIVE_RUN_STATUSES = new Set(['running', 'starting'])
@@ -1110,8 +1112,11 @@ export function createTodoManager({
 
   /**
    * Auto-advance a `pending` todo item to `in_progress` when a delegated shard
-   * referencing its `todoId` is successfully dispatched. Never auto-marks
-   * `done` (acceptance remains the main agent's responsibility).
+   * referencing its `todoId` is successfully dispatched. Dispatch only ever
+   * advances `pending → in_progress`; normal settlement of a whitelisted
+   * non-review role (`AUTO_DONE_RUN_ROLES`) is auto-written to `done` by
+   * `autoCompleteSettled` at `wait_agent` wrap-up, while `review` stays
+   * `awaiting_review` for the main agent's explicit acceptance.
    */
   const markInProgressIfPending = async (sessionId, todoId) => {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return false
@@ -1130,6 +1135,50 @@ export function createTodoManager({
       return { write: true, record: { ...existing, version, updatedAt: ts, items: nextItems }, result: true }
     })
     return outcome === true
+  }
+
+  /**
+   * Batch-complete `in_progress` todo items whose latest settled run completed
+   * under a whitelisted non-review role (`AUTO_DONE_RUN_ROLES`). A candidate
+   * must project `displayState === 'awaiting_review'` (no active run, no
+   * unresolved `blockedQuestions`, latest run `completed`) and carry neither
+   * `hasFailedRuns` (an uncovered parallel shard failure) nor
+   * `hasWriteSetViolation` (`deriveDisplayState` ignores the latter). Zero
+   * candidates writes nothing (version unchanged); a batch is persisted in a
+   * single mutate with `version + 1`, preserving every unrelated item field.
+   * Returns the todoIds actually written to `done`.
+   */
+  const autoCompleteSettled = async (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return []
+    const sid = sessionId.trim()
+    const snap = await getSnapshot(sid)
+    const candidateIds = new Set()
+    for (const item of (snap?.items ?? [])) {
+      if (item.status !== 'in_progress') continue
+      if (item.displayState !== 'awaiting_review') continue
+      if (item.hasFailedRuns || item.hasWriteSetViolation) continue
+      const runs = Array.isArray(item.runs) ? item.runs : []
+      const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+      if (!latestRun || latestRun.status !== 'completed') continue
+      if (!AUTO_DONE_RUN_ROLES.includes(latestRun.role)) continue
+      candidateIds.add(item.id)
+    }
+    if (candidateIds.size === 0) return []
+    const store = getStore()
+    const completed = await store.mutateTodoList(sid, existing => {
+      if (!existing || !Array.isArray(existing.items)) return { write: false, result: [] }
+      const ts = now()
+      const doneIds = []
+      const nextItems = existing.items.map(item => {
+        if (!candidateIds.has(item.id) || item.status !== 'in_progress') return item
+        doneIds.push(item.id)
+        return { ...item, status: 'done', updatedAt: ts }
+      })
+      if (doneIds.length === 0) return { write: false, result: [] }
+      const version = (Number.isInteger(existing.version) ? existing.version : 0) + 1
+      return { write: true, record: { ...existing, version, updatedAt: ts, items: nextItems }, result: doneIds }
+    })
+    return Array.isArray(completed) ? completed : []
   }
 
   /**
@@ -1263,6 +1312,7 @@ export function createTodoManager({
     handleTodo,
     getSnapshot,
     markInProgressIfPending,
+    autoCompleteSettled,
     getSyncReminder,
     checkDispatchGates,
   }

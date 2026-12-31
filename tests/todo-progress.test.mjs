@@ -1776,3 +1776,136 @@ test('G2 E2E: explicit todoId dependsOn gate blocks all 5 roles before snapshots
   await dshHarness.delegation.onSubagentEnd({ childId: dshRun.value.childId, stopReason: 'completed' })
   assert.equal((await dshHarness.store.getSubagent(dshRun.value.childId)).status, 'completed')
 })
+
+test('autoCompleteSettled batch-completes whitelisted-role settled todos once and leaves review/decision/failed/violation/non-in_progress items untouched', async () => {
+  let clock = 2_000_000
+  const storage = createMemoryStorage()
+  let todoWrites = 0
+  const rawSet = storage.set.bind(storage)
+  storage.set = async (key, value) => {
+    if (key === 'todo-sess-auto-complete') todoWrites += 1
+    return rawSet(key, value)
+  }
+  const { store, delegation } = makeHarness({ storage, now: () => clock })
+  const agent = makeAgent('sess-auto-complete')
+  const { AUTO_DONE_RUN_ROLES } = await import('../plugin/lib/todo-manager.js')
+  assert.deepEqual([...AUTO_DONE_RUN_ROLES], ['scout', 'research', 'design', 'dev'])
+  assert.equal(Object.isFrozen(AUTO_DONE_RUN_ROLES), true)
+
+  await delegation.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: 'scout DSH 完成', status: 'in_progress', note: '保留备注' }, // t1
+      { title: 'research agy 完成', status: 'in_progress' }, // t2
+      { title: 'design agy 完成', status: 'in_progress' }, // t3
+      { title: 'dev DSH 完成', status: 'in_progress' }, // t4
+      { title: 'review 完成待验收', status: 'in_progress' }, // t5
+      { title: 'design 未裁决问题', status: 'in_progress' }, // t6
+      { title: 'dev 分片失败', status: 'in_progress' }, // t7
+      { title: 'dev 并行未覆盖失败分片', status: 'in_progress' }, // t8
+      { title: 'dev 写集越界', status: 'in_progress' }, // t9
+      { title: '待开始项', status: 'pending' }, // t10
+      { title: '阻塞项', status: 'blocked' }, // t11
+      { title: '已完成项', status: 'done' }, // t12
+    ],
+  })
+  todoWrites = 0
+  const versionBefore = (await store.getTodoList(agent.id)).version
+
+  // t1: scout via DSH subagent completed.
+  clock = 2_000_100
+  await store.reserveSubagent({ childId: 'ac-scout', parentSessionId: agent.id, role: 'scout', allowedTools: ['read'], todoId: 't1' })
+  await store.updateSubagentStatus('ac-scout', 'completed')
+  // t2: research via agy completed.
+  clock = 2_000_200
+  await store.reserveAgyRun({ runId: 'ac-research', parentSessionId: agent.id, role: 'research', model: 'm', todoId: 't2', createdAt: clock })
+  await store.updateAgyRun('ac-research', { status: 'completed', endedAt: clock })
+  // t3: design via agy completed.
+  clock = 2_000_300
+  await store.reserveAgyRun({ runId: 'ac-design', parentSessionId: agent.id, role: 'design', model: 'm', todoId: 't3', createdAt: clock })
+  await store.updateAgyRun('ac-design', { status: 'completed', endedAt: clock })
+  // t4: dev via DSH subagent completed.
+  clock = 2_000_400
+  await store.reserveSubagent({ childId: 'ac-dev', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't4' })
+  await store.updateSubagentStatus('ac-dev', 'completed')
+  // t5: review completed -> awaiting_review, never auto-completed.
+  clock = 2_000_500
+  await store.reserveSubagent({ childId: 'ac-review', parentSessionId: agent.id, role: 'review', allowedTools: ['read'], todoId: 't5' })
+  await store.updateSubagentStatus('ac-review', 'completed')
+  // t6: design completed with unresolved blockedQuestions -> needs_decision.
+  clock = 2_000_600
+  await store.reserveAgyRun({ runId: 'ac-design-q', parentSessionId: agent.id, role: 'design', model: 'm', todoId: 't6', createdAt: clock })
+  await store.updateAgyRun('ac-design-q', { status: 'completed', endedAt: clock, blockedQuestions: [{ question: '方案 A 还是 B？' }] })
+  // t7: dev failed -> shard_failed.
+  clock = 2_000_700
+  await store.reserveSubagent({ childId: 'ac-dev-fail', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't7' })
+  await store.updateSubagentStatus('ac-dev-fail', 'failed', { stopReason: 'PI_AI_ERROR' })
+  // t8: parallel dev shards, one failed + one completed -> awaiting_review but hasFailedRuns.
+  clock = 2_000_800
+  await store.reserveSubagent({ childId: 'ac-dev-p1', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't8' })
+  await store.updateSubagentStatus('ac-dev-p1', 'failed', { stopReason: 'PI_AI_ERROR' })
+  clock = 2_000_900
+  await store.reserveSubagent({ childId: 'ac-dev-p2', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't8' })
+  await store.updateSubagentStatus('ac-dev-p2', 'completed')
+  // t9: dev completed with writeSetViolation -> awaiting_review but hasWriteSetViolation.
+  clock = 2_001_000
+  await store.reserveAgyRun({ runId: 'ac-dev-violation', parentSessionId: agent.id, role: 'dev', model: 'm', todoId: 't9', createdAt: clock })
+  await store.updateAgyRun('ac-dev-violation', {
+    status: 'completed',
+    endedAt: clock,
+    writeSetViolation: { detectedAt: clock, paths: ['src/out.js'], totalCount: 1, sensitiveCount: 0, truncated: false },
+  })
+
+  const before = await delegation.getTodoSnapshot(agent.id)
+  const itemOf = (snap, id) => snap.items.find(i => i.id === id)
+  for (const id of ['t1', 't2', 't3', 't4', 't5', 't8', 't9']) {
+    assert.equal(itemOf(before, id).displayState, 'awaiting_review', `${id} must project awaiting_review`)
+  }
+  assert.equal(itemOf(before, 't6').displayState, 'needs_decision')
+  assert.equal(itemOf(before, 't7').displayState, 'shard_failed')
+  assert.equal(itemOf(before, 't8').hasFailedRuns, true)
+  assert.equal(itemOf(before, 't9').hasWriteSetViolation, true)
+
+  const completed = await delegation.autoCompleteSettledTodos(agent.id)
+  assert.deepEqual(completed, ['t1', 't2', 't3', 't4'])
+  assert.equal(todoWrites, 1, 'batch auto-complete must be a single mutate/write')
+
+  const record = await store.getTodoList(agent.id)
+  assert.equal(record.version, versionBefore + 1, 'version bumps exactly once')
+  const t1Rec = record.items.find(i => i.id === 't1')
+  assert.equal(t1Rec.status, 'done')
+  assert.equal(t1Rec.note, '保留备注', 'unrelated item fields must be preserved')
+  assert.equal(record.items.find(i => i.id === 't3').status, 'done')
+  assert.equal(
+    record.items.filter(i => i.id === 't1' || i.id === 't2' || i.id === 't3' || i.id === 't4').every(i => i.updatedAt === clock),
+    true,
+    'auto-completed items share the single mutate timestamp',
+  )
+
+  const after = await delegation.getTodoSnapshot(agent.id)
+  assert.deepEqual(after.items.map(i => [i.id, i.status, i.displayState]), [
+    ['t1', 'done', 'done'],
+    ['t2', 'done', 'done'],
+    ['t3', 'done', 'done'],
+    ['t4', 'done', 'done'],
+    ['t5', 'in_progress', 'awaiting_review'],
+    ['t6', 'in_progress', 'needs_decision'],
+    ['t7', 'in_progress', 'shard_failed'],
+    ['t8', 'in_progress', 'awaiting_review'],
+    ['t9', 'in_progress', 'awaiting_review'],
+    ['t10', 'pending', 'pending'],
+    ['t11', 'blocked', 'blocked'],
+    ['t12', 'done', 'done'],
+  ])
+
+  // No candidates on a second pass: zero writes, version unchanged, empty result.
+  const versionAfter = record.version
+  todoWrites = 0
+  assert.deepEqual(await delegation.autoCompleteSettledTodos(agent.id), [])
+  assert.equal(todoWrites, 0, 'no candidates must not write the todo list')
+  assert.equal((await store.getTodoList(agent.id)).version, versionAfter)
+  // Blank/invalid sessionIds return [] without touching storage.
+  assert.deepEqual(await delegation.autoCompleteSettledTodos('   '), [])
+  assert.deepEqual(await delegation.autoCompleteSettledTodos(null), [])
+  assert.equal(todoWrites, 0)
+})
