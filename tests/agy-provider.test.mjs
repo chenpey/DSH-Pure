@@ -393,6 +393,32 @@ test('7. outOfSpecCount counted only for review role with specRef, structured.ok
   const badJson = await runOnce({ role: 'review', specOpts: { specRef: 'SPEC.md#1' } }, 'sorry, no structured output')
   assert.equal(badJson.value.structured.ok, false)
   assert.equal('outOfSpecCount' in badJson.value, false)
+
+  // `out-of-spec` is allowed on every round, not only the first: a round-2
+  // follow-up on the same agy session must still count them.
+  const cont = setup(t, { providerOptions: { reviewRoles: new Set(['review']) } })
+  const r1 = await cont.provider.dispatchAgy({
+    agent: cont.agent, role: 'review', mode: 'review',
+    roleCfg: {}, args: {}, promptText: 'review round 1', specRef: 'SPEC.md#1',
+  })
+  await nextTick()
+  cont.clients[0].finish(JSON.stringify({ verdict: 'revise', findings: [] }))
+  const w1 = await cont.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId } })
+  assert.equal(w1.value.status, 'completed')
+  assert.equal('outOfSpecCount' in w1.value, false)
+  const r2 = await cont.provider.handleAgyContinue({
+    agent: cont.agent,
+    args: { runId: r1.value.runId, prompt: '二审：仅报本轮新暴露的规格外形态' },
+    roleConfigFor: () => ({}),
+  })
+  assert.equal(r2.isError, false, JSON.stringify(r2.error ?? {}))
+  assert.equal(r2.value.round, 2)
+  await nextTick()
+  cont.clients[1].finish(findingsJson)
+  const w2 = await cont.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+  assert.equal(w2.value.round, 2)
+  assert.equal(w2.value.outOfSpecCount, 2, 'out-of-spec findings are still counted on a round-2 follow-up')
+  assert.equal(typeof w2.value.outOfSpecNotice, 'string')
 })
 
 test('8. extractAgyStructuredOutput handles fences, bare objects, braces in strings and garbage', () => {

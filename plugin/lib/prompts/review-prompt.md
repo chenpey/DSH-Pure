@@ -64,20 +64,29 @@ Map the outcome defined by the review standard §3 to these labels:
   requires to be fixed or re-reviewed. This includes zero findings, only
   non-blocking `P3` findings permitted by the standard (first-round high-value
   suggestions, `out-of-spec` items, and the design-stage anti-bloat `simplification` items
-  or an explicit lean request — none of which take the `[条件放行]` prefix),
+  or an explicit lean request — none of which take the `[条件放行]` prefix;
+  `out-of-spec` items stay reportable on every round, while the anti-bloat
+  items and the lean request are first-round only),
   design-review non-core `P2` items handed to
   `construction-notes.md` for construction-time sign-off (non-blocking, no
   `[条件放行]` prefix), or only 1–3 deterministic localized `P2` that meet the
   §3 conditional-pass criteria in a code review. When the reviewer marks a
-  conditional pass (the code-review `P2` fast path, or a design-review
-  conditional-pass patch that only needs a quick follow-up re-review to refresh
-  the G4 fingerprint and does not require a version bump), prefix `summary` with
+  conditional pass (the code-review `P2` fast path), prefix `summary` with
   `[条件放行]` and include the exact conditions/fix anchors in `findings` or
   `summary`; a non-blocking `P3`-only result does not need the
-  prefix.
+  prefix — provided no `design.md` patch is needed. A design review must never
+  give `approve` while `design.md` still needs a patch (including a
+  deterministic conditional-pass patch): use `revise` and prefix `summary` with
+  `[条件放行]` to carry the exact patch anchors.
 - `revise` — at least one finding the standard requires to be fixed or re-reviewed
-  (for example `P1`, or `P2` beyond the §3 conditional-pass/residual-risk
-  allowances); non-blocking `P3`-only findings do not trigger `revise`. If §3
+  (for example `P1`; `P2` beyond the §3 conditional-pass/residual-risk
+  allowances; or a design-review conditional-pass patch that only needs the
+  patch plus 1 quick follow-up re-review to refresh the G4 fingerprint — no
+  version bump, so prefix `summary` with `[条件放行]` and list the exact patch
+  anchors); non-blocking `P3`-only findings do not trigger `revise`. A
+  design-review conditional-pass patch comes back as a plain `approve` (without
+  the `[条件放行]` prefix) only after the patch lands and that quick follow-up
+  re-review shows zero deviation. If §3
   allows the main agent to record a `P2` as residual risk, the host may still
   accept it without another review round; keep the finding and use `revise`.
 - `block` — a `P0`-level problem or the proposal/change cannot be accepted as-is.

@@ -7619,6 +7619,174 @@ test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 ref
   assert.equal(afterGc.error.info.code, 'SPEC_NOT_APPROVED')
 })
 
+test('G4 E2E: design-review conditional-pass patches stay blocking (agy revise + [条件放行], prefix fail-closed conditional_pass, DSH reject) while pure P3 and legacy payloads still approve', async t => {
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-g4-cond-'))
+  t.after(() => rmSync(ws, { recursive: true, force: true }))
+  mkdirSync(join(ws, 'docs', 'spec'), { recursive: true })
+  const SPEC_REL = 'docs/spec/design.md'
+  const specPath = join(ws, SPEC_REL)
+  const V1 = '# frozen spec v1\n\n## scope\n- module A\n'
+  const V2 = `${V1}\n## patch\n- anchor A closed\n`
+  const V3 = `${V2}- anchor B closed\n`
+  writeFileSync(specPath, V1)
+
+  const storage = createMemoryStorage()
+  const dsh = makeDeferredSubagents()
+  const agyCollector = makeAgyCollector()
+  const harness = makeHarness({
+    storage,
+    subagents: dsh.subagents,
+    agyClientFactory: agyCollector.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { designReview: { provider: 'agy', model: 'dr-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => harness.delegation.abortAgyRuns())
+  const parent = makeDelegationAgent('sess-g4-cond', ws)
+
+  const agyReview = async text => {
+    const res = await harness.delegation.dispatchRole(parent, 'review', { stage: 'design', specRef: SPEC_REL, prompt: '审查冻结规格' })
+    assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+    agyCollector.clients.at(-1).finish(text)
+    const waited = await harness.delegation.handleAgyWait(parent, { runId: res.value.runId })
+    assert.equal(waited.value.terminal, true)
+    return res
+  }
+  const specRecord = () => listSpecRecords(storage).at(-1)
+  const assertDevBlocked = async (label, expectedReason) => {
+    const blocked = await harness.delegation.dispatchRole(parent, 'dev', { prompt: `dev ${label}`, specRef: SPEC_REL })
+    assert.equal(blocked.isError, true, `${label}: delegate_dev must stay blocked`)
+    assert.equal(blocked.error.info.code, 'SPEC_NOT_APPROVED', `${label}: error code`)
+    if (expectedReason) assert.ok(blocked.error.message.includes(expectedReason), `${label}: whitelisted reason expected in ${blocked.error.message}`)
+  }
+  const dispatchDevOk = async (reviewHarness, resolvers, parentAgent, prompt) => {
+    const res = await reviewHarness.delegation.dispatchRole(parentAgent, 'dev', { prompt, specRef: SPEC_REL })
+    assert.equal(res.isError, false, `${prompt}: ${JSON.stringify(res.error ?? {})}`)
+    resolvers.get(res.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(reviewHarness.store, res.value.childId)
+    return res
+  }
+
+  // 1. agy conditional-pass patch round: revise + `[条件放行]` blocks direct
+  //    dispatch before AND after the patch; the patch + one follow-up re-review
+  //    approves the refreshed fingerprint.
+  const patchReview = await agyReview(JSON.stringify({
+    verdict: 'revise',
+    summary: '[条件放行] 补写 §scope 锚点 A 后回写冻结规格',
+    findings: [{ severity: 'P3', specScope: 'in-spec' }],
+  }))
+  assert.equal(specRecord().status, 'rejected')
+  assert.equal(specRecord().verdict, 'revise')
+  await assertDevBlocked('before patch', '（上次设计审查结论为需修订：revise）')
+  writeFileSync(specPath, V2)
+  await assertDevBlocked('patched but not re-reviewed')
+  const continued = await harness.delegation.handleAgyContinue(parent, { runId: patchReview.value.runId, prompt: '复核补丁零偏离' })
+  assert.equal(continued.isError, false, JSON.stringify(continued.error ?? {}))
+  agyCollector.clients.at(-1).finish(JSON.stringify({ verdict: 'approve', summary: '补丁零偏离，过审', findings: [] }))
+  const continuedWait = await harness.delegation.handleAgyWait(parent, { runId: continued.value.runId })
+  assert.equal(continuedWait.value.terminal, true)
+  assert.equal(specRecord().status, 'approved', 'a clean follow-up re-review must approve the patched fingerprint')
+  assert.equal(specRecord().verdict, 'approve')
+  await dispatchDevOk(harness, dsh.resolvers, parent, 'dev after conditional-pass re-review')
+
+  // 2. Fail-closed: `approve` carrying the `[条件放行]` prefix never approves.
+  await agyReview(JSON.stringify({
+    verdict: 'approve',
+    summary: '[条件放行] 仍需补写边界补注',
+    findings: [],
+  }))
+  assert.equal(specRecord().status, 'rejected', 'approve + [条件放行] must fail closed')
+  assert.equal(specRecord().verdict, 'conditional_pass')
+  await assertDevBlocked('after prefix-only approve', '（上次设计审查标为条件放行，须先按锚点补写设计稿并经快速续审刷新指纹：conditional_pass）')
+
+  // 3. Pure P3 (no prefix, nothing to patch in design.md) still approves.
+  await agyReview(JSON.stringify({
+    verdict: 'approve',
+    summary: '仅 P3 建议，无需补写设计稿',
+    findings: [{ severity: 'P3', specScope: 'in-spec' }],
+  }))
+  assert.equal(specRecord().status, 'approved')
+  assert.equal(specRecord().verdict, 'approve')
+  await dispatchDevOk(harness, dsh.resolvers, parent, 'dev after pure P3')
+
+  // 4. Legacy payload without `summary` stays approvable (typeof guard).
+  await agyReview(JSON.stringify({ verdict: 'approve', findings: [] }))
+  assert.equal(specRecord().status, 'approved')
+  assert.equal(specRecord().verdict, 'approve')
+  await dispatchDevOk(harness, dsh.resolvers, parent, 'dev after legacy approve payload')
+
+  // 5. DSH designReview: a reject marker for the patch round blocks, and a
+  //    follow-up review approving the patched file releases delegate_dev.
+  const storageB = createMemoryStorage()
+  const dshB = makeDeferredSubagents()
+  const harnessB = makeHarness({ storage: storageB, subagents: dshB.subagents })
+  const parentB = makeDelegationAgent('sess-g4-cond-dsh', ws)
+  const settleDshReview = async (prompt, text) => {
+    const res = await harnessB.delegation.dispatchRole(parentB, 'review', { stage: 'design', specRef: SPEC_REL, prompt })
+    assert.equal(res.isError, false, `${prompt}: ${JSON.stringify(res.error ?? {})}`)
+    dshB.resolvers.get(res.value.childId)({ stopReason: 'completed', output: [{ type: 'text', text }] })
+    await waitForSubagent(harnessB.store, res.value.childId, rec => rec?.status === 'completed')
+    return res
+  }
+  await settleDshReview('DSH 条件放行补丁轮', '零 P0/P1，补写 §scope 锚点 A 后可回写冻结规格。\nEASYDEV_DESIGN_VERDICT: reject')
+  const dshReject = listSpecRecords(storageB).at(-1)
+  assert.equal(dshReject.status, 'rejected')
+  assert.equal(dshReject.verdict, 'reject')
+  const dshBlocked = await harnessB.delegation.dispatchRole(parentB, 'dev', { prompt: 'dev before DSH patch', specRef: SPEC_REL })
+  assert.equal(dshBlocked.isError, true)
+  assert.equal(dshBlocked.error.info.code, 'SPEC_NOT_APPROVED')
+  writeFileSync(specPath, V3)
+  const dshPatchedBlocked = await harnessB.delegation.dispatchRole(parentB, 'dev', { prompt: 'dev patched but not re-reviewed', specRef: SPEC_REL })
+  assert.equal(dshPatchedBlocked.isError, true, 'a patched spec must stay blocked until the follow-up review approves it')
+  assert.equal(dshPatchedBlocked.error.info.code, 'SPEC_NOT_APPROVED')
+  await settleDshReview('DSH 续审零偏离', '补丁零偏离，过审。\nEASYDEV_DESIGN_VERDICT: approve')
+  assert.equal(listSpecRecords(storageB).at(-1).status, 'approved')
+  assert.equal(listSpecRecords(storageB).at(-1).verdict, 'approve')
+  await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after DSH re-review')
+
+  // 6. DSH fail-closed first-line prefix gate: an `approve` marker behind a
+  //    `[条件放行]` first line persists `conditional_pass` and keeps
+  //    delegate_dev blocked; the patch + a send_message re-review (cold resume
+  //    of the original designReview child) clears it, and a `[条件放行]` mention
+  //    in the body must never trip the gate.
+  const V4 = `${V3}- anchor C closed\n`
+  const prefixedReview = await settleDshReview(
+    'DSH 条件放行轮误写 approve',
+    '[条件放行] 补 3 处锚点\n\n补写 §scope 锚点 A/B/C 后回写冻结规格。\nEASYDEV_DESIGN_VERDICT: approve',
+  )
+  const prefixedRecord = listSpecRecords(storageB).at(-1)
+  assert.equal(prefixedRecord.status, 'rejected', 'DSH approve behind a [条件放行] first line must fail closed')
+  assert.equal(prefixedRecord.verdict, 'conditional_pass')
+  assert.equal(prefixedRecord.source, 'dsh_design_review')
+  const prefixBlocked = await harnessB.delegation.dispatchRole(parentB, 'dev', { prompt: 'dev before DSH prefix patch', specRef: SPEC_REL })
+  assert.equal(prefixBlocked.isError, true, 'an unpatched design draft must stay blocked after a conditional-pass prefix')
+  assert.equal(prefixBlocked.error.info.code, 'SPEC_NOT_APPROVED')
+  assert.ok(
+    prefixBlocked.error.message.includes('（上次设计审查标为条件放行，须先按锚点补写设计稿并经快速续审刷新指纹：conditional_pass）'),
+    `whitelisted conditional_pass reason expected in ${prefixBlocked.error.message}`,
+  )
+  writeFileSync(specPath, V4)
+  const prefixResume = {
+    id: prefixedReview.value.childId,
+    runId: '3c9d7f21-5a4b-4c6e-9f80-1b2d3e4f5a6b',
+    provider: 'spawn',
+    parentSessionId: parentB.id,
+    local: true,
+  }
+  await harnessB.delegation.onSubagentStart(prefixResume)
+  await harnessB.delegation.onSubagentEnd({
+    ...prefixResume,
+    stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: '补丁零偏离，上轮 [条件放行] 已核销，无残留必关项。\nEASYDEV_DESIGN_VERDICT: approve' }],
+  })
+  await waitForSubagent(harnessB.store, prefixedReview.value.childId, rec => rec?.status === 'completed')
+  const refreshedRecord = listSpecRecords(storageB).at(-1)
+  assert.equal(refreshedRecord.status, 'approved', 'a [条件放行] mention in the body must never block a clean approve')
+  assert.equal(refreshedRecord.verdict, 'approve')
+  assert.equal(refreshedRecord.source, 'dsh_design_review')
+  await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after DSH conditional-pass prefix re-review')
+})
+
 // --- DSH settlement telemetry + host_error classification -------------------
 
 const SETTLEMENT_KEYS_SORTED = [

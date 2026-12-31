@@ -126,7 +126,9 @@ test('P3 channel contract: first-round cap, review freeze, construction-notes bo
   }
 
   const dshBrief = specRefBriefHeader('SPEC.md', 'review', null, { dshDesignVerdict: true })
-  assert.ok(dshBrief.includes('无需升版重审'), 'DSH design verdict line must not require a version bump for conditional-pass patches')
+  assert.ok(dshBrief.includes('当前设计稿无需再补写或修订'), 'DSH design verdict line must state that a still-unpatched design draft cannot be approved')
+  assert.ok(dshBrief.includes('含条件放行补丁'), 'DSH design verdict line must name the conditional-pass patch case')
+  assert.ok(dshBrief.includes('本轮输出 reject'), 'DSH design verdict line must block a conditional-pass patch round')
   assert.equal(dshBrief.includes('无需重审'), false, 'the retired verdict wording must be gone')
 
   const design = readFileSync(join(REFS, 'design.md'), 'utf8')

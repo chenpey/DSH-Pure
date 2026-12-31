@@ -17,7 +17,7 @@ license: LicenseRef-MITNC-1.1
 
 默认 auto。仅要 `design`/`plan`/`review`/`audit`（只读）或 `demo`（`throwaway`）只交产物，不改代码、不跑全量检查：`design`/`plan`/`demo` 读 [design](references/design.md)，`review`/`audit` 读 [review](references/review.md)（审计加读 [audit](references/audit.md)）。仅要 `debug` 诊断时只读、只交根因/证据/修复建议，读 [debug](references/debug.md#根因排障)；需要修复或重构则按实现任务走 quick/normal/full。
 
-自问四项：**① ≥2 调用方？② 改共享契约且有未改方？③ 缺覆盖该风险面的自动检查（含 UI 交互/视口反馈）？④ 要求独立审查？** 任一成立或涉 [高风险边界](references/triage.md#高风险边界) 读 [分流判定](references/triage.md#分流判定)。涉 ≥2 互斥写模块、≥2 只读调查面或 `normal`/`full` 改 ≥6 文件必读 [并行执行](references/parallel.md#并行执行)；单模块单调查面 `quick` 直走下方核心。
+自问四项：**① ≥2 调用方？② 改共享契约且有未改方？③ 缺覆盖该风险面的自动检查（含 UI 交互/视口反馈）？④ 要求独立审查？**（调用方数/文件数本身不单独定档，也不单独触发升 `full`）任一成立或涉 [高风险边界](references/triage.md#高风险边界) 读 [分流判定](references/triage.md#分流判定)。涉 ≥2 互斥写模块、≥2 只读调查面或 `normal`/`full` 改 ≥6 文件必读 [并行执行](references/parallel.md#并行执行)；单模块单调查面 `quick` 直走下方核心。
 
 | 路径 | 条件与动作 |
 | --- | --- |
@@ -42,5 +42,5 @@ license: LicenseRef-MITNC-1.1
 - 区分自查/独立审查/受阻；无委派能力按 [能力降级](references/workspace.md#能力降级与审查包) 暂停确认，不虚称闭环。
 - 外部或用户转贴的复核、审计边界见 `AGENTS.md` §1（不能替代独立审查 `delegate_review`）。
 - `full` 账本用 `scripts/ledger.py`（`init`/`bump`/`status`/`extend`）；到顶退出 `3` 即停报用户。
-- 任务达到 ≥3 步且可用 `easydev_todo` 时建会话任务清单，委派分片时显式传 `todoId`（派发时自动推进 `pending → in_progress`；并行非 `dev` 分片如多片审查/探查独立跟踪时各自使用独立 `todoId`）：白名单角色（`scout`/`research`/`design`/`dev`）分片正常结算且终态落库即自动把该项写为 `done`（`wait_agent` 收尾仍幂等兜底）；`review` 以及待决策、失败分片、写集越界项仍停在待验收或对应状态，由主代理验收/裁决后再标 `done`；**汇报最终交付前须先批量 `easydev_todo(op:"update")` 清零全部已完成项**。
+- 任务达到 ≥3 步且可用 `easydev_todo` 时建会话任务清单，委派分片时显式传 `todoId`（派发时自动推进 `pending → in_progress`；并行非 `dev` 分片如多片审查/探查独立跟踪时各自使用独立 `todoId`）：白名单角色（`scout`/`research`/`design`/`dev`）分片正常结算且终态落库即自动把该项写为 `done`；`review` 以及待决策、失败分片、写集越界项不自动完成，由主代理验收/裁决后再标 `done`（自动完成白名单与门禁口径见 [待决策闭环](references/roles.md#待决策闭环)）；**汇报最终交付前须先批量 `easydev_todo(op:"update")` 清零全部已完成项**。
 - 终态带 `blockedQuestions`（或子代理报「需决策/停写待裁决」）即未收敛：先按 [待决策闭环](references/roles.md#待决策闭环) 裁决或上呈（选项式见 [clarify](references/clarify.md#选项式澄清)），再做 `nextRequiredStep`/续聊/标 `done`。

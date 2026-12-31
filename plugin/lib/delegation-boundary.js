@@ -557,7 +557,7 @@ export function buildDelegationTools(delegation) {
         minItems: 1,
         maxItems: WRITE_SET_MAX_ITEMS,
         items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-        description: 'Optional 1..64 workspace-relative file or directory paths; a directory entry covers its whole subtree (including new files). Hard-blocks write/edit outside it on DSH and agy and is injected into the prompt header; bash writes stay a soft constraint. Contract: skills/easydev/references/roles.md.',
+        description: 'Optional 1..64 workspace-relative file or directory paths; a directory entry covers its whole subtree (including new files). Hard-blocks write/edit outside it on DSH and agy and is injected into the prompt header; bash writes are git post-checked on settle (G3). Contract: skills/easydev/references/roles.md.',
       }
     }
     if (role === 'review') {

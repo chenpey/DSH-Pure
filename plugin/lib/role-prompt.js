@@ -51,8 +51,8 @@ export const DSH_DESIGN_VERDICT_PREFIX = 'EASYDEV_DESIGN_VERDICT:'
 // G4 hard contract for the DSH designReview path: the approval verdict is read
 // from the last non-empty line of the final reply, so the brief must state the
 // exact marker grammar instead of leaving the reviewer to guess.
-const DSH_DESIGN_VERDICT_LINE = '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、无需升版重审且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 '
-  + `${DSH_DESIGN_VERDICT_PREFIX} approve；否则输出 ${DSH_DESIGN_VERDICT_PREFIX} reject。正文其它位置不要出现 ${DSH_DESIGN_VERDICT_PREFIX} 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。`
+const DSH_DESIGN_VERDICT_LINE = '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、当前设计稿无需再补写或修订（含条件放行补丁：须先补写设计稿并经快速续审通过后再给 approve，本轮输出 reject；仅含非阻断 P3 且无需补写 design.md、或转入 construction-notes.md 的非核心 P2 仍输出 approve）且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 '
+  + `${DSH_DESIGN_VERDICT_PREFIX} approve；否则输出 ${DSH_DESIGN_VERDICT_PREFIX} reject。正文其它位置不要出现 ${DSH_DESIGN_VERDICT_PREFIX} 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。条件放行补丁轮首行须以 [条件放行] 起头且末行输出 reject；首行带该前缀而末行给 approve 的回复一律按不通过（conditional_pass）阻断；纯 P3 或转入 construction-notes.md 的非核心 P2 的 approve 首行不得以 [条件放行] 起头。`
 
 function replaceToken(template, token, value) {
   return template.split(token).join(value)
@@ -123,7 +123,7 @@ export function specRefBriefHeader(specRef, mode, writeSet = null, options = nul
   // read-only roles get no write-tool guidance. Unconditional on specRef/writeSet so
   // every dev shard hears it, and appended last so existing header lines stay put.
   if (mode === 'dev') {
-    lines.push('写文件工具纪律：新建或整文件重写用文件写入工具（DSH 为 `write`），局部替换用 `edit`；不要把工作区文件写/改塞进 shell heredoc 或内嵌解释器脚本（`cat > f <<EOF`、`python3 - <<EOF`、`sed -i`）——多层转义易碎，且 bash 写入不在 writeSet 强约束内；确需多行脚本时先用文件工具落盘再执行。')
+    lines.push('写文件工具纪律：新建或整文件重写用文件写入工具（DSH 为 `write`），局部替换用 `edit`；不要把工作区文件写/改塞进 shell heredoc 或内嵌解释器脚本（`cat > f <<EOF`、`python3 - <<EOF`、`sed -i`）——多层转义易碎，且 bash 越界写入会在结算时触发 writeSet 硬核对阻断；确需多行脚本时先用文件工具落盘再执行。')
   }
   return lines.length > 0 ? `${lines.join('\n')}\n\n` : ''
 }
@@ -132,6 +132,11 @@ export function specRefBriefHeader(specRef, mode, writeSet = null, options = nul
  * Closed parser for the DSH designReview final-reply marker: the marker prefix
  * must occur exactly once in the whole reply and the last non-empty line must
  * match it as a whole line (`approve` / `reject`). Anything else fails closed.
+ * The first non-empty line is a second fail-closed gate: a conditional-pass
+ * round must not slip through as `approve`, so a leading `[条件放行]` (with
+ * optional markdown/`#`/`>` decoration and the full-width `【条件放行】` form)
+ * turns `approve` into `conditional_pass`; `reject` keeps its meaning and a
+ * mention of the prefix somewhere in the body never triggers the gate.
  */
 export function parseDshDesignVerdict(text) {
   if (typeof text !== 'string' || text.trim() === '') {
@@ -144,6 +149,11 @@ export function parseDshDesignVerdict(text) {
   const lastLine = normalized.split('\n').filter(line => line.trim() !== '').at(-1) ?? ''
   const match = /^EASYDEV_DESIGN_VERDICT:[ \t]*(approve|reject)$/u.exec(lastLine.trim())
   if (!match) return { ok: false, approved: false, verdict: 'invalid_verdict' }
+  const headLine = normalized.split('\n').map(line => line.trim()).find(line => line !== '') ?? ''
+  const markedConditional = /^[\[【]条件放行[\]】]/u.test(headLine.replace(/^[`*_#>\s]+/u, ''))
+  if (match[1] === 'approve' && markedConditional) {
+    return { ok: false, approved: false, verdict: 'conditional_pass' }
+  }
   return { ok: true, approved: match[1] === 'approve', verdict: match[1] }
 }
 

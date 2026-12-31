@@ -132,7 +132,7 @@ test('specRefBriefHeader appends the DSH design verdict line only for review + s
   assert.match(lines[1], /out-of-spec/u)
   assert.equal(
     lines[2],
-    '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、无需升版重审且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 EASYDEV_DESIGN_VERDICT: approve；否则输出 EASYDEV_DESIGN_VERDICT: reject。正文其它位置不要出现 EASYDEV_DESIGN_VERDICT: 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。',
+    '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、当前设计稿无需再补写或修订（含条件放行补丁：须先补写设计稿并经快速续审通过后再给 approve，本轮输出 reject；仅含非阻断 P3 且无需补写 design.md、或转入 construction-notes.md 的非核心 P2 仍输出 approve）且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 EASYDEV_DESIGN_VERDICT: approve；否则输出 EASYDEV_DESIGN_VERDICT: reject。正文其它位置不要出现 EASYDEV_DESIGN_VERDICT: 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。条件放行补丁轮首行须以 [条件放行] 起头且末行输出 reject；首行带该前缀而末行给 approve 的回复一律按不通过（conditional_pass）阻断；纯 P3 或转入 construction-notes.md 的非核心 P2 的 approve 首行不得以 [条件放行] 起头。',
   )
   assert.ok(marked.endsWith('\n\n'))
 
@@ -151,6 +151,7 @@ test('parseDshDesignVerdict is a closed table-driven parser for the last-line DS
   const missing = { ok: false, approved: false, verdict: 'missing_verdict' }
   const invalid = { ok: false, approved: false, verdict: 'invalid_verdict' }
   const duplicate = { ok: false, approved: false, verdict: 'duplicate_verdict' }
+  const conditionalPass = { ok: false, approved: false, verdict: 'conditional_pass' }
   const cases = [
     ['approve', '审查通过。\nEASYDEV_DESIGN_VERDICT: approve', approved],
     ['reject', '审查未通过。\nEASYDEV_DESIGN_VERDICT: reject', rejected],
@@ -171,6 +172,14 @@ test('parseDshDesignVerdict is a closed table-driven parser for the last-line DS
     ['lowercase prefix', 'easydev_design_verdict: approve', invalid],
     ['marker mentioned in body once', '正文提到 EASYDEV_DESIGN_VERDICT: 一次\nEASYDEV_DESIGN_VERDICT: approve', duplicate],
     ['duplicate markers', 'EASYDEV_DESIGN_VERDICT: reject\nEASYDEV_DESIGN_VERDICT: approve', duplicate],
+    // Conditional-pass first-line prefix gate: only the first non-empty line counts.
+    ['[条件放行] first line + approve marker', '[条件放行] 补 3 处锚点\n\n正文说明。\nEASYDEV_DESIGN_VERDICT: approve', conditionalPass],
+    ['[条件放行] first line + reject marker', '[条件放行] 补 3 处锚点\n\n正文说明。\nEASYDEV_DESIGN_VERDICT: reject', rejected],
+    ['[条件放行] mentioned only in the body', '审查说明，无阻断项。\n上轮 [条件放行] 已核销。\nEASYDEV_DESIGN_VERDICT: approve', approved],
+    ['markdown-decorated [条件放行] first line', '**[条件放行]** 补锚点\n\n正文说明。\nEASYDEV_DESIGN_VERDICT: approve', conditionalPass],
+    ['full-width 【条件放行】 first line', '【条件放行】 补锚点\nEASYDEV_DESIGN_VERDICT: approve', conditionalPass],
+    ['[条件放行] first line + missing marker', '[条件放行] 补 3 处锚点\n正文说明。', missing],
+    ['[条件放行] first line + non-last-line marker', '[条件放行] 补 3 处锚点\nEASYDEV_DESIGN_VERDICT: approve\n补充说明', invalid],
   ]
   for (const [label, text, expected] of cases) {
     assert.deepEqual(parseDshDesignVerdict(text), expected, label)

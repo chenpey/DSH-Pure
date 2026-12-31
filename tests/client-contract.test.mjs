@@ -643,6 +643,7 @@ test('always-on persona and delegation tool schema byte budgets and single-sourc
     /delegated subagent/,
     /`\[easydev_recovery\]`/,
     /`emptyReply=`/,
+    /`hostError=`/,
     /`workflow\.maxActiveShards` is an upper bound/,
     /`W>=2` parallel `dev` shards/,
     /BEFORE calling `wait_agent`/,

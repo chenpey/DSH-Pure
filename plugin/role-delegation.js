@@ -308,9 +308,10 @@ export function createRoleDelegation(ctx, internals = {}) {
    * G4 designReview settlement: recompute the spec file's on-disk sha256 and
    * persist the session-scoped `spec-` approval record. A file deleted or
    * modified during the review is always `rejected/modified_during_review`.
-   * Returns the persisted verdict (`approve`/`reject`/`missing_verdict`/
-   * `invalid_verdict`/`duplicate_verdict`/`modified_during_review`, or `null`
-   * on an early exit) for the settlement telemetry.
+   * Returns the persisted verdict (`approve`/`reject`/`conditional_pass`/
+   * `missing_verdict`/`invalid_verdict`/`duplicate_verdict`/
+   * `modified_during_review`, or `null` on an early exit) for the settlement
+   * telemetry.
    */
   const handleDesignReviewSettled = async ({ parentSessionId, runId, status, source, specContext, structured = null, blockedQuestions = [], assistantText = null }) => {
     if (!specContext || typeof specContext.sha256 !== 'string' || specContext.sha256 === '') return null
@@ -328,16 +329,28 @@ export function createRoleDelegation(ctx, internals = {}) {
       }
     } else if (source === 'agy_design_review') {
       if (status !== 'completed') return null
+      // A design-review conditional-pass round must stay blocking: the `[条件放行]`
+      // summary prefix marks a draft that still needs the patch plus one quick
+      // follow-up re-review, so it can never approve the fingerprint as-is. The
+      // `typeof === 'string'` guard keeps legacy payloads without `summary` approvable.
+      const hasConditionalPassPrefix = typeof structured?.value?.summary === 'string'
+        && structured.value.summary.trimStart().startsWith('[条件放行]')
       const approved = structured?.ok === true
         && structured?.shape?.ok === true
         && structured.value?.verdict === 'approve'
         && blockedQuestions.length === 0
+        && !hasConditionalPassPrefix
+      const verdict = approved
+        ? 'approve'
+        : (hasConditionalPassPrefix && structured?.value?.verdict === 'approve'
+          ? 'conditional_pass'
+          : (typeof structured?.value?.verdict === 'string' ? structured.value.verdict : null))
       record = {
         specRef: specContext.specRef,
         sha256: specContext.sha256,
         status: approved ? 'approved' : 'rejected',
         source,
-        verdict: approved ? 'approve' : (typeof structured?.value?.verdict === 'string' ? structured.value.verdict : null),
+        verdict,
         runId,
       }
     } else {
@@ -723,6 +736,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     ['modified_during_review', '（上次设计审查期间规格文件被改动或删除：modified_during_review）'],
     ['reject', '（上次设计审查结论为不通过：reject）'],
     ['revise', '（上次设计审查结论为需修订：revise）'],
+    ['conditional_pass', '（上次设计审查标为条件放行，须先按锚点补写设计稿并经快速续审刷新指纹：conditional_pass）'],
     ['block', '（上次设计审查结论为阻断：block）'],
     ['missing_verdict', '（上次 DSH 设计审查回复缺少末行结论标记 EASYDEV_DESIGN_VERDICT：missing_verdict）'],
     ['invalid_verdict', '（上次 DSH 设计审查结论标记格式非法或不在最后非空行：invalid_verdict）'],
@@ -760,7 +774,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
     if (!record || record.status !== 'approved') {
       return makeToolError(
-        `规格文件 ${target.displayPath} 尚未通过设计审查${formatSpecRejectionReason(record)}；请经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审（DSH 路径须在最终回复末行输出 EASYDEV_DESIGN_VERDICT: approve）后再派发 delegate_dev。`,
+        `规格文件 ${target.displayPath} 尚未通过设计审查${formatSpecRejectionReason(record)}；请经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审（DSH 路径须在最终回复末行输出 EASYDEV_DESIGN_VERDICT: approve）或对上轮设计审 send_message 续审过审后再派发 delegate_dev。`,
         'SPEC_NOT_APPROVED',
       )
     }
