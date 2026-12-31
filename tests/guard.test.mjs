@@ -2889,7 +2889,7 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     assert.equal(recorded.durationMs, 12, 'a finite float must be floored')
     assert.equal(recorded.toolCallCount, null, 'a numeric string must never be coerced')
 
-    // Non-finite numbers and missing fields degrade to null; a minimal event keeps the 18-key whitelist.
+    // Non-finite numbers and missing fields degrade to null; a minimal event keeps the fixed whitelist.
     const sparse = log.recordSettlement({ sessionId: 'sess-sparse', turnSeq: Number.NaN, durationMs: Number.POSITIVE_INFINITY, toolCallCount: 1.7 })
     assert.equal(sparse.turnSeq, null)
     assert.equal(sparse.durationMs, null)
@@ -2899,7 +2899,7 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     assert.equal(minimal.todoId, null)
     assert.equal(minimal.verdict, null)
     assert.deepEqual(Object.keys(minimal).sort(), [
-      'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+      'childId', 'designOutputOutcome', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
       'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
       'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
     ])
@@ -2909,7 +2909,7 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     for (const event of events) assert.equal(event.kind, 'settlement')
     const onDisk = events[0]
     assert.deepEqual(Object.keys(onDisk).sort(), [
-      'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+      'childId', 'designOutputOutcome', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
       'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
       'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
     ])
@@ -2923,7 +2923,7 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     const ring = log.recent({ kind: 'settlement' })
     assert.equal(ring.length, 3)
     assert.deepEqual(Object.keys(ring[0]).sort(), [
-      'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+      'childId', 'designOutputOutcome', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
       'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
       'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
     ])

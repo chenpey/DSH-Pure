@@ -567,6 +567,7 @@ export function createAgyProvider(options = {}) {
             structured: pending.structured ?? null,
             textLength: roundTextOf(handle).length,
             specApprovalOutcome: handle.specApprovalOutcome ?? 'none',
+            designOutputOutcome: pending.designOutputOutcome ?? null,
             ...(Object.hasOwn(handle, 'settledVerdict') ? { settledVerdict: handle.settledVerdict } : {}),
             warnings: handle.result?.warnings ?? [],
           })
@@ -610,6 +611,18 @@ export function createAgyProvider(options = {}) {
                 value: hookPatch.designOutputSummary,
                 shape: pending.structured?.shape ?? { ok: true, missing: [] },
               }
+            }
+            // Truncated-design salvage: expose the salvaged draft path without
+            // touching `structured` (stays `ok: false`) or `text`, so the
+            // settlement still reads as truncated and never as a frozen design.
+            if (hookPatch.truncatedDesignOutput && typeof hookPatch.truncatedDesignOutput === 'object'
+              && typeof hookPatch.truncatedDesignOutput.outputPath === 'string'
+              && hookPatch.truncatedDesignOutput.outputPath !== '') {
+              pending.outputPath = hookPatch.truncatedDesignOutput.outputPath
+              pending.designOutputTruncated = true
+            }
+            if (typeof hookPatch.designOutputOutcome === 'string') {
+              pending.designOutputOutcome = hookPatch.designOutputOutcome
             }
           }
         }

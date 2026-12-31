@@ -563,9 +563,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     try {
       // `models` and `compaction` must ride along: `config/save` replaces the
       // whole config, so omitting `compaction` would wipe the compaction
-      // overrides. `routing`, `compactionSummary` and `compactionSync` are
-      // read-only Host fields and are rejected by `config/save`, so they are
-      // never sent back.
+      // overrides. `routing` and `compactionSync` are read-only Host fields and
+      // are rejected by `config/save`, so they are never sent back.
       const saved = await rpc.saveConfig({
         roles: submitted.roles,
         workflow: submitted.workflow,
@@ -580,7 +579,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       if (saved && typeof saved === 'object' && saved.roles && saved.workflow && saved.models) {
         // `compactionSync` describes the save itself and is stripped from the
         // config state (it must never reach the snapshot); the read-only
-        // `compactionSummary` stays available for rendering.
+        // `routing` summary stays available for rendering.
         const { persisted: _p, compactionSync: _sync, ...rest } = saved
         nextConfig = rest
       }

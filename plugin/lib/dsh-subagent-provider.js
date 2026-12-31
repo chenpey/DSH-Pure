@@ -551,6 +551,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const assistantText = extractDshAssistantText(payload, source)
     const outputChars = typeof assistantText === 'string' ? assistantText.length : 0
     let ownsOutputPath = turn.ownsOutputPath === true
+    let designOutputOutcome = null
     if (turn.role === 'design' && turn.outputTarget && status === 'completed') {
       if (typeof assistantText === 'string' && assistantText.trim() !== '') {
         const writeRes = writeDesignFileAtomically({
@@ -562,17 +563,20 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         })
         if (writeRes.ok) {
           ownsOutputPath = true
+          designOutputOutcome = 'written'
           enqueueDesignOutputNotice(parentSessionId, {
             name: handleNames.get(childId) ?? childId,
             result: writeRes,
           })
         } else {
+          designOutputOutcome = 'write_failed'
           enqueueDesignOutputNotice(parentSessionId, {
             name: handleNames.get(childId) ?? childId,
             result: { ok: false, outputPath: turn.outputTarget.outputPath, code: writeRes.code, reason: writeRes.reason },
           })
         }
       } else {
+        designOutputOutcome = 'empty'
         enqueueDesignOutputNotice(parentSessionId, {
           name: handleNames.get(childId) ?? childId,
           result: { ok: false, outputPath: turn.outputTarget.outputPath, code: 'DESIGN_OUTPUT_EMPTY', reason: '设计输出为空，已拒绝写入 outputPath。' },
@@ -620,6 +624,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       toolCallCount: turn.toolCallCount,
       outputChars,
       specApprovalOutcome,
+      ...(designOutputOutcome ? { designOutputOutcome } : {}),
       requestedReasoningEffort: turn.requestedReasoningEffort,
       effectiveReasoningEffort: turn.effectiveReasoningEffort,
       verdict: designVerdict,

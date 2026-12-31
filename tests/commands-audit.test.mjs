@@ -856,7 +856,9 @@ test('resolveDshReasoningSupport answers from the authoritative catalog and fail
   ])
   const ctx = { get: k => services.get(k), provide: (k, v) => services.set(k, v), on() {}, effect() {}, logger: { warn() {} } }
   applyConfig(ctx, DEFAULT_CONFIG)
-  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }) })
+  // `catalogCacheTtlMs: 0` opts this service instance out of the 30s DSH catalog
+  // cache so each source swap below is read fresh.
+  const svc = createEasyDevService(ctx, { listAgyModels: () => ({ available: true, models: [], error: null }), catalogCacheTtlMs: 0 })
 
   // Authoritative catalog entry without any declared effort -> provably "no reasoning efforts".
   assert.deepEqual(

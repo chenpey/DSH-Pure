@@ -288,6 +288,46 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
 }
 
 /**
+ * Render the raw (truncated) model output as a recoverable draft on disk when
+ * the structured design payload failed to parse or validate
+ * (`DESIGN_OUTPUT_TRUNCATED`). The banner makes the file unusable as a frozen
+ * design on purpose: the recovered text must never enter a design review.
+ * Returns `null` when there is no raw content to salvage.
+ */
+const MAX_TRUNCATED_DESIGN_DRAFT_BYTES = 256 * 1024
+
+function truncateUtf8ByBytes(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return { text, truncated: false }
+  let out = ''
+  let used = 0
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (used + size > maxBytes) break
+    out += ch
+    used += size
+  }
+  return { text: out, truncated: true }
+}
+
+export function renderTruncatedDesignDraft(rawText, { sourceBytes, source } = {}) {
+  if (typeof rawText !== 'string' || rawText.trim() === '') return null
+  const { text, truncated } = truncateUtf8ByBytes(rawText, MAX_TRUNCATED_DESIGN_DRAFT_BYTES)
+  const sourceLabel = typeof source === 'string' && source !== '' ? source : 'text'
+  const sourceSuffix = Number.isFinite(sourceBytes) ? `（${Math.max(0, Math.floor(sourceBytes))} 字节）` : ''
+  const header = [
+    '## 设计输出（截断稿 · 仅供回收）',
+    '',
+    '> DESIGN_OUTPUT_TRUNCATED：结构化输出解析或形状校验失败；本文件是原始输出的回收稿，**不能作为冻结设计**，不得进入设计审或施工。请重跑 `delegate_design(outputPath=…)` 获取完整稿后再送审。',
+    `> 来源：${sourceLabel}${sourceSuffix}`,
+    '',
+    '---',
+    '',
+    '',
+  ].join('\n')
+  return `${header}${text}${truncated ? '\n…[已截断]\n' : '\n'}`
+}
+
+/**
  * Guard and atomically write a rendered `design.md` file on behalf of the Host.
  * Enforces `write-guard.js`, forbids `[REDACTED:<Rule>]` markers, re-verifies
  * symlink containment, enforces `EEXIST` on round 1 when content differs, and

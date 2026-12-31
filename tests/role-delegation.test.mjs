@@ -17,6 +17,14 @@ import { classifySession, isVerifiedUserForkRoot } from '../plugin/lib/session-c
 import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createEasyDevService } from '../plugin/easydev-service.js'
 import { createAuditLog } from '../plugin/lib/audit-log.js'
+import {
+  buildTurnGateText,
+  createTodoTurnGate,
+  MAX_GATE_PENDING_IDS,
+  pendingAwaitingReviewIds,
+  TODO_TURN_GATE_REASONS,
+  TODO_TURN_GATE_SOURCE_KIND,
+} from '../plugin/lib/todo-turn-gate.js'
 import { breakerKeyOf } from '../plugin/lib/route-breaker.js'
 import { resolveGitRepoRoot } from '../plugin/lib/git-snapshot.js'
 
@@ -7790,7 +7798,7 @@ test('G4 E2E: design-review conditional-pass patches stay blocking (agy revise +
 // --- DSH settlement telemetry + host_error classification -------------------
 
 const SETTLEMENT_KEYS_SORTED = [
-  'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+  'childId', 'designOutputOutcome', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
   'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
   'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts',
   'turnSeq', 'verdict',
@@ -8290,4 +8298,353 @@ test('结算自动 done 不放宽门禁：blockedQuestions、writeSetViolation�
   assert.equal(vItem.displayState, 'awaiting_review')
   assert.equal(vItem.hasWriteSetViolation, true)
   assert.equal((await violationHarness.store.getTodoList(vParent.id)).version, versionBeforeViolation, 'violation must not write the todo list')
+})
+
+// --- Turn-end todo acceptance gate (`agent/turn-stopping`) -------------------
+
+test('todo turn gate pure helpers: pendingAwaitingReviewIds filters open awaiting-review items; buildTurnGateText keeps instruction, optional reminder and one-per-turn footer', () => {
+  const snapshot = {
+    items: [
+      { id: 't1', displayState: 'awaiting_review', activeRunCount: 0, hasFailedRuns: false },
+      { id: 't2', displayState: 'awaiting_review', activeRunCount: 1, hasFailedRuns: false },
+      { id: 't3', displayState: 'awaiting_review', activeRunCount: 0, hasFailedRuns: true },
+      { id: 't4', displayState: 'awaiting_review' },
+      { id: 't5', displayState: 'done', activeRunCount: 0, hasFailedRuns: false },
+      { id: 't6', displayState: 'needs_decision', activeRunCount: 0, hasFailedRuns: false },
+      { id: 't7', displayState: 'pending' },
+      { id: 't8', displayState: 'running', activeRunCount: 1, hasFailedRuns: false },
+    ],
+  }
+  const { ids, total } = pendingAwaitingReviewIds(snapshot)
+  assert.deepEqual(ids, ['t1', 't4'], 'active runs, failed shards and non-awaiting states are excluded')
+  assert.equal(total, 2)
+  assert.deepEqual(pendingAwaitingReviewIds(null), { ids: [], total: 0 })
+  assert.deepEqual(pendingAwaitingReviewIds({ items: 'not-an-array' }), { ids: [], total: 0 })
+
+  const many = {
+    items: Array.from({ length: 12 }, (_, i) => ({
+      id: `t${i + 1}`, displayState: 'awaiting_review', activeRunCount: 0, hasFailedRuns: false,
+    })),
+  }
+  const capped = pendingAwaitingReviewIds(many)
+  assert.equal(capped.ids.length, MAX_GATE_PENDING_IDS)
+  assert.equal(capped.ids[0], 't1')
+  assert.equal(capped.ids.at(-1), `t${MAX_GATE_PENDING_IDS}`)
+  assert.equal(capped.total, 12, 'total keeps the real pending count beyond the id cap')
+
+  const withoutReminder = buildTurnGateText({ ids: ['t10'], total: 1, reminder: null })
+  assert.match(withoutReminder, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t10）\n/u)
+  assert.ok(withoutReminder.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
+  assert.ok(withoutReminder.includes('每轮最多 1 次'))
+  assert.equal(withoutReminder.includes('[easydev_todo] 尚有'), false)
+
+  const withReminder = buildTurnGateText({
+    ids: ['t10'], total: 1, reminder: '  [easydev_todo] 尚有 1/1 项未关闭（待验收：t10）。  ',
+  })
+  assert.ok(withReminder.includes('[easydev_todo] 尚有 1/1 项未关闭（待验收：t10）。'))
+  assert.ok(withReminder.endsWith('每轮最多 1 次。'))
+  const truncated = buildTurnGateText({ ids: ['t1', 't2'], total: 12 })
+  assert.ok(truncated.includes('（t1, t2，共 12 项）'))
+  assert.equal(buildTurnGateText({ ids: ['t1'], total: 1, reminder: '   ' }).includes('[easydev_todo] 尚有'), false)
+})
+
+test('createTodoTurnGate degrades safely on every skip/error path: never throws, audits skip reasons, keeps no_pending unaudited', async () => {
+  const audited = []
+  const snapshot = {
+    items: [
+      { id: 't10', displayState: 'awaiting_review', activeRunCount: 0, hasFailedRuns: false },
+      { id: 't11', displayState: 'awaiting_review', activeRunCount: 0, hasFailedRuns: false },
+    ],
+  }
+  const makeGate = overrides => createTodoTurnGate({
+    getSnapshot: async sessionId => (sessionId === 's1' ? snapshot : { items: [] }),
+    recordAudit: event => { audited.push(event) },
+    ...overrides,
+  })
+
+  // Missing agent / inject capability never throws and never injects.
+  for (const payload of [undefined, null, {}, { agent: null }, { agent: { session: { id: 's1' } } }, { agent: { session: { id: 's1' }, inject: 'not-a-function' } }]) {
+    const res = await makeGate().onTurnStopping(payload)
+    assert.deepEqual(res, { injected: false, reason: 'no_agent_inject' })
+  }
+  assert.ok(audited.every(event => event.reason === 'no_agent_inject' && event.injected === false))
+  assert.ok(audited.some(event => event.sessionId === 's1'))
+
+  // Aborted signal short-circuits before touching the snapshot or inject.
+  const aborter = new AbortController()
+  aborter.abort()
+  let snapshotCalls = 0
+  let injectCalls = 0
+  const abortGate = makeGate({ getSnapshot: async () => { snapshotCalls++; return snapshot } })
+  const aborted = await abortGate.onTurnStopping({
+    agent: { session: { id: 's1' }, inject: () => { injectCalls++ } },
+    turn: 2,
+    signal: aborter.signal,
+  })
+  assert.deepEqual(aborted, { injected: false, reason: 'aborted' })
+  assert.equal(snapshotCalls, 0)
+  assert.equal(injectCalls, 0)
+
+  // No resolvable session id.
+  const noSession = await makeGate().onTurnStopping({
+    agent: { session: { id: '   ' }, id: '', inject: () => { injectCalls++ } },
+    turn: 2,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(noSession, { injected: false, reason: 'no_session' })
+  assert.equal(injectCalls, 0)
+
+  // Snapshot failure is swallowed and audited as snapshot_failed.
+  const snapshotFailedEvents = []
+  const snapshotGate = createTodoTurnGate({
+    getSnapshot: async () => { throw new Error('storage down') },
+    recordAudit: event => snapshotFailedEvents.push(event),
+  })
+  const failedSnapshot = await snapshotGate.onTurnStopping({
+    agent: { session: { id: 's1' }, inject: () => { injectCalls++ } },
+    turn: 3,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(failedSnapshot, { injected: false, reason: 'snapshot_failed' })
+  assert.equal(injectCalls, 0)
+  assert.equal(snapshotFailedEvents.at(-1).reason, 'snapshot_failed')
+  assert.deepEqual(snapshotFailedEvents.at(-1).pendingIds, [])
+
+  // Missing snapshot source degrades the same way.
+  const noSource = await createTodoTurnGate().onTurnStopping({
+    agent: { session: { id: 's1' }, inject: () => { injectCalls++ } },
+    turn: 4,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(noSource, { injected: false, reason: 'snapshot_failed' })
+  assert.equal(injectCalls, 0)
+
+  // Regular no-pending turns stay out of the audit ring.
+  const emptyAudited = []
+  const emptyGate = createTodoTurnGate({
+    getSnapshot: async () => ({ items: [{ id: 't1', displayState: 'pending' }] }),
+    recordAudit: event => emptyAudited.push(event),
+  })
+  const noPending = await emptyGate.onTurnStopping({
+    agent: { session: { id: 's-empty' }, inject: () => { injectCalls++ } },
+    turn: 1,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(noPending, { injected: false, reason: 'no_pending' })
+  assert.equal(injectCalls, 0)
+  assert.deepEqual(emptyAudited, [])
+
+  // inject throwing is swallowed + audited; the turn stays marked so a broken
+  // inject can never loop the host turn engine.
+  const injectFailedEvents = []
+  const injectFailedGate = createTodoTurnGate({
+    getSnapshot: async () => snapshot,
+    recordAudit: event => injectFailedEvents.push(event),
+  })
+  const injectFailed = await injectFailedGate.onTurnStopping({
+    agent: { session: { id: 's1' }, inject: () => { throw new Error('inject down') } },
+    turn: 5,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(injectFailed, { injected: false, reason: 'inject_failed' })
+  assert.equal(injectFailedEvents.at(-1).reason, 'inject_failed')
+  assert.equal(injectFailedEvents.at(-1).injected, false)
+  assert.deepEqual(injectFailedEvents.at(-1).pendingIds, ['t10', 't11'])
+  let retryInjects = 0
+  const retry = await injectFailedGate.onTurnStopping({
+    agent: { session: { id: 's1' }, inject: () => { retryInjects++ } },
+    turn: 5,
+    signal: new AbortController().signal,
+  })
+  assert.deepEqual(retry, { injected: false, reason: 'already_nudged' })
+  assert.equal(retryInjects, 0)
+
+  // Success path: message shape, reminder best-effort (failure ignored), dedup.
+  const sent = []
+  const successEvents = []
+  let reminderCalls = 0
+  const gate = createTodoTurnGate({
+    getSnapshot: async () => snapshot,
+    getSyncReminder: async () => {
+      reminderCalls++
+      if (reminderCalls === 1) return '  [easydev_todo] 尚有 2/2 项未关闭（待验收：t10, t11）。  '
+      throw new Error('reminder unavailable')
+    },
+    makeMessageId: () => `msg-${reminderCalls}`,
+    recordAudit: event => successEvents.push(event),
+  })
+  const agent = { session: { id: 's1' }, inject: message => { sent.push(message) } }
+  const injected = await gate.onTurnStopping({ agent, turn: 6, signal: new AbortController().signal })
+  assert.deepEqual(injected, { injected: true, reason: 'injected', pendingIds: ['t10', 't11'] })
+  assert.equal(sent.length, 1)
+  const message = sent[0]
+  assert.equal(message.role, 'user')
+  assert.equal(message.source.kind, TODO_TURN_GATE_SOURCE_KIND)
+  assert.equal(TODO_TURN_GATE_SOURCE_KIND, 'easydev-todo-gate')
+  assert.equal(typeof message.id, 'string')
+  assert.ok(message.id.length > 0)
+  assert.equal(message.content.length, 1)
+  assert.equal(message.content[0].type, 'text')
+  assert.match(message.content[0].text, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t10, t11）\n/u)
+  assert.ok(message.content[0].text.includes('[easydev_todo] 尚有 2/2 项未关闭（待验收：t10, t11）。'))
+  assert.ok(message.content[0].text.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
+  assert.ok(message.content[0].text.endsWith('每轮最多 1 次。'))
+  assert.deepEqual(successEvents.at(-1), {
+    sessionId: 's1', turn: 6, pendingIds: ['t10', 't11'], injected: true, reason: 'injected',
+  })
+
+  const deduped = await gate.onTurnStopping({ agent, turn: 6, signal: new AbortController().signal })
+  assert.deepEqual(deduped, { injected: false, reason: 'already_nudged' })
+  assert.equal(sent.length, 1)
+  assert.equal(reminderCalls, 1, 'a deduped turn must not re-read the snapshot or reminder')
+  assert.equal(successEvents.at(-1).reason, 'already_nudged')
+  assert.equal(successEvents.at(-1).injected, false)
+
+  // Next turn: reminder failure is ignored and a fresh message gets a fresh id.
+  const nextTurn = await gate.onTurnStopping({ agent, turn: 7, signal: new AbortController().signal })
+  assert.deepEqual(nextTurn, { injected: true, reason: 'injected', pendingIds: ['t10', 't11'] })
+  assert.equal(sent.length, 2)
+  assert.notEqual(sent[1].id, sent[0].id)
+  assert.equal(sent[1].content[0].text.includes('[easydev_todo] 尚有'), false, 'a failing reminder is simply omitted')
+  assert.equal(reminderCalls, 2)
+
+  for (const event of [...audited, ...snapshotFailedEvents, ...injectFailedEvents, ...successEvents]) {
+    assert.ok(TODO_TURN_GATE_REASONS.includes(event.reason), `unexpected reason ${event.reason}`)
+  }
+})
+
+test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、同轮去重、跨轮再注入并写 todo_gate 审计；无待验收项/缺 inject/已 abort/inject 抛错均不注入不抛错', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-todo-turn-gate-'))
+  t.after(() => rmSync(wsDir, { recursive: true, force: true }))
+  const dsh = makeDeferredSubagents()
+  const hooks = new Map()
+  const services = new Map()
+  const storage = createMemoryStorage()
+  const auditLog = createAuditLog()
+  const ctx = {
+    get(key) { return services.get(key) },
+    provide(key, value) { services.set(key, value) },
+    on(event, fn) {
+      if (!hooks.has(event)) hooks.set(event, [])
+      hooks.get(event).push(fn)
+      return () => {}
+    },
+    effect() {},
+    logger: { warn() {} },
+  }
+  services.set('storage', storage)
+  services.set('tools', { register: () => () => {} })
+  services.set('subagents', dsh.subagents)
+  services.set('easydevAuditLog', auditLog)
+  applyConfig(ctx, normalizeEasyDevConfig({ roles: { review: { provider: 'p', model: 'm' } } }))
+  const store = createStateStore(ctx, { activeHandles: new Map() })
+  services.set('easydevStateStore', store)
+  services.set('easydevService', createEasyDevService(ctx))
+  applyRoleDelegation(ctx)
+  const delegation = services.get('easydevRoleDelegation')
+  t.after(() => delegation.abortAgyRuns())
+  const turnStopping = hooks.get('agent/turn-stopping')
+  assert.equal(turnStopping?.length, 1, 'apply must register exactly one agent/turn-stopping listener')
+
+  // Session A: a completed review run leaves t1 in_progress + awaiting_review.
+  const parent = makeDelegationAgent('sess-turn-gate', wsDir)
+  await delegation.handleTodo(parent, { op: 'init', items: [{ title: '待验收项', status: 'pending' }] })
+  const review = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: '审查变更', todoId: 't1' })
+  assert.equal(review.isError, false, JSON.stringify(review.error ?? {}))
+  dsh.resolvers.get(review.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, review.value.childId, rec => rec?.status === 'completed')
+  const awaiting = (await delegation.getTodoSnapshot(parent.id)).items.find(item => item.id === 't1')
+  assert.equal(awaiting.status, 'in_progress')
+  assert.equal(awaiting.displayState, 'awaiting_review')
+
+  const sent = []
+  const agent = { session: { id: parent.id }, inject: message => { sent.push(message); return true } }
+  const signal = new AbortController().signal
+  const first = await turnStopping[0]({ agent, turn: 1, signal })
+  assert.deepEqual(first, { injected: true, reason: 'injected', pendingIds: ['t1'] })
+  assert.equal(sent.length, 1)
+  const message = sent[0]
+  assert.equal(typeof message.id, 'string')
+  assert.ok(message.id.length > 0)
+  assert.equal(message.role, 'user')
+  assert.equal(message.content.length, 1)
+  assert.equal(message.content[0].type, 'text')
+  assert.equal(message.source.kind, 'easydev-todo-gate')
+  assert.match(message.content[0].text, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t1）\n/u)
+  assert.ok(message.content[0].text.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
+  assert.ok(message.content[0].text.includes('每轮最多 1 次'))
+  // The existing sync reminder line rides along (t1 is still awaiting review).
+  assert.ok(message.content[0].text.includes('[easydev_todo] 尚有 1/1 项未关闭（待验收：t1）'))
+
+  // Same turn: anti-loop dedup keeps the inject count at 1.
+  const second = await turnStopping[0]({ agent, turn: 1, signal })
+  assert.deepEqual(second, { injected: false, reason: 'already_nudged' })
+  assert.equal(sent.length, 1)
+
+  // Next turn: injects again with a fresh message id.
+  const third = await turnStopping[0]({ agent, turn: 2, signal })
+  assert.equal(third.injected, true)
+  assert.equal(third.reason, 'injected')
+  assert.equal(sent.length, 2)
+  assert.notEqual(sent[1].id, sent[0].id)
+
+  // Audit: injected / already_nudged / injected under the session, control ring only.
+  const gateEvents = auditLog.recent({ sessionId: parent.id, kind: 'todo_gate' })
+  assert.deepEqual(gateEvents.map(event => event.reason), ['injected', 'already_nudged', 'injected'])
+  assert.equal(gateEvents[0].injected, true)
+  assert.deepEqual(gateEvents[0].pendingIds, ['t1'])
+  assert.equal(gateEvents[0].turn, 1)
+  assert.equal(gateEvents[1].injected, false)
+  assert.equal(gateEvents[2].injected, true)
+  assert.equal(gateEvents[2].turn, 2)
+  for (const event of gateEvents) {
+    assert.equal(event.kind, 'todo_gate')
+    assert.equal(event.sessionId, parent.id)
+    assert.ok(TODO_TURN_GATE_REASONS.includes(event.reason))
+  }
+  assert.equal(auditLog.recent({ kind: 'tool_io' }).length, 0, 'todo_gate stays out of the tool_io ring')
+
+  // Safety: missing inject / aborted signal / inject throwing never throw and never inject.
+  const missing = await turnStopping[0]({ agent: { session: { id: parent.id } }, turn: 5, signal })
+  assert.deepEqual(missing, { injected: false, reason: 'no_agent_inject' })
+  const aborter = new AbortController()
+  aborter.abort()
+  const abortedSent = []
+  const aborted = await turnStopping[0]({
+    agent: { session: { id: parent.id }, inject: msg => { abortedSent.push(msg) } },
+    turn: 6,
+    signal: aborter.signal,
+  })
+  assert.deepEqual(aborted, { injected: false, reason: 'aborted' })
+  assert.equal(abortedSent.length, 0)
+  const failing = await turnStopping[0]({
+    agent: { session: { id: parent.id }, inject: () => { throw new Error('inject down') } },
+    turn: 7,
+    signal,
+  })
+  assert.deepEqual(failing, { injected: false, reason: 'inject_failed' })
+  assert.equal(auditLog.recent({ sessionId: parent.id, kind: 'todo_gate' }).at(-1).reason, 'inject_failed')
+
+  // Session B: nothing awaiting review (pending + running) -> no injection, no audit.
+  const other = makeDelegationAgent('sess-turn-gate-none', wsDir)
+  await delegation.handleTodo(other, {
+    op: 'init',
+    items: [
+      { title: '待处理项', status: 'pending' },
+      { title: '在途分片', status: 'pending' },
+    ],
+  })
+  const runningRun = await delegation.dispatchRole(other, 'dev', {
+    prompt: '在途分片', name: 'dev-running', writeSet: ['src/running.js'], todoId: 't2',
+  })
+  assert.equal(runningRun.isError, false, JSON.stringify(runningRun.error ?? {}))
+  const otherSent = []
+  const otherResult = await turnStopping[0]({
+    agent: { session: { id: other.id }, inject: msg => { otherSent.push(msg) } },
+    turn: 1,
+    signal,
+  })
+  assert.deepEqual(otherResult, { injected: false, reason: 'no_pending' })
+  assert.equal(otherSent.length, 0)
+  assert.equal(auditLog.recent({ sessionId: other.id, kind: 'todo_gate' }).length, 0, 'regular no-pending turns stay out of the audit ring')
 })

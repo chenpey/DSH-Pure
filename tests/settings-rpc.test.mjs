@@ -934,7 +934,7 @@ test('models/list exposes each DSH catalog model contextWindow (catalog + llm re
   assert.equal(legacyListed.dshCatalog[0].contextWindow, 200_000)
 })
 
-test('config/get returns compactionSummary and config/save syncs modelPolicies into preset-easydev', async () => {
+test('config/get never reads the catalog and config/save syncs modelPolicies into preset-easydev', async () => {
   const inherited = {
     id: 'easydev',
     plugins: [{
@@ -987,20 +987,12 @@ test('config/get returns compactionSummary and config/save syncs modelPolicies i
   const got = await handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
   assert.deepEqual(got.value.compaction.modelPolicies, [])
-  assert.deepEqual(got.value.compactionSummary, [
-    {
-      provider: 'deepseek-account', model: 'deepseek-flash', window: 200_000,
-      recommendedRatio: 0.68, thresholdRatio: 0.68, thresholdTokens: 136_000,
-      source: 'recommended', inCatalog: true,
-    },
-    {
-      provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', window: 1_000_000,
-      recommendedRatio: 0.4, thresholdRatio: 0.4, thresholdTokens: 400_000,
-      source: 'recommended', inCatalog: true,
-    },
-  ])
-  const { routing: _routing, compactionSummary: _summary, ...roundTrippable } = got.value
-  assert.equal(catalogReads.length, 1, 'config/get reads the catalog once for compactionSummary')
+  // `config/get` never touches the model catalog: the settings card computes
+  // its compaction table from `models/list` + `config.compaction` alone.
+  assert.equal(catalogReads.length, 0, 'config/get must not read the model catalog')
+  assert.equal(Object.hasOwn(got.value, 'compactionSummary'), false, 'config/get must not carry a compaction summary')
+  assert.equal(Object.hasOwn(got.value, 'routing'), true, 'config/get still carries the read-only routing summary')
+  const { routing: _routing, ...roundTrippable } = got.value
 
   // Save an explicit override for the 1M model: the 200K model keeps the 0.68
   // fallback (not materialized), the override reaches the preset declaration.
@@ -1011,14 +1003,15 @@ test('config/get returns compactionSummary and config/save syncs modelPolicies i
   catalogReads.length = 0
   const saved = await handler('config/save', { config: next }, new AbortController().signal, ownerPeer)
   assert.equal(saved.ok, true)
-  // One catalog read serves both the preset sync and the read-only summary
-  // (`saveConfig(config, { includeCompactionSummary: true })`).
+  // One catalog read drives the preset sync (the preset sync is the only
+  // consumer left after the compaction summary was removed).
   assert.equal(catalogReads.length, 1, 'config/save must read the model catalog exactly once')
   assert.equal(saved.value.persisted, true)
   assert.deepEqual(saved.value.compaction.modelPolicies.map(policy => ({ ...policy })), [
     { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
   ])
   assert.deepEqual(saved.value.compactionSync, { status: 'synced', policyCount: 1 })
+  assert.equal(Object.hasOwn(saved.value, 'compactionSummary'), false, 'config/save must not carry a compaction summary')
   assert.equal(preset.edits.length, 1)
   const group = preset.declaration.plugins[0]
   assert.deepEqual(group.config[0].config, {
@@ -1026,15 +1019,11 @@ test('config/get returns compactionSummary and config/save syncs modelPolicies i
     modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }],
   })
   assert.equal(group.config[1].id, 'command-compact', 'sibling compaction plugins stay untouched')
-  assert.deepEqual(
-    saved.value.compactionSummary.map(row => `${row.model}=${row.thresholdRatio}:${row.source}`),
-    ['deepseek-flash=0.68:recommended', 'opendesign/deepseek-v4.1-flash-1214=0.55:override'],
-  )
 
   // A second identical save is `unchanged` and does not touch the preset again.
   // The client strips every read-only/response-only field before saving back.
   const {
-    routing: _r2, persisted: _p2, compactionSummary: _s2, compactionSync: _c2, ...savedRound
+    routing: _r2, persisted: _p2, compactionSync: _c2, ...savedRound
   } = saved.value
   const again = await handler('config/save', { config: savedRound }, new AbortController().signal, ownerPeer)
   assert.equal(again.ok, true)
@@ -1073,61 +1062,32 @@ test('config/get returns compactionSummary and config/save syncs modelPolicies i
   assert.equal(skippedSave.value.persisted, true)
   assert.equal(skippedSave.value.compactionSync.status, 'skipped')
   assert.equal(skippedSave.value.compactionSync.reason, 'no_config_editor')
-  assert.equal(Object.hasOwn(skippedSave.value, 'compactionSummary'), true, 'the summary is always attached by the settings RPC')
+  assert.equal(Object.hasOwn(skippedSave.value, 'compactionSummary'), false, 'config/save never attaches a compaction summary')
 })
 
-test('config/save attaches compactionSummary via getCompactionSummary when a service fake ignores the options argument', async () => {
-  const summaryCalls = []
-  let savedConfig = null
-  const summary = [
-    {
-      provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', window: 1_000_000,
-      recommendedRatio: 0.4, thresholdRatio: 0.4, thresholdTokens: 400_000,
-      source: 'recommended', inCatalog: true,
-    },
-  ]
-  // A single-argument `saveConfig` (an older/simple fake or embedder) never
-  // returns `compactionSummary`: the handler falls back to `getCompactionSummary`.
-  const legacyService = {
+test('config/save passes the service saveConfig result through unchanged (single argument, no compactionSummary)', async () => {
+  const calls = []
+  const savedConfig = normalizeEasyDevConfig({})
+  // A service fake with a two-parameter saveConfig that ignores the second
+  // argument must still receive exactly one argument from the RPC.
+  const service = {
     getConfig: () => normalizeEasyDevConfig({}),
-    async saveConfig(config) {
-      savedConfig = normalizeEasyDevConfig(config)
-      return { ...savedConfig, routing: {}, persisted: true }
-    },
-    async getCompactionSummary(config) {
-      summaryCalls.push(config)
-      return summary
+    async saveConfig(config, ...rest) {
+      calls.push({ config, rest })
+      return { ...savedConfig, routing: { dev: { error: 'x' } }, persisted: true, compactionSync: { status: 'unchanged', policyCount: 1 } }
     },
   }
-  const handler = createSettingsRpcHandler(legacyService)
+  const handler = createSettingsRpcHandler(service)
   const saved = await handler('config/save', { config: { roles: {}, workflow: {}, models: {} } }, new AbortController().signal, ownerPeer)
   assert.equal(saved.ok, true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].rest.length, 0, 'saveConfig must be called with the config argument only')
   assert.equal(saved.value.persisted, true)
-  assert.deepEqual(saved.value.compactionSummary, summary)
-  assert.equal(summaryCalls.length, 1, 'the fallback summary is fetched exactly once')
-  const { compactionSummary: _attached, ...savedBase } = saved.value
-  assert.deepEqual(summaryCalls[0], savedBase, 'the summary is computed from the saved response')
+  assert.deepEqual(saved.value.routing, { dev: { error: 'x' } })
+  assert.deepEqual(saved.value.compactionSync, { status: 'unchanged', policyCount: 1 })
+  assert.equal(Object.hasOwn(saved.value, 'compactionSummary'), false, 'no compaction summary is attached or synthesized')
 
-  // A service that returns the summary itself is not asked a second time.
-  const directSummaryCalls = []
-  const modernService = {
-    getConfig: () => normalizeEasyDevConfig({}),
-    async saveConfig(config, options = {}) {
-      const base = { ...normalizeEasyDevConfig(config), routing: {}, persisted: true, compactionSync: { status: 'unchanged', policyCount: 1 } }
-      return options.includeCompactionSummary === true ? { ...base, compactionSummary: summary } : base
-    },
-    async getCompactionSummary() {
-      directSummaryCalls.push('getCompactionSummary')
-      return summary
-    },
-  }
-  const modernHandler = createSettingsRpcHandler(modernService)
-  const modernSaved = await modernHandler('config/save', { config: { roles: {}, workflow: {}, models: {} } }, new AbortController().signal, ownerPeer)
-  assert.equal(modernSaved.ok, true)
-  assert.deepEqual(modernSaved.value.compactionSummary, summary)
-  assert.equal(directSummaryCalls.length, 0, 'an inline summary needs no extra catalog read')
-
-  // Without any summary support the response stays exactly as the service made it.
+  // A minimal single-argument service fake keeps its exact response shape.
   const plainService = {
     getConfig: () => normalizeEasyDevConfig({}),
     async saveConfig(config) {
@@ -1142,5 +1102,5 @@ test('config/save attaches compactionSummary via getCompactionSummary when a ser
   )
   assert.equal(plainSaved.ok, true)
   assert.equal(Object.hasOwn(plainSaved.value, 'compactionSummary'), false)
-  assert.equal(savedConfig.compaction.modelPolicies.length, 0)
+  assert.equal(Object.hasOwn(plainSaved.value, 'compactionSync'), false)
 })

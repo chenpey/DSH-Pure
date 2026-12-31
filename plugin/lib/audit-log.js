@@ -2,15 +2,27 @@
  * Lightweight append-only JSONL audit & routing telemetry log
  * (`plugin/lib/audit-log.js`).
  *
- * Records four event kinds without ever persisting raw prompts, file contents,
- * or secret values:
+ * Records audit events without ever persisting raw prompts, file contents,
+ * or secret values (fixed key whitelists, bounded strings/counts, unknown keys
+ * dropped):
  *  - `guard`:    `{ ts, kind: 'guard', sessionId, dispatchId?, trigger?, tool, action, ruleId, summary }`
  *  - `routing`:  `{ ts, kind: 'routing', sessionId, dispatchId?, trigger?, role, logicalModel, attempts, resolved, failoverCount, totalLatencyMs, status }`
  *  - `dispatch`: `{ ts, kind: 'dispatch', sessionId, dispatchId, trigger, role, provider, model, reasoningEffortDegraded?, preDevSnapshot? }`
  *    where `reasoningEffortDegraded` is `{ requested, effective, reason, model }` (bounded lengths)
- *  - `settlement`: `{ ts, kind: 'settlement', sessionId, childId, todoId, role, runner, provider, model, requestedReasoningEffort, effectiveReasoningEffort, turnSeq, status, stopReason, failureKind, verdict, durationMs, toolCallCount }`
+ *  - `settlement`: `{ ts, kind: 'settlement', sessionId, childId, todoId, role, runner, provider, model, requestedReasoningEffort, effectiveReasoningEffort, turnSeq, status, stopReason, failureKind, verdict, durationMs, toolCallCount, outputChars, specApprovalOutcome, designOutputOutcome }`
  *    (one DSH subagent turn: whitelisted keys only, never prompt/reply text,
  *    paths, `errorMessage` or stacks; strings truncate instead of dropping)
+ *  - `tool_io`: tool-layer telemetry incl. optional redacted `commandSummary`
+ *    (first command line, ≤120 chars) and `largeOutput: true` when the guard
+ *    appended its large-output runtime hint.
+ *  - `compaction`: context-health telemetry mapped from host compaction events
+ *    (`compaction/start|summary|end|prune`): `event`, `compactionId`,
+ *    `sourceCommandId?`, `turn`, `error?`, `shadowedCount?`,
+ *    `shadowedTokenCount?`, `omittedCount?`.
+ *  - `dispatch_rejected` / `wait_cycle`: bounded rejection and wait-cycle telemetry.
+ *  - `todo_gate`: turn-end gate telemetry (`agent/turn-stopping`): `turn`,
+ *    `pendingIds` (≤8 ids, each ≤64 chars), `injected`, optional `reason` from
+ *    the fixed enum in `plugin/lib/todo-turn-gate.js`; unknown reasons omitted.
  *
  * Keeps an in-memory ring buffer (default 200 events) for zero-IO inspection
  * and optionally appends to a rotated JSONL file on disk (best-effort: disk
@@ -19,6 +31,7 @@
 import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { resolveDshHome } from './shared.js'
+import { MAX_GATE_PENDING_IDS, TODO_TURN_GATE_REASONS } from './todo-turn-gate.js'
 
 export const DEFAULT_AUDIT_LOG_MAX_BYTES = 2 * 1024 * 1024
 export const DEFAULT_AUDIT_RING_CAPACITY = 200
@@ -167,6 +180,7 @@ function sanitizeSettlementEvent(raw, nowMs) {
     toolCallCount: settlementCount(raw?.toolCallCount),
     outputChars: settlementCount(raw?.outputChars),
     specApprovalOutcome: settlementString(raw?.specApprovalOutcome, 32),
+    designOutputOutcome: settlementString(raw?.designOutputOutcome, 32),
   }
 }
 
@@ -212,6 +226,7 @@ function sanitizeToolIoEvent(raw, nowMs) {
   const matchCount = settlementCount(raw?.matchCount)
   const returnedLines = settlementCount(raw?.returnedLines)
   const totalLines = settlementCount(raw?.totalLines)
+  const commandSummary = settlementString(raw?.commandSummary, 120)
   const rawSource = settlementString(raw?.modelCharsSource, 16)
   const modelCharsSource = rawSource !== null && VALID_MODEL_CHARS_SOURCES.has(rawSource) ? rawSource : null
   return {
@@ -238,6 +253,64 @@ function sanitizeToolIoEvent(raw, nowMs) {
     ...(returnedLines !== null ? { returnedLines } : {}),
     ...(totalLines !== null ? { totalLines } : {}),
     ...(typeof raw?.isRepeatRead === 'boolean' ? { isRepeatRead: raw.isRepeatRead } : {}),
+    ...(commandSummary !== null ? { commandSummary } : {}),
+    ...(raw?.largeOutput === true ? { largeOutput: true } : {}),
+  }
+}
+
+const VALID_TODO_GATE_REASONS = new Set(TODO_TURN_GATE_REASONS)
+
+// Turn-end todo gate telemetry: fixed whitelist, bounded strings/counts, unknown
+// keys dropped, unknown reasons omitted (never coerced to a free-text field).
+function sanitizeTodoGateEvent(raw, nowMs) {
+  const pendingIds = Array.isArray(raw?.pendingIds)
+    ? raw.pendingIds
+        .filter(id => typeof id === 'string' && id.trim() !== '')
+        .map(id => id.trim().slice(0, 64))
+        .slice(0, MAX_GATE_PENDING_IDS)
+    : []
+  const rawReason = settlementString(raw?.reason, 32)
+  const reason = rawReason !== null && VALID_TODO_GATE_REASONS.has(rawReason) ? rawReason : null
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'todo_gate',
+    sessionId: settlementString(raw?.sessionId, 128),
+    turn: Number.isInteger(raw?.turn) && raw.turn >= 0 ? raw.turn : null,
+    pendingIds,
+    injected: raw?.injected === true,
+    ...(reason !== null ? { reason } : {}),
+  }
+}
+
+const VALID_COMPACTION_EVENTS = new Set(['start', 'summary', 'end', 'prune', 'other'])
+// `compaction/end.error` is free text on the host side: only code-shaped values
+// (bounded by the regex itself, ≤64 chars) may be recorded; anything else is
+// dropped (same rule as `plugin/lib/compaction-telemetry.js`).
+const COMPACTION_ERROR_CODE_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/u
+
+// Context-health telemetry: fixed whitelist, bounded strings and non-negative
+// integers only, unknown keys dropped.
+function sanitizeCompactionEvent(raw, nowMs) {
+  const rawEvent = settlementString(raw?.event, 16)
+  const event = rawEvent !== null && VALID_COMPACTION_EVENTS.has(rawEvent) ? rawEvent : 'other'
+  const compactionId = settlementString(raw?.compactionId, 128)
+  const sourceCommandId = settlementString(raw?.sourceCommandId, 128)
+  const error = typeof raw?.error === 'string' && COMPACTION_ERROR_CODE_RE.test(raw.error) ? raw.error : null
+  const shadowedCount = settlementCount(raw?.shadowedCount)
+  const shadowedTokenCount = settlementCount(raw?.shadowedTokenCount)
+  const omittedCount = settlementCount(raw?.omittedCount)
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'compaction',
+    sessionId: settlementString(raw?.sessionId, 128),
+    event,
+    compactionId,
+    ...(sourceCommandId !== null ? { sourceCommandId } : {}),
+    turn: settlementCount(raw?.turn),
+    ...(error !== null ? { error } : {}),
+    ...(shadowedCount !== null ? { shadowedCount } : {}),
+    ...(shadowedTokenCount !== null ? { shadowedTokenCount } : {}),
+    ...(omittedCount !== null ? { omittedCount } : {}),
   }
 }
 
@@ -299,6 +372,8 @@ export function createAuditLog(options = {}) {
       case 'dispatch_rejected': event = sanitizeDispatchRejectedEvent(raw, ts); break
       case 'wait_cycle': event = sanitizeWaitCycleEvent(raw, ts); break
       case 'tool_io': event = sanitizeToolIoEvent(raw, ts); break
+      case 'compaction': event = sanitizeCompactionEvent(raw, ts); break
+      case 'todo_gate': event = sanitizeTodoGateEvent(raw, ts); break
       default: event = sanitizeGuardEvent(raw, ts); break
     }
     if (event.kind === 'tool_io') {
@@ -319,6 +394,8 @@ export function createAuditLog(options = {}) {
   const recordDispatchRejected = raw => record({ ...raw, kind: 'dispatch_rejected' })
   const recordWaitCycle = raw => record({ ...raw, kind: 'wait_cycle' })
   const recordToolIo = raw => record({ ...raw, kind: 'tool_io' })
+  const recordCompaction = raw => record({ ...raw, kind: 'compaction' })
+  const recordTodoGate = raw => record({ ...raw, kind: 'todo_gate' })
 
   const recent = ({ sessionId = null, kind = null, limit = 50 } = {}) => {
     const source = kind === 'tool_io' ? toolIoRing : ring
@@ -367,6 +444,8 @@ export function createAuditLog(options = {}) {
     recordDispatchRejected,
     recordWaitCycle,
     recordToolIo,
+    recordCompaction,
+    recordTodoGate,
     recent,
     summarize,
     clear,

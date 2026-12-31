@@ -224,8 +224,8 @@ window.__ModuleLoader__.load({
           workflow: config?.workflow ?? {},
           models: config?.models ?? {},
           // Only the user's explicit compaction overrides are part of the form;
-          // `routing`, `compactionSummary` and `compactionSync` are read-only Host
-          // fields and stay outside the snapshot.
+          // `routing` and `compactionSync` are read-only Host fields and stay
+          // outside the snapshot.
           compaction: { modelPolicies: compactionOverrides(config) }
         });
       } catch {

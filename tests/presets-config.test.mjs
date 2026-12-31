@@ -18,7 +18,6 @@ import {
 import {
   DEFAULT_THRESHOLD_RATIO,
   HEADROOM_TOKENS,
-  buildCompactionSummary,
   compactionModelKey,
   formatTokenCount,
   percentToRatio,
@@ -27,6 +26,7 @@ import {
   resolveEffectiveModelPolicies,
   thresholdTokensFor,
 } from '../plugin/lib/compaction-policy.js'
+import { CATALOG_CACHE_TTL_MS, createModelCatalog } from '../plugin/lib/model-catalog.js'
 import { canonicalDeepEqual, syncPresetCompactionPolicies } from '../plugin/lib/compaction-sync.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -907,53 +907,6 @@ test('compaction policy math: recommendations, trigger tokens, formatting and ef
       'magpie/opendesign/kimi-k3.2-flash',
     ],
   )
-
-  // Read-only summary: catalog models + out-of-catalog explicit overrides.
-  // A stored override on a catalog model without a usable window is NOT
-  // materialized, so the summary must keep reporting the fallback (not override).
-  assert.deepEqual(
-    buildCompactionSummary({
-      dshCatalog: catalog,
-      overrides: [
-        { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
-        { provider: 'magpie', model: 'tiny', thresholdRatio: 0.5 },
-        { provider: 'magpie', model: 'no-window', thresholdRatio: 0.5 },
-        { provider: 'offline', model: 'ghost', thresholdRatio: 0.5 },
-      ],
-    }).map(row => ({ ...row })),
-    [
-      {
-        provider: 'deepseek-account', model: 'deepseek-flash', window: 200_000,
-        recommendedRatio: 0.68, thresholdRatio: 0.68, thresholdTokens: 136_000,
-        source: 'recommended', inCatalog: true,
-      },
-      {
-        provider: 'magpie', model: 'no-window', window: null,
-        recommendedRatio: null, thresholdRatio: 0.68, thresholdTokens: null,
-        source: 'fallback', inCatalog: true,
-      },
-      {
-        provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', window: 1_000_000,
-        recommendedRatio: 0.4, thresholdRatio: 0.55, thresholdTokens: 550_000,
-        source: 'override', inCatalog: true,
-      },
-      {
-        provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', window: 1_050_000,
-        recommendedRatio: 0.38, thresholdRatio: 0.38, thresholdTokens: 399_000,
-        source: 'recommended', inCatalog: true,
-      },
-      {
-        provider: 'magpie', model: 'tiny', window: 32_000,
-        recommendedRatio: null, thresholdRatio: 0.68, thresholdTokens: null,
-        source: 'fallback', inCatalog: true,
-      },
-      {
-        provider: 'offline', model: 'ghost', window: null,
-        recommendedRatio: null, thresholdRatio: 0.5, thresholdTokens: null,
-        source: 'override', inCatalog: false,
-      },
-    ],
-  )
 })
 
 // Preset fixture mirroring the real `cordis.patch.yml` preset-easydev shape:
@@ -1320,6 +1273,232 @@ test('canonicalDeepEqual ignores object key order and undefined values but keeps
   const twin = new (class Expr { constructor() { this.expr = 'x' } })()
   assert.equal(canonicalDeepEqual({ e: instance }, { e: instance }), true)
   assert.equal(canonicalDeepEqual({ e: instance }, { e: twin }), false)
+})
+
+const agyCatalogOffline = async () => ({ available: false, models: [], entries: [], error: 'agy offline' })
+
+function catalogCtx(services, warnings = []) {
+  return { get: key => services.get(key), logger: { warn: message => warnings.push(message) } }
+}
+
+test('dshCatalog TTL cache: listModels and saveConfig share one read within TTL, refresh bypasses, expiry re-reads', async () => {
+  let clock = 1_000_000
+  const reads = []
+  const services = new Map([
+    ['modelController', {
+      catalog: async () => {
+        reads.push('catalog')
+        return { groups: [{ id: 'magpie', models: [{ id: 'glm-5', name: 'GLM 5', contextWindow: 200_000 }] }] }
+      },
+    }],
+    ['easydevConfig', {
+      get: () => normalizeEasyDevConfig({}),
+      async updateWithMeta(next) { return { config: normalizeEasyDevConfig(next), persisted: true } },
+    }],
+  ])
+  const catalog = createModelCatalog(catalogCtx(services), {
+    listAgyModels: agyCatalogOffline,
+    now: () => clock,
+    catalogCacheTtlMs: CATALOG_CACHE_TTL_MS,
+  })
+  assert.equal(CATALOG_CACHE_TTL_MS, 30_000)
+
+  const listed1 = await catalog.listModels()
+  assert.equal(listed1.dshCatalogSource, 'modelController')
+  assert.equal(listed1.dshCatalog[0].contextWindow, 200_000)
+  assert.equal(reads.length, 1)
+
+  // `saveConfig` within the TTL reuses the same catalog read for the preset sync.
+  const saved = await catalog.saveConfig(normalizeEasyDevConfig({}))
+  assert.equal(saved.persisted, true)
+  assert.equal(saved.compactionSync.status, 'skipped')
+  assert.equal(Object.hasOwn(saved, 'compactionSummary'), false)
+  assert.equal(reads.length, 1, 'saveConfig must share the TTL-cached catalog read')
+
+  // `refresh: true` bypasses the TTL cache and re-reads (the 「刷新模型列表」 button).
+  clock += 5_000
+  await catalog.listModels({ refresh: true })
+  assert.equal(reads.length, 2, 'refresh: true must force a fresh catalog read')
+  await catalog.listModels()
+  assert.equal(reads.length, 2, 'the refreshed catalog is cached again')
+
+  // After the TTL expires the next plain call re-reads too.
+  clock += CATALOG_CACHE_TTL_MS + 1
+  await catalog.listModels()
+  assert.equal(reads.length, 3, 'an expired TTL cache must re-read the catalog')
+  await catalog.listModels()
+  assert.equal(reads.length, 3)
+})
+
+test('dshCatalog in-flight de-duplication: concurrent listModels/saveConfig calls share one catalog read', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const reads = []
+  const services = new Map([
+    ['modelController', {
+      catalog: () => {
+        reads.push('catalog')
+        return gate.then(() => ({ groups: [{ id: 'p', models: [{ id: 'm', name: 'M', contextWindow: 128_000 }] }] }))
+      },
+    }],
+    ['easydevConfig', {
+      get: () => normalizeEasyDevConfig({}),
+      async updateWithMeta(next) { return { config: normalizeEasyDevConfig(next), persisted: true } },
+    }],
+  ])
+  const catalog = createModelCatalog(catalogCtx(services), {
+    listAgyModels: agyCatalogOffline,
+    now: () => 1_000_000,
+    catalogCacheTtlMs: 30_000,
+  })
+  const pending = [
+    catalog.listModels(),
+    catalog.listModels(),
+    catalog.saveConfig(normalizeEasyDevConfig({})),
+  ]
+  release()
+  const [listed1, listed2, saved] = await Promise.all(pending)
+  assert.equal(reads.length, 1, 'concurrent catalog readers must share one in-flight read')
+  assert.equal(listed1.dshCatalogSource, 'modelController')
+  assert.deepEqual(listed1.dshCatalog, listed2.dshCatalog)
+  assert.equal(saved.persisted, true)
+  assert.equal(reads.length, 1, 'no extra read once the shared promise settled')
+})
+
+test('dshCatalog refresh: true bypasses an in-flight read — new catalog() call runs, stale result never wins, refreshed catalog is cached', async () => {
+  const gates = []
+  const reads = []
+  const services = new Map([
+    ['modelController', {
+      catalog: () => {
+        const index = reads.length
+        reads.push(index)
+        return new Promise(resolve => { gates.push({ index, resolve }) })
+      },
+    }],
+    ['easydevConfig', {
+      get: () => normalizeEasyDevConfig({}),
+      async updateWithMeta(next) { return { config: normalizeEasyDevConfig(next), persisted: true } },
+    }],
+  ])
+  let clock = 5_000_000
+  const catalog = createModelCatalog(catalogCtx(services), {
+    listAgyModels: agyCatalogOffline,
+    now: () => clock,
+    catalogCacheTtlMs: 30_000,
+  })
+  const catalogWithModel = model => ({
+    groups: [{ id: 'p', models: [{ id: model, name: model.toUpperCase(), contextWindow: 128_000 }] }],
+  })
+
+  // 1. Start a plain read that stays in flight.
+  const stale = catalog.listModels()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(reads, [0], 'the plain read started one catalog() call')
+  assert.equal(gates.length, 1)
+
+  // 2. `refresh: true` while the old read is still in flight must start a
+  // second catalog() read instead of reusing the stale in-flight promise.
+  const refreshed = catalog.listModels({ refresh: true })
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(reads, [0, 1], 'refresh: true must trigger a fresh catalog() read while another is in flight')
+  assert.equal(gates.length, 2)
+
+  // 3. The refreshed read resolves first and returns the new catalog.
+  gates[1].resolve(catalogWithModel('fresh'))
+  const refreshedValue = await refreshed
+  assert.equal(refreshedValue.dshCatalogSource, 'modelController')
+  assert.deepEqual(refreshedValue.dshCatalog.map(entry => entry.model), ['fresh'])
+
+  // 4. The stale read resolves late: its own caller sees its snapshot, but it
+  // must never overwrite the newer cache (or clear the newer in-flight slot).
+  clock += 1_000
+  gates[0].resolve(catalogWithModel('stale'))
+  const staleValue = await stale
+  assert.deepEqual(staleValue.dshCatalog.map(entry => entry.model), ['stale'])
+  const cachedAfter = await catalog.listModels()
+  assert.deepEqual(cachedAfter.dshCatalog.map(entry => entry.model), ['fresh'], 'a late stale read must never overwrite the refreshed cache')
+  assert.equal(reads.length, 2, 'the follow-up listModels is served from the refreshed cache')
+})
+
+test('dshCatalog cache never sticks on an unavailable catalog and still re-reads after recovery', async () => {
+  const reads = []
+  let fail = true
+  const services = new Map([
+    ['modelController', {
+      catalog: async () => {
+        reads.push('catalog')
+        if (fail) throw new Error('catalog down')
+        return { groups: [{ id: 'p', models: [{ id: 'm', name: 'M', contextWindow: 128_000 }] }] }
+      },
+    }],
+  ])
+  const catalog = createModelCatalog(catalogCtx(services), {
+    listAgyModels: agyCatalogOffline,
+    now: () => 2_000_000,
+    catalogCacheTtlMs: 30_000,
+  })
+  const unavailable = await catalog.listModels()
+  assert.equal(unavailable.dshCatalogSource, 'unavailable')
+  assert.equal(reads.length, 1)
+  fail = false
+  const recovered = await catalog.listModels()
+  assert.equal(recovered.dshCatalogSource, 'modelController')
+  assert.equal(reads.length, 2, 'an unavailable catalog must not be cached')
+  await catalog.listModels()
+  assert.equal(reads.length, 2, 'a successful read is cached')
+})
+
+test('dshCatalog context windows fill with bounded concurrency, keep order, and isolate single-model failures', async () => {
+  const windows = { a: 100_000, b: 200_000, c: 300_000, d: 400_000, e: 500_000 }
+  const resolveCalls = []
+  const warnings = []
+  let active = 0
+  let maxActive = 0
+  const services = new Map([
+    ['modelController', {
+      catalog: async () => ({
+        groups: [{
+          id: 'magpie',
+          models: Object.keys(windows).map(id => ({ id, name: id.toUpperCase() })).concat([{ id: 'broken', name: 'Broken' }]),
+        }],
+      }),
+    }],
+    ['llm', {
+      resolveModelInfo: async (_provider, model) => {
+        resolveCalls.push(model)
+        active += 1
+        maxActive = Math.max(maxActive, active)
+        await new Promise(resolve => setTimeout(resolve, 5))
+        active -= 1
+        if (model === 'broken') throw new Error('window unavailable')
+        return { context: { contextWindow: windows[model] } }
+      },
+    }],
+  ])
+  const catalog = createModelCatalog(catalogCtx(services, warnings), {
+    listAgyModels: agyCatalogOffline,
+    now: () => 3_000_000,
+    catalogCacheTtlMs: 30_000,
+  })
+  const listed = await catalog.listModels()
+  assert.deepEqual(listed.dshCatalog.map(entry => entry.model), ['a', 'b', 'c', 'd', 'e', 'broken'], 'catalog order is preserved')
+  assert.deepEqual(
+    listed.dshCatalog.map(entry => entry.contextWindow ?? null),
+    [100_000, 200_000, 300_000, 400_000, 500_000, null],
+  )
+  assert.equal(Object.hasOwn(listed.dshCatalog[5], 'contextWindow'), false, 'a failing model omits the key')
+  assert.equal(resolveCalls.length, 6)
+  assert.ok(maxActive <= 4, `context-window backfill must stay bounded, saw ${maxActive} concurrent resolves`)
+  assert.ok(maxActive >= 2, 'context-window backfill must actually run concurrently')
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /failed to resolve context window for "magpie\/broken"/u)
+  const second = await catalog.listModels()
+  assert.equal(resolveCalls.length, 6, 'cached catalogs are not re-resolved')
+  assert.deepEqual(
+    second.dshCatalog.map(entry => entry.contextWindow ?? null),
+    [100_000, 200_000, 300_000, 400_000, 500_000, null],
+  )
 })
 
 

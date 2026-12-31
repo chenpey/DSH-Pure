@@ -12,7 +12,6 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { normalizeEasyDevConfig } from '../config.js'
 import { getService } from '../ctx-service.js'
-import { buildCompactionSummary } from './compaction-policy.js'
 import { syncPresetCompactionPolicies } from './compaction-sync.js'
 import { buildRoutingSummary } from './model-router.js'
 import { resolveDshHome, writeFileAtomic } from './shared.js'
@@ -28,6 +27,11 @@ const MAX_AGY_CACHED_MODELS = 500
 // Display labels only; bounded so a hand-edited cache cannot bloat the RPC
 // response. Slugs stay the validated identifier (`AGY_MODEL_SLUG_RE`).
 const MAX_AGY_LABEL_CHARS = 120
+
+/** Instance-level TTL of the DSH model catalog read (`config/get` + `models/list` share one read). */
+export const CATALOG_CACHE_TTL_MS = 30_000
+// `shortcut: 4 concurrent resolveModelInfo calls; 升级触发为存在大目录且 resolveModelInfo 本身成为设置页瓶颈`.
+const FILL_CONTEXT_WINDOW_CONCURRENCY = 4
 
 export function parseAgyModelEntries(stdout) {
   const entries = []
@@ -274,6 +278,7 @@ export function createModelCatalog(ctx, internals = {}) {
   const listAgyModelsFn = internals.listAgyModels ?? defaultListAgyModels
   const now = internals.now ?? (() => Date.now())
   const agyModelsTtlMs = internals.agyModelsTtlMs ?? DEFAULT_AGY_MODELS_TTL_MS
+  const catalogCacheTtlMs = internals.catalogCacheTtlMs ?? CATALOG_CACHE_TTL_MS
   // Tests/embedders that inject their own probe/clock/TTLs stay hermetic: no
   // module-level cache and no disk cache unless they pass `agyModelsCachePath`.
   const usesDefaultProbe = internals.listAgyModels === undefined
@@ -403,23 +408,31 @@ export function createModelCatalog(ctx, internals = {}) {
   // registry itself and then to the legacy `modelCatalog` shim. Each entry also
   // carries `contextWindow` when the host can resolve it, which drives the
   // per-model compaction recommendation in the settings card.
-  const getDshModelCatalog = async () => {
+  const readDshModelCatalog = async () => {
     const llm = getService(ctx, 'llm')
     const resolveModelInfo = llm && typeof llm.resolveModelInfo === 'function' ? llm.resolveModelInfo.bind(llm) : null
-    // Fill missing windows one model at a time: a single failing resolve must
-    // not hide the others (the key is simply omitted for that model).
+    // Fill missing windows with bounded concurrency (order is kept because the
+    // entries are mutated in place): a single failing resolve must not hide the
+    // others (the key is simply omitted for that model).
     const fillContextWindows = async entries => {
       if (!resolveModelInfo) return entries
-      for (const entry of entries) {
-        if (!entry || entry.contextWindow !== undefined) continue
-        try {
-          const resolved = await resolveModelInfo(entry.provider, entry.model)
-          const contextWindow = extractContextWindow(resolved)
-          if (contextWindow !== undefined) entry.contextWindow = contextWindow
-        } catch (error) {
-          ctx.logger?.warn?.(`easydev service: failed to resolve context window for "${entry.provider}/${entry.model}": ${error instanceof Error ? error.message : String(error)}`)
+      const pending = entries.filter(entry => entry && entry.contextWindow === undefined)
+      let cursor = 0
+      const worker = async () => {
+        while (cursor < pending.length) {
+          const entry = pending[cursor]
+          cursor += 1
+          try {
+            const resolved = await resolveModelInfo(entry.provider, entry.model)
+            const contextWindow = extractContextWindow(resolved)
+            if (contextWindow !== undefined) entry.contextWindow = contextWindow
+          } catch (error) {
+            ctx.logger?.warn?.(`easydev service: failed to resolve context window for "${entry.provider}/${entry.model}": ${error instanceof Error ? error.message : String(error)}`)
+          }
         }
       }
+      const workerCount = Math.min(FILL_CONTEXT_WINDOW_CONCURRENCY, pending.length)
+      await Promise.all(Array.from({ length: workerCount }, () => worker()))
       return entries
     }
     const controller = getService(ctx, 'modelController')
@@ -486,13 +499,42 @@ export function createModelCatalog(ctx, internals = {}) {
     return { models: [], source: 'unavailable' }
   }
 
+  // Instance-level short TTL cache + in-flight de-duplication: opening the
+  // settings card fires `config/get` and `models/list` back to back, and the
+  // preset sync plus the ability lookup read the same catalog. Only successful
+  // reads are cached (an `unavailable` catalog never sticks), and
+  // `{ refresh: true }` (behind the settings card's 「刷新模型列表」 button)
+  // bypasses the cache and forces a fresh read. `generation` is monotonic: a
+  // refresh never reuses an older in-flight read, and a late stale read can
+  // never overwrite a newer result or clear the newer in-flight slot.
+  const catalogCache = { value: null, expiresAt: 0, inFlight: null, generation: 0 }
+  const getDshModelCatalog = ({ refresh = false } = {}) => {
+    if (!refresh && catalogCache.value && now() < catalogCache.expiresAt) return Promise.resolve(catalogCache.value)
+    if (!refresh && catalogCache.inFlight) return catalogCache.inFlight
+    const generation = ++catalogCache.generation
+    const pending = Promise.resolve()
+      .then(readDshModelCatalog)
+      .then(result => {
+        if (result && result.source !== 'unavailable' && catalogCacheTtlMs > 0 && generation === catalogCache.generation) {
+          catalogCache.value = result
+          catalogCache.expiresAt = now() + catalogCacheTtlMs
+        }
+        return result
+      })
+      .finally(() => {
+        if (generation === catalogCache.generation) catalogCache.inFlight = null
+      })
+    catalogCache.inFlight = pending
+    return pending
+  }
+
   return {
     getConfig() {
       const cfgSvc = getService(ctx, 'easydevConfig')
       return cfgSvc ? cfgSvc.get() : normalizeEasyDevConfig({})
     },
 
-    async saveConfig(nextConfig, options = {}) {
+    async saveConfig(nextConfig) {
       const cfgSvc = getService(ctx, 'easydevConfig')
       if (!cfgSvc) throw new Error('easydev config service is unavailable')
       // The read-only routing summary rides along so the settings card keeps
@@ -512,28 +554,12 @@ export function createModelCatalog(ctx, internals = {}) {
       // Materialize the effective per-model thresholds into the preset
       // declaration. `syncPresetCompactionPolicies` never throws, so a preset
       // failure is reported in `compactionSync` and never rolls back the
-      // persisted `easydev-config`. One catalog read serves both the sync and
-      // the optional `compactionSummary` (`settings-rpc.js` opts in; the default
-      // shape feeds the 32 KiB-capped `easydev-config` command).
+      // persisted `easydev-config`. The catalog read is TTL-cached, so the
+      // settings page's `models/list` shares it instead of reading twice.
       const overrides = saved?.compaction?.modelPolicies ?? []
       const { models: dshCatalog } = await getDshModelCatalog()
       const compactionSync = await syncPresetCompactionPolicies(ctx, { dshCatalog, overrides })
-      const result = { ...withSummary(saved), persisted, compactionSync }
-      if (options?.includeCompactionSummary === true) {
-        return { ...result, compactionSummary: buildCompactionSummary({ dshCatalog, overrides }) }
-      }
-      return result
-    },
-
-    /** Read-only `compactionSummary` for `config/get` / `config/save` (settings RPC only). */
-    async getCompactionSummary(config) {
-      const cfgSvc = getService(ctx, 'easydevConfig')
-      const current = config ?? (cfgSvc ? cfgSvc.get() : normalizeEasyDevConfig({}))
-      const { models: dshCatalog } = await getDshModelCatalog()
-      return buildCompactionSummary({
-        dshCatalog,
-        overrides: current?.compaction?.modelPolicies ?? [],
-      })
+      return { ...withSummary(saved), persisted, compactionSync }
     },
 
     async listModels(options = {}) {
@@ -541,7 +567,7 @@ export function createModelCatalog(ctx, internals = {}) {
       const [dshAuth, agy, dshCatalog] = await Promise.all([
         getDshAuthorizedModels({ allowCatalogFallback: true }),
         listAgyModelsCached({ refresh }),
-        getDshModelCatalog(),
+        getDshModelCatalog({ refresh }),
       ])
       const dshModels = dshAuth.models
       const agyModels = Array.isArray(agy.models) ? agy.models : []

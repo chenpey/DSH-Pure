@@ -2023,7 +2023,6 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
     helpers.snapshotConfig({
       ...base,
       routing: { dev: { error: 'x' } },
-      compactionSummary: [{ provider: 'p', model: 'm' }],
       compactionSync: { status: 'synced', policyCount: 1 },
     }),
     helpers.snapshotConfig(base),
@@ -2229,6 +2228,13 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
   assert.match(settings, /filterEquivalentDrafts\(latestDraftsRef\.current, currentConfig, dshCatalog\)/u)
   assert.match(settings, /compaction: submitted\.compaction \?\? \{ modelPolicies: \[\] \}/u)
   assert.ok(!/saveConfig\(\{[\s\S]{0,200}(routing|compactionSummary|compactionSync)/u.test(settings), 'config/save must never send read-only compaction fields')
+  // The read-only compaction summary was removed Host-side: the client no
+  // longer consumes or types it, and `config/get` / `config/save` carry only
+  // `routing` (plus `compactionSync` on save).
+  const clientTypes = readFileSync(join(ROOT, 'client', 'types.ts'), 'utf8')
+  assert.equal(settings.includes('compactionSummary'), false, 'RoleModelSettings.tsx must not reference compactionSummary')
+  assert.equal(clientTypes.includes('CompactionSummaryEntry'), false, 'client/types.ts must not declare CompactionSummaryEntry')
+  assert.ok(clientTypes.includes('CompactionSyncResult'), 'compactionSync result type must stay')
   assert.match(roleCard, /compactionReadout && \(\s*\n\s*<p className="easydev-card-compaction">\{compactionReadout\}<\/p>/u)
   assert.ok(!roleCard.includes("easydev-inline-note easydev-card-compaction"), 'the card readout must not reuse the inline-note class')
   assert.match(section, /data-compaction-scope=\{scope\}/u)

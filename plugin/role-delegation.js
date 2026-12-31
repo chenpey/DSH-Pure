@@ -50,7 +50,9 @@ import {
   resolveGitRepoRoot,
 } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
-import { renderDesignMarkdown, writeDesignFileAtomically } from './lib/design-output.js'
+import { renderDesignMarkdown, renderTruncatedDesignDraft, writeDesignFileAtomically } from './lib/design-output.js'
+import { createCompactionTelemetry } from './lib/compaction-telemetry.js'
+import { createTodoTurnGate } from './lib/todo-turn-gate.js'
 
 export const name = 'easydev-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
@@ -445,6 +447,7 @@ export function createRoleDelegation(ctx, internals = {}) {
           toolCallCount: turnMeta.toolCallCount,
           outputChars: turnMeta.outputChars ?? 0,
           specApprovalOutcome: turnMeta.specApprovalOutcome ?? 'none',
+          designOutputOutcome: turnMeta.designOutputOutcome ?? null,
         })
       } catch {}
     },
@@ -478,7 +481,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     return agyBindings.find(binding => binding.model === hint.model) ?? agyBindings[0]
   }
 
-  const onAgySettled = ({ parentSessionId, runId, role, todoId = null, round = 1, provider, model, status, errorCode, durationMs = 0, toolCallCount = 0, structured = null, textLength = 0, specApprovalOutcome = 'none', settledVerdict }) => {
+  const onAgySettled = ({ parentSessionId, runId, role, todoId = null, round = 1, provider, model, status, errorCode, durationMs = 0, toolCallCount = 0, structured = null, textLength = 0, specApprovalOutcome = 'none', designOutputOutcome = null, settledVerdict }) => {
     try {
       const effectiveVerdict = settledVerdict !== undefined
         ? (typeof settledVerdict === 'string' ? settledVerdict : null)
@@ -500,6 +503,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         toolCallCount,
         outputChars: textLength ?? 0,
         specApprovalOutcome: specApprovalOutcome ?? 'none',
+        designOutputOutcome: designOutputOutcome ?? null,
       })
     } catch {}
     const binding = { provider: provider ?? 'agy', model: model ?? '' }
@@ -538,20 +542,23 @@ export function createRoleDelegation(ctx, internals = {}) {
       }
     } else if (handle.role === 'design' && handle.outputTarget && handle.status === 'completed') {
       const structured = pendingResult?.structured
+      const target = handle.outputTarget
+      const allowOverwrite = (handle.round ?? 1) > 1 && handle.ownsOutputPath === true
       if (structured?.ok === true && structured?.shape?.ok === true && structured.value && typeof structured.value === 'object') {
         const rendered = renderDesignMarkdown(structured.value, {
           version: handle.round ?? 1,
           frozenAt: new Date(now()).toISOString(),
         })
         const writeRes = writeDesignFileAtomically({
-          workspaceReal: handle.outputTarget.workspaceReal,
-          targetReal: handle.outputTarget.targetReal,
-          outputPath: handle.outputTarget.outputPath,
+          workspaceReal: target.workspaceReal,
+          targetReal: target.targetReal,
+          outputPath: target.outputPath,
           content: rendered.markdown,
-          allowOverwrite: (handle.round ?? 1) > 1 && handle.ownsOutputPath === true,
+          allowOverwrite,
         })
         if (writeRes.ok) {
           outcome.ownsOutputPath = true
+          outcome.designOutputOutcome = 'written'
           outcome.designOutputSummary = {
             outputPath: writeRes.outputPath,
             bytes: writeRes.bytes,
@@ -561,10 +568,41 @@ export function createRoleDelegation(ctx, internals = {}) {
             truncatedFields: rendered.truncatedFields,
           }
         } else {
+          outcome.designOutputOutcome = 'write_failed'
           outcome.warnings = [`DESIGN_OUTPUT_WRITE_FAILED (${writeRes.code}): ${writeRes.reason}`]
         }
       } else {
-        outcome.warnings = ['DESIGN_OUTPUT_TRUNCATED: 结构化设计输出解析或形状校验失败，已拒绝写入 outputPath，请查看原始输出或 overflowPath。']
+        // Salvage the full raw model output (`pendingResult.text` already holds
+        // it at settle time; the overflow spill only happens later during wait)
+        // as a clearly-bannered draft so the main agent never has to transcribe
+        // it by hand. The banner keeps it out of design review.
+        const rawText = typeof pendingResult?.text === 'string' ? pendingResult.text : ''
+        const sourceBytes = rawText === '' ? 0 : Buffer.byteLength(rawText, 'utf8')
+        const draft = renderTruncatedDesignDraft(rawText, { sourceBytes, source: 'text' })
+        if (draft !== null) {
+          const writeRes = writeDesignFileAtomically({
+            workspaceReal: target.workspaceReal,
+            targetReal: target.targetReal,
+            outputPath: target.outputPath,
+            content: draft,
+            allowOverwrite,
+          })
+          if (writeRes.ok) {
+            outcome.ownsOutputPath = true
+            outcome.truncatedDesignOutput = { outputPath: writeRes.outputPath, bytes: writeRes.bytes }
+            outcome.designOutputOutcome = 'truncated_salvaged'
+            outcome.warnings = [`DESIGN_OUTPUT_TRUNCATED: 结构化输出解析或形状校验失败；已把原始输出作为截断稿落盘（${writeRes.outputPath}），仅供回收、不得作为冻结设计，请重跑 delegate_design(outputPath=…) 获取完整稿。`]
+          } else {
+            outcome.designOutputOutcome = 'truncated'
+            outcome.warnings = [
+              'DESIGN_OUTPUT_TRUNCATED: 结构化设计输出解析或形状校验失败，已拒绝写入 outputPath，请查看原始输出或 overflowPath。',
+              `DESIGN_OUTPUT_WRITE_FAILED (${writeRes.code}): ${writeRes.reason}`,
+            ]
+          }
+        } else {
+          outcome.designOutputOutcome = 'truncated'
+          outcome.warnings = ['DESIGN_OUTPUT_TRUNCATED: 结构化设计输出解析或形状校验失败，已拒绝写入 outputPath，请查看原始输出或 overflowPath。']
+        }
       }
     } else if (handle.role === 'designReview' && handle.specContext) {
       const settled = await handleDesignReviewSettled({
@@ -1688,6 +1726,25 @@ export function apply(ctx) {
   if (typeof disposeSubagentStart === 'function') disposers.push(disposeSubagentStart)
   const disposeSubagentEnd = ctx.on('subagent/end', async payload => delegation.onSubagentEnd(payload))
   if (typeof disposeSubagentEnd === 'function') disposers.push(disposeSubagentEnd)
+  // Context-health telemetry: host `compaction/*` session events become bounded
+  // `compaction` audit records (`plugin/lib/compaction-telemetry.js`).
+  const disposeCompactionTelemetry = ctx.on('session/event', createCompactionTelemetry({
+    getAuditLog: () => getService(ctx, 'easydevAuditLog'),
+  }))
+  if (typeof disposeCompactionTelemetry === 'function') disposers.push(disposeCompactionTelemetry)
+  // Turn-end hard gate: when the model is about to end a turn while todo items
+  // are still `awaiting_review`, inject one model-visible nudge through
+  // `agent.inject` (host `agent/turn-stopping` is serial-awaited before the
+  // loop re-checks its `nextStep` inbox, so the loop takes one more step).
+  // At most one injection per session per turn; every failure is swallowed.
+  const todoTurnGate = createTodoTurnGate({
+    getSnapshot: sessionId => delegation.getTodoSnapshot(sessionId),
+    getSyncReminder: sessionId => delegation.getTodoSyncReminder(sessionId),
+    logger: ctx.logger,
+    recordAudit: event => getService(ctx, 'easydevAuditLog')?.recordTodoGate?.(event),
+  })
+  const disposeTodoTurnGate = ctx.on('agent/turn-stopping', payload => todoTurnGate.onTurnStopping(payload))
+  if (typeof disposeTodoTurnGate === 'function') disposers.push(disposeTodoTurnGate)
 
   // Bridge DSH's 4 native subagent control tools across both DSH and agy runs.
   // The execute half keeps `value` inside each host tool's strict output schema;

@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.50.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.51.0`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -53,6 +53,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 - **并发上限**：所有委派角色共享单会话上限（默认 6 路，设置卡可调 1–20），完成即释放，失控可随时中断。
 - **Antigravity（`agy`）**：经 `agy acp` 驱动，权限由宿主策略裁决（只读禁写、开发限工作区与写集）；用 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 多轮追问，超长输出自动落盘。
+- **设计产物自动落盘（`outputPath`）**：`delegate_design(outputPath=…)` 在结算前把完整设计稿原子写入工作区；结构化输出解析/形状校验失败（截断）时，把原始输出作为带「设计输出（截断稿 · 仅供回收）」横幅的草稿落盘，仍标记为截断、**不得作为冻结设计或送审**，并提示重跑获取完整稿。
 
 ### 2. 多模型分时路由与自动容灾
 
@@ -72,7 +73,8 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
   - **行内标记**：单行加 `easydev-guard:allow`，仅豁免该行的固定前缀凭据扫描（`findFixedSecret`）与读取上下文密钥（`contextualSecret`），不影响 `env-secret-assignment` 与固定前缀读取脱敏。
   - **忽略文件**：自建 `$DSH_HOME/easydev-guard-ignore`（可用 `EASYDEV_GUARD_IGNORE_PATH` 覆盖），每行一条相对路径 glob（如 `fixtures/**`，支持 `#` 注释）；放在仓库外且禁止代理写入，防自授权绕过。
   - **硬不变量不豁免**：`[REDACTED:<Rule>]` 与占位符写回拦截、敏感路径拦截、固定前缀读取脱敏；每次豁免记审计（`action: "waive"`）。
-- **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）与 `settlement`（每个 DSH 子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`）；`settlement` 走固定 18 键白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。
+- **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）、`settlement`（每个 DSH 子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`、设计落盘结果 `designOutputOutcome`）、`tool_io`（工具层脱敏体积，含脱敏命令摘要 `commandSummary` 与 `largeOutput` 标记）与 `compaction`（宿主压缩事件 `start`/`summary`/`end`/`prune` 的 `shadowedCount`/`shadowedTokenCount`/`omittedCount`，用于统计压缩触发率与循环压缩）、`todo_gate`（回合结束待验收闸门的 `turn`/`pendingIds`/`injected` 与白名单 `reason`）；`settlement` 走固定白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。
+- **大输出运行期提示**：单次工具输出过大时（shell 输出 > 8192 字符，读取/搜索类 > 32768 字符）Host 会在结果末尾追加一条模型可见提示，提醒后续只取所需片段或先落盘再按需读取（不改动工具返回值，审计记 `tool_io.largeOutput`）。
 
 ### 4. 内置规范、技能与可视化面板
 
@@ -119,7 +121,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 任务进度只在对话输入框上方以紧凑 Dock 呈现（自带的 5 秒轮询规则，读 EasyDev 账本）；会话右侧边栏只保留 Agy 智能体面板：
 
 - **输入框上方任务 Dock**：与 DSH 官方待办卡片同位置同外观（注册在 DSH 的 `conversation.input.dock` 插槽，默认折叠），标题「任务」加「已完成 / 待决策 / 待验收 / 进行中 / 已阻塞 / 分片失败 / 待处理 / 已跳过」分段计数（按投影状态 `displayState` 统计：分片跑完待验收不再计入进行中，最新已完成分片带未裁决 `blockedQuestions` 时显示为「待决策」而非「待验收」，零计数不显示），展开后每项一行只显示标题与状态标记（进行中为转动环、待决策为琥珀色带芯环、待验收为琥珀色空心环、失败与阻塞为红点）；列表沿用官方 180px 滚动上限，超出时在列表下方显示一行「共 N 项 · 滚动查看全部」，避免尾部任务看起来没写进去；仅在本会话确有任务时出现，空清单或进度源不可用时不留空卡片。每 5 秒刷新（页面隐藏时暂停，切回立即刷新）。
-- **任务清单（`easydev_todo`）**：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），Dock 按读时拼接反映每个任务的子代理运行状态并以状态点/环与分段计数表达；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；白名单角色（`scout`/`research`/`design`/`dev`）分片正常结算且终态落库的那一刻即自动把该项写为 `done`（Dock 随之显示「已完成」；`wait_agent` 收尾仍幂等兜底），`review` 仍停在待验收等主代理综合验收，待决策、失败分片、并行未全部完成与写集越界项也仍由主代理处置后再标 `done`；空列表也会持续轮询以便新清单自动出现。
+- **任务清单（`easydev_todo`）**：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），Dock 按读时拼接反映每个任务的子代理运行状态并以状态点/环与分段计数表达；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；白名单角色（`scout`/`research`/`design`/`dev`）分片正常结算且终态落库的那一刻即自动把该项写为 `done`（Dock 随之显示「已完成」；`wait_agent` 收尾仍幂等兜底），`review` 仍停在待验收等主代理综合验收，待决策、失败分片、并行未全部完成与写集越界项也仍由主代理处置后再标 `done`；若模型在一轮结束时仍留有「待验收」项未关闭，宿主回合结束闸门（`agent/turn-stopping`）会自动注入一条提醒并让本轮续走一步（每会话每轮最多 1 次），模型据此补 `easydev_todo(op:"update")` 关闭或继续处理；空列表也会持续轮询以便新清单自动出现。
 - **Agy 智能体**（侧边栏）：面板可见时每 5 秒刷新状态、生效模型、轮次与拒绝计数（页面隐藏时暂停，切回立即刷新），新起的 `agy` 子智能体即使从空列表也能自动出现，支持一键取消。角标「待决策 n」由宿主 `agy/list` 按与任务 Dock / G1 门禁同一未裁决口径派生（`pendingDecisionCount`）：最新 `completed` 轮带 `blockedQuestions` 且未留痕裁决时显示，留痕裁决或后续轮次续聊收敛后角标消失；展开明细保留历史问题并标注已处理与裁决来源/收敛轮次。
 
 ## 模型路由配置示例

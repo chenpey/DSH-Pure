@@ -43,7 +43,9 @@ improvise error codes, or add defensive bloat.
 - **Compactness & symbol citation**: Cite existing workspace code by file path +
   symbol/line range instead of pasting large source blocks or long raw regular
   expressions inside JSON strings (prevents output truncation and JSON escape
-  failures).
+  failures). Keep the output body compact: target <= 6 KB of prose, one line per
+  file in `change_manifest`, do not restate facts the caller's brief already
+  gave, and reference the rest by path + symbol.
 - **No pseudocode, full grounding**: Do not write line-by-line implementation
   pseudocode inside `design`. Instead, pin every affected file in
   `change_manifest` (`modify`, `create`, `delete`, or `verify_only` for

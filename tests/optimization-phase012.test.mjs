@@ -18,10 +18,12 @@ import { apply as applyConfig, DEFAULT_CONFIG } from '../plugin/config.js'
 import { createEasyDevService } from '../plugin/easydev-service.js'
 import { apply as applyGuard, classifyBashCommand } from '../plugin/guard.js'
 import { createAuditLog } from '../plugin/lib/audit-log.js'
+import { compactionAuditEvent } from '../plugin/lib/compaction-telemetry.js'
 import { resolveRoleForArgs } from '../plugin/lib/delegation-boundary.js'
 import {
   DESIGN_RENDER_TEMPLATE_VERSION,
   renderDesignMarkdown,
+  renderTruncatedDesignDraft,
   repairIsolatedBackslashesInJson,
   validateDesignOutputPath,
   writeDesignFileAtomically,
@@ -30,7 +32,7 @@ import {
   createUnifiedControlContentMiddleware,
   createUnifiedControlMiddleware,
 } from '../plugin/lib/unified-control.js'
-import { createRoleDelegation } from '../plugin/role-delegation.js'
+import { apply as applyRoleDelegation, createRoleDelegation } from '../plugin/role-delegation.js'
 import { createStateStore } from '../plugin/state-store.js'
 
 function createMemoryStorage() {
@@ -251,6 +253,31 @@ test('P0-2: validateDesignOutputPath, renderDesignMarkdown header line, and writ
   }
 })
 
+test('P0-2: renderTruncatedDesignDraft banners raw output, returns null for empty text, and caps at 256 KiB', () => {
+  assert.equal(renderTruncatedDesignDraft('', { sourceBytes: 0, source: 'text' }), null)
+  assert.equal(renderTruncatedDesignDraft('   \n', { sourceBytes: 4, source: 'text' }), null)
+  assert.equal(renderTruncatedDesignDraft(undefined), null)
+
+  const raw = '{"summary":"Use \\d+ regex","recommendation":"keep'
+  const draft = renderTruncatedDesignDraft(raw, { sourceBytes: raw.length, source: 'overflow' })
+  assert.match(draft, /设计输出（截断稿 · 仅供回收）/u)
+  assert.match(draft, /DESIGN_OUTPUT_TRUNCATED/u)
+  assert.match(draft, /不能作为冻结设计/u)
+  assert.match(draft, /delegate_design\(outputPath=/u)
+  assert.ok(draft.includes(raw), 'raw output body is embedded verbatim')
+  assert.match(draft, /来源：overflow（\d+ 字节）/u)
+  assert.equal(draft.includes('…[已截断]'), false)
+
+  // > 256 KiB is capped and marked; multi-byte characters are never split.
+  const huge = `{"summary":"${'界'.repeat(100_000)}"}`
+  assert.ok(Buffer.byteLength(huge, 'utf8') > 256 * 1024)
+  const capped = renderTruncatedDesignDraft(huge, { sourceBytes: Buffer.byteLength(huge, 'utf8'), source: 'overflow' })
+  assert.match(capped, /…\[已截断\]\n$/u)
+  const body = capped.split('---\n\n')[1]
+  assert.ok(Buffer.byteLength(body.replace(/\n…\[已截断\]\n$/u, ''), 'utf8') <= 256 * 1024)
+  assert.equal(body.includes('\uFFFD'), false, 'a multi-byte character must never be split')
+})
+
 test('P0-2 & P1-1 wiring: DSH delegate_design(outputPath) writes design.md, drains notice, and overwrites on cold-resume round 2', async () => {
   const ws = mkdtempSync(join(tmpdir(), 'easydev-dsh-design-'))
   try {
@@ -371,6 +398,7 @@ test('Phase 1 & P2-6: audit-log isolates tool_io, enforces whitelist anti-leak, 
         isSimpleCommand: true,
         classifierVersion: 'v1_simple',
         exitCode: 0,
+        ...(i === 9 ? { commandSummary: `npm test ${'x'.repeat(300)}`, largeOutput: true } : {}),
         command: 'SECRET_BASH_CMD',
         file_path: 'SECRET_PATH',
         rawOutput: 'SECRET_RAW_OUTPUT',
@@ -392,6 +420,12 @@ test('Phase 1 & P2-6: audit-log isolates tool_io, enforces whitelist anti-leak, 
     assert.equal(toolEvents[0].modelChars, 100)
     assert.equal(toolEvents[0].modelCharsSource, 'content')
     assert.equal(toolEvents[0].compactedChars, null)
+    // New whitelisted fields: bounded `commandSummary` and boolean `largeOutput`.
+    assert.equal(Object.hasOwn(toolEvents[0], 'commandSummary'), false)
+    assert.equal(Object.hasOwn(toolEvents[0], 'largeOutput'), false)
+    assert.equal(toolEvents[2].commandSummary.length, 120, 'commandSummary is bounded to 120 chars')
+    assert.equal(toolEvents[2].largeOutput, true)
+    assert.deepEqual(Object.keys(toolEvents[2]).filter(key => key === 'commandSummary' || key === 'largeOutput').sort(), ['commandSummary', 'largeOutput'])
 
     const rawJsonl = readFileSync(filePath, 'utf8')
     assert.equal(rawJsonl.trim().split('\n').length, 13)
@@ -405,6 +439,57 @@ test('Phase 1 & P2-6: audit-log isolates tool_io, enforces whitelist anti-leak, 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('todo_gate audit whitelist: pendingIds bound to 8 x 64 chars, reason enum enforced (unknown omitted), unknown keys dropped, control ring only', () => {
+  const log = createAuditLog()
+  const recorded = log.recordTodoGate({
+    sessionId: 's'.repeat(300),
+    turn: 7,
+    pendingIds: [
+      't10', '', 42, null, '  t11  ',
+      `id-${'x'.repeat(200)}`,
+      ...Array.from({ length: 10 }, (_, i) => `t${100 + i}`),
+    ],
+    injected: true,
+    reason: 'injected',
+    prompt: 'SECRET_PROMPT',
+    text: 'SECRET_TEXT',
+    nested: { secret: true },
+  })
+  assert.equal(recorded.kind, 'todo_gate')
+  assert.equal(recorded.sessionId.length, 128, 'sessionId is bounded to 128 chars')
+  assert.equal(recorded.turn, 7)
+  assert.equal(recorded.injected, true)
+  assert.equal(recorded.reason, 'injected')
+  assert.equal(recorded.pendingIds.length, 8, 'pendingIds are capped at 8')
+  assert.equal(recorded.pendingIds[0], 't10')
+  assert.equal(recorded.pendingIds[1], 't11', 'non-string/empty ids are dropped before capping')
+  assert.equal(recorded.pendingIds[2].length, 64, 'each pending id is bounded to 64 chars')
+  for (const dropped of ['prompt', 'text', 'nested']) {
+    assert.equal(Object.hasOwn(recorded, dropped), false, `unknown key ${dropped} must be dropped`)
+  }
+  assert.equal(JSON.stringify(recorded).includes('SECRET'), false)
+
+  // Unknown reasons are omitted instead of coerced to free text.
+  const unknownReason = log.recordTodoGate({
+    sessionId: 's1', turn: 2, pendingIds: ['t1'], injected: false, reason: 'free text reason',
+  })
+  assert.equal(Object.hasOwn(unknownReason, 'reason'), false)
+  // Every in-enum skip reason survives; non-boolean injected coerces to false; bad turn is null.
+  const skipped = log.recordTodoGate({
+    sessionId: 's1', turn: 2.5, pendingIds: ['t1'], injected: 'yes', reason: 'already_nudged',
+  })
+  assert.equal(skipped.injected, false)
+  assert.equal(skipped.turn, null)
+  assert.equal(skipped.reason, 'already_nudged')
+  const negativeTurn = log.recordTodoGate({ sessionId: 's1', turn: -1, pendingIds: [], injected: false, reason: 'aborted' })
+  assert.equal(negativeTurn.turn, null)
+  assert.deepEqual(negativeTurn.pendingIds, [])
+
+  // todo_gate stays in the control ring and never in the tool_io ring.
+  assert.equal(log.recent({ sessionId: 's1', kind: 'todo_gate' }).length, 3)
+  assert.equal(log.recent({ kind: 'tool_io' }).length, 0)
 })
 
 test('Phase 1 & P1-2/P1-3/P2-2: guard.js reads host exec.arguments/file_path, emits spec tool_io fields, and checks read range overlap', async () => {
@@ -497,6 +582,317 @@ test('Phase 1 & P1-2/P1-3/P2-2: guard.js reads host exec.arguments/file_path, em
   assert.equal(toolIoEvents[4].commandClass, 'test')
   assert.equal(toolIoEvents[4].isSimpleCommand, true)
   assert.equal(toolIoEvents[4].exitCode, 0)
+})
+
+test('guard large-output runtime hint: bash/execute > 8192 and read > 32768 append a hint block without touching value; tool_io records largeOutput and a redacted commandSummary', async () => {
+  const handlers = new Map()
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  const toolIoEvents = []
+  const fakeAudit = { recordGuard() {}, recordToolIo(ev) { toolIoEvents.push(ev) } }
+  applyGuard(ctx, {}, { auditLog: fakeAudit })
+  const execHook = handlers.get('tools/execute')
+  const agent = { session: { id: 'sess-large' } }
+
+  // 1. bash above 8192 chars: one hint text block appended; value untouched;
+  // commandSummary is first-line only, bounded to 120 chars and redacted.
+  const bigBashText = 'o'.repeat(9000)
+  const syntheticStripe = `${'sk_' + 'live_'}${'q'.repeat(24)}`
+  const bashCommand = `STRIPE_API_KEY=${syntheticStripe} node scripts/report.mjs ${'z'.repeat(160)}\ntail -n 50 app.log`
+  const bashResult = await execHook(
+    { name: 'bash', arguments: { command: bashCommand }, agent },
+    async () => ({ isError: false, value: { exitCode: 0, stdout: 'ok' }, content: [{ type: 'text', text: bigBashText }] }),
+  )
+  assert.deepEqual(bashResult.value, { exitCode: 0, stdout: 'ok' }, 'value (host schema) must stay untouched')
+  assert.equal(bashResult.content.length, 2, 'exactly one hint block is appended')
+  assert.equal(bashResult.content[0].text, bigBashText)
+  assert.match(bashResult.content[1].text, /^\[easydev guard\] 本次 bash 输出 \d+ 字符（> 8192）：已完整返回；后续请只取所需片段/u)
+  assert.match(bashResult.content[1].text, /head\/grep\/sed -n/u)
+  const bashIo = toolIoEvents.at(-1)
+  assert.equal(bashIo.largeOutput, true)
+  assert.equal(bashIo.commandSummary.length, 120)
+  assert.equal(bashIo.commandSummary.includes('\n'), false, 'commandSummary keeps only the first line')
+  assert.equal(bashIo.commandSummary.includes(syntheticStripe), false, 'commandSummary must be redacted')
+  assert.equal(bashIo.commandSummary.includes('sk_live_'), false)
+  assert.match(bashIo.commandSummary, /\[REDACTED:Stripe Key\]/u)
+
+  // 2. execute shares the shell threshold.
+  const execResult = await execHook(
+    { name: 'execute', arguments: { cmd: 'npm test' }, agent },
+    async () => ({ isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'e'.repeat(8300) }] }),
+  )
+  assert.equal(execResult.content.length, 2)
+  assert.match(execResult.content[1].text, /^\[easydev guard\] 本次 execute 输出 \d+ 字符（> 8192）/u)
+
+  // 3. small output: no hint, no largeOutput field, commandSummary still recorded.
+  const small = await execHook(
+    { name: 'bash', arguments: { command: 'npm test' }, agent },
+    async () => ({ isError: false, value: { exitCode: 0 }, content: [{ type: 'text', text: 'ok' }] }),
+  )
+  assert.equal(small.content.length, 1)
+  const smallIo = toolIoEvents.at(-1)
+  assert.equal(Object.hasOwn(smallIo, 'largeOutput'), false)
+  assert.equal(smallIo.commandSummary, 'npm test')
+
+  // 4. isError results never get a hint (even with a huge content array).
+  const errored = await execHook(
+    { name: 'bash', arguments: { command: 'npm test' }, agent },
+    async () => ({ isError: true, value: { exitCode: 1 }, content: [{ type: 'text', text: 'x'.repeat(9000) }] }),
+  )
+  assert.equal(errored.content.length, 1)
+  const errIo = toolIoEvents.at(-1)
+  assert.equal(errIo.isError, true)
+  assert.equal(Object.hasOwn(errIo, 'largeOutput'), false)
+
+  // 5. read uses the wider 32768 threshold and the limit/offset hint variant.
+  const readSmall = await execHook(
+    { name: 'read', arguments: { file_path: 'src/app.js' }, agent },
+    async () => ({ isError: false, value: { returnedLines: 100 }, content: [{ type: 'text', text: 'r'.repeat(20_000) }] }),
+  )
+  assert.equal(readSmall.content.length, 1, '20000 chars stays under the read threshold')
+  const readBig = await execHook(
+    { name: 'read', arguments: { file_path: 'src/app.js' }, agent },
+    async () => ({ isError: false, value: { returnedLines: 400 }, content: [{ type: 'text', text: 'r'.repeat(33_000) }] }),
+  )
+  assert.equal(readBig.content.length, 2)
+  assert.match(readBig.content[1].text, /^\[easydev guard\] 本次 read 输出 \d+ 字符（> 32768）：已完整返回；后续请只取所需片段（使用 limit\/offset/u)
+  const readIo = toolIoEvents.at(-1)
+  assert.equal(readIo.largeOutput, true)
+  assert.equal(Object.hasOwn(readIo, 'commandSummary'), false, 'non-shell tools never record a command summary')
+  assert.equal(Object.hasOwn(readIo, 'path'), false, 'no path ever lands in tool_io')
+
+  // 6. A result without a content array is never modified (value stays as-is).
+  const valueOnly = await execHook(
+    { name: 'bash', arguments: { command: 'npm test' }, agent },
+    async () => ({ isError: false, value: { exitCode: 0, stdout: 'v'.repeat(9000) } }),
+  )
+  assert.equal(Object.hasOwn(valueOnly, 'content'), false)
+  const valueOnlyIo = toolIoEvents.at(-1)
+  assert.equal(Object.hasOwn(valueOnlyIo, 'largeOutput'), false)
+  assert.equal(valueOnlyIo.modelCharsSource, 'estimated')
+})
+
+test('guard large-output boundary thresholds (8192/8193, 32768/32769), grep/glob/read_image variants, error envelopes, and missing rule pack', async () => {
+  const handlers = new Map()
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  const toolIoEvents = []
+  const fakeAudit = { recordGuard() {}, recordToolIo(ev) { toolIoEvents.push(ev) } }
+  applyGuard(ctx, {}, { auditLog: fakeAudit })
+  const execHook = handlers.get('tools/execute')
+  const agent = { session: { id: 'sess-boundary' } }
+
+  // `modelChars` is the serialized `content` length; build text so the boundary
+  // lands exactly on the threshold (hint only when strictly greater).
+  const jsonChars = text => JSON.stringify([{ type: 'text', text }]).length
+  const textAtModelChars = target => 'o'.repeat(target - jsonChars(''))
+  assert.equal(jsonChars(textAtModelChars(8192)), 8192)
+  assert.equal(jsonChars(textAtModelChars(8193)), 8193)
+
+  const bashAt = async target => execHook(
+    { name: 'bash', arguments: { command: 'npm test' }, agent },
+    async () => ({ isError: false, value: { exitCode: 0 }, content: [{ type: 'text', text: textAtModelChars(target) }] }),
+  )
+  const bash8192 = await bashAt(8192)
+  assert.equal(bash8192.content.length, 1, '8192 chars stays below the bash hint')
+  assert.equal(Object.hasOwn(toolIoEvents.at(-1), 'largeOutput'), false)
+  const bash8193 = await bashAt(8193)
+  assert.equal(bash8193.content.length, 2, '8193 chars crosses the bash threshold')
+  assert.match(bash8193.content[1].text, /（> 8192）：已完整返回/u)
+  assert.equal(toolIoEvents.at(-1).largeOutput, true)
+
+  const readAt = async target => execHook(
+    { name: 'read', arguments: { file_path: 'src/app.js' }, agent },
+    async () => ({ isError: false, value: { returnedLines: 1 }, content: [{ type: 'text', text: textAtModelChars(target) }] }),
+  )
+  const read32768 = await readAt(32768)
+  assert.equal(read32768.content.length, 1, '32768 chars stays below the read hint')
+  const read32769 = await readAt(32769)
+  assert.equal(read32769.content.length, 2, '32769 chars crosses the read threshold')
+  assert.match(read32769.content[1].text, /（> 32768）：已完整返回；后续请只取所需片段（使用 limit\/offset 或更窄的 pattern）/u)
+
+  // grep / glob / read_image share the 32768 threshold and the limit/offset/pattern hint.
+  for (const tool of ['grep', 'glob', 'read_image']) {
+    const toolArgs = tool === 'read_image' ? { file_path: 'assets/pic.png' } : { pattern: 'TODO', path: 'src' }
+    const res = await execHook(
+      { name: tool, arguments: toolArgs, agent },
+      async () => ({ isError: false, value: {}, content: [{ type: 'text', text: textAtModelChars(32769) }] }),
+    )
+    assert.equal(res.content.length, 2, `${tool} must append the hint above 32768 chars`)
+    assert.match(
+      res.content[1].text,
+      new RegExp(`^\\[easydev guard\\] 本次 ${tool} 输出 \\d+ 字符（> 32768）：已完整返回；后续请只取所需片段（使用 limit/offset 或更窄的 pattern）`, 'u'),
+    )
+    assert.equal(toolIoEvents.at(-1).largeOutput, true)
+  }
+
+  // An error envelope (`isError: true` or an `error: true` flag) never gets the hint.
+  const errorFlag = await execHook(
+    { name: 'bash', arguments: { command: 'npm test' }, agent },
+    async () => ({ error: true, value: { exitCode: 1 }, content: [{ type: 'text', text: textAtModelChars(9000) }] }),
+  )
+  assert.equal(errorFlag.content.length, 1, 'an `error: true` envelope never gets a hint')
+  assert.equal(Object.hasOwn(toolIoEvents.at(-1), 'largeOutput'), false)
+
+  // Missing rule pack (loadRulePack throws): fail-closed withholding, no
+  // commandSummary in tool_io, and nothing throws.
+  const noPackHandlers = new Map()
+  const noPackCtx = { logger: { warn() {} }, on(event, fn) { noPackHandlers.set(event, fn) } }
+  const noPackIo = []
+  const noPackAudit = { recordGuard() {}, recordToolIo(ev) { noPackIo.push(ev) } }
+  applyGuard(noPackCtx, {}, {
+    auditLog: noPackAudit,
+    loadRulePack: () => { throw new Error('pack unavailable') },
+  })
+  const noPackHook = noPackHandlers.get('tools/execute')
+  const noPackResult = await noPackHook(
+    { name: 'bash', arguments: { command: 'npm test' }, agent },
+    async () => ({ isError: false, value: { exitCode: 0 }, content: [{ type: 'text', text: textAtModelChars(9000) }] }),
+  )
+  assert.equal(noPackResult.isError, true, 'a missing rule pack fails closed with a withheld result')
+  const noPackEvent = noPackIo.at(-1)
+  assert.equal(Object.hasOwn(noPackEvent, 'commandSummary'), false, 'commandSummary is omitted without a rule pack')
+  assert.equal(Object.hasOwn(noPackEvent, 'largeOutput'), false)
+})
+
+test('compaction telemetry: maps host compaction/* events into bounded audit records', () => {
+  assert.equal(compactionAuditEvent('s1', { type: 'tool/result' }), null)
+  assert.equal(compactionAuditEvent('s1', { type: 'compaction' }), null)
+  assert.equal(compactionAuditEvent('s1', null), null)
+
+  assert.deepEqual(compactionAuditEvent('s1', {
+    type: 'compaction/start',
+    payload: { compactionId: 'c1', sourceCommandId: 'cmd-7', turn: 4 },
+  }), {
+    kind: 'compaction', sessionId: 's1', event: 'start', compactionId: 'c1', turn: 4, sourceCommandId: 'cmd-7',
+  })
+  assert.deepEqual(compactionAuditEvent('s1', {
+    type: 'compaction/summary',
+    payload: {
+      compactionId: 'c1',
+      shadowedRange: [1, 8],
+      shadowedSeqs: [1, 2, 3],
+      shadowedTokenCount: 4200,
+      omittedSeqs: [9],
+      toolResultLimits: { a: 1 },
+    },
+  }), {
+    kind: 'compaction', sessionId: 's1', event: 'summary', compactionId: 'c1', turn: null,
+    shadowedCount: 3, shadowedTokenCount: 4200, omittedCount: 1,
+  })
+  assert.deepEqual(compactionAuditEvent('s1', {
+    type: 'compaction/end',
+    payload: { compactionId: 'c1', sourceCommandId: 'cmd-7', turn: 4, error: 'ABORTED' },
+  }), {
+    kind: 'compaction', sessionId: 's1', event: 'end', compactionId: 'c1', turn: 4,
+    sourceCommandId: 'cmd-7', error: 'ABORTED',
+  })
+  assert.deepEqual(compactionAuditEvent('s1', {
+    type: 'compaction/prune',
+    payload: { shadowedRange: [2, 3], shadowedSeqs: [1, 2], shadowedTokenCount: 900 },
+  }), {
+    kind: 'compaction', sessionId: 's1', event: 'prune', compactionId: null, turn: null,
+    shadowedCount: 2, shadowedTokenCount: 900,
+  })
+  // `error` is code-shaped whitelist only: code values are kept, free text
+  // (paths / error messages) is omitted from the audit record.
+  assert.deepEqual(compactionAuditEvent('s1', {
+    type: 'compaction/end',
+    payload: { compactionId: 'c1', error: 'E_CONTEXT_OVERFLOW' },
+  }), {
+    kind: 'compaction', sessionId: 's1', event: 'end', compactionId: 'c1', turn: null, error: 'E_CONTEXT_OVERFLOW',
+  })
+  const freeTextError = compactionAuditEvent('s1', {
+    type: 'compaction/end',
+    payload: { compactionId: 'c1', turn: 2, error: 'failed at /Users/x/secret: token=abc' },
+  })
+  assert.equal(Object.hasOwn(freeTextError, 'error'), false, 'free-text compaction errors must be dropped')
+  assert.equal(JSON.stringify(freeTextError).includes('/Users/x/secret'), false)
+  // Unknown compaction subtypes and payload-less (top-level) events degrade safely.
+  assert.deepEqual(compactionAuditEvent('s1', { type: 'compaction/unknown' }), {
+    kind: 'compaction', sessionId: 's1', event: 'other', compactionId: null, turn: null,
+  })
+  assert.deepEqual(compactionAuditEvent(undefined, { type: 'compaction/start', compactionId: 'c9' }), {
+    kind: 'compaction', sessionId: null, event: 'start', compactionId: 'c9', turn: null,
+  })
+})
+
+test('compaction audit + telemetry wiring: whitelist bounds every field and session/event records under the session', () => {
+  const log = createAuditLog()
+  const recorded = log.recordCompaction({
+    sessionId: 's-wl',
+    event: 'summary',
+    compactionId: 'c'.repeat(300),
+    sourceCommandId: 's'.repeat(300),
+    turn: 3.9,
+    error: 'failed at /Users/x/secret: SENTINEL_COMPACTION_ERROR',
+    shadowedCount: -1,
+    shadowedTokenCount: 12.7,
+    omittedCount: '3',
+    secretExtra: 'SENTINEL_COMPACTION_SECRET',
+    prompt: 'SENTINEL_PROMPT',
+  })
+  assert.equal(recorded.kind, 'compaction')
+  assert.equal(recorded.sessionId, 's-wl')
+  assert.equal(recorded.event, 'summary')
+  assert.equal(recorded.compactionId.length, 128)
+  assert.equal(recorded.sourceCommandId.length, 128)
+  assert.equal(recorded.turn, 3)
+  assert.equal(Object.hasOwn(recorded, 'error'), false, 'free-text errors are dropped by the code whitelist')
+  assert.equal(JSON.stringify(recorded).includes('/Users/x/secret'), false)
+  assert.equal(JSON.stringify(recorded).includes('SENTINEL_COMPACTION_ERROR'), false)
+  assert.equal(recorded.shadowedTokenCount, 12)
+  assert.equal(Object.hasOwn(recorded, 'shadowedCount'), false, 'negative counts are dropped')
+  assert.equal(Object.hasOwn(recorded, 'omittedCount'), false, 'string counts are never coerced')
+  assert.equal(JSON.stringify(recorded).includes('SENTINEL_COMPACTION_SECRET'), false)
+  assert.equal(JSON.stringify(recorded).includes('SENTINEL_PROMPT'), false)
+  // Code-shaped `error` values are kept; oversized ones exceed the 64-char bound.
+  assert.equal(
+    log.recordCompaction({ sessionId: 's-wl', event: 'end', error: 'E_CONTEXT_OVERFLOW' }).error,
+    'E_CONTEXT_OVERFLOW',
+  )
+  const oversizedError = log.recordCompaction({ sessionId: 's-wl', event: 'end', error: `E_${'X'.repeat(80)}` })
+  assert.equal(Object.hasOwn(oversizedError, 'error'), false, 'code-shaped errors are bounded to 64 chars')
+  assert.equal(log.recordCompaction({ sessionId: 's-wl', event: 'bogus' }).event, 'other')
+  assert.equal(log.recent({ sessionId: 's-wl', kind: 'compaction' }).length, 4)
+  assert.equal(log.recent({ kind: 'compaction' }).length, 4)
+  assert.equal(log.recent({ kind: 'tool_io' }).length, 0, 'compaction stays out of the tool_io ring')
+  assert.equal(log.recent({ kind: 'guard' }).length, 0)
+
+  // `apply()` wires the host `session/event` hook to the audit log.
+  const handlers = new Map()
+  const services = new Map([['storage', createMemoryStorage()]])
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    on(event, fn) { handlers.set(event, fn); return () => {} },
+    effect() {},
+    logger: { warn() {} },
+  }
+  const auditLog = createAuditLog()
+  services.set('easydevAuditLog', auditLog)
+  applyConfig(ctx, DEFAULT_CONFIG)
+  services.set('easydevStateStore', createStateStore(ctx, { activeHandles: new Map() }))
+  services.set('easydevService', createEasyDevService(ctx))
+  applyRoleDelegation(ctx)
+  const onSessionEvent = handlers.get('session/event')
+  assert.equal(typeof onSessionEvent, 'function', 'apply() must register a session/event listener')
+  onSessionEvent({ id: 'sess-x' }, {
+    type: 'compaction/summary',
+    payload: { compactionId: 'c1', shadowedSeqs: [1, 2], shadowedTokenCount: 4200, omittedSeqs: [3] },
+  })
+  const compactionEvents = auditLog.recent({ sessionId: 'sess-x', kind: 'compaction' })
+  assert.equal(compactionEvents.length, 1)
+  assert.equal(compactionEvents[0].event, 'summary')
+  assert.equal(compactionEvents[0].compactionId, 'c1')
+  assert.equal(compactionEvents[0].shadowedCount, 2)
+  assert.equal(compactionEvents[0].omittedCount, 1)
+  assert.equal(compactionEvents[0].shadowedTokenCount, 4200)
+
+  // Non-compaction events are ignored and a throwing audit log never escapes.
+  onSessionEvent({ id: 'sess-x' }, { type: 'message/appended' })
+  assert.equal(auditLog.recent({ sessionId: 'sess-x', kind: 'compaction' }).length, 1)
+  services.set('easydevAuditLog', { recordCompaction() { throw new Error('audit down') } })
+  assert.doesNotThrow(() => onSessionEvent({ id: 'sess-x' }, { type: 'compaction/end', payload: { compactionId: 'c2', turn: 5 } }))
+  assert.doesNotThrow(() => onSessionEvent(undefined, { type: 'compaction/start' }))
 })
 
 test('P2-6 & P1-7/P1-8/P2-1: unified-control formats real DSH summaries, attaches runningDsh on mixed agy timeout, and records accurate wait_cycle', async () => {
@@ -610,7 +1006,7 @@ test('P2-6 & P1-7/P1-8/P2-1: unified-control formats real DSH summaries, attache
 
 test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EEXIST non-overwrite + truncated fail-closed + agy settlement', async t => {
   const ws = mkdtempSync(join(tmpdir(), 'easydev-p02-agy-'))
-  let overflowFile = null
+  const overflowFiles = []
   try {
     const agyConfig = {
       ...DEFAULT_CONFIG,
@@ -653,6 +1049,7 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
     assert.equal(agySettlements[0].toolCallCount, 3)
     assert.equal(agySettlements[0].outputChars, brokenJson.length)
     assert.equal(agySettlements[0].specApprovalOutcome, 'none')
+    assert.equal(agySettlements[0].designOutputOutcome, 'written')
 
     // 2. Round 2 via handleAgyContinue inherits outputTarget + ownsOutputPath=true -> overwrites with v2
     clock += 60_000
@@ -684,20 +1081,76 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
     assert.ok(we2.value.warnings.some(w => w.includes('DESIGN_OUTPUT_WRITE_FAILED (EEXIST)')))
     assert.equal(readFileSync(join(ws, 'scratch/pre/design.md'), 'utf8'), 'ORIGINAL_DO_NOT_TOUCH\n')
 
-    // 4. Truncated >16 KiB malformed JSON -> emits DESIGN_OUTPUT_TRUNCATED, never creates file, and spills the raw output to overflowPath
+    // 4. Truncated >16 KiB malformed JSON -> salvages the raw output as a
+    // clearly bannered draft at outputPath (structured stays `ok: false`) while
+    // the oversized raw text still spills to overflowPath for the wait payload.
     const t1 = await delegation.dispatchRole(parent, 'design', { prompt: 'Truncated output', outputPath: 'scratch/trunc/design.md' })
     assert.equal(t1.isError, false)
-    clients[4].finish(`{"summary":"${'x'.repeat(20_000)}`)
+    const truncatedRaw = `{"summary":"${'x'.repeat(20_000)}`
+    clients[4].finish(truncatedRaw)
     const wt1 = await delegation.handleAgyWait(parent, { runId: t1.value.runId })
     assert.equal(wt1.value.terminal, true)
     assert.ok(wt1.value.warnings.some(w => w.includes('DESIGN_OUTPUT_TRUNCATED')))
-    assert.equal(existsSync(join(ws, 'scratch/trunc/design.md')), false)
+    assert.equal(wt1.value.outputPath, 'scratch/trunc/design.md')
+    assert.equal(wt1.value.designOutputTruncated, true)
+    assert.equal(wt1.value.structured.ok, false)
+    const truncDisk = readFileSync(join(ws, 'scratch/trunc/design.md'), 'utf8')
+    assert.match(truncDisk, /设计输出（截断稿 · 仅供回收）/u)
+    assert.match(truncDisk, /DESIGN_OUTPUT_TRUNCATED/u)
+    assert.match(truncDisk, /不能作为冻结设计/u)
+    assert.ok(truncDisk.includes(truncatedRaw), 'raw output is embedded verbatim in the salvaged draft')
     assert.equal(typeof wt1.value.overflowPath, 'string')
     assert.ok(existsSync(wt1.value.overflowPath))
-    overflowFile = wt1.value.overflowPath
+    overflowFiles.push(wt1.value.overflowPath)
+    assert.equal(auditLog.recent({ sessionId: 'p-agy-design', kind: 'settlement' }).at(-1).designOutputOutcome, 'truncated_salvaged')
+
+    // 5. Continuation round overwrites its own salvaged draft (ownsOutputPath=true).
+    const t2 = await delegation.handleAgyContinue(parent, { runId: t1.value.runId, prompt: 'Truncated retry' })
+    assert.equal(t2.isError, false)
+    const retryRaw = `{"summary":"${'y'.repeat(20_000)}`
+    clients[5].finish(retryRaw)
+    const wt2 = await delegation.handleAgyWait(parent, { runId: t2.value.runId })
+    assert.equal(wt2.value.terminal, true)
+    assert.equal(wt2.value.designOutputTruncated, true)
+    assert.equal(wt2.value.outputPath, 'scratch/trunc/design.md')
+    overflowFiles.push(wt2.value.overflowPath)
+    const retryDisk = readFileSync(join(ws, 'scratch/trunc/design.md'), 'utf8')
+    assert.ok(retryDisk.includes(retryRaw), 'round 2 overwrites the round-1 truncated draft')
+    assert.equal(retryDisk.includes(truncatedRaw), false)
+    assert.equal(auditLog.recent({ sessionId: 'p-agy-design', kind: 'settlement' }).at(-1).designOutputOutcome, 'truncated_salvaged')
+
+    // 6. Truncated output onto an existing file with different content (EEXIST):
+    // both warnings are recorded, the existing file stays untouched, outcome `truncated`.
+    mkdirSync(join(ws, 'scratch/trunc-pre'), { recursive: true })
+    writeFileSync(join(ws, 'scratch/trunc-pre/design.md'), 'KEEP_ORIGINAL\n', 'utf8')
+    const t3 = await delegation.dispatchRole(parent, 'design', { prompt: 'Truncated onto existing file', outputPath: 'scratch/trunc-pre/design.md' })
+    assert.equal(t3.isError, false)
+    clients[6].finish(`{"summary":"${'w'.repeat(20_000)}`)
+    const wt3 = await delegation.handleAgyWait(parent, { runId: t3.value.runId })
+    assert.equal(wt3.value.terminal, true)
+    assert.ok(wt3.value.warnings.some(w => w.includes('DESIGN_OUTPUT_TRUNCATED')))
+    assert.ok(wt3.value.warnings.some(w => w.includes('DESIGN_OUTPUT_WRITE_FAILED (EEXIST)')))
+    assert.equal(wt3.value.outputPath, undefined, 'no draft path is reported when the salvage write fails')
+    assert.equal(readFileSync(join(ws, 'scratch/trunc-pre/design.md'), 'utf8'), 'KEEP_ORIGINAL\n')
+    overflowFiles.push(wt3.value.overflowPath)
+
+    // Settlement outcomes across all rounds: written / write_failed / truncated_salvaged / truncated.
+    const outcomes = auditLog.recent({ sessionId: 'p-agy-design', kind: 'settlement' })
+      .map(event => event.designOutputOutcome)
+    assert.deepEqual(outcomes, [
+      'written',
+      'written',
+      'write_failed',
+      'write_failed',
+      'truncated_salvaged',
+      'truncated_salvaged',
+      'truncated',
+    ])
   } finally {
     rmSync(ws, { recursive: true, force: true })
-    if (typeof overflowFile === 'string' && overflowFile !== '') rmSync(overflowFile, { force: true })
+    for (const overflowFile of overflowFiles) {
+      if (typeof overflowFile === 'string' && overflowFile !== '') rmSync(overflowFile, { force: true })
+    }
   }
 })
 

@@ -181,6 +181,36 @@ function safeAuditSummary(raw, pack, fallback) {
   return redactText(raw, pack.local)
 }
 
+// Runtime large-output hint thresholds (model-visible characters of the
+// sanitized result): shell-style output is tight, bounded read/search outputs
+// get a wider limit. `shortcut: fixed thresholds; 升级触发为采样显示另有工具类长期超限`.
+const LARGE_OUTPUT_LIMITS = new Map([
+  ['bash', 8192],
+  ['execute', 8192],
+  ['read', 32768],
+  ['read_image', 32768],
+  ['grep', 32768],
+  ['glob', 32768],
+])
+const SHELL_TOOLS = new Set(['bash', 'execute'])
+
+function largeOutputHint(tool, modelChars, limit) {
+  if (SHELL_TOOLS.has(tool)) {
+    return `[easydev guard] 本次 ${tool} 输出 ${modelChars} 字符（> ${limit}）：已完整返回；后续请只取所需片段（如 head/grep/sed -n 或先落盘再按需读取），避免上下文膨胀。`
+  }
+  return `[easydev guard] 本次 ${tool} 输出 ${modelChars} 字符（> ${limit}）：已完整返回；后续请只取所需片段（使用 limit/offset 或更窄的 pattern），避免上下文膨胀。`
+}
+
+// Redacted first-line command summary for `tool_io` (never the raw long command
+// or environment values: redaction runs before truncation through the pack).
+function commandSummaryOf(command, pack) {
+  if (typeof command !== 'string' || !pack?.local) return null
+  const firstLine = command.split(/\r?\n/u)[0] ?? ''
+  const cleaned = firstLine.replace(/[\u0000-\u001f\u007f-\u009f]+/gu, ' ').trim()
+  if (cleaned === '') return null
+  return redactText(cleaned, pack.local).slice(0, 120)
+}
+
 /** `tools/execute` envelope: returns the (possibly rewritten) tool result. */
 function sanitizeToolResult(exec, result, pack, logger, auditLog = null) {
   const isObject = result !== null && typeof result === 'object'
@@ -314,34 +344,52 @@ export function apply(ctx, config = {}, internals = {}) {
     const result = await next()
     const auditLog = getAuditLog()
     const sanitized = sanitizeToolResult(exec, result, pack, logger, auditLog)
+    const tool = typeof exec?.name === 'string' ? exec.name : 'unknown'
+    const sessionId = sessionIdOf(exec)
+    const args = isRecord(exec?.arguments) ? exec.arguments : {}
+    const valueChars = measureChars(sanitized?.value)
+    const hasContent = sanitized?.content !== undefined && sanitized?.content !== null
+    const modelChars = hasContent ? measureChars(sanitized.content) : valueChars
+    const modelCharsSource = hasContent ? 'content' : 'estimated'
+    // Strong runtime nudge: append one model-visible text block after the
+    // guard runs. Only non-error results that carry a `content` array are
+    // touched; `value` (host schema) is never modified.
+    const largeOutputLimit = LARGE_OUTPUT_LIMITS.get(tool) ?? null
+    // Error envelopes (`isError: true`, or a `error: true` flag on a rewritten
+    // result) never get the hint.
+    const isErrorEnvelope = sanitized?.isError === true || sanitized?.error === true
+    const largeOutput = !isErrorEnvelope
+      && Array.isArray(sanitized?.content)
+      && largeOutputLimit !== null
+      && modelChars > largeOutputLimit
+    const output = largeOutput
+      ? { ...sanitized, content: [...sanitized.content, { type: 'text', text: largeOutputHint(tool, modelChars, largeOutputLimit) }] }
+      : sanitized
     if (auditLog?.recordToolIo) {
       try {
-        const tool = typeof exec?.name === 'string' ? exec.name : 'unknown'
-        const sessionId = sessionIdOf(exec)
-        const args = isRecord(exec?.arguments) ? exec.arguments : {}
-        const val = sanitized?.value
         const extra = {}
-        if (tool === 'bash' || tool === 'execute') {
+        if (SHELL_TOOLS.has(tool)) {
           const cmd = typeof args.command === 'string' ? args.command : (typeof args.cmd === 'string' ? args.cmd : '')
           Object.assign(extra, classifyBashCommand(cmd))
-          const exitCode = Number.isInteger(val?.exitCode) ? val.exitCode : (Number.isInteger(val?.code) ? val.code : undefined)
+          const commandSummary = commandSummaryOf(cmd, pack)
+          if (commandSummary !== null) extra.commandSummary = commandSummary
+          const exitCode = Number.isInteger(sanitized?.value?.exitCode)
+            ? sanitized.value.exitCode
+            : (Number.isInteger(sanitized?.value?.code) ? sanitized.value.code : undefined)
           if (exitCode !== undefined) extra.exitCode = exitCode
         } else if (tool === 'grep') {
-          if (Number.isInteger(val?.matchCount)) extra.matchCount = val.matchCount
-          else if (Array.isArray(val?.matches)) extra.matchCount = val.matches.length
-          if (typeof val?.truncated === 'boolean') extra.truncated = val.truncated
+          if (Number.isInteger(sanitized?.value?.matchCount)) extra.matchCount = sanitized.value.matchCount
+          else if (Array.isArray(sanitized?.value?.matches)) extra.matchCount = sanitized.value.matches.length
+          if (typeof sanitized?.value?.truncated === 'boolean') extra.truncated = sanitized.value.truncated
         } else if (tool === 'read') {
           extra.hasRange = args.offset !== undefined || args.limit !== undefined || args.start_line !== undefined || args.end_line !== undefined || args.startLine !== undefined || args.endLine !== undefined
-          if (Number.isInteger(val?.returnedLines)) extra.returnedLines = val.returnedLines
-          if (Number.isInteger(val?.totalLines)) extra.totalLines = val.totalLines
+          if (Number.isInteger(sanitized?.value?.returnedLines)) extra.returnedLines = sanitized.value.returnedLines
+          if (Number.isInteger(sanitized?.value?.totalLines)) extra.totalLines = sanitized.value.totalLines
           const targetPath = typeof args.file_path === 'string' ? args.file_path : (typeof args.path === 'string' ? args.path : '')
           const isRepeatRead = trackRepeatRead(readHistoryBySession, sessionId, targetPath, extractReadLineRange(args), cwdOf(exec))
           if (typeof isRepeatRead === 'boolean') extra.isRepeatRead = isRepeatRead
         }
-        const valueChars = measureChars(sanitized?.value)
-        const hasContent = sanitized?.content !== undefined && sanitized?.content !== null
-        const modelChars = hasContent ? measureChars(sanitized.content) : valueChars
-        const modelCharsSource = hasContent ? 'content' : 'estimated'
+        if (largeOutput) extra.largeOutput = true
         auditLog.recordToolIo({
           sessionId,
           tool,
@@ -358,7 +406,7 @@ export function apply(ctx, config = {}, internals = {}) {
         })
       } catch { /* best-effort telemetry */ }
     }
-    return sanitized
+    return output
   })
 
   // Sensitive path pre-execute guardrail for file/search tools
