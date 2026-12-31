@@ -116,10 +116,17 @@ export function createSettingsRpcHandler(service) {
       if (method === 'config/get') {
         const config = service.getConfig()
         // Read-only routing summary so the settings card can show what is live
-        // right now. `config/save` still rejects unknown top-level keys, so the
-        // client snapshots only `roles`/`workflow`/`models` and never sends
-        // `routing` back.
-        value = { ...config, routing: buildRoutingSummary(config, Date.now()) }
+        // right now, plus the read-only per-model compaction summary. `config/save`
+        // still rejects unknown top-level keys, so the client snapshots only
+        // `roles`/`workflow`/`models`/`compaction` and never sends `routing`,
+        // `compactionSummary` or `compactionSync` back.
+        value = {
+          ...config,
+          routing: buildRoutingSummary(config, Date.now()),
+          ...(typeof service.getCompactionSummary === 'function'
+            ? { compactionSummary: await service.getCompactionSummary(config) }
+            : {}),
+        }
       } else if (method === 'config/save') {
         if (!isPlainObject(payload)) {
           return failure('easydev/invalid-args', 'config/save payload must be an object')
@@ -136,7 +143,15 @@ export function createSettingsRpcHandler(service) {
           const more = extraKeys.length > shown.length ? ` (+${extraKeys.length - shown.length} more)` : ''
           return failure('easydev/invalid-args', `config/save unexpected top-level key(s): ${shown.join(', ')}${more}`)
         }
-        value = await service.saveConfig(payload.config)
+        const saved = await service.saveConfig(payload.config, { includeCompactionSummary: true })
+        // The real service computes the read-only summary inside the same catalog
+        // read as the sync. Older/single-argument service fakes return no
+        // summary, so fall back to `getCompactionSummary` when it exists.
+        value = saved && typeof saved === 'object' && Object.hasOwn(saved, 'compactionSummary')
+          ? saved
+          : (typeof service.getCompactionSummary === 'function'
+            ? { ...saved, compactionSummary: await service.getCompactionSummary(saved) }
+            : saved)
       } else if (method === 'models/list') {
         if (payload?.refresh !== undefined && typeof payload.refresh !== 'boolean') {
           return failure('easydev/invalid-args', 'models/list payload.refresh must be a boolean')

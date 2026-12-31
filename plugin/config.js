@@ -1,9 +1,10 @@
 /**
  * EasyDev configuration schema and volatile runtime config service.
  *
- * Roles, workflow limits, and model routing tables are strictly validated via
- * `normalizeEasyDevConfig`. `.volatile()` metadata lets in-place config edits
- * never dispose/re-mount the preset or drop active tool restrictions.
+ * Roles, workflow limits, model routing tables and per-model contextual
+ * compaction overrides are strictly validated via `normalizeEasyDevConfig`.
+ * `.volatile()` metadata lets in-place config edits never dispose/re-mount the
+ * preset or drop active tool restrictions.
  */
 import { createRequire } from 'node:module'
 import { getService } from './ctx-service.js'
@@ -43,7 +44,20 @@ const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRoun
 const MODEL_FIELDS = Object.freeze(['entries', 'ruleText'])
 const MAX_RULE_TEXT_CHARS = 65536
 const ENTRY_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'days', 'windows'])
-const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models'])
+const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models', 'compaction'])
+// `compaction.modelPolicies` is materialized into the host
+// `@deepseek-ai/dsh-compaction-basic` plugin, which matches routes by exact
+// `provider+model` only: an illegal entry fails the preset mount, so the same
+// provider/model charset rules as roles and routing entries apply here.
+const COMPACTION_FIELDS = Object.freeze(['modelPolicies'])
+const COMPACTION_POLICY_FIELDS = Object.freeze(['provider', 'model', 'thresholdRatio'])
+// `shortcut: 64 per-model overrides; 升级触发为真实需要导入超过 64 个模型的策略表`.
+const MAX_COMPACTION_POLICIES = 64
+const MIN_COMPACTION_THRESHOLD_RATIO = 0.15
+const MAX_COMPACTION_THRESHOLD_RATIO = 0.90
+// Providers EasyDev or agy own themselves: `agy` runs its own compaction, while
+// `inherit`/`auto` never name a concrete DSH route to match.
+const RESERVED_COMPACTION_PROVIDERS = Object.freeze(['inherit', 'auto', 'agy'])
 const SAFE_MODEL_RE = /^[^\s\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]+$/u
 const HH_MM_RE = /^([01]\d|2[0-3]):[0-5]\d$/u
 
@@ -82,6 +96,10 @@ export const DEFAULT_CONFIG = Object.freeze({
   }),
   // No logical models by default: model routing stays disabled until configured.
   models: Object.freeze({}),
+  // Per-model contextual-compaction overrides. Empty by default: the host's
+  // `compaction-basic.config.thresholdRatio` (0.68) stays the fallback and the
+  // per-window recommendation is derived at save time.
+  compaction: Object.freeze({ modelPolicies: Object.freeze([]) }),
 })
 
 function validateSafeString(value, label, { allowEmpty = false } = {}) {
@@ -316,6 +334,75 @@ function normalizeModels(rawModels) {
   return Object.freeze(models)
 }
 
+/**
+ * Validate one compaction threshold: a finite number in `[0.15, 0.90]` with at
+ * most two decimals (`0.4`/`0.68`), normalized to `Math.round(v * 100) / 100`.
+ * The UI edits whole percentages 15..90, so this keeps one representation and
+ * no floating drift.
+ */
+function validateCompactionThresholdRatio(value, label) {
+  const message = `easydev config ${label} must be a finite number in ${MIN_COMPACTION_THRESHOLD_RATIO}..${MAX_COMPACTION_THRESHOLD_RATIO} with at most two decimals`
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new TypeError(message)
+  if (value < MIN_COMPACTION_THRESHOLD_RATIO || value > MAX_COMPACTION_THRESHOLD_RATIO) throw new TypeError(message)
+  if (Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) throw new TypeError(message)
+  return Math.round(value * 100) / 100
+}
+
+/**
+ * Validate `config.compaction` (only `{ modelPolicies }`). Entries carry exactly
+ * `{ provider, model, thresholdRatio }`; `provider` is a real DSH provider id
+ * (never `inherit`/`auto`/`agy`), `model` is a non-empty safe slug other than
+ * `inherit`, the `(provider, model)` pair is unique and at most 64 entries are
+ * accepted. Key order is frozen.
+ */
+export function normalizeCompaction(raw) {
+  if (raw === undefined) return DEFAULT_CONFIG.compaction
+  if (!isPlainObject(raw)) {
+    throw new TypeError('easydev config compaction must be an object')
+  }
+  assertOnlyKeys(raw, COMPACTION_FIELDS, 'compaction')
+  const policiesInput = raw.modelPolicies
+  if (policiesInput === undefined) return DEFAULT_CONFIG.compaction
+  if (!Array.isArray(policiesInput)) {
+    throw new TypeError('easydev config compaction.modelPolicies must be an array')
+  }
+  if (policiesInput.length > MAX_COMPACTION_POLICIES) {
+    throw new TypeError(`easydev config compaction.modelPolicies must contain at most ${MAX_COMPACTION_POLICIES} entries`)
+  }
+  const seen = new Set()
+  const modelPolicies = policiesInput.map((item, index) => {
+    const label = `compaction.modelPolicies[${index}]`
+    if (!isPlainObject(item)) {
+      throw new TypeError(`easydev config ${label} must be an object`)
+    }
+    assertOnlyKeys(item, COMPACTION_POLICY_FIELDS, label)
+    const provider = validateSafeString(item.provider, `${label}.provider`)
+    if (!PROVIDER_ID_RE.test(provider)) {
+      throw new TypeError(`easydev config ${label}.provider ${summarizeInvalidFieldValue(provider)} is not a valid provider id`)
+    }
+    // `PROVIDER_ID_RE` is case-insensitive: `AGY`/`Inherit`/`Auto` are the same
+    // reserved providers as their lowercase spellings.
+    if (RESERVED_COMPACTION_PROVIDERS.includes(provider.toLowerCase())) {
+      throw new TypeError(`easydev config ${label}.provider must be a real DSH provider, not "${provider}"`)
+    }
+    const model = validateSafeString(item.model, `${label}.model`)
+    if (model === 'inherit') {
+      throw new TypeError(`easydev config ${label}.model must not be "inherit"`)
+    }
+    if (!SAFE_MODEL_RE.test(model)) {
+      throw new TypeError(`easydev config ${label}.model must not contain whitespace or control characters`)
+    }
+    const key = `${provider}\0${model}`
+    if (seen.has(key)) {
+      throw new TypeError(`easydev config compaction.modelPolicies has duplicate policy for "${provider}/${model}"`)
+    }
+    seen.add(key)
+    const thresholdRatio = validateCompactionThresholdRatio(item.thresholdRatio, `${label}.thresholdRatio`)
+    return Object.freeze({ provider, model, thresholdRatio })
+  })
+  return Object.freeze({ modelPolicies: Object.freeze(modelPolicies) })
+}
+
 export function normalizeEasyDevConfig(raw = {}) {
   if (!isPlainObject(raw)) {
     throw new TypeError('easydev config must be an object')
@@ -362,11 +449,13 @@ export function normalizeEasyDevConfig(raw = {}) {
   if (!Number.isInteger(maxActiveShards) || maxActiveShards < 1 || maxActiveShards > 20) {
     throw new TypeError('easydev config workflow.maxActiveShards must be an integer in 1..20')
   }
+  const compaction = normalizeCompaction(input.compaction)
 
   return Object.freeze({
     roles: Object.freeze(roles),
     workflow: Object.freeze({ defaultReviewRounds, defaultDesignRounds, maxActiveShards }),
     models,
+    compaction,
   })
 }
 
@@ -427,10 +516,17 @@ export function buildCordisConfigSchema(Schema) {
     hasTransform ? Schema.transform(anyLeaf(), value => normalizeModels(value), true) : anyLeaf(),
     DEFAULT_CONFIG.models,
   )
+  // Same shape as `models`: an opaque leaf whose transform is the single
+  // validation boundary (`normalizeCompaction`).
+  const compactionNode = def(
+    hasTransform ? Schema.transform(anyLeaf(), value => normalizeCompaction(value), true) : anyLeaf(),
+    DEFAULT_CONFIG.compaction,
+  )
   const rootBase = Schema.object({
     roles: def(rolesBase, {}),
     workflow: def(workflowBase, { ...DEFAULT_CONFIG.workflow }),
     models: modelsNode,
+    compaction: compactionNode,
   })
   const rootValidated = hasTransform
     ? Schema.transform(rootBase, value => normalizeEasyDevConfig(value), true)

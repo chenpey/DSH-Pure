@@ -1,6 +1,6 @@
 {
   "name": "@local/easydev",
-  "version": "0.49.0",
+  "version": "0.50.0",
   "private": true,
   "license": "SEE LICENSE IN LICENSE",
   "description": "EasyDev: all-in-one AI engineering suite for DeepSeek Harness with 5-role delegation (DSH subagents + agy acp), time-based model routing, pure-JS safety guardrails, bundled engineering/research skills, and native Plugins-page config plus session sidebar panels.",

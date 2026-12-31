@@ -25,6 +25,8 @@ export interface RoleCardProps {
   numericDrafts: Record<string, string>
   modelsReady: boolean
   numericInvalid: (key: string) => boolean
+  /** Read-only compacted-threshold line (`resolveRoleCompactionReadout`); `''` hides the row. */
+  compactionReadout?: string
   onUpdateRoleField: (role: string, patch: Record<string, unknown>) => void
   onUpdateNumericDraft: (key: string, raw: string, commit: (value: number) => void) => void
 }
@@ -41,6 +43,7 @@ export function RoleCard({
   numericDrafts,
   modelsReady,
   numericInvalid,
+  compactionReadout,
   onUpdateRoleField,
   onUpdateNumericDraft,
 }: RoleCardProps) {
@@ -314,6 +317,14 @@ export function RoleCard({
         <p className={`easydev-inline-note${cardNote.warn ? ' easydev-inline-note--warn' : ''}`}>
           {cardNote.text}
         </p>
+      )}
+      {/* Read-only compaction readout at the card bottom: a dedicated element
+          outside the `.easydev-field` grid and distinct from
+          `.easydev-inline-note`, so the field rows and note alignment of every
+          sibling card stay untouched. Editable thresholds live in the
+          per-model table below the scenario cards. */}
+      {compactionReadout && (
+        <p className="easydev-card-compaction">{compactionReadout}</p>
       )}
     </article>
   )

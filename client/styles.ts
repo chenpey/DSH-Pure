@@ -476,6 +476,123 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   color: var(--dsw-alias-label-tertiary, #6b7280);
 }
 
+/* Per-model contextual compaction thresholds (core + aux tables) */
+.easydev-compaction {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: var(--dsw-radius-md, 12px);
+  background: var(--dsw-alias-card-fill, #fafafa);
+}
+.easydev-compaction-note,
+.easydev-compaction-agy {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+.easydev-compaction-agy { color: var(--dsw-alias-state-warn-label, #b45309); }
+.easydev-compaction-rows,
+.easydev-compaction-readonly {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.easydev-compaction-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 10px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.06));
+  border-radius: var(--dsw-radius-sm, 8px);
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+}
+.easydev-compaction-model {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+.easydev-compaction-name {
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.easydev-compaction-roles {
+  font-size: 11px;
+  color: var(--dsw-alias-label-caption, #9ca3af);
+}
+.easydev-compaction-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.easydev-compaction-input {
+  width: 64px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.easydev-compaction-percent {
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, #4b5563);
+}
+.easydev-compaction-static {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--dsw-alias-label-secondary, #4b5563);
+}
+.easydev-compaction-reset {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.easydev-compaction-meta {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+.easydev-compaction-trigger { font-variant-numeric: tabular-nums; }
+.easydev-compaction-custom { color: var(--dsw-alias-state-business-primary, #4176e6); }
+.easydev-compaction-no-window { color: var(--dsw-alias-label-caption, #9ca3af); }
+.easydev-compaction-out-of-catalog { color: var(--dsw-alias-state-warn-label, #b45309); }
+.easydev-compaction-shared {
+  min-width: 0;
+  border: 1px dashed var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
+  border-radius: var(--dsw-radius-sm, 8px);
+  padding: 6px 8px;
+}
+.easydev-compaction-shared-summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, #4b5563);
+}
+.easydev-compaction-shared[open] > .easydev-compaction-shared-summary { margin-bottom: 6px; }
+/* Read-only compaction readout at the bottom of a role card: pinned to the
+   bottom so sibling cards of one row line up, and kept out of the
+   easydev-field grid and easydev-inline-note rules. */
+.easydev-card > .easydev-card-compaction {
+  margin: auto 0 0;
+  padding-top: 2px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--dsw-alias-label-tertiary, #6b7280);
+}
+
 /* Loading skeletons */
 .easydev-skeleton {
   min-height: 150px;
@@ -838,5 +955,10 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   .easydev-hero { padding: 12px; }
   .easydev-actions { justify-content: flex-start; }
   .easydev-toolbar { bottom: 8px; padding: 8px; justify-content: flex-start; }
+  /* Narrow viewports: stack the compaction control under the model name so the
+     input and 「恢复推荐」 never push past the card edge. */
+  .easydev-compaction-row { grid-template-columns: minmax(0, 1fr); }
+  .easydev-compaction-control { flex-wrap: wrap; }
+  .easydev-compaction-model { flex-wrap: wrap; }
 }
 `

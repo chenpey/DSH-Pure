@@ -38,9 +38,11 @@ import {
   isValidNumericText,
   isInvalidNumericDraft,
   listInvalidNumericDrafts,
+  compactionDraftKey,
 } from './numeric-drafts.js'
 import {
   buildDshModelGroups,
+  buildCompactionRows,
   snapshotConfig,
   filterEquivalentDrafts,
   normalizeProviderSwitch,
@@ -48,7 +50,10 @@ import {
   autoRoleModelErrors,
   renameLogicalModel,
   renameRoutingDraft,
+  resolveCompactionScopeModels,
+  resolveRoleCompactionReadout,
 } from './dsh-model-helpers.ts'
+import { percentToRatio, recommendThresholdRatio } from '../plugin/lib/compaction-policy.js'
 import {
   applyStagedPicks,
   hasRoutingComments,
@@ -56,6 +61,7 @@ import {
   routingDraftErrors as collectRoutingDraftErrors,
 } from './routing-text.ts'
 import { RoleCard } from './RoleCard.tsx'
+import { CompactionSection } from './CompactionSection.tsx'
 import { ModelRoutingSettings } from './ModelRoutingSettings.tsx'
 import { SettingsStatusBanners, UpdateBanner } from './SettingsStatusBanners.tsx'
 import { NOTICE_FADE_MS, noticeAutoDismisses, noticeTtlMs, type Notice } from './notice-timing.ts'
@@ -98,6 +104,51 @@ function clearAppliedPicks(
     }
   }
   return changed ? next : picks
+}
+
+/**
+ * Save-result notice: distinguishes `persisted` from the preset compaction sync
+ * outcome. `synced`/`unchanged` (or no sync result) auto-dismiss; a missing
+ * persistence layer, a skipped sync (`no_config_editor`, `preset_entry_not_found`
+ * …) and a failed preset edit stay on screen naming the sync message.
+ */
+function buildSaveNotice({
+  persisted,
+  compactionSync,
+  appliedNote,
+}: {
+  persisted: boolean
+  compactionSync: any
+  appliedNote: string
+}): Notice {
+  if (!persisted) {
+    return { kind: 'warn', text: '配置已应用到内存，但 Host 未提供 configEditor，重启 DSH 后不会保留。', persistent: true }
+  }
+  const status = compactionSync?.status
+  if (status === 'synced') {
+    return {
+      kind: 'success',
+      text: `配置已保存，已应用到当前 Host，后续派发即用新配置；压缩阈值已同步至预设（${compactionSync.policyCount} 条，对新会话生效，进行中会话保持旧阈值）。${appliedNote}`,
+    }
+  }
+  if (status === 'unchanged' || status === undefined || status === null) {
+    return {
+      kind: 'success',
+      text: `配置已保存，已应用到当前 Host，后续派发即用新配置（压缩阈值无变化，未重建预设）。${appliedNote}`,
+    }
+  }
+  if (status === 'skipped') {
+    return {
+      kind: 'warn',
+      text: `配置已保存，已应用到当前 Host，但压缩阈值未写入预设：${compactionSync.message ?? '预设当前不可用'}。`,
+      persistent: true,
+    }
+  }
+  return {
+    kind: 'warn',
+    text: `配置已保存，但写入预设压缩阈值失败（原预设已保留）：${compactionSync.message ?? '未知错误'}`,
+    persistent: true,
+  }
 }
 
 export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
@@ -351,6 +402,59 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     }
   }
 
+  // --- Per-model contextual compaction thresholds ---------------------------
+  // Replace or drop one `config.compaction.modelPolicies` entry (`ratio === null`
+  // drops it). Entries stay sorted by provider/model so the saved payload is
+  // deterministic; equality with the recommended value is normalized by the
+  // caller (no redundant overrides are stored).
+  const setCompactionOverride = (provider: string, model: string, ratio: number | null) => {
+    setConfig((prev: any) => {
+      if (!prev) return prev
+      const policies = Array.isArray(prev.compaction?.modelPolicies) ? prev.compaction.modelPolicies : []
+      const next = policies.filter((policy: any) => !(policy?.provider === provider && policy?.model === model))
+      if (ratio !== null) next.push({ provider, model, thresholdRatio: ratio })
+      next.sort((a: any, b: any) => (
+        a.provider === b.provider
+          ? (a.model < b.model ? -1 : a.model > b.model ? 1 : 0)
+          : (a.provider < b.provider ? -1 : 1)
+      ))
+      return { ...prev, compaction: { ...(prev.compaction ?? {}), modelPolicies: next } }
+    })
+  }
+
+  /**
+   * One compaction percentage edit. The draft keeps the raw text so an invalid
+   * or empty value blocks Save and drives `aria-invalid`; a valid whole
+   * percentage 15..90 commits as `percent / 100`, and typing the recommended
+   * value removes the override instead of storing a redundant one.
+   */
+  const updateCompactionDraft = (provider: string, model: string, raw: string) => {
+    setError(null)
+    setNotice(null)
+    const key = compactionDraftKey(provider, model)
+    setNumericDrafts(prev => ({ ...prev, [key]: raw }))
+    const rule = numericRuleFor(key)
+    if (!rule || !isValidNumericText(raw, rule)) return
+    const catalogEntry = dshCatalog.find((item: any) => item?.provider === provider && item?.model === model)
+    const recommended = recommendThresholdRatio(catalogEntry?.contextWindow)
+    const ratio = percentToRatio(Number(raw))
+    setCompactionOverride(provider, model, ratio === recommended ? null : ratio)
+  }
+
+  /** 「恢复推荐」: drop the draft and the explicit override (back to the recommendation). */
+  const resetCompactionOverride = (provider: string, model: string) => {
+    setError(null)
+    setNotice(null)
+    const key = compactionDraftKey(provider, model)
+    setNumericDrafts(prev => {
+      if (!(key in prev)) return prev
+      const next = { ...prev }
+      delete next[key]
+      return next
+    })
+    setCompactionOverride(provider, model, null)
+  }
+
   const updateModels = (nextModels: Record<string, any>) => {
     setNotice(null)
     setError(null)
@@ -456,22 +560,31 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     const submittedSnapshot = snapshotConfig(submitted)
     const routingDraftsSnapshot = JSON.stringify(staged.drafts)
     try {
-      // `models` must ride along: `config/save` replaces the whole config, so
-      // omitting it would wipe the routing block. `routing` is a read-only Host
-      // summary and is rejected by `config/save`, so it is never sent back.
+      // `models` and `compaction` must ride along: `config/save` replaces the
+      // whole config, so omitting `compaction` would wipe the compaction
+      // overrides. `routing`, `compactionSummary` and `compactionSync` are
+      // read-only Host fields and are rejected by `config/save`, so they are
+      // never sent back.
       const saved = await rpc.saveConfig({
         roles: submitted.roles,
         workflow: submitted.workflow,
         models: submitted.models ?? {},
+        compaction: submitted.compaction ?? { modelPolicies: [] },
       })
       const persisted = saved?.persisted === true
+      const compactionSync = saved?.compactionSync && typeof saved.compactionSync === 'object'
+        ? saved.compactionSync
+        : null
       let nextConfig: any = null
       if (saved && typeof saved === 'object' && saved.roles && saved.workflow && saved.models) {
-        const { persisted: _p, ...rest } = saved
+        // `compactionSync` describes the save itself and is stripped from the
+        // config state (it must never reach the snapshot); the read-only
+        // `compactionSummary` stays available for rendering.
+        const { persisted: _p, compactionSync: _sync, ...rest } = saved
         nextConfig = rest
       }
       const currentConfig = latestConfigRef.current
-      const remainingDrafts = filterEquivalentDrafts(latestDraftsRef.current, currentConfig)
+      const remainingDrafts = filterEquivalentDrafts(latestDraftsRef.current, currentConfig, dshCatalog)
       const remainingInvalid = listInvalidNumericDrafts(remainingDrafts, currentConfig).length > 0
       const editedDuringSave = snapshotConfig(currentConfig) !== submittedSnapshot
         || Object.keys(remainingDrafts).length > 0
@@ -491,11 +604,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         setNumericDrafts({})
         setRoutingDrafts({})
         const appliedNote = staged.applied.length > 0 ? '已把「添加条目」的选择写入路由规则。' : ''
-        setNotice(
-          persisted
-            ? { kind: 'success', text: `配置已保存，已应用到当前 Host，后续派发即用新配置。${appliedNote}` }
-            : { kind: 'warn', text: '配置已应用到内存，但 Host 未提供 configEditor，重启 DSH 后不会保留。', persistent: true },
-        )
+        setNotice(buildSaveNotice({ persisted, compactionSync, appliedNote }))
       } else {
         setNumericDrafts(remainingDrafts)
         const editorWarn = 'Host 未提供 configEditor，重启 DSH 后不会保留。'
@@ -564,6 +673,43 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           ? { kind: notice.kind === 'success' ? 'ok' : 'warn', text: notice.text }
           : null
 
+  // --- Per-model compaction tables ------------------------------------------
+  // One record (`config.compaction.modelPolicies`) and one draft namespace
+  // (`compaction.<provider>/<model>`) shared by both sections, so the core and
+  // aux tables always show/edit the same thresholds.
+  const compactionOverrides: any[] = Array.isArray(config?.compaction?.modelPolicies)
+    ? config.compaction.modelPolicies
+    : EMPTY_LIST
+  const coreCompactionScope = resolveCompactionScopeModels({ scope: 'core', roles: config?.roles, models: configModels })
+  const auxCompactionScope = resolveCompactionScopeModels({ scope: 'aux', roles: config?.roles, models: configModels })
+  // 核心场景 lists every compactable catalog model (the main session and
+  // `inherit` roles can run any of them) plus the core roles' concrete models
+  // and explicit out-of-catalog overrides.
+  const coreCompactionRows = buildCompactionRows({
+    directModels: coreCompactionScope.directModels,
+    catalog: dshCatalog,
+    overrides: compactionOverrides,
+    includeCatalog: true,
+  })
+  // 辅助角色 lists its own direct/route models; models it reaches through
+  // `inherit` are already in the core table, so they fold into one collapsed
+  // <details> that edits the same rows instead of repeating the table.
+  const auxCompactionRows = buildCompactionRows({
+    directModels: auxCompactionScope.directModels,
+    catalog: dshCatalog,
+    overrides: compactionOverrides,
+  })
+  const auxDirectKeys = new Set(
+    auxCompactionScope.directModels.map(item => compactionDraftKey(item.provider, item.model)),
+  )
+  const sharedCompactionRows = auxCompactionScope.hasInherit
+    ? coreCompactionRows.filter(row => row.editable && !auxDirectKeys.has(compactionDraftKey(row.provider, row.model)))
+    : []
+  const sharedCompactionOverrideCount = sharedCompactionRows.filter(row => row.overrideRatio !== null).length
+  const auxAllAgy = auxCompactionScope.hasAgy
+    && auxCompactionScope.directModels.length === 0
+    && !auxCompactionScope.hasInherit
+
   const renderRoleCard = (meta: RoleMeta) => (
     <RoleCard
       key={meta.key}
@@ -578,6 +724,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       numericDrafts={numericDrafts}
       modelsReady={models !== null}
       numericInvalid={numericInvalid}
+      compactionReadout={resolveRoleCompactionReadout({
+        roleConfig: config?.roles?.[meta.key],
+        models: configModels,
+        dshCatalog,
+        overrides: compactionOverrides,
+      }).text}
       onUpdateRoleField={updateRoleField}
       onUpdateNumericDraft={updateNumericDraft}
     />
@@ -710,10 +862,36 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           ))}
 
           <div className="easydev-section-head">
+            <span className="easydev-section-title">核心场景自动压缩阈值</span>
+            <span className="easydev-section-hint">按模型（provider/model）推荐并可直接修改</span>
+          </div>
+          <CompactionSection
+            scope="core"
+            rows={coreCompactionRows.filter(row => row.editable)}
+            readOnlyRows={coreCompactionRows.filter(row => !row.editable)}
+            numericDrafts={numericDrafts}
+            numericInvalid={numericInvalid}
+            onDraftChange={updateCompactionDraft}
+            onResetRecommended={resetCompactionOverride}
+          />
+
+          <div className="easydev-section-head">
             <span className="easydev-section-title">辅助角色</span>
             <span className="easydev-section-hint">按需启用的只读支持角色</span>
           </div>
           <div className="easydev-grid">{AUX_ROLES.map(renderRoleCard)}</div>
+          <CompactionSection
+            scope="aux"
+            rows={auxCompactionRows.filter(row => row.editable)}
+            readOnlyRows={auxCompactionRows.filter(row => !row.editable)}
+            sharedRows={sharedCompactionRows}
+            sharedOverrideCount={sharedCompactionOverrideCount}
+            allAgy={auxAllAgy}
+            numericDrafts={numericDrafts}
+            numericInvalid={numericInvalid}
+            onDraftChange={updateCompactionDraft}
+            onResetRecommended={resetCompactionOverride}
+          />
 
           <p className="easydev-footnote">
             Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，stage="standalone"（无 specRef 时可省略）走独立审查模型；传 specRef 时 stage 必填。

@@ -224,3 +224,32 @@ export interface RoleRoutingSummary {
   nextSwitchAt?: number | null
   error?: string
 }
+
+/**
+ * `config/save` → `compactionSync`: outcome of materializing the effective
+ * per-model compaction thresholds into the Host `preset-easydev` declaration.
+ * `policyCount` is the number of `modelPolicies` entries in the preset.
+ * Read-only — never sent back to `config/save`.
+ */
+export interface CompactionSyncResult {
+  status: 'synced' | 'unchanged' | 'skipped' | 'failed'
+  policyCount: number
+  reason?: 'no_config_editor' | 'no_configuration_api' | 'preset_entry_not_found' | 'compaction_plugin_not_found' | 'edit_failed'
+  message?: string
+}
+
+/**
+ * One read-only per-model compaction row (`config/get` / `config/save` →
+ * `compactionSummary`). Read-only — never sent back to `config/save`.
+ */
+export interface CompactionSummaryEntry {
+  provider: string
+  model: string
+  /** Context window in tokens; `null` when the catalog has none. */
+  window: number | null
+  recommendedRatio: number | null
+  thresholdRatio: number
+  thresholdTokens: number | null
+  source: 'override' | 'recommended' | 'fallback'
+  inCatalog: boolean
+}

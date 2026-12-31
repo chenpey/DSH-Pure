@@ -10,6 +10,8 @@ import {
   isActiveNumericDraft,
   isInvalidNumericDraft,
   listInvalidNumericDrafts,
+  compactionDraftKey,
+  parseCompactionDraftKey,
 } from '../client/numeric-drafts.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -1316,7 +1318,7 @@ test('client model routing: auto provider switch, models save payload and routin
   const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
   const routingPanel = readFileSync(join(ROOT, 'client', 'ModelRoutingSettings.tsx'), 'utf8')
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
-  assert.match(settings, /saveConfig\(\{\s*roles: submitted\.roles,\s*workflow: submitted\.workflow,\s*models: submitted\.models \?\? \{\},?\s*\}\)/u)
+  assert.match(settings, /saveConfig\(\{\s*roles: submitted\.roles,\s*workflow: submitted\.workflow,\s*models: submitted\.models \?\? \{\},\s*compaction: submitted\.compaction \?\? \{ modelPolicies: \[\] \},?\s*\}\)/u)
   assert.ok(!/saveConfig\(\{[\s\S]{0,200}routing/u.test(settings), 'config/save must never send the read-only routing summary')
   assert.match(settings, /saved\.roles && saved\.workflow && saved\.models/u)
   assert.match(settings, /validateLogicalModels\(submitted\.models\)/u)
@@ -1961,4 +1963,295 @@ test('RoleCard shows an explicit empty placeholder for a concrete DSH provider w
   // The unauthorized-model warning condition stays gated on !isDshInherit.
   assert.match(roleCard, /!isDshInherit && modelsReady && !dshCurrentRouteAuthorized/u)
   assert.ok(bundle.includes('未选择模型（当前为 inherit/空，请选择具体模型）'))
+})
+
+test('client compaction: draft keys, snapshot, equivalent drafts, scope resolution and readouts', async () => {
+  const helpers = await import('../client/dsh-model-helpers.ts')
+
+  // Draft keys: `<provider>/<model>` keeps model ids that carry `/` intact.
+  assert.equal(
+    compactionDraftKey('magpie', 'opendesign/deepseek-v4.1-flash'),
+    'compaction.magpie/opendesign/deepseek-v4.1-flash',
+  )
+  assert.deepEqual(parseCompactionDraftKey('compaction.magpie/opendesign/deepseek-v4.1-flash'), {
+    provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash',
+  })
+  assert.equal(parseCompactionDraftKey('workflow.maxActiveShards'), null)
+  assert.equal(parseCompactionDraftKey('compaction.magpie/'), null)
+  assert.equal(parseCompactionDraftKey('compaction./model'), null)
+  assert.equal(parseCompactionDraftKey('compaction.9bad/model'), null)
+  assert.deepEqual(numericRuleFor('compaction.magpie/glm-5'), { min: 15, max: 90 })
+  assert.equal(numericRuleFor('compaction.magpie/'), null)
+
+  const cfg = {
+    roles: {},
+    workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2, maxActiveShards: 6 },
+    models: {},
+    compaction: { modelPolicies: [{ provider: 'magpie', model: 'glm-5', thresholdRatio: 0.55 }] },
+  }
+  // Invalid/empty drafts block Save and never count as equivalent.
+  for (const bad of ['', '10', '91', '55.5', 'abc']) {
+    assert.equal(
+      isInvalidNumericDraft({ 'compaction.magpie/glm-5': bad }, 'compaction.magpie/glm-5', cfg),
+      true,
+      `draft ${JSON.stringify(bad)} must be invalid`,
+    )
+  }
+  assert.equal(isInvalidNumericDraft({ 'compaction.magpie/glm-5': '55' }, 'compaction.magpie/glm-5', cfg), false)
+  assert.deepEqual(
+    listInvalidNumericDrafts({ 'compaction.magpie/glm-5': '10', 'compaction.magpie/glm-5.1': '' }, cfg),
+    ['compaction.magpie/glm-5', 'compaction.magpie/glm-5.1'],
+  )
+
+  // Snapshot carries compaction and excludes the read-only host fields.
+  const base = { roles: {}, workflow: {}, models: {}, compaction: { modelPolicies: [] } }
+  assert.notEqual(
+    helpers.snapshotConfig({ ...base, compaction: { modelPolicies: [{ provider: 'magpie', model: 'glm-5', thresholdRatio: 0.55 }] } }),
+    helpers.snapshotConfig(base),
+  )
+  assert.equal(helpers.snapshotConfig({ ...base, compaction: undefined }), helpers.snapshotConfig(base))
+  assert.equal(
+    helpers.snapshotConfig({
+      ...base,
+      routing: { dev: { error: 'x' } },
+      compactionSummary: [{ provider: 'p', model: 'm' }],
+      compactionSync: { status: 'synced', policyCount: 1 },
+    }),
+    helpers.snapshotConfig(base),
+  )
+
+  // Equivalent drafts compare against the committed effective percentage
+  // (host materialization rules: override ?? recommendation on a usable catalog
+  // window, preset fallback otherwise, out-of-catalog override as-is).
+  const catalog = [
+    { provider: 'magpie', model: 'glm-5', modelName: 'GLM 5', contextWindow: 1_000_000 },
+    { provider: 'magpie', model: 'glm-5.1', modelName: 'GLM 5.1', contextWindow: 200_000 },
+    { provider: 'magpie', model: 'small', modelName: 'Small', contextWindow: 32_000 },
+    { provider: 'magpie', model: 'no-window', modelName: 'No Window' },
+  ]
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({
+      'compaction.magpie/glm-5': '55', // equals the override
+      'compaction.magpie/glm-5.1': '68', // equals the recommendation (200K → 0.68)
+      'compaction.magpie/unknown': '68', // unknown model → fallback 0.68
+      'compaction.magpie/small': '40', // no recommendation → fallback 0.68 → kept
+      'compaction.magpie/missing': '',
+    }, cfg, catalog),
+    { 'compaction.magpie/small': '40', 'compaction.magpie/missing': '' },
+  )
+  // A catalog model without a usable window keeps the 68% fallback even when an
+  // override is stored, so only a draft equal to 68% is redundant there.
+  const noWindowCfg = {
+    ...cfg,
+    compaction: { modelPolicies: [{ provider: 'magpie', model: 'no-window', thresholdRatio: 0.5 }] },
+  }
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'compaction.magpie/no-window': '50' }, noWindowCfg, catalog),
+    { 'compaction.magpie/no-window': '50' },
+  )
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'compaction.magpie/no-window': '68' }, noWindowCfg, catalog),
+    {},
+  )
+  // An out-of-catalog override IS materialized, so it is the committed value.
+  const ghostCfg = {
+    ...cfg,
+    compaction: { modelPolicies: [{ provider: 'offline', model: 'ghost', thresholdRatio: 0.5 }] },
+  }
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'compaction.offline/ghost': '50' }, ghostCfg, catalog),
+    {},
+  )
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'compaction.offline/ghost': '68' }, ghostCfg, catalog),
+    { 'compaction.offline/ghost': '68' },
+  )
+  // Without an override the recommendation decides (1M → 40%).
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'compaction.magpie/glm-5': '40' }, { ...cfg, compaction: { modelPolicies: [] } }, catalog),
+    {},
+  )
+  assert.deepEqual(
+    helpers.filterEquivalentDrafts({ 'compaction.magpie/glm-5': '45' }, { ...cfg, compaction: { modelPolicies: [] } }, catalog),
+    { 'compaction.magpie/glm-5': '45' },
+  )
+
+  // Scope resolution: core vs aux, direct / auto / inherit / agy.
+  const roles = {
+    design: { provider: 'magpie', model: 'glm-5', reasoningEffort: 'high' },
+    designReview: { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' },
+    dev: { provider: 'auto', model: 'route-dev', reasoningEffort: 'high' },
+    review: { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' },
+    standaloneReview: { provider: 'magpie', model: 'glm-5', reasoningEffort: 'high' },
+    scout: { provider: 'auto', model: 'route-aux', reasoningEffort: 'high' },
+    research: { provider: 'agy', model: 'gemini-2.5-pro-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 },
+  }
+  const models = {
+    'route-dev': {
+      entries: [
+        { provider: 'magpie', model: 'glm-5' },
+        { provider: 'magpie', model: 'glm-5.1' },
+        { provider: 'agy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 },
+      ],
+    },
+    'route-aux': { entries: [{ provider: 'magpie', model: 'glm-5.1' }] },
+    'route-agy': { entries: [{ provider: 'agy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }] },
+  }
+  const core = helpers.resolveCompactionScopeModels({ scope: 'core', roles, models })
+  assert.equal(core.scope, 'core')
+  assert.equal(core.hasInherit, true)
+  assert.equal(core.hasAgy, true)
+  assert.deepEqual(core.directModels.map(item => `${item.provider}/${item.model}:${item.role}`), [
+    'magpie/glm-5:design',
+    'magpie/glm-5.1:dev',
+  ])
+  const aux = helpers.resolveCompactionScopeModels({ scope: 'aux', roles, models })
+  assert.equal(aux.hasInherit, false)
+  assert.equal(aux.hasAgy, true)
+  assert.deepEqual(aux.directModels.map(item => `${item.provider}/${item.model}:${item.role}`), [
+    'magpie/glm-5.1:scout',
+  ])
+  const allAgyAux = helpers.resolveCompactionScopeModels({
+    scope: 'aux',
+    roles: { scout: { provider: 'agy', model: '' }, research: { provider: 'agy', model: '' } },
+    models,
+  })
+  assert.deepEqual(allAgyAux.directModels, [])
+  assert.equal(allAgyAux.hasAgy, true)
+  assert.equal(allAgyAux.hasInherit, false)
+
+  // Table rows: catalog models + direct models + out-of-catalog overrides.
+  // A stored override on a catalog model without a usable window is NOT
+  // materialized: the row shows the 68% fallback and stays non-editable while
+  // keeping `overrideRatio` for display/removal. An out-of-catalog override is
+  // materialized as-is and is what the row shows.
+  const overrides = [
+    { provider: 'offline', model: 'ghost', thresholdRatio: 0.5 },
+    { provider: 'magpie', model: 'no-window', thresholdRatio: 0.5 },
+    // An editable row's override is materialized, so it wins over the recommendation.
+    { provider: 'magpie', model: 'glm-5', thresholdRatio: 0.55 },
+  ]
+  const coreRows = helpers.buildCompactionRows({ directModels: core.directModels, catalog, overrides, includeCatalog: true })
+  const editable = coreRows.filter(row => row.editable)
+  assert.deepEqual(editable.map(row => `${row.provider}/${row.model}`), ['magpie/glm-5', 'magpie/glm-5.1'])
+  assert.equal(editable[0].recommendedRatio, 0.4)
+  assert.equal(editable[0].overrideRatio, 0.55)
+  assert.equal(editable[0].effectiveRatio, 0.55, 'an editable row uses override ?? recommendation')
+  assert.equal(editable[0].inCatalog, true)
+  assert.ok(editable[0].roles.includes('设计'))
+  assert.equal(editable[1].recommendedRatio, 0.68)
+  const readOnly = coreRows.filter(row => !row.editable)
+  assert.deepEqual(
+    readOnly.map(row => `${row.provider}/${row.model}`),
+    ['magpie/no-window', 'magpie/small', 'offline/ghost'],
+  )
+  assert.equal(readOnly.every(row => row.recommendedRatio === null), true)
+  const rowOf = (rows, provider, model) => rows.find(row => row.provider === provider && row.model === model)
+  const noWindowRow = rowOf(coreRows, 'magpie', 'no-window')
+  assert.equal(noWindowRow.inCatalog, true)
+  assert.equal(noWindowRow.editable, false)
+  assert.equal(noWindowRow.effectiveRatio, 0.68, 'catalog model without a window keeps the 68% fallback')
+  assert.equal(noWindowRow.overrideRatio, 0.5, 'the stored override stays available for display/removal')
+  const smallRow = rowOf(coreRows, 'magpie', 'small')
+  assert.equal(smallRow.inCatalog, true)
+  assert.equal(smallRow.effectiveRatio, 0.68)
+  const ghostRow = rowOf(coreRows, 'offline', 'ghost')
+  assert.equal(ghostRow.inCatalog, false)
+  assert.equal(ghostRow.editable, false)
+  assert.equal(ghostRow.effectiveRatio, 0.5, 'an out-of-catalog override is materialized as the effective value')
+  assert.equal(ghostRow.overrideRatio, 0.5)
+  // Aux rows never pull in the whole catalog: only its own direct models.
+  const auxRows = helpers.buildCompactionRows({ directModels: aux.directModels, catalog, overrides })
+  assert.deepEqual(auxRows.map(row => `${row.provider}/${row.model}`), ['magpie/glm-5.1'])
+
+  // RoleCard readouts.
+  const readout = args => helpers.resolveRoleCompactionReadout({ dshCatalog: catalog, models, ...args })
+  assert.deepEqual(readout({ roleConfig: { provider: 'agy', model: '' } }), { kind: 'agy', text: '自动压缩：由 agy 宿主管理' })
+  assert.deepEqual(readout({ roleConfig: { provider: 'inherit', model: 'inherit' } }), { kind: 'inherit', text: '自动压缩：跟随主会话模型' })
+  assert.deepEqual(readout({ roleConfig: { provider: 'magpie', model: 'glm-5' } }), { kind: 'model', text: '自动压缩：40%（≈ 400K，推荐）' })
+  assert.deepEqual(
+    readout({ roleConfig: { provider: 'magpie', model: 'glm-5' }, overrides: [{ provider: 'magpie', model: 'glm-5', thresholdRatio: 0.55 }] }),
+    { kind: 'model', text: '自动压缩：55%（≈ 550K，已自定义）' },
+  )
+  assert.deepEqual(readout({ roleConfig: { provider: 'magpie', model: 'ghost' } }), { kind: 'model', text: '自动压缩：未知窗口（沿用默认 68%）' })
+  assert.deepEqual(readout({ roleConfig: { provider: 'magpie', model: 'small' } }), { kind: 'model', text: '自动压缩：未知窗口（沿用默认 68%）' })
+  // Catalog model without a usable window: a stored override is not materialized,
+  // so the readout still shows the 68% fallback rather than 「已自定义」.
+  assert.deepEqual(
+    readout({
+      roleConfig: { provider: 'magpie', model: 'no-window' },
+      overrides: [{ provider: 'magpie', model: 'no-window', thresholdRatio: 0.5 }],
+    }),
+    { kind: 'model', text: '自动压缩：未知窗口（沿用默认 68%）' },
+  )
+  // Out-of-catalog override IS materialized → shown as the custom value.
+  assert.deepEqual(
+    readout({
+      roleConfig: { provider: 'offline', model: 'ghost' },
+      overrides: [{ provider: 'offline', model: 'ghost', thresholdRatio: 0.5 }],
+    }),
+    { kind: 'model', text: '自动压缩：50%（已自定义）' },
+  )
+  assert.deepEqual(readout({ roleConfig: { provider: 'auto', model: 'route-single' } }), { kind: 'auto-models', text: '自动压缩：按路由生效模型（0 个 DSH 模型，见下方阈值表）' })
+  assert.deepEqual(
+    readout({ roleConfig: { provider: 'auto', model: 'route-aux' } }),
+    { kind: 'auto-model', text: '自动压缩：68%（≈ 136K，推荐）' },
+  )
+  assert.deepEqual(
+    readout({ roleConfig: { provider: 'auto', model: 'route-dev' } }),
+    { kind: 'auto-models', text: '自动压缩：按路由生效模型（2 个 DSH 模型，见下方阈值表）' },
+  )
+  assert.deepEqual(
+    readout({ roleConfig: { provider: 'auto', model: 'route-agy' } }),
+    { kind: 'auto-agy', text: '自动压缩：由 agy 宿主管理（按模型路由）' },
+  )
+  assert.deepEqual(readout({ roleConfig: undefined }), { kind: 'unknown', text: '' })
+
+  // Source + bundle contracts: both sections render CompactionSection and the
+  // role card carries the dedicated read-only row.
+  const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
+  const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
+  const section = readFileSync(join(ROOT, 'client', 'CompactionSection.tsx'), 'utf8')
+  const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
+  const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
+  assert.match(settings, /import \{ CompactionSection \} from '\.\/CompactionSection\.tsx'/u)
+  assert.match(settings, /<CompactionSection\s+scope="core"/u)
+  assert.match(settings, /<CompactionSection\s+scope="aux"/u)
+  assert.match(settings, /filterEquivalentDrafts\(latestDraftsRef\.current, currentConfig, dshCatalog\)/u)
+  assert.match(settings, /compaction: submitted\.compaction \?\? \{ modelPolicies: \[\] \}/u)
+  assert.ok(!/saveConfig\(\{[\s\S]{0,200}(routing|compactionSummary|compactionSync)/u.test(settings), 'config/save must never send read-only compaction fields')
+  assert.match(roleCard, /compactionReadout && \(\s*\n\s*<p className="easydev-card-compaction">\{compactionReadout\}<\/p>/u)
+  assert.ok(!roleCard.includes("easydev-inline-note easydev-card-compaction"), 'the card readout must not reuse the inline-note class')
+  assert.match(section, /data-compaction-scope=\{scope\}/u)
+  assert.match(section, /data-compaction-row=\{`\$\{row\.provider\}\/\$\{row\.model\}`\}/u)
+  assert.match(section, /aria-label=\{`上下文压缩阈值 \$\{row\.provider\}\/\$\{row\.model\}`\}/u)
+  assert.match(section, /与核心场景共用同一批模型阈值（共 \$\{sharedRows\.length\} 个，已自定义 \$\{sharedOverrideCount\} 个），展开可在此直接修改/u)
+  assert.match(section, /当前辅助角色均使用 Antigravity \(agy\)，上下文压缩由 agy 宿主管理。/u)
+  assert.match(section, /缺少窗口信息或窗口 ≤ 64K，沿用预设默认 68%/u)
+  assert.match(section, /按模型（provider\/model）全局生效，所有使用该模型的角色与主会话共用同一阈值；保存后对新会话生效，进行中的会话保持旧阈值。/u)
+  assert.match(section, /恢复推荐/u)
+  // Read-only rows keep a removal entry and explain why the value is inactive.
+  assert.match(section, /移除覆盖/u)
+  assert.match(section, /不在当前模型目录（恢复上线后按此阈值生效）/u)
+  assert.match(section, /已保存的自定义值未生效/u)
+  assert.match(
+    section,
+    /!row\.editable && row\.overrideRatio !== null && !row\.inCatalog && \([\s\S]{0,120}OUT_OF_CATALOG_NOTE/u,
+  )
+  assert.match(
+    section,
+    /!row\.editable && \(row\.inCatalog \|\| row\.overrideRatio === null\) && \([\s\S]{0,120}NO_WINDOW_NOTE/u,
+  )
+  assert.ok(
+    section.includes("!row.editable && row.inCatalog && row.overrideRatio !== null"),
+    'an inactive stored override on a catalog row must be called out',
+  )
+  for (const [name, text] of [['styles.ts', stylesSource], ['bundle.js', bundle]]) {
+    for (const marker of ['.easydev-compaction {', '.easydev-compaction-row {', '.easydev-compaction-shared {', '.easydev-card > .easydev-card-compaction {']) {
+      assert.ok(text.includes(marker), `${name} must carry ${marker}`)
+    }
+  }
+  for (const marker of ['上下文压缩阈值', '恢复推荐', '移除覆盖', 'easydev-card-compaction', 'easydev-compaction-shared']) {
+    assert.ok(bundle.includes(marker), `generated bundle must carry ${marker}`)
+  }
 })

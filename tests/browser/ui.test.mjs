@@ -76,6 +76,167 @@ test('settings page: load, edit, save via real Settings RPC, and persist across 
   }
 })
 
+test('settings page: per-model compaction thresholds recommend from the window, persist overrides and sync the preset', async () => {
+  const harness = await startHarness()
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const core = page.locator('[data-compaction-scope="core"]')
+      await core.waitFor()
+      const flash200k = core.getByLabel('上下文压缩阈值 deepseek-account/deepseek-flash')
+      const flash1m = core.getByLabel('上下文压缩阈值 magpie/opendesign/deepseek-v4.1-flash-1214')
+      const kimi105m = core.getByLabel('上下文压缩阈值 magpie/opendesign/kimi-k3.2-flash')
+      await flash200k.waitFor()
+
+      // Recommended values are the default effective thresholds, derived from
+      // each model's context window (200K → 68%, 1M → 40%, 1.05M → 38%).
+      assert.equal(await flash200k.inputValue(), '68')
+      assert.equal(await flash1m.inputValue(), '40')
+      assert.equal(await kimi105m.inputValue(), '38')
+      const coreText = await core.innerText()
+      assert.ok(coreText.includes('推荐 68%'), '200K model keeps the 68% fallback recommendation')
+      assert.ok(coreText.includes('推荐 40%'), '1M model recommends 40%')
+      assert.ok(coreText.includes('推荐 38%'), '1.05M model recommends 38%')
+      assert.ok(coreText.includes('≈ 136K tokens'), '200K trigger point')
+      assert.ok(coreText.includes('≈ 400K tokens'), '1M trigger point')
+      assert.ok(coreText.includes('≈ 399K tokens'), '1.05M trigger point')
+      for (const window of ['窗口 200K', '窗口 1M', '窗口 1.05M']) {
+        assert.ok(coreText.includes(window), `row must show ${window}`)
+      }
+      assert.ok(coreText.includes('DeepSeek V4.1 Flash 1214 · magpie/opendesign/deepseek-v4.1-flash-1214'))
+
+      // Aux section folds the core models reached through `inherit` into one
+      // collapsed shared block with the model/override counts.
+      const aux = page.locator('[data-compaction-scope="aux"]')
+      await aux.waitFor()
+      const shared = aux.locator('details.easydev-compaction-shared')
+      await shared.waitFor()
+      assert.equal(await shared.evaluate(el => el.open), false, 'the shared block starts collapsed')
+      assert.ok((await shared.locator('summary').innerText()).includes('共 3 个，已自定义 0 个'))
+
+      // RoleCard read-only readout at the card bottom (default roles inherit).
+      const designCard = page.locator('.easydev-card[data-role="design"]')
+      await designCard.waitFor()
+      assert.equal(await designCard.locator('.easydev-card-compaction').innerText(), '自动压缩：跟随主会话模型')
+
+      // Edit the 1M model to 55% and save.
+      await flash1m.fill('55')
+      await page.getByRole('button', { name: '保存更改' }).click()
+      await page.getByText('压缩阈值已同步至预设（2 条').first().waitFor()
+
+      // Only the explicit override persists in easydev-config…
+      assert.deepEqual(
+        harness.getConfig().compaction.modelPolicies.map(policy => ({ ...policy })),
+        [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }],
+      )
+      // …while the preset declaration carries every effective threshold:
+      // 1M override 55%, 1.05M recommendation 38%, 200K fallback omitted.
+      assert.deepEqual(harness.getPresetModelPolicies(), [
+        { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+        { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+      ])
+      // Siblings inside the compaction group survive the rewrite untouched.
+      const compactionGroup = harness.getPresetDeclaration().plugins.find(entry => entry.id === 'compaction')
+      assert.deepEqual(compactionGroup.config.map(entry => entry.id), ['compaction-basic', 'command-compact', 'tool-result-pruner'])
+      assert.equal(compactionGroup.config[0].config.thresholdRatio, 0.68)
+      assert.equal(harness.getPresetEdits().length, 1)
+
+      // Reload: the override is still 55% while the recommendation stays 40%.
+      await page.reload()
+      await core.getByLabel('上下文压缩阈值 magpie/opendesign/deepseek-v4.1-flash-1214').waitFor()
+      assert.equal(await flash1m.inputValue(), '55')
+      const reloadedText = await core.innerText()
+      assert.ok(reloadedText.includes('已自定义'), 'an overridden row is marked 已自定义')
+      assert.ok(reloadedText.includes('推荐 40%'))
+      assert.ok((await aux.locator('details.easydev-compaction-shared summary').innerText()).includes('共 3 个，已自定义 1 个'))
+
+      // 「恢复推荐」 drops the override and the draft: back to 40% and empty policies.
+      const row1m = core.locator('[data-compaction-row="magpie/opendesign/deepseek-v4.1-flash-1214"]')
+      await row1m.getByRole('button', { name: '恢复推荐' }).click()
+      assert.equal(await flash1m.inputValue(), '40')
+      assert.ok(!(await core.innerText()).includes('已自定义'))
+      await page.getByRole('button', { name: '保存更改' }).click()
+      await page.getByText('压缩阈值已同步至预设（2 条').first().waitFor()
+      assert.deepEqual(harness.getConfig().compaction.modelPolicies, [])
+      assert.deepEqual(harness.getPresetModelPolicies(), [
+        { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+        { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+      ])
+      assert.equal(harness.getPresetEdits().length, 2)
+
+      // Invalid (10 / empty) input blocks Save and flags the field.
+      await flash1m.fill('10')
+      assert.equal(await flash1m.getAttribute('aria-invalid'), 'true')
+      assert.equal(await page.getByRole('button', { name: '保存更改' }).isDisabled(), true)
+      await flash1m.fill('')
+      assert.equal(await page.getByRole('button', { name: '保存更改' }).isDisabled(), true)
+      await flash1m.fill('40')
+      assert.equal(await flash1m.getAttribute('aria-invalid'), 'false')
+
+      // Narrow viewport: the compaction table stacks instead of overflowing.
+      await page.setViewportSize({ width: 480, height: 900 })
+      await core.waitFor()
+      const narrow = await page.evaluate(() => {
+        const section = document.querySelector('[data-compaction-scope="core"]')
+        const sectionRect = section.getBoundingClientRect()
+        const rows = [...section.querySelectorAll('.easydev-compaction-row')]
+        const docs = document.scrollingElement
+        return {
+          documentOverflow: docs.scrollWidth - docs.clientWidth,
+          sectionOverflow: Math.round(sectionRect.right - docs.clientWidth),
+          escapedRows: rows.filter(row => {
+            const rect = row.getBoundingClientRect()
+            return rect.right > sectionRect.right + 1 || rect.left < sectionRect.left - 1
+          }).length,
+        }
+      })
+      assert.ok(narrow.documentOverflow <= 1, `page must not scroll horizontally (overflow ${narrow.documentOverflow}px)`)
+      assert.ok(narrow.sectionOverflow <= 1, `core compaction table must stay in the viewport (right delta ${narrow.sectionOverflow}px)`)
+      assert.equal(narrow.escapedRows, 0, 'no compaction row may escape its section at 480px width')
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('settings page: an out-of-catalog compaction override is read-only and removable', async () => {
+  const harness = await startHarness({
+    initialConfig: {
+      compaction: { modelPolicies: [{ provider: 'offline', model: 'ghost', thresholdRatio: 0.5 }] },
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      const core = page.locator('[data-compaction-scope="core"]')
+      await core.waitFor()
+      await core.getByLabel('上下文压缩阈值 deepseek-account/deepseek-flash').waitFor()
+
+      const row = core.locator('[data-compaction-row="offline/ghost"]')
+      await row.waitFor()
+      const rowText = await row.innerText()
+      assert.ok(rowText.includes('50%'), 'the out-of-catalog override shows its stored value')
+      assert.ok(rowText.includes('不在当前模型目录（恢复上线后按此阈值生效）'))
+      assert.ok(!rowText.includes('沿用预设默认 68%'), 'an out-of-catalog override is materialized, not a 68% fallback')
+      assert.equal(await row.locator('input').count(), 0, 'a read-only row carries no percentage input')
+      assert.deepEqual(harness.getPresetModelPolicies(), [], 'nothing reached the preset before the first save')
+
+      // 「移除覆盖」 drops the stored policy; the row disappears and Save re-syncs.
+      await row.getByRole('button', { name: '移除覆盖' }).click()
+      await core.locator('[data-compaction-row="offline/ghost"]').waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: '保存更改' }).click()
+      await page.getByText('压缩阈值已同步至预设（2 条').first().waitFor()
+      assert.deepEqual(harness.getConfig().compaction.modelPolicies, [])
+      assert.deepEqual(harness.getPresetModelPolicies(), [
+        { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+        { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+      ])
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('model routing: renaming a route keeps input focus and preserves picker state', async () => {
   const harness = await startHarness({
     initialConfig: {

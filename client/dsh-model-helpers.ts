@@ -2,8 +2,15 @@
  * Pure model-catalog, route-encoding, and reasoning-effort helpers for
  * `RoleModelSettings.tsx` and `RoleCard.tsx`.
  */
-import { numericRuleFor, isValidNumericText, isActiveNumericDraft } from './numeric-drafts.js'
+import { numericRuleFor, isValidNumericText, isActiveNumericDraft, parseCompactionDraftKey } from './numeric-drafts.js'
 import { roleLabel } from './role-meta.ts'
+import {
+  DEFAULT_THRESHOLD_RATIO,
+  formatTokenCount,
+  ratioToPercent,
+  recommendThresholdRatio,
+  thresholdTokensFor,
+} from '../plugin/lib/compaction-policy.js'
 
 export const DSH_EFFORTS = ['inherit', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
 export const AGY_EFFORT = 'inherit'
@@ -111,25 +118,86 @@ export function snapshotConfig(config: any): string {
       roles: config?.roles ?? {},
       workflow: config?.workflow ?? {},
       models: config?.models ?? {},
+      // Only the user's explicit compaction overrides are part of the form;
+      // `routing`, `compactionSummary` and `compactionSync` are read-only Host
+      // fields and stay outside the snapshot.
+      compaction: { modelPolicies: compactionOverrides(config) },
     })
   } catch {
     return ''
   }
 }
 
+/** `config.compaction.modelPolicies` of any config-shaped object (`[]` when absent). */
+function compactionOverrides(config: any): any[] {
+  const policies = config?.compaction?.modelPolicies
+  return Array.isArray(policies) ? policies : []
+}
+
+/** One compaction threshold record for `provider`/`model` (`undefined` when absent). */
+function compactionPolicyOf(config: any, provider: string, model: string): any {
+  return compactionOverrides(config).find(policy => policy?.provider === provider && policy?.model === model)
+}
+
+/** The catalog entry of one model (`undefined` when the catalog does not list it). */
+function catalogEntryOf(dshCatalog: any, provider: string, model: string): any {
+  return (Array.isArray(dshCatalog) ? dshCatalog : [])
+    .find((item: any) => item?.provider === provider && item?.model === model)
+}
+
+function contextWindowOfEntry(entry: any): number | null {
+  const window = entry?.contextWindow
+  return typeof window === 'number' && Number.isFinite(window) && window > 0 ? window : null
+}
+
+/** Catalog window of one model (`null` when the catalog has no usable window). */
+function catalogContextWindow(dshCatalog: any, provider: string, model: string): number | null {
+  return contextWindowOfEntry(catalogEntryOf(dshCatalog, provider, model))
+}
+
+/**
+ * Committed effective ratio for one model, mirroring what the host materializes:
+ * a catalog model with a usable window uses `override ?? recommendation`; a
+ * catalog model without one (or with `window <= 64K`) keeps the preset fallback
+ * even when an override is stored; an out-of-catalog explicit override stays
+ * effective (it is materialized as-is).
+ */
+function committedCompactionRatio(config: any, dshCatalog: any, provider: string, model: string): number {
+  const recommended = recommendThresholdRatio(catalogContextWindow(dshCatalog, provider, model))
+  const override = compactionPolicyOf(config, provider, model)?.thresholdRatio
+  const custom = typeof override === 'number' && Number.isFinite(override)
+  if (catalogEntryOf(dshCatalog, provider, model) !== undefined) {
+    if (recommended === null) return DEFAULT_THRESHOLD_RATIO
+    return custom ? override : recommended
+  }
+  return custom ? override : (recommended ?? DEFAULT_THRESHOLD_RATIO)
+}
+
 /**
  * Drop valid numeric drafts whose numeric value already equals the current
  * config field (e.g. `"02"` committed as 2). Invalid, non-equivalent, or
- * inactive drafts are kept.
+ * inactive drafts are kept. Compaction drafts compare against the committed
+ * effective percentage of that model, with the same rules the host materializes
+ * (`committedCompactionRatio`).
  */
 export function filterEquivalentDrafts(
   drafts: Record<string, string> | null | undefined,
   config: any,
+  dshCatalog?: any,
 ): Record<string, string> {
   const next: Record<string, string> = {}
   for (const [key, raw] of Object.entries(drafts ?? {})) {
     const rule = numericRuleFor(key)
     if (!rule || !isActiveNumericDraft(key, config)) continue
+    const compactionKey = parseCompactionDraftKey(key)
+    if (compactionKey) {
+      if (isValidNumericText(raw, rule)) {
+        const effective = committedCompactionRatio(config, dshCatalog, compactionKey.provider, compactionKey.model)
+        if (Number(raw) === ratioToPercent(effective)) continue
+      }
+      next[key] = raw
+      continue
+    }
     const timeoutMatch = /^roles\.([A-Za-z0-9]+)\.totalTimeoutSec$/u.exec(key)
     const value = key === 'workflow.defaultDesignRounds'
       ? config?.workflow?.defaultDesignRounds
@@ -463,4 +531,320 @@ export function autoRoleModelErrors(roles: any, models: any): RoutingIssue[] {
     }
   }
   return issues
+}
+
+// --- Contextual compaction thresholds (per provider/model) -------------------
+
+/** Role profiles shown in the 核心场景 area. */
+export const COMPACTION_CORE_ROLES = ['design', 'designReview', 'dev', 'review', 'standaloneReview'] as const
+/** Role profiles shown in the 辅助角色 area. */
+export const COMPACTION_AUX_ROLES = ['scout', 'research'] as const
+
+export interface CompactionDirectModel {
+  provider: string
+  model: string
+  role: string
+  roleLabel: string
+}
+
+export interface CompactionScopeResolution {
+  scope: 'core' | 'aux'
+  /** Concrete DSH models the scope's roles dispatch to (direct or via `auto` routes). */
+  directModels: CompactionDirectModel[]
+  /** At least one role uses `agy` (its compaction is owned by the agy host). */
+  hasAgy: boolean
+  /** At least one role follows the parent session model (`inherit`). */
+  hasInherit: boolean
+}
+
+/**
+ * Resolve which concrete DSH models one settings area (`core` = 核心场景,
+ * `aux` = 辅助角色) dispatches to, so the compaction tables can show the models
+ * those roles actually hit:
+ *  - a concrete DSH provider/model joins `directModels`;
+ *  - `auto` resolves the logical route's entries (`config.models[role.model]`):
+ *    DSH entries join `directModels`, `agy` entries set `hasAgy`;
+ *  - `inherit` sets `hasInherit`; `agy` sets `hasAgy`.
+ */
+export function resolveCompactionScopeModels({
+  scope,
+  roles,
+  models,
+}: {
+  scope: 'core' | 'aux'
+  roles: any
+  models?: any
+}): CompactionScopeResolution {
+  const roleKeys: readonly string[] = scope === 'aux' ? COMPACTION_AUX_ROLES : COMPACTION_CORE_ROLES
+  const directModels: CompactionDirectModel[] = []
+  const seen = new Set<string>()
+  let hasAgy = false
+  let hasInherit = false
+  const pushDirect = (provider: string, model: string, role: string) => {
+    if (!provider || !model) return
+    const key = `${provider}\0${model}`
+    if (seen.has(key)) return
+    seen.add(key)
+    directModels.push({ provider, model, role, roleLabel: roleLabel(role) })
+  }
+  for (const role of roleKeys) {
+    const rc = roles?.[role]
+    if (!rc) continue
+    const provider = String(rc.provider ?? 'inherit')
+    if (provider === 'agy') {
+      hasAgy = true
+      continue
+    }
+    if (provider === 'inherit') {
+      hasInherit = true
+      continue
+    }
+    if (provider === 'auto') {
+      const route = typeof rc.model === 'string' && models && typeof models === 'object' ? models[rc.model] : undefined
+      for (const entry of Array.isArray(route?.entries) ? route.entries : []) {
+        const entryProvider = String(entry?.provider ?? '')
+        const entryModel = String(entry?.model ?? '')
+        if (entryProvider === 'agy') {
+          hasAgy = true
+          continue
+        }
+        if (!entryProvider || !entryModel || entryProvider === 'inherit' || entryProvider === 'auto' || entryModel === 'inherit') continue
+        pushDirect(entryProvider, entryModel, role)
+      }
+      continue
+    }
+    const model = String(rc.model ?? '')
+    if (model === '' || model === 'inherit') {
+      // A concrete provider without a picked model still follows the main session.
+      hasInherit = true
+      continue
+    }
+    pushDirect(provider, model, role)
+  }
+  return { scope, directModels, hasAgy, hasInherit }
+}
+
+export interface CompactionRow {
+  provider: string
+  model: string
+  modelName: string
+  /** Context window in tokens, `null` when the catalog has no usable window. */
+  window: number | null
+  recommendedRatio: number | null
+  overrideRatio: number | null
+  /**
+   * Committed effective ratio, following the host materialization rules:
+   * catalog model with a usable window → `override ?? recommendation`;
+   * catalog model without one → preset fallback (68%, a stored override is not
+   * materialized); out-of-catalog override → the override itself.
+   */
+  effectiveRatio: number
+  /** `window > 65536`: the row carries an editable percentage input. */
+  editable: boolean
+  /** The model is listed in the live DSH catalog (otherwise catalog-less). */
+  inCatalog: boolean
+  /** Labels of the roles that dispatch to this model directly. */
+  roles: string[]
+}
+
+/**
+ * Build the compaction table rows for one scope.
+ *  - `includeCatalog` (核心场景): every catalog model joins the table, because
+ *    the main session and `inherit` roles can run any of them;
+ *  - `directModels` (both scopes) add the scope's concrete models even when the
+ *    catalog does not list them;
+ *  - explicit overrides annotate matching rows everywhere, and with
+ *    `includeCatalog` also add out-of-catalog models so the core table still
+ *    shows/removes an offline provider's override.
+ * Rows with `window <= 65536` or without a window are not editable
+ * (`editable: false`); editable rows sort first, then by provider/model.
+ */
+export function buildCompactionRows({
+  directModels = [],
+  catalog = [],
+  overrides = [],
+  includeCatalog = false,
+}: {
+  directModels?: CompactionDirectModel[]
+  catalog?: any[]
+  overrides?: any[]
+  includeCatalog?: boolean
+} = {}): CompactionRow[] {
+  const rows = new Map<string, { provider: string; model: string; modelName: string; window: number | null; overrideRatio: number | null; inCatalog: boolean; roles: string[] }>()
+  const ensure = (provider: string, model: string, modelName?: string) => {
+    const key = `${provider}\0${model}`
+    let row = rows.get(key)
+    if (!row) {
+      const catalogEntry = catalogEntryOf(catalog, provider, model)
+      row = {
+        provider,
+        model,
+        modelName: String(modelName ?? catalogEntry?.modelName ?? model) || model,
+        window: contextWindowOfEntry(catalogEntry),
+        overrideRatio: null,
+        // Catalog membership (not merely "has a window") decides whether a
+        // stored override can be effective: catalog models without a usable
+        // window materialize nothing.
+        inCatalog: catalogEntry !== undefined,
+        roles: [],
+      }
+      rows.set(key, row)
+    }
+    return row
+  }
+  if (includeCatalog) {
+    for (const entry of Array.isArray(catalog) ? catalog : []) {
+      const provider = String(entry?.provider ?? '')
+      const model = String(entry?.model ?? '')
+      if (!provider || !model || provider === 'agy' || provider === 'inherit' || provider === 'auto' || model === 'inherit') continue
+      ensure(provider, model, entry?.modelName)
+    }
+  }
+  for (const direct of Array.isArray(directModels) ? directModels : []) {
+    const provider = String(direct?.provider ?? '')
+    const model = String(direct?.model ?? '')
+    if (!provider || !model) continue
+    const row = ensure(provider, model)
+    const label = String(direct?.roleLabel ?? direct?.role ?? '')
+    if (label && !row.roles.includes(label)) row.roles.push(label)
+  }
+  for (const policy of Array.isArray(overrides) ? overrides : []) {
+    const provider = String(policy?.provider ?? '')
+    const model = String(policy?.model ?? '')
+    const ratio = policy?.thresholdRatio
+    if (!provider || !model || typeof ratio !== 'number' || !Number.isFinite(ratio)) continue
+    const key = `${provider}\0${model}`
+    if (!rows.has(key)) {
+      // Out-of-catalog overrides only join the core table (which owns the
+      // 目录外显式覆盖 rows); the aux table shows just its own models.
+      if (!includeCatalog) continue
+      ensure(provider, model)
+    }
+    ensure(provider, model).overrideRatio = ratio
+  }
+  const list: CompactionRow[] = [...rows.values()].map(row => {
+    const recommendedRatio = recommendThresholdRatio(row.window)
+    const editable = recommendedRatio !== null
+    // Catalog models: a usable window materializes `override ?? recommendation`,
+    // without one nothing is materialized and the preset fallback applies (a
+    // stored override stays inactive). An out-of-catalog override is materialized
+    // as the effective value.
+    const effectiveRatio = row.inCatalog
+      ? (recommendedRatio === null
+        ? DEFAULT_THRESHOLD_RATIO
+        : (row.overrideRatio ?? recommendedRatio))
+      : (row.overrideRatio ?? recommendedRatio ?? DEFAULT_THRESHOLD_RATIO)
+    return {
+      provider: row.provider,
+      model: row.model,
+      modelName: row.modelName,
+      window: row.window,
+      recommendedRatio,
+      overrideRatio: row.overrideRatio,
+      effectiveRatio,
+      editable,
+      inCatalog: row.inCatalog,
+      roles: row.roles,
+    }
+  })
+  return list.sort((a, b) => {
+    if (a.editable !== b.editable) return a.editable ? -1 : 1
+    if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1
+    if (a.model !== b.model) return a.model < b.model ? -1 : 1
+    return 0
+  })
+}
+
+/**
+ * `ratio%（≈ 400K，推荐/已自定义）`, or `未知窗口（沿用默认 68%）` without a
+ * usable window. Catalog models without a usable window materialize nothing, so
+ * a stored override never shows as effective there; only an out-of-catalog
+ * override reads `X%（已自定义）`.
+ */
+function compactionModelReadout(provider: string, model: string, dshCatalog: any, overrides: any[]): string {
+  const inCatalog = catalogEntryOf(dshCatalog, provider, model) !== undefined
+  const window = catalogContextWindow(dshCatalog, provider, model)
+  const recommended = recommendThresholdRatio(window)
+  const override = (Array.isArray(overrides) ? overrides : [])
+    .find((policy: any) => policy?.provider === provider && policy?.model === model)?.thresholdRatio
+  const custom = typeof override === 'number' && Number.isFinite(override)
+  if (inCatalog) {
+    if (recommended === null) return '未知窗口（沿用默认 68%）'
+    const effective = custom ? override : recommended
+    const percent = ratioToPercent(effective)
+    const suffix = custom ? '已自定义' : '推荐'
+    const tokens = thresholdTokensFor(window, effective)
+    return tokens === null
+      ? `${percent}%（${suffix}）`
+      : `${percent}%（≈ ${formatTokenCount(tokens)}，${suffix}）`
+  }
+  if (!custom) return '未知窗口（沿用默认 68%）'
+  return `${ratioToPercent(override)}%（已自定义）`
+}
+
+export interface RoleCompactionReadout {
+  kind: 'agy' | 'inherit' | 'auto-agy' | 'auto-model' | 'auto-models' | 'model' | 'unknown'
+  /** Full display line for the card footer (`''` for a missing role config). */
+  text: string
+}
+
+/**
+ * Read-only compaction readout for one role card (`.easydev-card-compaction`):
+ *  - `agy`: `自动压缩：由 agy 宿主管理`
+ *  - `inherit`: `自动压缩：跟随主会话模型`
+ *  - `auto`: all-agy routes say `由 agy 宿主管理（按模型路由）`; a single DSH
+ *    route entry shows that model's ratio; several DSH entries point at the
+ *    threshold table below (`按路由生效模型（N 个 DSH 模型，见下方阈值表）`);
+ *  - concrete DSH model: `自动压缩：40%（≈ 400K，推荐）` / `…已自定义` /
+ *    `自动压缩：未知窗口（沿用默认 68%）`.
+ */
+export function resolveRoleCompactionReadout({
+  roleConfig,
+  models,
+  dshCatalog = [],
+  overrides = [],
+}: {
+  roleConfig: any
+  models?: any
+  dshCatalog?: any[]
+  overrides?: any[]
+}): RoleCompactionReadout {
+  if (!roleConfig) return { kind: 'unknown', text: '' }
+  const provider = String(roleConfig.provider ?? 'inherit')
+  if (provider === 'agy') return { kind: 'agy', text: '自动压缩：由 agy 宿主管理' }
+  if (provider === 'inherit') return { kind: 'inherit', text: '自动压缩：跟随主会话模型' }
+  if (provider === 'auto') {
+    const route = typeof roleConfig.model === 'string' && models && typeof models === 'object'
+      ? models[roleConfig.model]
+      : undefined
+    const entries = Array.isArray(route?.entries) ? route.entries : []
+    const dshEntries = entries.filter((entry: any) => {
+      const entryProvider = String(entry?.provider ?? '')
+      const entryModel = String(entry?.model ?? '')
+      return Boolean(entryProvider) && Boolean(entryModel)
+        && entryProvider !== 'agy' && entryProvider !== 'inherit' && entryProvider !== 'auto'
+        && entryModel !== 'inherit'
+    })
+    const hasAgy = entries.some((entry: any) => String(entry?.provider ?? '') === 'agy')
+    if (dshEntries.length === 0 && hasAgy) {
+      return { kind: 'auto-agy', text: '自动压缩：由 agy 宿主管理（按模型路由）' }
+    }
+    if (dshEntries.length === 1) {
+      const only = dshEntries[0]
+      return {
+        kind: 'auto-model',
+        text: `自动压缩：${compactionModelReadout(String(only.provider), String(only.model), dshCatalog, overrides)}`,
+      }
+    }
+    return {
+      kind: 'auto-models',
+      text: `自动压缩：按路由生效模型（${dshEntries.length} 个 DSH 模型，见下方阈值表）`,
+    }
+  }
+  const model = String(roleConfig.model ?? '')
+  if (model === '' || model === 'inherit') return { kind: 'inherit', text: '自动压缩：跟随主会话模型' }
+  return {
+    kind: 'model',
+    text: `自动压缩：${compactionModelReadout(provider, model, dshCatalog, overrides)}`,
+  }
 }

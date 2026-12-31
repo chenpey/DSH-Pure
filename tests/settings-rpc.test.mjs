@@ -7,6 +7,7 @@ import {
   apply as applySettingsRpc,
 } from '../plugin/settings-rpc.js'
 import { normalizeEasyDevConfig } from '../plugin/config.js'
+import { createModelCatalog, extractContextWindow } from '../plugin/lib/model-catalog.js'
 import { listAgyFeeds, registerAgyFeed } from '../plugin/lib/agy-feeds.js'
 import { registerTodoFeed } from '../plugin/lib/todo-feeds.js'
 
@@ -853,4 +854,293 @@ test('agy/list leaves history rows without blockedQuestions untouched and reads 
     assert.equal(Object.hasOwn(row, 'decisionResolution'), false)
   }
   assert.equal(todoReads, 0, 'normal polling without blockedQuestions must stay free of todo storage reads')
+})
+
+const agyOffline = async () => ({ available: false, models: [], error: 'agy not installed' })
+
+test('models/list exposes each DSH catalog model contextWindow (catalog + llm resolveModelInfo fill)', async () => {
+  assert.equal(extractContextWindow({ contextWindow: 1_000_000.9 }), 1_000_000)
+  assert.equal(extractContextWindow({ context: { contextWindow: 200_000 } }), 200_000)
+  assert.equal(extractContextWindow({ contextWindow: 0 }), undefined)
+  assert.equal(extractContextWindow({ contextWindow: -5 }), undefined)
+  assert.equal(extractContextWindow({ contextWindow: Number.NaN }), undefined)
+  assert.equal(extractContextWindow({ contextWindow: '1000000' }), undefined)
+  assert.equal(extractContextWindow(null), undefined)
+
+  const warnings = []
+  const resolveCalls = []
+  const services = new Map([
+    ['modelController', {
+      catalog: async () => ({
+        groups: [
+          { id: 'deepseek-account', name: 'DeepSeek 官方', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 200_001.7 }] },
+          { id: 'magpie', name: 'Magpie', models: [{ id: 'opendesign/kimi-k3.2-flash', name: 'Kimi K3.2' }, { id: 'broken', name: 'Broken' }] },
+        ],
+      }),
+    }],
+    // Only `resolveModelInfo` is available on this host: the modelController
+    // path fills the missing windows one model at a time.
+    ['llm', {
+      async resolveModelInfo(provider, model) {
+        resolveCalls.push(`${provider}/${model}`)
+        if (model === 'broken') throw new Error('model info unavailable')
+        return { context: { contextWindow: 1_050_000 } }
+      },
+    }],
+  ])
+  const ctx = { get: key => services.get(key), logger: { warn: message => warnings.push(message) } }
+  const catalog = createModelCatalog(ctx, { listAgyModels: agyOffline })
+  const handler = createSettingsRpcHandler({ ...catalog })
+  const listed = await handler('models/list', {}, new AbortController().signal, ownerPeer)
+  assert.equal(listed.ok, true)
+  const windows = Object.fromEntries(
+    listed.value.dshCatalog.map(entry => [`${entry.provider}/${entry.model}`, entry.contextWindow ?? null]),
+  )
+  assert.deepEqual(windows, {
+    'deepseek-account/deepseek-flash': 200_001,
+    'magpie/opendesign/kimi-k3.2-flash': 1_050_000,
+    'magpie/broken': null,
+  })
+  assert.deepEqual(resolveCalls, ['magpie/opendesign/kimi-k3.2-flash', 'magpie/broken'], 'catalog windows are not re-resolved')
+  assert.equal(
+    Object.hasOwn(listed.value.dshCatalog.find(entry => entry.model === 'broken'), 'contextWindow'),
+    false,
+    'a failing resolveModelInfo omits the key instead of failing the catalog',
+  )
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /failed to resolve context window for "magpie\/broken"/u)
+
+  // Without a modelController, the llm registry path carries resolved.context.
+  const llmServices = new Map([
+    ['llm', {
+      listProviders: async () => [{ id: 'magpie', name: 'Magpie' }],
+      listModels: async () => [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash' }],
+      resolveModelInfo: async () => ({ name: 'DeepSeek V4.1 Flash', context: { contextWindow: 1_000_000.4 } }),
+    }],
+  ])
+  const llmCatalog = createModelCatalog({ get: key => llmServices.get(key) }, { listAgyModels: agyOffline })
+  const llmListed = await llmCatalog.listModels()
+  assert.equal(llmListed.dshCatalogSource, 'llm')
+  assert.equal(llmListed.dshCatalog[0].contextWindow, 1_000_000)
+
+  // Legacy modelCatalog fallback: the entry's own contextWindow is preserved.
+  const legacyCatalog = createModelCatalog({
+    get: key => (key === 'modelCatalog'
+      ? { list: async () => [{ provider: 'deepseek-account', model: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 200_000 }] }
+      : undefined),
+  }, { listAgyModels: agyOffline })
+  const legacyListed = await legacyCatalog.listModels()
+  assert.equal(legacyListed.dshCatalogSource, 'catalog_fallback')
+  assert.equal(legacyListed.dshCatalog[0].contextWindow, 200_000)
+})
+
+test('config/get returns compactionSummary and config/save syncs modelPolicies into preset-easydev', async () => {
+  const inherited = {
+    id: 'easydev',
+    plugins: [{
+      id: 'compaction',
+      name: 'cordis:group',
+      group: true,
+      config: [
+        { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: 0.68 } },
+        { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+      ],
+    }],
+  }
+  const preset = { declaration: inherited, edits: [] }
+  const presetEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: preset.declaration } }, inherited }],
+    edit: async (_entry, change) => {
+      const next = change(preset.declaration, inherited)
+      preset.edits.push(next)
+      preset.declaration = next
+      return next
+    },
+  }
+  let config = normalizeEasyDevConfig({})
+  const catalogReads = []
+  const services = new Map([
+    ['easydevConfig', {
+      get: () => config,
+      async updateWithMeta(next) {
+        config = normalizeEasyDevConfig(next)
+        return { config, persisted: true }
+      },
+    }],
+    ['modelController', {
+      catalog: async () => {
+        catalogReads.push('catalog')
+        return {
+          groups: [
+            { id: 'deepseek-account', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 200_000 }] },
+            { id: 'magpie', models: [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash', contextWindow: 1_000_000 }] },
+          ],
+        }
+      },
+    }],
+    ['configEditor', presetEditor],
+  ])
+  const ctx = { get: key => services.get(key), logger: { warn() {} } }
+  const catalog = createModelCatalog(ctx, { listAgyModels: agyOffline })
+  const handler = createSettingsRpcHandler({ ...catalog })
+
+  const got = await handler('config/get', {}, new AbortController().signal, ownerPeer)
+  assert.equal(got.ok, true)
+  assert.deepEqual(got.value.compaction.modelPolicies, [])
+  assert.deepEqual(got.value.compactionSummary, [
+    {
+      provider: 'deepseek-account', model: 'deepseek-flash', window: 200_000,
+      recommendedRatio: 0.68, thresholdRatio: 0.68, thresholdTokens: 136_000,
+      source: 'recommended', inCatalog: true,
+    },
+    {
+      provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', window: 1_000_000,
+      recommendedRatio: 0.4, thresholdRatio: 0.4, thresholdTokens: 400_000,
+      source: 'recommended', inCatalog: true,
+    },
+  ])
+  const { routing: _routing, compactionSummary: _summary, ...roundTrippable } = got.value
+  assert.equal(catalogReads.length, 1, 'config/get reads the catalog once for compactionSummary')
+
+  // Save an explicit override for the 1M model: the 200K model keeps the 0.68
+  // fallback (not materialized), the override reaches the preset declaration.
+  const next = {
+    ...roundTrippable,
+    compaction: { modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }] },
+  }
+  catalogReads.length = 0
+  const saved = await handler('config/save', { config: next }, new AbortController().signal, ownerPeer)
+  assert.equal(saved.ok, true)
+  // One catalog read serves both the preset sync and the read-only summary
+  // (`saveConfig(config, { includeCompactionSummary: true })`).
+  assert.equal(catalogReads.length, 1, 'config/save must read the model catalog exactly once')
+  assert.equal(saved.value.persisted, true)
+  assert.deepEqual(saved.value.compaction.modelPolicies.map(policy => ({ ...policy })), [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+  ])
+  assert.deepEqual(saved.value.compactionSync, { status: 'synced', policyCount: 1 })
+  assert.equal(preset.edits.length, 1)
+  const group = preset.declaration.plugins[0]
+  assert.deepEqual(group.config[0].config, {
+    thresholdRatio: 0.68,
+    modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }],
+  })
+  assert.equal(group.config[1].id, 'command-compact', 'sibling compaction plugins stay untouched')
+  assert.deepEqual(
+    saved.value.compactionSummary.map(row => `${row.model}=${row.thresholdRatio}:${row.source}`),
+    ['deepseek-flash=0.68:recommended', 'opendesign/deepseek-v4.1-flash-1214=0.55:override'],
+  )
+
+  // A second identical save is `unchanged` and does not touch the preset again.
+  // The client strips every read-only/response-only field before saving back.
+  const {
+    routing: _r2, persisted: _p2, compactionSummary: _s2, compactionSync: _c2, ...savedRound
+  } = saved.value
+  const again = await handler('config/save', { config: savedRound }, new AbortController().signal, ownerPeer)
+  assert.equal(again.ok, true)
+  assert.deepEqual(again.value.compactionSync, { status: 'unchanged', policyCount: 1 })
+  assert.equal(preset.edits.length, 1)
+
+  // Read-only host fields sent back inside `config` are rejected as unknown keys.
+  for (const key of ['routing', 'compactionSummary', 'compactionSync']) {
+    const rejected = await handler(
+      'config/save',
+      { config: { ...savedRound, [key]: key === 'compactionSync' ? { status: 'synced', policyCount: 1 } : [] } },
+      new AbortController().signal,
+      ownerPeer,
+    )
+    assert.equal(rejected.ok, false, `config/save must reject ${key}`)
+    assert.equal(rejected.error.code, 'easydev/request-failed')
+    assert.match(rejected.error.message, new RegExp(`unknown top-level field "${key}"`, 'u'))
+  }
+
+  // Without a configEditor the config still persists; the sync is reported as
+  // `skipped` instead of failing the save.
+  const noEditorServices = new Map([
+    ['easydevConfig', {
+      get: () => config,
+      async updateWithMeta(nextConfig) {
+        config = normalizeEasyDevConfig(nextConfig)
+        return { config, persisted: true }
+      },
+    }],
+    ['modelController', services.get('modelController')],
+  ])
+  const noEditorCatalog = createModelCatalog({ get: key => noEditorServices.get(key), logger: { warn() {} } }, { listAgyModels: agyOffline })
+  const noEditorHandler = createSettingsRpcHandler({ ...noEditorCatalog })
+  const skippedSave = await noEditorHandler('config/save', { config: savedRound }, new AbortController().signal, ownerPeer)
+  assert.equal(skippedSave.ok, true)
+  assert.equal(skippedSave.value.persisted, true)
+  assert.equal(skippedSave.value.compactionSync.status, 'skipped')
+  assert.equal(skippedSave.value.compactionSync.reason, 'no_config_editor')
+  assert.equal(Object.hasOwn(skippedSave.value, 'compactionSummary'), true, 'the summary is always attached by the settings RPC')
+})
+
+test('config/save attaches compactionSummary via getCompactionSummary when a service fake ignores the options argument', async () => {
+  const summaryCalls = []
+  let savedConfig = null
+  const summary = [
+    {
+      provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', window: 1_000_000,
+      recommendedRatio: 0.4, thresholdRatio: 0.4, thresholdTokens: 400_000,
+      source: 'recommended', inCatalog: true,
+    },
+  ]
+  // A single-argument `saveConfig` (an older/simple fake or embedder) never
+  // returns `compactionSummary`: the handler falls back to `getCompactionSummary`.
+  const legacyService = {
+    getConfig: () => normalizeEasyDevConfig({}),
+    async saveConfig(config) {
+      savedConfig = normalizeEasyDevConfig(config)
+      return { ...savedConfig, routing: {}, persisted: true }
+    },
+    async getCompactionSummary(config) {
+      summaryCalls.push(config)
+      return summary
+    },
+  }
+  const handler = createSettingsRpcHandler(legacyService)
+  const saved = await handler('config/save', { config: { roles: {}, workflow: {}, models: {} } }, new AbortController().signal, ownerPeer)
+  assert.equal(saved.ok, true)
+  assert.equal(saved.value.persisted, true)
+  assert.deepEqual(saved.value.compactionSummary, summary)
+  assert.equal(summaryCalls.length, 1, 'the fallback summary is fetched exactly once')
+  const { compactionSummary: _attached, ...savedBase } = saved.value
+  assert.deepEqual(summaryCalls[0], savedBase, 'the summary is computed from the saved response')
+
+  // A service that returns the summary itself is not asked a second time.
+  const directSummaryCalls = []
+  const modernService = {
+    getConfig: () => normalizeEasyDevConfig({}),
+    async saveConfig(config, options = {}) {
+      const base = { ...normalizeEasyDevConfig(config), routing: {}, persisted: true, compactionSync: { status: 'unchanged', policyCount: 1 } }
+      return options.includeCompactionSummary === true ? { ...base, compactionSummary: summary } : base
+    },
+    async getCompactionSummary() {
+      directSummaryCalls.push('getCompactionSummary')
+      return summary
+    },
+  }
+  const modernHandler = createSettingsRpcHandler(modernService)
+  const modernSaved = await modernHandler('config/save', { config: { roles: {}, workflow: {}, models: {} } }, new AbortController().signal, ownerPeer)
+  assert.equal(modernSaved.ok, true)
+  assert.deepEqual(modernSaved.value.compactionSummary, summary)
+  assert.equal(directSummaryCalls.length, 0, 'an inline summary needs no extra catalog read')
+
+  // Without any summary support the response stays exactly as the service made it.
+  const plainService = {
+    getConfig: () => normalizeEasyDevConfig({}),
+    async saveConfig(config) {
+      return { ...normalizeEasyDevConfig(config), routing: {}, persisted: true }
+    },
+  }
+  const plainSaved = await createSettingsRpcHandler(plainService)(
+    'config/save',
+    { config: { roles: {}, workflow: {}, models: {} } },
+    new AbortController().signal,
+    ownerPeer,
+  )
+  assert.equal(plainSaved.ok, true)
+  assert.equal(Object.hasOwn(plainSaved.value, 'compactionSummary'), false)
+  assert.equal(savedConfig.compaction.modelPolicies.length, 0)
 })

@@ -12,6 +12,8 @@ import { dirname, join } from 'node:path'
 import { promisify } from 'node:util'
 import { normalizeEasyDevConfig } from '../config.js'
 import { getService } from '../ctx-service.js'
+import { buildCompactionSummary } from './compaction-policy.js'
+import { syncPresetCompactionPolicies } from './compaction-sync.js'
 import { buildRoutingSummary } from './model-router.js'
 import { resolveDshHome, writeFileAtomic } from './shared.js'
 
@@ -140,6 +142,17 @@ async function defaultListAgyModels({ agyBin = 'agy', timeoutMs = 5000 } = {}) {
   }
 }
 
+/**
+ * Context window of one catalog/provider model record: `contextWindow` or
+ * `context.contextWindow`, floored to a whole token count. Non-finite or
+ * non-positive values are `undefined` (the caller omits the key).
+ */
+export function extractContextWindow(raw) {
+  const value = raw?.contextWindow ?? raw?.context?.contextWindow
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return undefined
+  return Math.floor(value)
+}
+
 function normalizeDshCatalogEntry(raw) {
   if (!raw || typeof raw !== 'object') return null
   const provider = String(raw.provider ?? '')
@@ -154,6 +167,8 @@ function normalizeDshCatalogEntry(raw) {
       .filter(effort => effort.id.length > 0 && effort.id.toLowerCase() !== 'off')
     : []
   const entry = { provider, providerName, model, modelName }
+  const contextWindow = extractContextWindow(raw)
+  if (contextWindow !== undefined) entry.contextWindow = contextWindow
   if (efforts.length > 0) entry.reasoningEfforts = efforts
   // `off` is retired in EasyDev (DSH subagent roles default to `high`); never
   // surface it as a default hint either.
@@ -189,6 +204,10 @@ function normalizeDshCatalog(result) {
           model: model?.id ?? model?.model ?? '',
           modelName: model?.name ?? model?.modelName ?? model?.label ?? model?.id ?? '',
           reasoning: model?.reasoning,
+          // `modelController.catalog()` does not always carry a window: keep
+          // both shapes so `extractContextWindow` can read either one.
+          contextWindow: model?.contextWindow,
+          context: model?.context,
         })
       }
     }
@@ -381,17 +400,37 @@ export function createModelCatalog(ctx, internals = {}) {
   // Same model catalog the official Plugins → 子智能体 settings page uses:
   // `modelController.catalog()` builds provider groups (display names and live
   // reasoning efforts) from the Host LLM registry. Fall back to the `llm`
-  // registry itself and then to the legacy `modelCatalog` shim.
+  // registry itself and then to the legacy `modelCatalog` shim. Each entry also
+  // carries `contextWindow` when the host can resolve it, which drives the
+  // per-model compaction recommendation in the settings card.
   const getDshModelCatalog = async () => {
+    const llm = getService(ctx, 'llm')
+    const resolveModelInfo = llm && typeof llm.resolveModelInfo === 'function' ? llm.resolveModelInfo.bind(llm) : null
+    // Fill missing windows one model at a time: a single failing resolve must
+    // not hide the others (the key is simply omitted for that model).
+    const fillContextWindows = async entries => {
+      if (!resolveModelInfo) return entries
+      for (const entry of entries) {
+        if (!entry || entry.contextWindow !== undefined) continue
+        try {
+          const resolved = await resolveModelInfo(entry.provider, entry.model)
+          const contextWindow = extractContextWindow(resolved)
+          if (contextWindow !== undefined) entry.contextWindow = contextWindow
+        } catch (error) {
+          ctx.logger?.warn?.(`easydev service: failed to resolve context window for "${entry.provider}/${entry.model}": ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      return entries
+    }
     const controller = getService(ctx, 'modelController')
     if (controller && typeof controller.catalog === 'function') {
       try {
-        return { models: normalizeDshCatalog(await controller.catalog()), source: 'modelController' }
+        const models = normalizeDshCatalog(await controller.catalog())
+        return { models: await fillContextWindows(models), source: 'modelController' }
       } catch (error) {
         ctx.logger?.warn?.(`easydev service: failed to read modelController catalog: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
-    const llm = getService(ctx, 'llm')
     if (llm && typeof llm.listProviders === 'function' && typeof llm.listModels === 'function') {
       try {
         const models = []
@@ -412,9 +451,9 @@ export function createModelCatalog(ctx, internals = {}) {
             const modelId = String(model?.id ?? '')
             if (!modelId) continue
             let resolved
-            if (typeof llm.resolveModelInfo === 'function') {
+            if (resolveModelInfo) {
               try {
-                resolved = await llm.resolveModelInfo(providerId, modelId)
+                resolved = await resolveModelInfo(providerId, modelId)
               } catch (error) {
                 ctx.logger?.warn?.(`easydev service: failed to resolve model "${providerId}/${modelId}": ${error instanceof Error ? error.message : String(error)}`)
               }
@@ -425,6 +464,8 @@ export function createModelCatalog(ctx, internals = {}) {
               model: modelId,
               modelName: model?.name ?? resolved?.name ?? modelId,
               reasoning: resolved?.reasoning,
+              context: resolved?.context ?? model?.context,
+              contextWindow: model?.contextWindow,
             }))
           }
         }
@@ -436,7 +477,8 @@ export function createModelCatalog(ctx, internals = {}) {
     const catalog = getService(ctx, 'modelCatalog')
     if (catalog && typeof catalog.list === 'function') {
       try {
-        return { models: normalizeDshCatalog(await catalog.list()), source: 'catalog_fallback' }
+        const models = normalizeDshCatalog(await catalog.list())
+        return { models: await fillContextWindows(models), source: 'catalog_fallback' }
       } catch (error) {
         ctx.logger?.warn?.(`easydev service: failed to read legacy modelCatalog: ${error instanceof Error ? error.message : String(error)}`)
       }
@@ -450,19 +492,48 @@ export function createModelCatalog(ctx, internals = {}) {
       return cfgSvc ? cfgSvc.get() : normalizeEasyDevConfig({})
     },
 
-    async saveConfig(nextConfig) {
+    async saveConfig(nextConfig, options = {}) {
       const cfgSvc = getService(ctx, 'easydevConfig')
       if (!cfgSvc) throw new Error('easydev config service is unavailable')
       // The read-only routing summary rides along so the settings card keeps
       // showing what is live after a save instead of blanking out. Clients strip
       // it from their snapshot: `config/save` rejects unknown top-level keys.
       const withSummary = config => ({ ...config, routing: buildRoutingSummary(config, Date.now()) })
+      let saved
+      let persisted
       if (typeof cfgSvc.updateWithMeta === 'function') {
-        const { config, persisted } = await cfgSvc.updateWithMeta(nextConfig, { persist: true })
-        return { ...withSummary(config), persisted }
+        const result = await cfgSvc.updateWithMeta(nextConfig, { persist: true })
+        saved = result.config
+        persisted = result.persisted
+      } else {
+        saved = await cfgSvc.update(nextConfig, { persist: true })
+        persisted = Boolean(cfgSvc.lastPersisted)
       }
-      const saved = await cfgSvc.update(nextConfig, { persist: true })
-      return { ...withSummary(saved), persisted: Boolean(cfgSvc.lastPersisted) }
+      // Materialize the effective per-model thresholds into the preset
+      // declaration. `syncPresetCompactionPolicies` never throws, so a preset
+      // failure is reported in `compactionSync` and never rolls back the
+      // persisted `easydev-config`. One catalog read serves both the sync and
+      // the optional `compactionSummary` (`settings-rpc.js` opts in; the default
+      // shape feeds the 32 KiB-capped `easydev-config` command).
+      const overrides = saved?.compaction?.modelPolicies ?? []
+      const { models: dshCatalog } = await getDshModelCatalog()
+      const compactionSync = await syncPresetCompactionPolicies(ctx, { dshCatalog, overrides })
+      const result = { ...withSummary(saved), persisted, compactionSync }
+      if (options?.includeCompactionSummary === true) {
+        return { ...result, compactionSummary: buildCompactionSummary({ dshCatalog, overrides }) }
+      }
+      return result
+    },
+
+    /** Read-only `compactionSummary` for `config/get` / `config/save` (settings RPC only). */
+    async getCompactionSummary(config) {
+      const cfgSvc = getService(ctx, 'easydevConfig')
+      const current = config ?? (cfgSvc ? cfgSvc.get() : normalizeEasyDevConfig({}))
+      const { models: dshCatalog } = await getDshModelCatalog()
+      return buildCompactionSummary({
+        dshCatalog,
+        overrides: current?.compaction?.modelPolicies ?? [],
+      })
     },
 
     async listModels(options = {}) {

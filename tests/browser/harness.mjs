@@ -11,13 +11,54 @@ import { createSettingsRpcHandler } from '../../plugin/settings-rpc.js'
 import { compareVersions } from '../../plugin/lib/update-check.js'
 
 const BROWSER_DIR = dirname(fileURLToPath(import.meta.url))
-const BUNDLE_PATH = join(resolve(BROWSER_DIR, '../..'), 'client', 'bundle.js')
+const PACKAGE_ROOT = resolve(BROWSER_DIR, '../..')
+const BUNDLE_PATH = join(PACKAGE_ROOT, 'client', 'bundle.js')
 const LOOPBACK = '127.0.0.1'
 
+// `contextWindow` drives the per-model compaction recommendation
+// (`recommendThresholdRatio`): 200K → 68%, 1M → 40%, 1.05M → 38%.
 const CATALOG_GROUPS = [
-  { id: 'deepseek-account', name: 'DeepSeek 官方', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', reasoning: { efforts: [{ id: 'high', name: 'High' }] } }] },
-  { id: 'magpie', name: 'Magpie', models: [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash 1214' }, { id: 'opendesign/kimi-k3.2-flash', name: 'Kimi K3.2 Flash' }] },
+  { id: 'deepseek-account', name: 'DeepSeek 官方', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 200000, reasoning: { efforts: [{ id: 'high', name: 'High' }] } }] },
+  { id: 'magpie', name: 'Magpie', models: [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash 1214', contextWindow: 1000000 }, { id: 'opendesign/kimi-k3.2-flash', name: 'Kimi K3.2 Flash', contextWindow: 1050000 }] },
 ]
+
+/**
+ * Fake `preset-easydev` declaration mirroring the real `cordis.patch.yml`
+ * entry (compaction-basic inside the `compaction` group with its siblings).
+ * The drift guard below keeps the fixture aligned with the shipped patch.
+ */
+const PRESET_INHERITED = () => ({
+  id: 'easydev',
+  name: 'EasyDev',
+  description: '全栈工程模式：侦察 / 设计 / 开发 / 审查 / 调研 5 角色隔离协作，支持多模型分时路由与安全护栏。',
+  order: 4.5,
+  plugins: [
+    { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are a software engineer assistant in EasyDev full-stack mode.', complete: true } },
+    {
+      id: 'compaction',
+      name: 'cordis:group',
+      group: true,
+      isolate: { compaction: true, toolResultPruner: true },
+      config: [
+        { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: 0.68 } },
+        { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+        { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } },
+      ],
+    },
+    {
+      id: 'easydev-runtime',
+      name: 'cordis:group',
+      group: true,
+      isolate: { easydevService: true },
+      config: [{ id: 'easydev-service', name: '@local/easydev/easydev-service' }],
+    },
+  ],
+})
+
+const PATCH_YAML = readFileSync(join(PACKAGE_ROOT, 'cordis.patch.yml'), 'utf8')
+if (!/id: compaction-basic\n\s+name: '@deepseek-ai\/dsh-compaction-basic'\n\s+config:\n\s+thresholdRatio: 0\.68/u.test(PATCH_YAML)) {
+  throw new Error('tests/browser/harness.mjs: cordis.patch.yml compaction-basic fixture drifted (expected thresholdRatio: 0.68)')
+}
 
 export async function loadPlaywright() {
   try { return await import('playwright-core') } catch (err) {
@@ -143,6 +184,48 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
   })
   const updateRunCalls = []
 
+  // Fake `configEditor` for the preset-easydev compaction sync: `configuration()`
+  // reports the preset row (`inherited` = bundle baseline, `entry.options.config`
+  // = current declaration) and `edit(entry, change)` records + applies the new
+  // declaration, mirroring how the settings card materializes `modelPolicies`.
+  const presetInherited = PRESET_INHERITED()
+  let presetOverride = null
+  const presetEdits = []
+  const currentPresetDeclaration = () => presetOverride ?? presetInherited
+  const configEditor = {
+    configuration() {
+      return [{
+        entry: {
+          options: {
+            id: 'preset-easydev',
+            name: '@local/easydev/presets/easydev',
+            config: structuredClone(currentPresetDeclaration()),
+          },
+        },
+        inherited: structuredClone(presetInherited),
+        ...(presetOverride ? { override: structuredClone(presetOverride) } : {}),
+      }]
+    },
+    async edit(entry, change) {
+      if (entry?.options?.id !== 'preset-easydev') {
+        throw new Error(`configEditor cannot locate Loader entry "${entry?.options?.id}"`)
+      }
+      const latestInherited = structuredClone(presetInherited)
+      const current = structuredClone(currentPresetDeclaration())
+      const next = typeof change === 'function' ? await change(current, latestInherited) : change
+      if (!next || typeof next !== 'object') throw new Error('preset-easydev config must be an object')
+      presetEdits.push(structuredClone(next))
+      presetOverride = structuredClone(next)
+      return next
+    },
+  }
+  const readPresetModelPolicies = () => {
+    const declaration = currentPresetDeclaration()
+    const group = (declaration?.plugins ?? []).find(item => item?.id === 'compaction')
+    const basic = (group?.config ?? []).find(item => item?.id === 'compaction-basic')
+    return structuredClone(basic?.config?.modelPolicies ?? [])
+  }
+
   const fakeCtx = {
     easydevConfig: {
       get: () => structuredClone(config),
@@ -150,6 +233,7 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
     },
     modelController: { catalog: async () => ({ groups: CATALOG_GROUPS }) },
     subagentModelSelection: { allowedRoutes: () => CATALOG_GROUPS.flatMap(g => g.models.map(m => ({ provider: g.id, model: m.id }))) },
+    configEditor,
   }
   const catalog = createModelCatalog(fakeCtx, {
     listAgyModels: async () => ({ available: true, models: ['gemini-2.5-pro-high'], entries: [{ model: 'gemini-2.5-pro-high', label: 'Gemini 2.5 Pro High' }], error: null }),
@@ -214,6 +298,9 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
   return {
     url: `${'http:'}//${LOOPBACK}:${port}`,
     getConfig: () => structuredClone(config),
+    getPresetDeclaration: () => structuredClone(currentPresetDeclaration()),
+    getPresetModelPolicies: readPresetModelPolicies,
+    getPresetEdits: () => structuredClone(presetEdits),
     getAgyListCalls: () => [...agyListCalls],
     getTodoCalls: () => [...todoGetCalls],
     getUpdateState: () => structuredClone(updateState),

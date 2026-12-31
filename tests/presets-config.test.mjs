@@ -9,11 +9,25 @@ import {
   DEFAULT_MAX_ACTIVE_SHARDS,
   DEFAULT_ROLE_EFFORT,
   EFFORTS,
+  normalizeCompaction,
   normalizeEasyDevConfig,
   validateRoleConfig,
   buildCordisConfigSchema,
   apply as applyConfig,
 } from '../plugin/config.js'
+import {
+  DEFAULT_THRESHOLD_RATIO,
+  HEADROOM_TOKENS,
+  buildCompactionSummary,
+  compactionModelKey,
+  formatTokenCount,
+  percentToRatio,
+  ratioToPercent,
+  recommendThresholdRatio,
+  resolveEffectiveModelPolicies,
+  thresholdTokensFor,
+} from '../plugin/lib/compaction-policy.js'
+import { canonicalDeepEqual, syncPresetCompactionPolicies } from '../plugin/lib/compaction-sync.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -241,6 +255,16 @@ test('buildCordisConfigSchema strictly validates every provider shape and never 
   })
   assert.deepEqual(Object.keys(validModels), ['good'])
   assert.throws(() => modelsNode._transform({ bad: { entries: [{ provider: 'magpie', model: 'm1', days: [1] }] } }), /always-available/)
+
+  const compactionNode = rootFields.compaction
+  assert.equal(compactionNode._inner._any, true)
+  assert.equal(compactionNode._preserve, true)
+  assert.deepEqual(compactionNode._default, DEFAULT_CONFIG.compaction)
+  assert.deepEqual(
+    { ...compactionNode._transform({ modelPolicies: [{ provider: 'magpie', model: 'm1', thresholdRatio: 0.4 }] }).modelPolicies[0] },
+    { provider: 'magpie', model: 'm1', thresholdRatio: 0.4 },
+  )
+  assert.throws(() => compactionNode._transform({ defaultRatio: 0.5 }), /unknown field "defaultRatio"/)
 
   const routed = schema._transform({
     roles: { dev: { provider: 'auto', model: 'good', reasoningEffort: 'high' } },
@@ -647,6 +671,655 @@ test('config without a models block keeps the pre-routing behavior 1:1', () => {
   const withModels = normalizeEasyDevConfig({ models: ROUTED_MODELS() })
   assert.deepEqual({ ...withModels.roles }, { ...defaults.roles })
   assert.deepEqual({ ...withModels.workflow }, { ...defaults.workflow })
+})
+
+test('config.compaction accepts only exact provider+model thresholdRatio policies in 0.15..0.90 with two decimals', () => {
+  const defaults = normalizeEasyDevConfig({})
+  assert.deepEqual({ ...defaults.compaction }, { modelPolicies: [] })
+  assert.equal(Object.isFrozen(defaults.compaction), true)
+  assert.equal(Object.isFrozen(defaults.compaction.modelPolicies), true)
+  assert.deepEqual({ ...DEFAULT_CONFIG.compaction }, { modelPolicies: [] })
+  assert.equal(Object.hasOwn(DEFAULT_CONFIG, 'budgets'), false)
+
+  const one = normalizeEasyDevConfig({
+    compaction: {
+      modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }],
+    },
+  })
+  assert.deepEqual(one.compaction.modelPolicies.map(policy => ({ ...policy })), [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+  ])
+  assert.deepEqual(Object.keys(one.compaction.modelPolicies[0]), ['provider', 'model', 'thresholdRatio'])
+  assert.equal(Object.isFrozen(one.compaction.modelPolicies[0]), true)
+  assert.equal(Object.isFrozen(one.compaction.modelPolicies), true)
+
+  // Boundaries and at most two decimals; 0.4 stays 0.4 (no float drift).
+  const bounds = normalizeEasyDevConfig({
+    compaction: {
+      modelPolicies: [
+        { provider: 'a', model: 'min', thresholdRatio: 0.15 },
+        { provider: 'a', model: 'max', thresholdRatio: 0.9 },
+        { provider: 'a', model: 'short', thresholdRatio: 0.4 },
+        { provider: 'a', model: 'trimmed', thresholdRatio: 0.38 },
+      ],
+    },
+  })
+  assert.deepEqual(bounds.compaction.modelPolicies.map(policy => policy.thresholdRatio), [0.15, 0.9, 0.4, 0.38])
+  // Same model under two providers is two distinct policies; trimming applies.
+  assert.equal(
+    normalizeEasyDevConfig({
+      compaction: {
+        modelPolicies: [
+          { provider: ' magpie ', model: ' m ', thresholdRatio: 0.5 },
+          { provider: 'deepseek', model: 'm', thresholdRatio: 0.5 },
+        ],
+      },
+    }).compaction.modelPolicies.length,
+    2,
+  )
+  // Legacy payloads without `compaction` keep the default block.
+  assert.deepEqual({ ...normalizeEasyDevConfig({ roles: {}, workflow: {}, models: {} }).compaction }, { modelPolicies: [] })
+  assert.deepEqual({ ...normalizeCompaction(undefined) }, { modelPolicies: [] })
+  assert.deepEqual({ ...normalizeCompaction({}) }, { modelPolicies: [] })
+
+  const reject = (compaction, pattern) => assert.throws(
+    () => normalizeEasyDevConfig({ compaction }),
+    pattern,
+    JSON.stringify(compaction)?.slice(0, 80),
+  )
+  reject('nope', /compaction must be an object/u)
+  reject({ defaultRatio: 0.5 }, /compaction has unknown field "defaultRatio"/u)
+  reject({ modelPolicies: {} }, /compaction\.modelPolicies must be an array/u)
+  reject(
+    { modelPolicies: Array.from({ length: 65 }, (_unused, index) => ({ provider: 'magpie', model: `m-${index}`, thresholdRatio: 0.5 })) },
+    /at most 64 entries/u,
+  )
+  reject({ modelPolicies: ['nope'] }, /compaction\.modelPolicies\[0\] must be an object/u)
+  reject(
+    { modelPolicies: [{ provider: 'magpie', model: 'm', thresholdRatio: 0.5, extra: 1 }] },
+    /compaction\.modelPolicies\[0\] has unknown field "extra"/u,
+  )
+  for (const provider of ['agy', 'inherit', 'auto']) {
+    reject({ modelPolicies: [{ provider, model: 'm', thresholdRatio: 0.5 }] }, /provider must be a real DSH provider, not/u)
+  }
+  // `PROVIDER_ID_RE` is case-insensitive: mixed-case reserved providers are rejected too.
+  for (const provider of ['AGY', 'Inherit', 'Auto', 'aGy']) {
+    reject({ modelPolicies: [{ provider, model: 'm', thresholdRatio: 0.5 }] }, /provider must be a real DSH provider, not/u)
+  }
+  reject({ modelPolicies: [{ provider: 'Bad Provider', model: 'm', thresholdRatio: 0.5 }] }, /is not a valid provider id/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'inherit', thresholdRatio: 0.5 }] }, /model must not be "inherit"/u)
+  reject(
+    { modelPolicies: [{ provider: 'magpie', model: 'bad model', thresholdRatio: 0.5 }] },
+    /model must not contain whitespace or control characters/u,
+  )
+  reject({ modelPolicies: [{ provider: 'magpie', model: '', thresholdRatio: 0.5 }] }, /model must be a non-empty string/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'm', thresholdRatio: 0.14 }] }, /thresholdRatio/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'm', thresholdRatio: 0.91 }] }, /thresholdRatio/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'm', thresholdRatio: 0.405 }] }, /thresholdRatio/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'm', thresholdRatio: '0.4' }] }, /thresholdRatio/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'm', thresholdRatio: Number.NaN }] }, /thresholdRatio/u)
+  reject({ modelPolicies: [{ provider: 'magpie', model: 'm' }] }, /thresholdRatio/u)
+  reject(
+    {
+      modelPolicies: [
+        { provider: 'magpie', model: 'm', thresholdRatio: 0.5 },
+        { provider: 'magpie', model: 'm', thresholdRatio: 0.6 },
+      ],
+    },
+    /duplicate policy for "magpie\/m"/u,
+  )
+  // Errors never echo raw provider strings.
+  const secret = `1bad-provider-${'x'.repeat(200)}`
+  assert.throws(
+    () => normalizeEasyDevConfig({ compaction: { modelPolicies: [{ provider: secret, model: 'm', thresholdRatio: 0.5 }] } }),
+    error => error.message.includes(`length=${secret.length}`) && !error.message.includes('bad-provider'),
+  )
+})
+
+test('compaction policy math: recommendations, trigger tokens, formatting and effective policies', () => {
+  assert.equal(HEADROOM_TOKENS, 32768)
+  assert.equal(DEFAULT_THRESHOLD_RATIO, 0.68)
+  // W → recommended ratio (null when the window has no compactable room).
+  const recommendations = [
+    [undefined, null],
+    [null, null],
+    [Number.NaN, null],
+    ['1000000', null],
+    [32768, null],
+    [65536, null],
+    [65537, 0.68],
+    [200000, 0.68],
+    [272000, 0.68],
+    [1000000, 0.4],
+    [1048576, 0.38],
+    [1050000, 0.38],
+    [2000000, 0.2],
+    [4000000, 0.15],
+  ]
+  for (const [window, expected] of recommendations) {
+    assert.equal(recommendThresholdRatio(window), expected, `recommendThresholdRatio(${String(window)})`)
+  }
+  // Trigger point mirrors the host formula min(W * r, W - 32768), floored.
+  assert.equal(thresholdTokensFor(1_000_000, 0.4), 400_000)
+  assert.equal(thresholdTokensFor(1_048_576, 0.38), 398_458)
+  assert.equal(thresholdTokensFor(1_050_000, 0.38), 399_000)
+  assert.equal(thresholdTokensFor(200_000, 0.68), 136_000)
+  assert.equal(thresholdTokensFor(300_000, 0.9), 267_232)
+  assert.equal(thresholdTokensFor(32_769, 1), 1)
+  assert.equal(thresholdTokensFor(32_768, 0.5), null)
+  assert.equal(thresholdTokensFor(1_000_000, 0), null)
+  assert.equal(thresholdTokensFor(1_000_000, 1.1), null)
+  assert.equal(thresholdTokensFor(1_000_000, Number.NaN), null)
+  assert.equal(thresholdTokensFor(undefined, 0.5), null)
+  // Percent helpers are exact inverses for whole percentages.
+  assert.equal(ratioToPercent(0.4), 40)
+  assert.equal(ratioToPercent(0.38), 38)
+  assert.equal(percentToRatio(55), 0.55)
+  assert.equal(percentToRatio(68), 0.68)
+  // Compact token labels.
+  assert.equal(formatTokenCount(400_000), '400K')
+  assert.equal(formatTokenCount(398_458), '398K')
+  assert.equal(formatTokenCount(136_000), '136K')
+  assert.equal(formatTokenCount(1_000_000), '1M')
+  assert.equal(formatTokenCount(1_048_576), '1.05M')
+  assert.equal(formatTokenCount(1_500_000), '1.5M')
+  assert.equal(formatTokenCount(2_000_000), '2M')
+  assert.equal(formatTokenCount(Number.NaN), '')
+  assert.equal(formatTokenCount(undefined), '')
+  assert.equal(formatTokenCount(-1), '')
+  // Map key is NUL-joined so provider/model pairs cannot collide.
+  assert.equal(compactionModelKey('a', 'b/c'), 'a\0b/c')
+
+  const catalog = [
+    { provider: 'deepseek-account', model: 'deepseek-flash', contextWindow: 200_000 },
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', contextWindow: 1_000_000 },
+    { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', contextWindow: 1_050_000 },
+    { provider: 'magpie', model: 'tiny', contextWindow: 32_000 },
+    { provider: 'magpie', model: 'no-window' },
+    { provider: 'agy', model: 'gemini-2.5-pro-high' },
+    // Reserved providers are matched case-insensitively (`PROVIDER_ID_RE` is /i).
+    { provider: 'AGY', model: 'gemini-2.5-pro-high', contextWindow: 1_000_000 },
+    { provider: 'Inherit', model: 'whatever', contextWindow: 1_000_000 },
+  ]
+  // 200K → 0.68 equals the fallback and is not materialized; missing/32K
+  // windows never materialize; output sorts by provider then model.
+  assert.deepEqual(
+    resolveEffectiveModelPolicies({ dshCatalog: catalog }).map(policy => ({ ...policy })),
+    [
+      { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+    ],
+  )
+  // A 0.68 override on a 1M model is still the inherited fallback → omitted
+  // (the 1.05M model's own recommendation stays).
+  assert.deepEqual(
+    resolveEffectiveModelPolicies({
+      dshCatalog: catalog,
+      overrides: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.68 }],
+    }).map(policy => ({ ...policy })),
+    [{ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 }],
+  )
+  // Explicit override wins over the recommendation.
+  assert.deepEqual(
+    resolveEffectiveModelPolicies({
+      dshCatalog: catalog,
+      overrides: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }],
+    }).map(policy => ({ ...policy })),
+    [
+      { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+    ],
+  )
+  // Out-of-catalog overrides stay (offline provider recovery) unless equal to
+  // the fallback; 32K/no-window catalog models drop their override.
+  assert.deepEqual(
+    resolveEffectiveModelPolicies({
+      dshCatalog: catalog,
+      overrides: [
+        { provider: 'offline', model: 'ghost', thresholdRatio: 0.5 },
+        { provider: 'other', model: 'fallback-equal', thresholdRatio: 0.68 },
+        { provider: 'magpie', model: 'tiny', thresholdRatio: 0.5 },
+        { provider: 'magpie', model: 'no-window', thresholdRatio: 0.5 },
+      ],
+    }).map(policy => ({ ...policy })),
+    [
+      { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+      { provider: 'offline', model: 'ghost', thresholdRatio: 0.5 },
+    ],
+  )
+  // A non-default base ratio re-materializes the 200K recommendation (0.68).
+  assert.deepEqual(
+    resolveEffectiveModelPolicies({ dshCatalog: catalog, baseThresholdRatio: 0.5 })
+      .map(policy => `${policy.provider}/${policy.model}=${policy.thresholdRatio}`),
+    [
+      'deepseek-account/deepseek-flash=0.68',
+      'magpie/opendesign/deepseek-v4.1-flash-1214=0.4',
+      'magpie/opendesign/kimi-k3.2-flash=0.38',
+    ],
+  )
+
+  // Reserved providers (`agy`/`inherit`/`auto`, any casing) never join the policy set.
+  assert.deepEqual(
+    resolveEffectiveModelPolicies({ dshCatalog: catalog }).map(policy => `${policy.provider}/${policy.model}`),
+    [
+      'magpie/opendesign/deepseek-v4.1-flash-1214',
+      'magpie/opendesign/kimi-k3.2-flash',
+    ],
+  )
+
+  // Read-only summary: catalog models + out-of-catalog explicit overrides.
+  // A stored override on a catalog model without a usable window is NOT
+  // materialized, so the summary must keep reporting the fallback (not override).
+  assert.deepEqual(
+    buildCompactionSummary({
+      dshCatalog: catalog,
+      overrides: [
+        { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+        { provider: 'magpie', model: 'tiny', thresholdRatio: 0.5 },
+        { provider: 'magpie', model: 'no-window', thresholdRatio: 0.5 },
+        { provider: 'offline', model: 'ghost', thresholdRatio: 0.5 },
+      ],
+    }).map(row => ({ ...row })),
+    [
+      {
+        provider: 'deepseek-account', model: 'deepseek-flash', window: 200_000,
+        recommendedRatio: 0.68, thresholdRatio: 0.68, thresholdTokens: 136_000,
+        source: 'recommended', inCatalog: true,
+      },
+      {
+        provider: 'magpie', model: 'no-window', window: null,
+        recommendedRatio: null, thresholdRatio: 0.68, thresholdTokens: null,
+        source: 'fallback', inCatalog: true,
+      },
+      {
+        provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', window: 1_000_000,
+        recommendedRatio: 0.4, thresholdRatio: 0.55, thresholdTokens: 550_000,
+        source: 'override', inCatalog: true,
+      },
+      {
+        provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', window: 1_050_000,
+        recommendedRatio: 0.38, thresholdRatio: 0.38, thresholdTokens: 399_000,
+        source: 'recommended', inCatalog: true,
+      },
+      {
+        provider: 'magpie', model: 'tiny', window: 32_000,
+        recommendedRatio: null, thresholdRatio: 0.68, thresholdTokens: null,
+        source: 'fallback', inCatalog: true,
+      },
+      {
+        provider: 'offline', model: 'ghost', window: null,
+        recommendedRatio: null, thresholdRatio: 0.5, thresholdTokens: null,
+        source: 'override', inCatalog: false,
+      },
+    ],
+  )
+})
+
+// Preset fixture mirroring the real `cordis.patch.yml` preset-easydev shape:
+// the compaction-basic plugin sits inside a `cordis:group` alongside siblings.
+function presetInherited() {
+  return {
+    id: 'easydev',
+    name: 'EasyDev',
+    description: '全栈工程模式',
+    order: 4.5,
+    plugins: [
+      { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: 'You are...', complete: true } },
+      {
+        id: 'bash-runtime',
+        name: 'cordis:group',
+        group: true,
+        isolate: { shell: true },
+        config: [{ id: 'bash-sandbox', name: '@deepseek-ai/dsh-bash-sandbox', config: { timeoutMs: 60000 } }],
+      },
+      {
+        id: 'compaction',
+        name: 'cordis:group',
+        group: true,
+        isolate: { compaction: true },
+        config: [
+          { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: 0.68 } },
+          { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+          { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: { thresholdChars: 8192 } },
+        ],
+      },
+      { id: 'easydev-runtime', name: 'cordis:group', group: true, config: [{ id: 'easydev-service', name: '@local/easydev/easydev-service' }] },
+    ],
+  }
+}
+
+const COMPACTION_SYNC_CATALOG = [
+  { provider: 'deepseek-account', model: 'deepseek-flash', contextWindow: 200_000 },
+  { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', contextWindow: 1_000_000 },
+  { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', contextWindow: 1_050_000 },
+]
+
+function ctxWithConfigEditor(editor, warnings = []) {
+  return {
+    get: key => (key === 'configEditor' ? editor : undefined),
+    logger: { warn: message => warnings.push(message) },
+  }
+}
+
+test('syncPresetCompactionPolicies materializes modelPolicies into preset-easydev via configEditor', async () => {
+  const inherited = presetInherited()
+  // A non-plain expression-ish object: must survive untouched (same reference).
+  const expression = Object.freeze(new (class Expression { constructor() { this.expr = 'ctx.sessionId' } })())
+  inherited.plugins[0].config.render = expression
+  const edits = []
+  const editor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: inherited } }, inherited }],
+    edit: async (entry, change) => {
+      const next = change(inherited, inherited)
+      edits.push({ entry, next })
+      return next
+    },
+  }
+  const result = await syncPresetCompactionPolicies(ctxWithConfigEditor(editor), {
+    dshCatalog: COMPACTION_SYNC_CATALOG,
+    overrides: [],
+  })
+  assert.deepEqual(result, { status: 'synced', policyCount: 2 })
+  assert.equal(edits.length, 1)
+  assert.equal(edits[0].entry.options.id, 'preset-easydev')
+  const declaration = edits[0].next
+  assert.equal(declaration.id, 'easydev')
+  assert.equal(declaration.order, 4.5)
+  // Untouched plugins keep their identity; only the compaction-basic spine is cloned.
+  assert.equal(declaration.plugins[0], inherited.plugins[0])
+  assert.equal(declaration.plugins[0].config.render, expression)
+  assert.equal(declaration.plugins[1], inherited.plugins[1])
+  assert.equal(declaration.plugins[3], inherited.plugins[3])
+  const group = declaration.plugins[2]
+  assert.notEqual(group, inherited.plugins[2])
+  assert.equal(group.name, 'cordis:group')
+  assert.deepEqual(group.isolate, { compaction: true })
+  assert.equal(group.config[1], inherited.plugins[2].config[1], 'sibling compaction plugins stay untouched')
+  assert.equal(group.config[2], inherited.plugins[2].config[2])
+  assert.deepEqual(group.config[0].config, {
+    thresholdRatio: 0.68,
+    modelPolicies: [
+      { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+    ],
+  })
+  // The inherited baseline passed in is never mutated.
+  assert.equal(Object.hasOwn(inherited.plugins[2].config[0].config, 'modelPolicies'), false)
+
+  // Re-running against the already materialized declaration is `unchanged` and
+  // performs zero `editor.edit()` calls.
+  const stableEdits = []
+  const stableEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: declaration } }, inherited }],
+    edit: async () => { stableEdits.push('edit'); throw new Error('must not edit') },
+  }
+  assert.deepEqual(
+    await syncPresetCompactionPolicies(ctxWithConfigEditor(stableEditor), {
+      dshCatalog: COMPACTION_SYNC_CATALOG,
+      overrides: [],
+    }),
+    { status: 'unchanged', policyCount: 2 },
+  )
+  assert.deepEqual(stableEdits, [])
+
+  // Explicit override reaches the declaration.
+  const overrideEdits = []
+  const overrideEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: presetInherited() } }, inherited: presetInherited() }],
+    edit: async (entry, change) => {
+      const next = change(presetInherited(), presetInherited())
+      overrideEdits.push(next)
+      return next
+    },
+  }
+  assert.deepEqual(
+    await syncPresetCompactionPolicies(ctxWithConfigEditor(overrideEditor), {
+      dshCatalog: COMPACTION_SYNC_CATALOG,
+      overrides: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }],
+    }),
+    { status: 'synced', policyCount: 2 },
+  )
+  assert.deepEqual(overrideEdits[0].plugins[2].config[0].config.modelPolicies, [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+    { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+  ])
+
+  // A model that already carries modelPolicies is rewritten cleanly: an
+  // all-fallback catalog deletes the key so the declaration matches inherited.
+  const withPolicies = presetInherited()
+  withPolicies.plugins[2].config[0].config.modelPolicies = [
+    { provider: 'deepseek-account', model: 'deepseek-flash', thresholdRatio: 0.5 },
+  ]
+  const cleanupEdits = []
+  const cleanupEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: withPolicies } }, inherited: presetInherited() }],
+    edit: async (entry, change) => {
+      const next = change(withPolicies, presetInherited())
+      cleanupEdits.push(next)
+      return next
+    },
+  }
+  assert.deepEqual(
+    await syncPresetCompactionPolicies(ctxWithConfigEditor(cleanupEditor), {
+      dshCatalog: [{ provider: 'deepseek-account', model: 'deepseek-flash', contextWindow: 200_000 }],
+      overrides: [],
+    }),
+    { status: 'synced', policyCount: 0 },
+  )
+  assert.equal(Object.hasOwn(cleanupEdits[0].plugins[2].config[0].config, 'modelPolicies'), false)
+  assert.deepEqual(cleanupEdits[0].plugins[2].config[0].config, { thresholdRatio: 0.68 })
+
+  // The fallback ratio is read from the inherited compaction-basic config.
+  const customBase = presetInherited()
+  customBase.plugins[2].config[0].config = { thresholdRatio: 0.5 }
+  const baseEdits = []
+  const baseEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: customBase } }, inherited: customBase }],
+    edit: async (entry, change) => {
+      const next = change(customBase, customBase)
+      baseEdits.push(next)
+      return next
+    },
+  }
+  assert.deepEqual(
+    await syncPresetCompactionPolicies(ctxWithConfigEditor(baseEditor), {
+      dshCatalog: [{ provider: 'deepseek-account', model: 'deepseek-flash', contextWindow: 200_000 }],
+      overrides: [],
+    }),
+    { status: 'synced', policyCount: 1 },
+  )
+  assert.deepEqual(baseEdits[0].plugins[2].config[0].config, {
+    thresholdRatio: 0.5,
+    modelPolicies: [{ provider: 'deepseek-account', model: 'deepseek-flash', thresholdRatio: 0.68 }],
+  })
+
+  // Matching by plugin `name` works when the entry id differs.
+  const byName = presetInherited()
+  byName.plugins[2].config[0] = {
+    id: 'custom-compaction',
+    name: '@deepseek-ai/dsh-compaction-basic',
+    config: { thresholdRatio: 0.68, modelPolicies: [{ provider: 'stale', model: 'policy', thresholdRatio: 0.5 }] },
+  }
+  const nameEdits = []
+  const nameEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: byName } }, inherited: byName }],
+    edit: async (entry, change) => {
+      const next = change(byName, byName)
+      nameEdits.push(next)
+      return next
+    },
+  }
+  assert.deepEqual(
+    await syncPresetCompactionPolicies(ctxWithConfigEditor(nameEditor), {
+      dshCatalog: [{ provider: 'deepseek-account', model: 'deepseek-flash', contextWindow: 200_000 }],
+      overrides: [],
+    }),
+    { status: 'synced', policyCount: 0 },
+  )
+  assert.deepEqual(nameEdits[0].plugins[2].config[0].config, { thresholdRatio: 0.68 })
+})
+
+test('syncPresetCompactionPolicies reports the recomputed policyCount when latestInherited drifts before edit', async () => {
+  const catalog = [
+    { provider: 'deepseek-account', model: 'deepseek-flash', contextWindow: 200_000 },
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', contextWindow: 1_000_000 },
+  ]
+  // The read sees the declared fallback 0.68 (200K → 0.68 omitted, 1M → 0.4 = 1
+  // policy); the inherited baseline handed to the edit callback meanwhile moved
+  // to 0.5, where both models materialize (2 policies).
+  const initialInherited = presetInherited()
+  const latestInherited = presetInherited()
+  latestInherited.plugins[2].config[0].config = { thresholdRatio: 0.5 }
+  const edits = []
+  const editor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: initialInherited } }, inherited: initialInherited }],
+    edit: async (_entry, change) => {
+      const next = change(initialInherited, latestInherited)
+      edits.push(next)
+      return next
+    },
+  }
+  const result = await syncPresetCompactionPolicies(ctxWithConfigEditor(editor), { dshCatalog: catalog, overrides: [] })
+  assert.deepEqual(result, { status: 'synced', policyCount: 2 }, 'policyCount must match the declaration actually written')
+  assert.equal(edits.length, 1)
+  const compactionBasic = edits[0].plugins[2].config[0].config
+  assert.equal(compactionBasic.thresholdRatio, 0.5, 'the recomputed declaration keeps the latest inherited ratio')
+  assert.deepEqual(compactionBasic.modelPolicies, [
+    { provider: 'deepseek-account', model: 'deepseek-flash', thresholdRatio: 0.68 },
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+  ])
+  assert.equal(compactionBasic.modelPolicies.length, result.policyCount)
+})
+
+test('syncPresetCompactionPolicies reports every skip/failure as a structured result and never rethrows', async () => {
+  const catalog = COMPACTION_SYNC_CATALOG
+
+  // No configEditor service at all.
+  const noEditor = await syncPresetCompactionPolicies({ get: () => undefined }, { dshCatalog: catalog, overrides: [] })
+  assert.equal(noEditor.status, 'skipped')
+  assert.equal(noEditor.reason, 'no_config_editor')
+  assert.equal(noEditor.policyCount, 2)
+  assert.match(noEditor.message, /configEditor/u)
+
+  // configEditor without `edit` behaves like no editor.
+  const noEdit = await syncPresetCompactionPolicies({ get: () => ({ configuration: () => [] }) }, { dshCatalog: catalog })
+  assert.equal(noEdit.reason, 'no_config_editor')
+
+  // DSH version without `configuration()`.
+  const noConfigApi = await syncPresetCompactionPolicies(
+    { get: () => ({ edit: async () => {} }) },
+    { dshCatalog: catalog, overrides: [] },
+  )
+  assert.equal(noConfigApi.status, 'skipped')
+  assert.equal(noConfigApi.reason, 'no_configuration_api')
+  assert.match(noConfigApi.message, /configuration/u)
+
+  // No preset-easydev row.
+  let edited = false
+  const noPreset = await syncPresetCompactionPolicies(
+    {
+      get: () => ({
+        configuration: () => [{ entry: { options: { id: 'other-preset' } }, inherited: presetInherited() }],
+        edit: async () => { edited = true },
+      }),
+    },
+    { dshCatalog: catalog, overrides: [] },
+  )
+  assert.equal(noPreset.status, 'skipped')
+  assert.equal(noPreset.reason, 'preset_entry_not_found')
+  assert.equal(edited, false)
+
+  // inherited without a plugins array.
+  const noPlugins = await syncPresetCompactionPolicies(
+    {
+      get: () => ({
+        configuration: () => [{ entry: { options: { id: 'preset-easydev' } }, inherited: { id: 'easydev' } }],
+        edit: async () => { edited = true },
+      }),
+    },
+    { dshCatalog: catalog, overrides: [] },
+  )
+  assert.equal(noPlugins.status, 'skipped')
+  assert.equal(noPlugins.reason, 'compaction_plugin_not_found')
+  assert.equal(edited, false)
+
+  // No compaction-basic plugin inside the preset.
+  const noCompaction = await syncPresetCompactionPolicies(
+    {
+      get: () => ({
+        configuration: () => [{
+          entry: { options: { id: 'preset-easydev', config: { plugins: [{ id: 'persona', name: '@deepseek-ai/dsh-persona' }] } } },
+          inherited: { plugins: [{ id: 'persona', name: '@deepseek-ai/dsh-persona' }] },
+        }],
+        edit: async () => { edited = true },
+      }),
+    },
+    { dshCatalog: catalog, overrides: [] },
+  )
+  assert.equal(noCompaction.status, 'skipped')
+  assert.equal(noCompaction.reason, 'compaction_plugin_not_found')
+  assert.equal(edited, false)
+
+  // `entry.options.config` absent + non-empty `override`: the current
+  // declaration falls back to `{ ...inherited, ...override }`.
+  const overridePatch = presetInherited()
+  overridePatch.plugins[2].config[0].config.modelPolicies = [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+    { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+  ]
+  let overrideEditCount = 0
+  const overrideRow = await syncPresetCompactionPolicies(
+    {
+      get: () => ({
+        configuration: () => [{ entry: { options: { id: 'preset-easydev' } }, inherited: presetInherited(), override: overridePatch }],
+        edit: async () => { overrideEditCount += 1 },
+      }),
+    },
+    { dshCatalog: catalog, overrides: [] },
+  )
+  assert.deepEqual(overrideRow, { status: 'unchanged', policyCount: 2 })
+  assert.equal(overrideEditCount, 0, 'the override declaration already matches the effective policies')
+
+  // editor.edit() rejects: structured `failed`, never rethrown, logged once.
+  const warnings = []
+  const rejecting = await syncPresetCompactionPolicies(
+    ctxWithConfigEditor({
+      configuration: () => [{ entry: { options: { id: 'preset-easydev', config: presetInherited() } }, inherited: presetInherited() }],
+      edit: async () => { throw new Error('preset-easydev is locked') },
+    }, warnings),
+    { dshCatalog: catalog, overrides: [] },
+  )
+  assert.equal(rejecting.status, 'failed')
+  assert.equal(rejecting.reason, 'edit_failed')
+  assert.equal(rejecting.policyCount, 2)
+  assert.match(rejecting.message, /preset-easydev is locked/u)
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /preset-easydev is locked/u)
+
+  // A throwing `configuration()` is reported as a failure too, not a crash.
+  const throwingConfig = await syncPresetCompactionPolicies(
+    { get: () => ({ configuration: () => { throw new Error('loader unavailable') }, edit: async () => {} }) },
+    { dshCatalog: catalog },
+  )
+  assert.equal(throwingConfig.status, 'failed')
+  assert.match(throwingConfig.message, /loader unavailable/u)
+})
+
+test('canonicalDeepEqual ignores object key order and undefined values but keeps array order', () => {
+  assert.equal(canonicalDeepEqual({ a: 1, b: undefined, c: [1, 2] }, { c: [1, 2], a: 1 }), true)
+  assert.equal(canonicalDeepEqual({ a: 1 }, { a: 1, b: 0 }), false)
+  assert.equal(canonicalDeepEqual({ a: [1, 2] }, { a: [2, 1] }), false)
+  assert.equal(canonicalDeepEqual({ a: { b: 1 } }, { a: { b: 1 } }), true)
+  assert.equal(canonicalDeepEqual({ a: 1 }, { a: '1' }), false)
+  assert.equal(canonicalDeepEqual(undefined, undefined), true)
+  const expression = { __expr: 'ctx.sessionId' }
+  assert.equal(canonicalDeepEqual({ e: expression }, { e: expression }), true)
+  // Non-plain values only match by reference.
+  const instance = new (class Expr { constructor() { this.expr = 'x' } })()
+  const twin = new (class Expr { constructor() { this.expr = 'x' } })()
+  assert.equal(canonicalDeepEqual({ e: instance }, { e: instance }), true)
+  assert.equal(canonicalDeepEqual({ e: instance }, { e: twin }), false)
 })
 
 

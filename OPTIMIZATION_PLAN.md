@@ -184,30 +184,28 @@ flowchart LR
 
 ---
 
-### Phase 4：按模型可配置的上下文自动压缩策略（按需排期，服务 272K 阶梯价与超长会话）
+### Phase 4：按模型可配置的上下文自动压缩策略（已落地：设置页按模型编辑与物化）
 
-- **定位调整**：本次 278.9k 终态会话在 1M 无阶梯价模型上未触发压缩，因此 Phase 4 **优先级次于 Phase 0/1**；但一旦团队接入 **OpenAI 直连 GPT-6.3 Astra（272K 阶梯价悬崖）** 或运行超 400K 的超长重构会话，它就是必选项。
-- **核心架构约束（`[代码实证]`）**：
-  - 主会话不在 7 张角色卡片里；`Provider: 按模型路由 (auto)` 背后挂多个不同窗口/计费模型；`Provider: Antigravity (agy)` 不受 DSH `compaction-basic` 管辖。
-  - **宿主 Loader 限制**：`cordis.patch.yml:148–149` 记载「The config schema row stays at the profile root so DSH's ConfigEditor can address it (**preset-internal rows are not editable Loader entries**)」，`plugin/config.js:1–7,538–558` 仅按根级 entryId 编辑，且整棵改写非 `.volatile()` 的 `preset-easydev` 会触发 preset 重载，破坏「保存配置不撤除在途子代理工具限制」不变量。→ **不能假设能用 `configEditor.edit()` 修改 `preset-easydev` 内嵌的 `compaction-basic`**。
-  - 因此采用**「模型级策略为主配置源 + 角色卡片只读透显」**。
-- **前置探针（`[待实测验证]`，已按 Loader 限制改写）**：动工前核实 DSH 是否支持从**根级服务/运行时 API**（或独立的根级 compaction 插件配置）向 `compaction-basic` 注入 `modelPolicies`/`thresholdRatio`；若宿主两者都不支持，Phase 4 降级为“向宿主提需求/暂缓”，**不得以重载 `preset-easydev` 为代价写盘**。
-- **内置默认阈值表（按 $T = \lfloor\min(W \times r,\ W - 32768)\rfloor$ 计算，支持设置页覆写与一键恢复默认）**：
+- **交付状态（本次迭代已实现）**：设置页「核心场景自动压缩阈值」与「辅助角色」两个区块按精确 `provider/model` 编辑 DSH 上下文自动压缩 `thresholdRatio`，推荐值由模型上下文窗口自动带入并作为默认生效值，用户可改（15–90 整数百分比）或一键「恢复推荐」；**只持久化用户的显式覆盖**（`easydev-config.compaction.modelPolicies`），保存时把生效阈值（覆盖 ?? 推荐）物化进宿主 `preset-easydev` 的 `compaction-basic.modelPolicies`。角色卡片底部只读透显当前生效阈值（`.easydev-card-compaction`），`agy` 卡片提示由 agy 宿主管理。
+- **推荐值与触发点（已核实公式，`[代码实证]`）**：`T = floor(min(W × r, W − 32768))`（与宿主 `compaction-basic` 引擎一致，`src/config.ts`）；推荐 `r = min(W × 0.68, 400000) / W` 取两位小数并钳制 `[0.15, 0.90]`，`W ≤ 65536` 或缺窗口不推荐（沿用默认 68%）。纯函数在 `plugin/lib/compaction-policy.js`（零 Node 内置依赖，Host 与 esbuild 客户端共用）。
 
-| 模型家族 / 匹配规则 | 典型窗口 $W$ | 默认 `thresholdRatio` | 实际触发点 $T$ | 设计依据 |
-| --- | --- | --- | --- | --- |
-| `gpt-6.3-astra`（OpenAI 直连） | 1.05M（输入上限 922K） | **0.22** | ≈ 231K | 稳稳卡在 272K 阶梯价悬崖前，预留 ~40K 缓冲 |
-| 1M 无阶梯价主力（`deepseek-v4.1-flash`、`gemini-4-*`、`glm-5.4`、`kimi-k3.2-flash`） | 1M（1,048,576） | **0.40** | ≈ 419K | 对齐 Claude Code 1M 模型 400K 自动压缩线，兼顾注意力质量与缓存命中 |
-| 200K / 第三方限窗渠道 | 200K | **0.68** | ≈ 136K | 保持现网行为，避免将小窗口误压至 50K |
-| 其他未匹配模型（`defaultRatio`） | 取决于路由 | **0.68** | 随 $W$ 动态计算 | 向后兼容 |
+| 典型窗口 $W$ | 推荐 `thresholdRatio` | 触发点 $T$ | 说明 |
+| --- | --- | --- | --- |
+| 200K（200,000） | **0.68** | ≈ 136K | 保持现网行为，等于回落值 0.68 时不写入预设 |
+| 1M（1,000,000） | **0.40** | ≈ 400K | 对齐 400K 自动压缩线 |
+| 1.05M（1,050,000） | **0.38** | ≈ 399K | 400K 线不随窗口放大 |
+| 2M / 4M | **0.20** / **0.15** | ≈ 400K / ≈ 600K | 下限 15% 钳制 |
+| ≤ 64K 或缺窗口 | 无推荐 | — | 只读说明「缺少窗口信息或窗口 ≤ 64K，沿用预设默认 68%」 |
 
-> 表中阈值为 `[理论推断]`（基于公开窗口/计费信息），须在 Phase 1/前置探针后校准。
-
-- **前后端改动要点（若前置探针通过）**：
-  - `plugin/config.js`：`TOP_FIELDS` 扩展 `'compaction'`（`defaultRatio` + 用户覆写 `modelPolicies`，范围校验 `[0.15, 0.90]`）；解析优先级 `精确 provider+model` > `精确 provider+前缀` > `*+精确 model` > `*+前缀` > `内置默认表` > `defaultRatio`。
-  - `plugin/settings-rpc.js`：`config/get` 返回 `compactionSummary`（含 `effectiveRatio`、`source`、`estimatedTriggerTokens`）；`config/save` 校验并同步至 `compaction-basic`。
-  - 同步面：`client/RoleModelSettings.tsx`（`rpc.saveConfig` 目前仅提交 roles/workflow/models，需带 `compaction`）、`client/dsh-model-helpers.ts`（`snapshotConfig`）、`plugin/role-delegation.js`（`easydev_get_config` 输出）、新增 `client/CompactionSettings.tsx`、`client/RoleCard.tsx`；改 `client/*.tsx` 后必须 `npm run build:client` 重建 `client/bundle.js`（`tests/client-contract.test.mjs` 校验）。
-  - 前端展示：`CompactionSettings.tsx` 实时换算 `≈ XXX K tokens`，超 272K 阶梯价给非阻塞提醒；`RoleCard.tsx` 非 `agy` 卡片底部只读透显并支持跳转，`agy` 卡片显示“自动压缩：由 agy 宿主管理”。
+- **核心架构事实（`[代码实证]`）**：
+  - 主会话不在 7 张角色卡片里（核心阈值表因此列全部可压缩目录模型，覆盖主会话与 `inherit` 角色）；`provider: 'auto'` 路由背后可挂多个不同窗口模型；`provider: 'agy'` 不受 DSH `compaction-basic` 管辖（agy 自管压缩）。
+  - 宿主 `@deepseek-ai/dsh-compaction-basic` 只按**精确** `provider+model` 匹配 `modelPolicies`，非法条目会让 preset 挂载失败，故配置面 fail-closed：`compaction` 只含 `{ modelPolicies }`（0..64 条，每条 `{ provider, model, thresholdRatio }`），拒绝 `provider: inherit|auto|agy`、`model: inherit`、未知字段、重复对、越界或超过两位小数；`cordis.patch.yml` 的 `compaction-basic.config.thresholdRatio: 0.68` 继续作未匹配回落，**不新增全局 `defaultRatio`**。
+  - 预设内 `compaction-basic` 位于 `cordis:group`/`group: true` 的 `compaction` 组（`cordis.patch.yml:77–95`），与 `command-compact`、`tool-result-pruner` 同级。
+  - 物化不直接读写 `cordis.patch.yml`：`configEditor.configuration()` 取 `entry.options.id === 'preset-easydev'` 行的 `inherited` 为底，仅浅克隆到 `compaction-basic.config` 的脊柱（保留兄弟插件、表达式对象与其它 config 键），`canonicalDeepEqual` 等价则跳过 `editor.edit()`（零 preset 代际抖动），否则 `editor.edit(entry, (_curr, latestInherited) => nextDeclaration)`；任何异常都不重抛，`easydev-config` 已保存不因 sync 失败回滚，UI 常驻警告点名 `compactionSync.message`。这取代了旧版「只能从根级服务注入、不能改 preset 内嵌插件」的保守假设，同时保持「保存配置不重载 preset」不变量（`.volatile()` 根配置照旧）。
+  - 生效值等于回落值 0.68 的条目不写入 `modelPolicies`，全空则删除该键：纯 200K 默认配置不产生任何 preset 覆盖。
+- **接口面（已落地）**：`models/list` 的 `dshCatalog[]` 条目带 `contextWindow`（`modelController.catalog()` 自带窗口优先，缺失时逐模型 `try/catch` 用 `llm.resolveModelInfo(provider, model)` 的 `context.contextWindow` 回填）；`config/get` 与 `config/save` 附带只读 `compactionSummary`（`{ provider, model, window, recommendedRatio, thresholdRatio, thresholdTokens, source: 'override' | 'recommended' | 'fallback', inCatalog }`）；`config/save` 附带紧凑 `compactionSync`（`{ status: 'synced' | 'unchanged' | 'skipped' | 'failed', policyCount, reason?, message? }`）；只读字段回传按未知顶层键被拒绝。客户端草稿键 `compaction.<provider>/<model>`（整数百分比），`snapshotConfig` 含 `compaction` 并排除只读字段，保存载荷 `{ roles, workflow, models, compaction }`；改 `client/*.tsx` 后已 `npm run build:client` 重建 `client/bundle.js`。
+- **仍待实测（`[待实测验证]`）**：真实 DSH 0.4.0-rc.1 的 `preset-easydev` Loader 条目 `entry.options.config` 是否总是合并后的完整配置（`override` 是否可能只含变更键）；实现已按 `entry.options.config ?? { ...inherited, ...override }` 兜底，需在真实宿主保存一次核对。若真实宿主拒绝写 `preset-easydev`，唯一残余风险是「配置已保存但常驻警告」，不以重载 preset 为代价绕过。
+- **本次刻意省略（演进触发条件）**：不做全局 `defaultRatio` 编辑项；不支持 provider/model 前缀或通配匹配；不做 272K/1.05M 阶梯价悬崖（tariff cliff）自动识别——推荐公式只看窗口，不读计费表；不管理 `provider: 'agy'`；`RoleCard.tsx` 只读透显、卡片内不放可编辑输入；`easydev_get_config` 不输出 compaction；不新增 RPC 端点（只用 `config/get`、`config/save`、`models/list`）；`modelPolicies` 上限 64 条；缺窗口或窗口 `≤ 64K` 的模型只读、不进可编辑行（需宿主目录先给出窗口）。
 
 ---
 
@@ -256,4 +254,4 @@ flowchart LR
 | **Phase 0（编排层 P0/P1）** | P0-1 审批路由 + P0-2 插件代写 `design.md`（含 `design-prompt` 减体积）+ P1-3 探针止损 + P1-4 整仓检查恰好 1 次 | 类似“诊断+中小改动”会话可省 **~28–33 步（~21%–25%）、~8–9 分钟（~15%）、~6.3–7.0M billed input tokens（~30%–33%）**，并额外压低 `agy` 设计阶段 output tokens 与生成墙钟 | **P0-1 提升审批可信度**，P0-2 减少人工抄错并拦截残缺截断产物，质量门零削弱 |
 | **Phase 2（轻量打磨）** | 渐进披露执行 + references 精简 + `wait_agent` 进度回传 + Schema 对齐 | 叠加再省 **~3%–5% billed tokens** 并减少盲等不确定性 | 中性（保持单一事实源，不删约束） |
 | **Phase 3（数据门控）** | `easydev_search` / 测试通过行折叠 / 无损清洗 | 仅在大仓跨模块排查或重测试刷屏形态下由数据触发启用 | 提升检索信噪比，防过度压缩 |
-| **Phase 4（按需排期）** | 按模型可配置的自动压缩阈值 | 守住 GPT-6.3 Astra 272K 阶梯价与 1M 模型 ~400K 有效注意力区 | 防止超长会话失焦与小窗口过早压缩（须先过宿主 Loader 探针） |
+| **Phase 4（已落地）** | 按模型可配置的自动压缩阈值（设置页按模型推荐/覆盖 + 保存时物化进 `preset-easydev` 的 `compaction-basic.modelPolicies`） | 1M 模型默认 40%（≈ 400K 线）、1.05M 38%、200K 保持 68%，守住 1M 模型 ~400K 有效注意力区 | 防止超长会话失焦与小窗口过早压缩；推荐值随窗口自动带入，目录外/窗口缺失模型只读说明（真实宿主保存核对见 Phase 4 `[待实测验证]`） |
