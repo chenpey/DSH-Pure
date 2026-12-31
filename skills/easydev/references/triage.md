@@ -42,10 +42,10 @@
 
 > **按需加载**：`normal` 开局仅读本页与 [roles.md](roles.md)（调 `easydev_get_config` 核配置，遇路由/异常补读 [environment.md](environment.md)）；命中时再补读 [engineering.md](engineering.md)（自写/核验）、[parallel.md](parallel.md)（`W≥2`/`M≥2`/`Q≥2`/`F≥6` 或用户指定并发）、[agy.md](agy.md)（用 `agy`）、[workspace.md](workspace.md)（脏基线/降级）；免整份预载 `review-bar.md`/`review.md`。
 
-1. 上下文记目标、[基线](workspace.md#基线与敏感快照)、影响依据、尝试与审查数（不建账本；若触发上下文压缩或跨轮交接，必须在摘要显式保留当前尝试数与已用审查轮次，以便升 `full` 时准确传入 `ledger.py init`）。按 [parallel.md](parallel.md#并行执行) 判规模：`W≥2` 过质量闸并发写留片边界摘要，否则单写；委派 `delegate_dev` 时有设计/计划则传 `specRef` 与 `writeSet`（写集契约与红测排除见 [roles.md#开发角色](roles.md#开发角色)，前置红测与验证遵 [engineering.md](engineering.md)）。
+1. 上下文记目标、[基线](workspace.md#基线与敏感快照)、影响依据、尝试与审查数（不建账本；若触发上下文压缩或跨轮交接，必须在摘要显式保留当前尝试数与已用审查轮次，以便升 `full` 时准确传入 `ledger.py init`）。按 [parallel.md](parallel.md#并行执行) 判规模：`W≥2` 过质量闸并发写留片边界摘要，否则单写；`normal` 未过内部设计审的计划/局部设计不传 `specRef`（放 brief 正文），`writeSet` 按需传入，完整 `specRef` 分支见 [design.md#收敛与施工闸](design.md#收敛与施工闸)（写集契约与红测排除见 [roles.md#开发角色](roles.md#开发角色)，前置红测与验证遵 [engineering.md](engineering.md)）。
 2. 派独立实例按 [review-bar](review-bar.md#审查角色) 审完整 diff、直接调用方、相关测试与验收（`M≥2`/`F≥6` 分片并发审，同快照 1 次；仅因单模块 UI 交互/反馈缺自动验证升 `normal` 且无高风险时，按 [review.md](review.md#3-审查强度与深审探针)「轻」强度定向核验操作-反馈同屏可见性、条件渲染空窗与遮挡，局部 P2 优先走条件放行单轮收敛；DSH 路径传文件路径即可、`agy` 路径由宿主自动注入，主代理免整份预载）。
-3. 首轮后主代理按 [engineering.md#处理审查反馈](engineering.md#处理审查反馈) 做源码反证核查；无必关项、验收满足且含「未改使用方：…（或无）」与发现方式即交付，注“一次独立定向审查”，不称 `full` 闭环。
-4. 首轮**仅报局部 P2**（条件以 [审查标准 §3](review-bar.md#3-定级) 为准，任一无法确证转 `full`）：**符合条件放行口径且修复方案唯一确定时，优先按 [条件放行](review.md#单次合并终审与条件放行) 原地按锚点修复、跑绿 E2E 且主代理逐行核 diff 零越界后直接交付（免二次派审，1 轮收敛）**；仅局部修复涉逻辑取舍未标条件放行时，许至多 1 次修复加定向复审（`agy` 路径默认用 `send_message` 续审，仍计审次、会话失效回退 `delegate_review`（见 [agy.md](agy.md)）；上限 2 次，尝试满或无复审机会即停，复审核修复 diff、关闭证据、调用方及前提变化）。
+3. 首轮后主代理按 [engineering.md#处理审查反馈](engineering.md#处理审查反馈) 做源码反证核查；无必关项、验收满足且含「未改使用方：…（或无）」与发现方式即交付，注“一次独立定向审查”，不称 `full` 闭环；首轮 P3 建议按 [design.md#设计审查与建议通道](design.md#设计审查与建议通道) 一次裁决，不触发新一轮审查。
+4. 首轮**仅报局部 P2**（条件以 [审查标准 §3](review-bar.md#3-定级) 为准，任一无法确证转 `full`）：**符合代码审条件放行口径且修复方案唯一确定时，优先按 [条件放行](review.md#单次合并终审与条件放行) 原地按锚点修复、跑绿 E2E 且主代理逐行核 diff 零越界后直接交付（免二次派审，1 轮收敛）**；仅局部修复涉逻辑取舍未标条件放行时，许至多 1 次修复加定向复审（`agy` 路径默认用 `send_message` 续审，仍计审次、会话失效回退 `delegate_review`（见 [agy.md](agy.md)）；上限 2 次，尝试满或无复审机会即停，复审核修复 diff、关闭证据、调用方及前提变化）。
 5. 现 P0/P1、需修复的非局部 P2（合 [审查标准 §3](review-bar.md#3-定级)（主代理仅定位分段读该节，免整份加载）且无 P0/P1、验收缺口及未排除潜在 P0/P1 时，主代理亦可记入残余风险后交付）、验收缺口、未排除潜在 P0/P1、复审未关或（除局部修外）审后实质修改即转 `full`，继发现、尝试与已用审查（首轮后 `r=1/2`，复审后 `r=2/2`；已有候选评审记 `d/2`；`init --dir <任务目录> --d-max <defaultDesignRounds> --r-max <defaultReviewRounds> --r <已用> --d <已用> --attempt <号>=<已用>`）。
 
 ## 尝试预算

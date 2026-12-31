@@ -51,7 +51,7 @@ export const DSH_DESIGN_VERDICT_PREFIX = 'EASYDEV_DESIGN_VERDICT:'
 // G4 hard contract for the DSH designReview path: the approval verdict is read
 // from the last non-empty line of the final reply, so the brief must state the
 // exact marker grammar instead of leaving the reviewer to guess.
-const DSH_DESIGN_VERDICT_LINE = '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、无需重审且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 '
+const DSH_DESIGN_VERDICT_LINE = '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、无需升版重审且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 '
   + `${DSH_DESIGN_VERDICT_PREFIX} approve；否则输出 ${DSH_DESIGN_VERDICT_PREFIX} reject。正文其它位置不要出现 ${DSH_DESIGN_VERDICT_PREFIX} 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。`
 
 function replaceToken(template, token, value) {

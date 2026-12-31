@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
-import { composeAgyPrompt, extractReviewBar } from '../plugin/lib/role-prompt.js'
+import { composeAgyPrompt, extractReviewBar, specRefBriefHeader } from '../plugin/lib/role-prompt.js'
 import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
 
 const REFS = join(PACKAGE_ROOT, 'skills', 'easydev', 'references')
@@ -107,4 +107,30 @@ test('design-stage anti-bloat findings survive reporting, output mapping, and ve
   assert.ok(prompt.includes('design-stage anti-bloat `simplification` items'))
   assert.ok(prompt.includes('non-blocking `P3`-only findings do not trigger `revise`'))
   assert.ok(prompt.includes('a non-blocking `P3`-only result does not need the\n  prefix'))
+})
+
+test('P3 channel contract: first-round cap, review freeze, construction-notes boundary and DSH verdict wording', () => {
+  const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
+  assert.doesNotMatch(bar, /\]\([^)]*\.md/u, 'shared region must not contain relative links')
+  assert.ok(bar.includes('`construction-notes.md`'), 'shared region must reference construction-notes.md as plain text')
+  assert.ok(bar.includes('最多 5 条'), 'first-round P3 recommendations must be capped at 5')
+  assert.ok(bar.includes('上轮已裁决的 P3 不重提'), 're-reviewed findings must not be re-raised')
+  assert.ok(bar.includes('主代理一次裁决后审查者不追/不追问裁决结果'), 'reviewers must not chase the adjudication outcome')
+  assert.ok(bar.includes('（已按 §2 记入待验证风险的潜在 P0/P1 除外）'), 'medium/low confidence must exempt the pending-risk bucket')
+
+  for (const role of ['review', 'designReview', 'standaloneReview']) {
+    const composed = composeAgyPrompt({ role, promptText: 'Review the diff', specRef: 'SPEC.md' })
+    assert.ok(composed.includes(bar.trim()), `${role} prompt must carry the current review-bar body`)
+    assert.ok(composed.includes('non-blocking `P3`-only findings do not trigger `revise`'), `${role} prompt must keep the verdict mapping`)
+    assert.doesNotMatch(composed, /\{\{[A-Z_]+\}\}/u, `${role} prompt must not leave unreplaced placeholders`)
+  }
+
+  const dshBrief = specRefBriefHeader('SPEC.md', 'review', null, { dshDesignVerdict: true })
+  assert.ok(dshBrief.includes('无需升版重审'), 'DSH design verdict line must not require a version bump for conditional-pass patches')
+  assert.equal(dshBrief.includes('无需重审'), false, 'the retired verdict wording must be gone')
+
+  const design = readFileSync(join(REFS, 'design.md'), 'utf8')
+  assert.ok(design.includes('construction-notes.md'), 'design.md must receive construction-notes.md')
+  assert.ok(design.includes('specRef'), 'design.md must keep the specRef scope')
+  assert.doesNotMatch(design, /`?design\.md`?「施工期必办项」/u, 'the retired in-design checklist must not come back')
 })

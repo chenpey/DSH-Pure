@@ -34,7 +34,7 @@
 
 送审前按 [分节落盘](workspace.md#任务目录与恢复) 写 `design.md`，首行 `版本: vN｜冻结时间: <时间>`（未完不填）。**禁写逐行内部实现伪代码**，但面向轻量开发模型（Flash）必须锁死**声明式施工锚点**并分层隔离决策噪音：
 
-- **顶部《冻结施工规格》（开发必读）**：① 摘要与唯一推荐方案；② 复用/排除与**显式非目标（`non_goals`：含不扩写的 `out-of-spec` 形态及禁加的未要求配置/包装层/埋点）**；③ **单一校验边界（`validation_boundary`，Parse, don't validate：指明唯一外部输入解析校验入口及下游内部信任区不变量，内部调用链禁叠加重复类型/空值防御与吞错 `try/catch`）**；④ **变更锚点清单（`change_manifest`：精确路径、`modify|create|delete|verify_only` 动作、必复用既有导出符号、新增/修改签名及错误码字面量；`verify_only` 显式列出受影响但保持不改的使用方）**；⑤ 精确契约、数据归属、可达失败恢复与兼容/迁移/回滚；⑥ **闭合 E2E 测试计划（`test_plan`：用例硬配额 `budget`、走真实公开/集成入口的 `e2e_cases`、显式禁测清单 `do_not_test`）**、仅限真实可达入口的 `risks`（允许空列表，禁凑理论极端风险）与施工期必办项。
+- **顶部《冻结施工规格》（开发必读）**：① 摘要与唯一推荐方案；② 复用/排除与**显式非目标（`non_goals`：含不扩写的 `out-of-spec` 形态及禁加的未要求配置/包装层/埋点）**；③ **单一校验边界（`validation_boundary`，Parse, don't validate：指明唯一外部输入解析校验入口及下游内部信任区不变量，内部调用链禁叠加重复类型/空值防御与吞错 `try/catch`）**；④ **变更锚点清单（`change_manifest`：精确路径、`modify|create|delete|verify_only` 动作、必复用既有导出符号、新增/修改签名及错误码字面量；`verify_only` 显式列出受影响但保持不改的使用方）**；⑤ 精确契约、数据归属、可达失败恢复与兼容/迁移/回滚；⑥ **闭合 E2E 测试计划（`test_plan`：用例硬配额 `budget`、走真实公开/集成入口的 `e2e_cases`、显式禁测清单 `do_not_test`）**、仅限真实可达入口的 `risks`（允许空列表，禁凑理论极端风险）；设计审非核心 P2 的施工期核销项由审后 `construction-notes.md` 承接（见 [设计审查与建议通道](#设计审查与建议通道)）。
 - **底部附录（开发忽略）**：`alternatives`（已排除备选方案）统一沉入文末 `## 附录：已排除备选方案（施工忽略，严禁实现）`（或独立存 `design.decisions.md`），防备选方案污染开发上下文。
 - `v1` 送审前自检未改调用方（核 `verify_only`）、单一校验边界、最坏可达失败恢复、边界/并发与 E2E 验收可测性。
 
@@ -42,25 +42,29 @@
 
 ## 设计审查与建议通道
 
-独立实例（`delegate_review` 传 `stage: "design"`，使用 `roles.designReview` 模型）按 [review-bar.md](review-bar.md) 定级与 [review.md](review.md) 流程（含强度选择）做设计方向只读审。
+独立实例（`delegate_review` 传 `stage: "design"`，使用 `roles.designReview` 模型）按 [review-bar.md](review-bar.md) 定级与 [review.md](review.md) 流程（含强度选择）做设计方向只读审。送审 `specRef` 须用**工作区内路径**（送审路径与 G4 指纹键口径见 [收敛与施工闸](#收敛与施工闸)）。
 
-- **硬约束与反膨胀把关**：遵 [阻断门槛](review-bar.md#2-阻断门槛)；不满足门槛的内部实现细节默认静默不报（仅潜在 P0/P1 记待验证风险）。若设计含内部信任区重复防御校验、未要求的配置开关/兼容层/埋点、不可达风险缓解，或违背 E2E 原则的白盒碎片测试计划，审查者须按 [review-bar 设计阶段反膨胀例外](review-bar.md#5-明确不报) 在开闸前以 P3 `category: "simplification"` 列出删减建议（防过度防御流入施工期）；主代理按建议通道采纳/拒绝并记由，非阻断（构成 E2E 缺陷/验收缺口按 §4 正常定级）。
-- **增量复审（`d≥2`）**：`agy` 路径默认对上轮审查 `runId`（或 `name`）调 `send_message` 续审（仍计 `d` 轮、建账路径仍 `bump d`；会话失效、方案整体转向或触发下方「重审前置」时新起 `delegate_review(stage: "design")`）；附 `v(N-1)→vN` 修订摘要与上轮必关项，只核销旧必关项及修订回归，未改章节仅新报漏网 P0/P1，禁新开 P2（改记 `[建议]` 或下沉施工清单）。
-- **条件放行（补写后须快速续审，计 1 轮 d）**：方案方向可行、无 `P0/P1` 时，剩余缺锚点、边界补注或按建议通道采纳的过度防御删减只要属于确定无歧义补丁，审查者直接给核验条件标**「条件放行」**；主代理补写冻结并核对零偏离后，必须经 1 次快速续审（优先对上轮设计审 `send_message`，不可续则 `delegate_review(stage: "design", specRef)`）核对补丁零偏离并刷新 G4 `sha256` 指纹，方可过 `delegate_dev(specRef)`；该续审计 1 轮 `d`（`bump d`）。补丁写回 `design.md` 后磁盘 `sha256` 变化，旧过审指纹自动失效（未刷新返回 `SPEC_NOT_APPROVED` / `SPEC_MODIFIED_AFTER_REVIEW`）；默认 `defaultDesignRounds=2` 时初审 d=1 + 续审 d=2 收口且余量 0，预算不足按 `d/2` 触顶裁决；初次审查无需补丁且未改写 `design.md` 时 d=1 直接开闸；DSH 续审 brief 须重申末行 `EASYDEV_DESIGN_VERDICT: approve|reject`；涉方案转向、公共契约重设或实质分歧仍升版重审；无主代理自签豁免。
-- **非阻断静默与建议通道**：非阻断偏好默认静默不报；设计阶段反膨胀项按 review-bar 例外以 P3 `simplification` 输出（见上）；其他仅 brief 显式要求或确需记录方案级高价值取舍时，统一以 `P3`、`title` 带 `[建议]` 起头输出（报告与 `findings.md` 单列，开闸前主代理记采纳/拒绝及由），禁刷低价值措辞建议、禁借建议绕过 P 级。
+- **硬约束与反膨胀把关**：遵 [阻断门槛](review-bar.md#2-阻断门槛)；不满足门槛的内部实现细节默认静默不报（仅潜在 P0/P1 记待验证风险）。若设计含内部信任区重复防御校验、未要求的配置开关/兼容层/埋点、不可达风险缓解，或违背 E2E 原则的白盒碎片测试计划，审查者须按 [review-bar 设计阶段反膨胀例外](review-bar.md#5-明确不报) 在开闸前以 P3 `category: "simplification"` 列出删减建议（防过度防御流入施工期）；该例外仅在首轮设计审输出，主代理按下方首轮 P3 一次裁决处理，非阻断（构成 E2E 缺陷/验收缺口按 §4 正常定级）。
+- **首轮 P3 建议通道与主代理一次裁决（R1）**：首轮设计审（`d=1`）允许以 `severity: "P3"` 上报高价值非阻断建议，须**同时满足** 3 条件（精确位置 + 明确改动动作；可见收益明确；不命中 review-bar §5 硬排除项），常规每轮**最多 5 条**同类合并为 1 条，三类豁免（`specScope: "out-of-spec"`、§5 `设计阶段反膨胀例外`、brief 显式要求的精简/建议）不占上限且仅在首轮生效；仅含非阻断 P3 时一律给 `approve` 且绝不触发新一轮审查，`summary` 不需要 `[条件放行]` 前缀。主代理对每条**一次裁决**为「采纳 / 不采纳 / 留待以后」并记理由（`findings.md` 与最终报告），**主代理一次裁决后审查者不追/不追问裁决结果**：有必修项时裁决采纳的 P3 随必修项同批修完再送审（不另增审次），不宜本轮修改的项由主代理**在裁决时**直接标不采纳或留待以后，严禁二次否决表述；无必修项时裁决采纳的 P3 默认记遗留（不触发新一轮审查），仅**代码文件**的注释/文案类零行为改动可直接改并由主代理逐行核 `git diff` 确认零行为变化后交付——**`design.md` 任何字节改动都会触发 G4 `sha256` 失效，不适用直接改**（需改冻结条款走下方条件放行补丁 + 快速续审或升版重审；不改冻结条款的施工提示走 `construction-notes.md`）。
+- **增量复审（`d≥2`）**：`agy` 路径默认对上轮审查 `runId`（或 `name`）调 `send_message` 续审（仍计 `d` 轮、建账路径仍 `bump d`；会话失效、方案整体转向或触发下方「重审前置」时新起 `delegate_review(stage: "design")`）；附 `v(N-1)→vN` 修订摘要与上轮必关项，只核销旧必关项及修订回归，未改章节仅新报漏网 P0/P1，不新增任何 P2/P3（仅保留必要的 `out-of-spec` 机器信号），上轮已裁决的 P3 不重提，主代理一次裁决后审查者不追/不追问裁决结果，严禁以下沉施工清单名义回写已审 `design.md`。
+- **条件放行（补写后须快速续审，计 1 轮 d）**：方案方向可行、无 `P0/P1` 时，剩余缺锚点、边界补注或按首轮 P3 通道采纳的过度防御删减只要属于确定无歧义补丁，审查者直接给核验条件标**「条件放行」**（该类补丁仅需续审刷新指纹、无需升版，同步给 `verdict: "approve"` 且 `summary` 以 `[条件放行]` 起头并列精确补丁锚点）；主代理补写冻结并核对零偏离后，必须经 1 次快速续审（优先对上轮设计审 `send_message`，不可续则 `delegate_review(stage: "design", specRef)`）核对补丁零偏离并刷新 G4 `sha256` 指纹，方可过 `delegate_dev(specRef)`；该续审计 1 轮 `d`（`bump d`）。补丁写回 `design.md` 后磁盘 `sha256` 变化，旧过审指纹自动失效（未刷新返回 `SPEC_NOT_APPROVED` / `SPEC_MODIFIED_AFTER_REVIEW`）；默认 `defaultDesignRounds=2` 时初审 d=1 + 续审 d=2 收口且余量 0，预算不足按 `d/2` 触顶裁决；初次审查无需补丁且未改写 `design.md` 时 d=1 直接开闸；DSH 续审 brief 须重申末行 `EASYDEV_DESIGN_VERDICT: approve|reject`；涉方案转向、公共契约重设或实质分歧仍升版重审；无主代理自签豁免。
+- **`construction-notes.md` 严格边界（R3）**：设计审非核心 P2 的 `findings` 逐条转写（位置、证据与最小核验方式）与主代理采纳的 P3 中**不改变 `design.md` 任何冻结条款**的施工期执行提示落盘任务目录 `construction-notes.md`，仅此两类白名单，**严禁**写入删减类覆盖（不要实现 `design.md` 某条）或声明「与 `design.md` 冲突时以 `construction-notes.md` 为准」；凡涉及 `design.md` 条款变更（`change_manifest` 的签名/配置项、`non_goals`、`test_plan` 的 `budget`/`e2e_cases`/`do_not_test`、公共契约、验收、失败路径、数据归属）一律以 `design.md` 为准，走条件放行补丁 + 快速续审刷新指纹（计 1 轮 `d`）或 `v(N+1)` 升版重审；派发 `delegate_dev` 与 `delegate_review(stage: "dev")` 时 brief 均附 `construction-notes.md` 路径（与规格同落工作区内），代码审仅用它核验施工期核销项是否落实，不得将 `construction-notes.md` 当冻结验收基准或 `out-of-spec` 形态基准。
 
 ## 候选方案评审
 
 ≥2 实质不同方案或要求候选对比时于设计审查前启用：候选作者按 `designer` 配置且互不可见，冻结 `C1/C2...`（不写实现）；独立 `reviewer` 评估，主代理定权重择优，报采纳/弃因、吸收点与未覆盖风险。
 
-**账内分配**（仅计审，重写不计轮）：纯 `design`/`plan` ≤2 轮；`full` 占 `d/2`（默认 1 轮，用户接受无重审余量可用 2 轮）；`quick`/`normal` ≤1 轮（要求可 2 轮），转 `full` 计 `d/2`。施工期 `d/2` 不足不挤 `r/2`，停施工交用户。
+**账内分配**（仅计审，重写不计轮）：纯 `design`/`plan` ≤2 轮；`full` 占 `d/2` 默认 2 轮（初审 + 至多一次续审；初审无需改动则只用 1 轮）；上限以 `ledger.py --d-max <defaultDesignRounds>` 为准；`quick`/`normal` ≤1 轮（要求可 2 轮），转 `full` 计 `d/2`。施工期 `d/2` 不足不挤 `r/2`，停施工交用户。
 
 ## 收敛与施工闸
 
-- **开闸**：确认 P0/P1 与验收缺口全关，且 **`open_questions` 已全部裁决清零并转入冻结契约或 `non_goals`**（严禁携带未决疑问下发开发角色自行猜测）后开闸；牵动契约/持久数据/安全或产品支持并发的缺陷按 P1 阻断，其余 P2 写入 `design.md`「施工期必办项」带入 `r/2` 核销；P3 放行。受阻轮不算关闭，未独立审查禁开闸。开闸同时核对 `design.md` 已由独立设计审（`delegate_review(stage: "design", specRef)`）过审并记录当前 `sha256` 指纹：`full` 施工的 `delegate_dev(specRef)` 以该指纹为准，规格升版 `v(N+1)` 或条件放行补丁改写后须升版重审/快速续审（均计 1 轮 `d`，续审计 `bump d`）刷新指纹，未刷新返回 `SPEC_NOT_APPROVED` / `SPEC_MODIFIED_AFTER_REVIEW`；无主代理自签豁免，外部终审设计免设计审（`delegate_dev` 不传 `specRef` 走 brief 正文，确需传则先经一次快速确认审）。
+- **开闸**：确认 P0/P1 与验收缺口全关，且 **`open_questions` 已全部裁决清零并转入冻结契约或 `non_goals`**（严禁携带未决疑问下发开发角色自行猜测）后开闸；牵动契约/持久数据/安全或产品支持并发的缺陷按 P1 阻断，其余非核心 P2 落盘任务目录 `construction-notes.md` 施工期核销（见 [设计审查与建议通道](#设计审查与建议通道)）；首轮 P3 放行。受阻轮不算关闭，未独立审查禁开闸。开闸同时核对 `design.md` 已由独立设计审（`delegate_review(stage: "design", specRef)`）过审并记录当前 `sha256` 指纹：`full` 施工的 `delegate_dev(specRef)` 以该指纹为准，规格升版 `v(N+1)` 或条件放行补丁改写后须升版重审/快速续审（均计 1 轮 `d`，续审计 `bump d`）刷新指纹，未刷新返回 `SPEC_NOT_APPROVED` / `SPEC_MODIFIED_AFTER_REVIEW`；无主代理自签豁免，外部终审设计免设计审（`delegate_dev` 不传 `specRef` 走 brief 正文，确需传则先经一次快速确认审）。
 - **`d/2` 触顶裁决**：耗尽仍有未决必关项即停，默认不建议同口径 `extend`，浓缩分歧选项交用户拍板冻结开闸（经授权补轮/extend 后必要时补 1 轮确认，`agy` 路径优先用 `send_message` 续审）。
+- **用户裁决开闸（R4，不传 `specRef`）**：当 `d/2` 耗尽、用户拍板直接冻结开闸且未授权 `extend` 补审刷新指纹时，不修改 Host、不新增主代理自签豁免接口：`delegate_dev` **不传 `specRef`**（`writeSet` 照传），brief 中提供冻结规格路径、关键锚点与等价施工停写约束，并显式标明「**用户裁决开闸，未经 G4**」；后续 `r/2` 代码审查照常执行。不传 `specRef` 时冻结规格仍必须对 `dev` 可读：若规格位于 `dev` 的 `cwd` 工作区之外，主代理须先**字节不变**复制到工作区内（如 `scratch/<task-id>/design.md`，保持版本行与 `sha256` 不变，交付前清理或 `.gitignore` 忽略），或将顶部《冻结施工规格》必读正文完整内联进 brief，brief 仅传工作区内路径。根因：`agy` 权限策略拒绝任何 `cwd` 外读取（`path_outside_workspace`）并立即结算为不可续聊的 `AGY_TOOL_DENIED`；后续 `delegate_review(stage: "dev")` 复用同一工作区内路径。
+- **送审路径与指纹键（G4）**：设计审、续审、施工与代码审共用**同一条工作区内路径**；`design.md` 若落在工作区外（任务目录默认可能在工作区外），须先**字节不变**复制到工作区内再送审（如 `scratch/<task-id>/design.md`，保持版本行，交付前清理或 `.gitignore` 忽略）。G4 过审记录按「会话 + 规范路径键（`canonicalKey`）」存取并校验磁盘 `sha256`：**跨路径副本不命中过审记录**（即使字节完全相同），须在新路径重做一次设计审（或对上轮审查续审）才可派发。
+- **`specRef` 作用域（R5）**：`delegate_dev` 的 `specRef` 四分支（唯一受 G4 `precheckSpecApproval` 约束）：① 内部设计审 `approved` 且磁盘 `sha256` 指纹有效 → **必传 `specRef`**；② 外部终审设计 → **不传 `specRef`**（走工作区内路径或 brief 正文，确需传则先经 1 次快速确认审）；③ `d/2` 触顶用户裁决开闸 → **不传 `specRef`**（按上方工作区内字节不变副本路径或完整内联 + 等价停写约束）；④ 未过设计审的计划/设计（含 `normal` 路径 `plan.md` 或局部设计）→ **放 brief 正文、不传 `specRef`**（`writeSet` 按需照传）。`delegate_review` 的 `specRef` 规则（不受 G4 `precheckSpecApproval` 约束）：`stage: "design"` **必传 `specRef`**（G4 过审记录写入与指纹结算路径，`agy` 路径须位于工作区内）；`stage: "dev"` 工作区内照传 `specRef`（注入冻结基准头并启用 `outOfSpecCount` 机器计数），工作区外且走 `agy` 路径则不传工作区外原路径（防前置 `INVALID_ARGS`），改传按上方复制到工作区内的字节不变副本路径。
 - **重审前置**：契约不可行或施工审出设计根因，停写关闸升版重审（升版后旧过审指纹自动失效，重审通过即刷新）；余 `r<2` 不单开重审，报“设计契约缺陷导致未完成”；重开闸后终版须完整施工审。升 `full` 命中门控先停写过闸。
 
 ## 报告
 
-补设计状态：启用/门控项（或不启用因）、设计者与模型/深度、`d/2` 消耗、冻结版本与时间、关闭/必办项与建议处置、施工闸判定；外部终审设计仅填「沿用外部终审设计（来源/时间），免设计审」（免填设计者与模型）。
+补设计状态：启用/门控项（或不启用因）、设计者与模型/深度、`d/2` 消耗、冻结版本与时间、关闭/施工期核销项与 P3 一次裁决去向（采纳 / 不采纳 / 留待以后）、施工闸判定；外部终审设计仅填「沿用外部终审设计（来源/时间），免设计审」（免填设计者与模型）。
