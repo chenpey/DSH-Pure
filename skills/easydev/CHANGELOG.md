@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.47.2 更新说明（2026-12-31）
+
+按小版本（修订）升级：`@local/easydev` 0.47.1→0.47.2。修复 `probeBindingViaLlm` 预检超时定时器被 `unref()` 导致事件循环提前排空：CI `node --test`（Node 22）里 `probeBindingViaLlm` 用例报 `cancelledByParent`（`Promise resolution is still pending but the event loop has already resolved`），同文件后续 11 条用例被连带取消，`test` job 自 0.46.0 起持续失败（0.46.0 / 0.46.1 / 0.47.0 / 0.47.1 均红，0.45.0 为绿）；独立 `node` 进程顶层 `await` 同一调用则以退出码 13 报告 unsettled top-level await。
+
+- **修复（`plugin/role-delegation.js`）**：删除 `probeBindingViaLlm` 超时定时器的 `timer.unref?.()`。该定时器经 `Promise.race([probe, timeoutPromise])` 被 `await`，必须保持 ref 才能在无其它句柄时等到超时触发；`finally` 已 `clearTimeout`，默认 20s 上限与 `controller.abort()` 语义不变。其它 `unref()` 使用点（`plugin/lib/agy-acp-client.js`、`plugin/lib/agy-provider.js` 的运行/强制终止定时器）不被 await，保持不动。
+- **回归测试（`tests/role-delegation.test.mjs`）**：新增「probeBindingViaLlm timeout resolves in a process whose event loop has no other pending handle」——用 `spawnSync(process.execPath, ['--input-type=module', '-e', …])` 在无其它句柄的隔离子进程里对挂起流以 `timeoutMs: 20` 调 `probeBindingViaLlm`，断言退出码 0、返回 `'failed'` 且耗时有界。改前红（该用例失败：子进程退出并报 unsettled top-level await）→ 改后绿。
+- **验证**：`node --test --test-name-pattern "probeBindingViaLlm" tests/role-delegation.test.mjs` 改前 1 pass / 1 fail → 改后 2/2；`npm test` 627/627；`npm run check:client` 与 `npm run compose-rules -- --check` 通过。无工具、配置 schema、存储 schema、RPC 契约或 `client/**` 改动；`README.md`、`SpecDesign.md`、`package.json`、`package-lock.json` 版本同步为 0.47.2。
+
 ## 0.47.1 更新说明（2026-12-31）
 
 按小版本（修订）升级：`@local/easydev` 0.47.0→0.47.1。修复主代理委派子代理后 run 正常结算只把 todo 派生为「待验收」、主代理常忘记逐项 `easydev_todo update status:"done"` 导致任务栏长期挂黄色待验收环的问题：`wait_agent` 收尾按 role 放行自动把白名单角色正常结算的 todo 项批量写 `done`，`review` 仍停在待验收由主代理综合后显式验收。不新增工具/配置/存储 schema，不改 `client/**`（Dock 直接读快照 `status`/`displayState`，自动 `done` 后自然显示绿点「已完成」），不改 `easydev_todo` 提醒分桶与 G1/G2 门禁。

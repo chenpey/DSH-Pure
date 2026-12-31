@@ -89,7 +89,8 @@ export async function probeBindingViaLlm(binding, { llm, timeoutMs = DEFAULT_ROU
       controller.abort()
       resolve('failed')
     }, timeoutMs)
-    timer.unref?.()
+    // Keep this timer ref'd: it is awaited via Promise.race below, so unref'ing it
+    // lets an otherwise idle event loop drain before the timeout fires.
   })
   const probe = (async () => {
     try {

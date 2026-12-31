@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -6195,6 +6195,30 @@ test('probeBindingViaLlm: unsupported guards, finish mapping, timeout bound and 
   assert.equal(await probeBindingViaLlm(binding, { llm: hanging, timeoutMs: 20 }), 'failed')
   assert.ok(Date.now() - startedAt < 2_000, 'the timeout bounds the probe')
   assert.equal(aborted, true, 'timeout aborts the probe signal')
+})
+
+test('probeBindingViaLlm timeout resolves in a process whose event loop has no other pending handle', () => {
+  // Regression (v0.47.2): the probe timeout timer is awaited via Promise.race, so it
+  // must stay ref'd. When it was unref'd, an isolated process drained the loop before
+  // the timer fired: CI node --test cancelled this file's remaining tests
+  // (cancelledByParent) and plain node exited 13 with an unsettled top-level await.
+  const moduleUrl = new URL('../plugin/role-delegation.js', import.meta.url).href
+  const script = [
+    `import { probeBindingViaLlm } from ${JSON.stringify(moduleUrl)}`,
+    'const hanging = { stream: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }) }',
+    `const startedAt = Date.now()`,
+    `const result = await probeBindingViaLlm({ provider: 'p', model: 'm' }, { llm: hanging, timeoutMs: 20 })`,
+    `console.log(JSON.stringify({ result, elapsedMs: Date.now() - startedAt }))`,
+  ].join('\n')
+  const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(proc.status, 0, `probe must resolve without other handles: ${proc.stderr}`)
+  const line = proc.stdout.trim().split('\n').filter(Boolean).pop() ?? ''
+  const parsed = JSON.parse(line)
+  assert.equal(parsed.result, 'failed')
+  assert.ok(parsed.elapsedMs >= 10 && parsed.elapsedMs < 5_000, `bounded timeout expected, got ${parsed.elapsedMs}ms`)
 })
 
 test('DSH in-flight isolation: a probe-driven switch back to the preferred candidate never interrupts, rebinds or re-dispatches an already-active session', async () => {
