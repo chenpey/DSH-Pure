@@ -105,6 +105,17 @@ function formatWriteSetDenyReason(attempted, writeSet) {
 const SNAKE_ERROR_CODE_RE = /\b([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+)\b/u
 const ERRNO_ERROR_CODE_RE = /\b(ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE)\b/u
 
+// The reviewer's final text arrives either in `activation.result.output` or in
+// `subagent/end.lastAssistantMessage`; both are content-block arrays.
+function extractDshAssistantText(payload, source) {
+  const blocks = source === 'subagent/end' ? payload?.lastAssistantMessage : payload?.output
+  if (!Array.isArray(blocks)) return null
+  const texts = blocks
+    .filter(block => block?.type === 'text' && typeof block.text === 'string')
+    .map(block => block.text)
+  return texts.length === 0 ? null : texts.join('\n')
+}
+
 function extractDshFailureDetail(payload, rejectedError = null) {
   const rawStop = typeof payload?.stopReason === 'string' && payload.stopReason.trim() !== ''
     ? payload.stopReason.trim()
@@ -474,6 +485,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           childId,
           status,
           specContext: turn.specContext,
+          assistantText: extractDshAssistantText(payload, source),
         })
       } catch (error) {
         ctx.logger?.warn?.(`easydev role-delegation: designReview spec settlement failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
@@ -782,7 +794,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const specContext = extra?.specContext ?? null
     const reviewDiff = REVIEW_ROLES.has(role) ? (extra?.reviewDiff ?? null) : null
     const header = REVIEW_ROLES.has(role)
-      ? `${specRef === '' ? '' : specRefBriefHeader(specRef, 'review')}${reviewDiffBriefHeader(reviewDiff, { runner: 'dsh' })}`
+      ? `${specRef === '' ? '' : specRefBriefHeader(specRef, 'review', null, { dshDesignVerdict: role === 'designReview' })}${reviewDiffBriefHeader(reviewDiff, { runner: 'dsh' })}`
       : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : '')
     const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
 
@@ -1180,7 +1192,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   }
 
   const childIdFromEvent = payload => {
-    const raw = payload?.childId ?? payload?.sessionId ?? payload?.agent?.session?.id ?? payload?.agent?.id ?? null
+    // Real host `SubagentRunInfo` carries `id`; `runId` is a per-activation UUID
+    // that never matches a childId, so it is deliberately not read here.
+    const raw = payload?.childId ?? payload?.sessionId ?? payload?.id ?? payload?.agent?.session?.id ?? payload?.agent?.id ?? null
     return typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null
   }
 

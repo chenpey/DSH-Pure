@@ -54,8 +54,8 @@ test('bundled redaction-rules.json passes sha256 verification and all golden red
 test('checkCommand no longer false-positives on inspecting or mentioning agy_run.py paths', () => {
   const opts = { cwd: ROOT, pack: loadRulePack() }
   for (const cmd of [
-    'grep -n agy_run.py skills/pureagy/scripts/agy_run.py',
-    "sed -n '1,10p' skills/pureagy/scripts/agy_run.py",
+    'grep -n agy_run.py scripts/agy_run.py',
+    "sed -n '1,10p' scripts/agy_run.py",
     'grep -n x y | head',
   ]) {
     assert.equal(checkCommand(cmd, opts), undefined, `must not block read-only inspection: ${cmd}`)
@@ -981,6 +981,20 @@ test('loadRulePack rejects an empty contextualSecret ignoreValues entry', () => 
     assert.throws(() => loadRulePack({ packFile, hashFile }), /ignoreValues/)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('contextual-secret still redacts client/refresh/access key names after the redundant keyNames are dropped', () => {
+  const pack = loadRulePack()
+  const keyNames = JSON.parse(readFileSync(join(ROOT, 'guards', 'redaction-rules.json'), 'utf8')).contextualSecret.keyNames
+  assert.deepEqual(keyNames, ['password', 'passwd', 'secret', 'token', 'api[_-]?key', 'access[_-]?key', 'private[_-]?key', 'bearer'])
+  const value = 'AbCdEf1234567890XyZwVu'
+  for (const key of ['client_secret', 'client-secret', 'refresh_token', 'access_token', 'access-token']) {
+    assert.equal(
+      redactText(`${key}=${value}`, pack.local),
+      `${key}=[REDACTED:contextual-secret]`,
+      `key name covered by secret/token must stay redacted: ${key}`,
+    )
   }
 })
 
@@ -2279,6 +2293,85 @@ test('protected path expansion blocks .git/hooks, .git/config, submodule gitdirs
   } finally {
     if (prevHome === undefined) delete process.env.HOME
     else process.env.HOME = prevHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('credential directories are single-sourced from the JSON three lists for isSensitivePath and checkCommand', () => {
+  const pack = loadRulePack()
+  const raw = JSON.parse(readFileSync(join(ROOT, 'guards', 'redaction-rules.json'), 'utf8'))
+  assert.equal(Object.hasOwn(raw, 'sensitiveDir'), false, 'the hand-written sensitiveDir rule must be removed from the JSON pack')
+  assert.deepEqual(raw.credentialDirNames, ['.aws', '.docker', '.git-credentials', '.gnupg', '.kube', '.netrc', '.npmrc', '.pypirc', '.ssh'])
+  assert.deepEqual(raw.homeOnlyCredentialDirNames, ['.claude', '.codex', '.gemini'])
+  assert.deepEqual(raw.credentialSubpaths, ['.config/gh', '.config/gcloud'])
+  assert.deepEqual([...pack.credentialDirNames].sort(), [...raw.credentialDirNames].sort())
+  assert.deepEqual([...pack.homeOnlyCredentialDirNames].sort(), [...raw.homeOnlyCredentialDirNames].sort())
+  assert.deepEqual(pack.credentialSubpaths, [['.config', 'gh'], ['.config', 'gcloud']])
+  assert.equal(pack.sensitiveDir.name, 'credential-dir')
+  assert.equal(pack.sensitiveDir.regex.flags, 'iu')
+
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-cred-lists-'))
+  const prevHome = process.env.HOME
+  const fakeHome = join(dir, 'fake-home')
+  try {
+    mkdirSync(fakeHome, { recursive: true })
+    process.env.HOME = fakeHome
+    const opts = { cwd: dir, pack }
+    for (const name of raw.homeOnlyCredentialDirNames) {
+      assert.equal(isSensitivePath(join(fakeHome, name, 'credentials.json'), dir, pack), true, `~/${name} must stay blocked`)
+      assert.equal(isSensitivePath(join(dir, name, 'settings.json'), dir, pack), false, `project ${name} must stay allowed`)
+      assert.ok(checkCommand(`cat ~/${name}/credentials.json`, opts), `checkCommand must block ~/${name}`)
+      assert.equal(checkCommand(`cat ${name}/settings.json`, opts), undefined, `checkCommand must allow project ${name}`)
+    }
+    for (const subpath of raw.credentialSubpaths) {
+      assert.equal(isSensitivePath(join(dir, subpath, 'config.yml'), dir, pack), true, `${subpath} at repo root must be blocked`)
+      assert.equal(isSensitivePath(join(dir, 'nested', subpath, 'creds.json'), dir, pack), true, `nested ${subpath} must be blocked`)
+      assert.equal(isSensitivePath(join(fakeHome, subpath, 'config.yml'), dir, pack), true, `~/${subpath} must be blocked`)
+      assert.ok(checkCommand(`cat ~/${subpath}/config.yml`, opts), `checkCommand must block ~/${subpath}`)
+      assert.ok(checkCommand(`cat nested/${subpath}/config.yml`, opts), `checkCommand must block nested ${subpath}`)
+    }
+    for (const name of raw.credentialDirNames) {
+      assert.equal(isSensitivePath(join(dir, name, 'secret.txt'), dir, pack), true, `${name} must stay blocked anywhere`)
+    }
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('loadRulePack rejects invalid credential directory lists (slash in home-only names, single-segment or dot-dot subpaths)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-cred-pack-'))
+  const loadWith = mutate => {
+    const data = JSON.parse(readFileSync(join(ROOT, 'guards', 'redaction-rules.json'), 'utf8'))
+    mutate(data)
+    const raw = JSON.stringify(data, null, 2)
+    const packFile = join(dir, 'pack.json')
+    const hashFile = join(dir, 'pack.sha256')
+    writeFileSync(packFile, raw)
+    writeFileSync(hashFile, createHash('sha256').update(raw).digest('hex') + '  pack.json\n')
+    return () => loadRulePack({ packFile, hashFile })
+  }
+  const homeInvalid = /easydev redaction pack homeOnlyCredentialDirNames is invalid/u
+  const subpathInvalid = /easydev redaction pack credentialSubpaths is invalid/u
+  try {
+    const cases = [
+      [data => { data.homeOnlyCredentialDirNames = ['.config/claude'] }, homeInvalid],
+      [data => { data.homeOnlyCredentialDirNames = [] }, homeInvalid],
+      [data => { data.homeOnlyCredentialDirNames = [''] }, homeInvalid],
+      [data => { data.homeOnlyCredentialDirNames = ['..'] }, homeInvalid],
+      [data => { data.homeOnlyCredentialDirNames = ['.codex\\auth'] }, homeInvalid],
+      [data => { data.credentialSubpaths = ['.config'] }, subpathInvalid],
+      [data => { data.credentialSubpaths = [] }, subpathInvalid],
+      [data => { data.credentialSubpaths = ['.config/'] }, subpathInvalid],
+      [data => { data.credentialSubpaths = ['.config/../gh'] }, subpathInvalid],
+      [data => { data.credentialSubpaths = ['/.config/gh'] }, subpathInvalid],
+      [data => { data.credentialSubpaths = ['.config\\gh'] }, subpathInvalid],
+    ]
+    for (const [mutate, pattern] of cases) {
+      assert.throws(loadWith(mutate), pattern)
+    }
+  } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })

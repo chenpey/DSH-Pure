@@ -73,7 +73,7 @@ test('agy provider rejects non-inherit effort; DSH provider keeps the effort sel
 test('invalid config with retired fields falls back to defaults on load; writes stay strict', async () => {
   const invalid = {
     roles: {
-      design: { runner: 'pureagy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
+      design: { runner: 'legacy', provider: 'old', model: 'gemini-helium-high', reasoningEffort: 'minimal', totalTimeoutSec: 1200 },
     },
     budgets: { design: { maxModelSteps: 9 } },
     workflow: { defaultDesignRounds: 2, defaultReviewRounds: 2 },

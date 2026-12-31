@@ -11,7 +11,6 @@ import { loadRulePack, testRegex } from './rules.js'
 import { defaultGuardIgnorePath } from './waiver.js'
 
 const GIT_ALWAYS_PROTECTED_CHILDREN = new Set(['hooks', 'config'])
-const HOME_ONLY_CREDENTIAL_DIRS = new Set(['.claude', '.codex', '.gemini'])
 const MAX_GIT_WALK_UP = 32
 
 /** Working directory of a tool call (session header cwd, else process cwd). */
@@ -73,7 +72,7 @@ function isProtectedGitTail(tailParts) {
   return false
 }
 
-function hitsHomeOnlyCredentialDir(candidate) {
+function hitsHomeOnlyCredentialDir(candidate, pack) {
   const home = homedir()
   if (typeof home !== 'string' || home.length === 0) return false
   const homeNorm = resolve(home).replaceAll('\\', '/').replace(/\/+$/u, '')
@@ -82,7 +81,7 @@ function hitsHomeOnlyCredentialDir(candidate) {
   const cmpCand = process.platform === 'darwin' || process.platform === 'win32' ? candNorm.toLowerCase() : candNorm
   if (!cmpCand.startsWith(`${cmpHome}/`)) return false
   const firstSegment = cmpCand.slice(cmpHome.length + 1).split('/')[0]
-  return HOME_ONLY_CREDENTIAL_DIRS.has(firstSegment)
+  return pack.homeOnlyCredentialDirNames.has(firstSegment)
 }
 
 function hitsGuardIgnoreFile(candidate) {
@@ -98,14 +97,15 @@ function hitsGuardIgnoreFile(candidate) {
 function pathIsSensitive(candidate, pack, allowSafeCredentialPaths) {
   const normalized = candidate.replaceAll('\\', '/')
   if (testRegex(pack.envFile.regex, normalized)) return true
-  if (hitsHomeOnlyCredentialDir(normalized)) return true
+  if (hitsHomeOnlyCredentialDir(normalized, pack)) return true
   if (!allowSafeCredentialPaths && hitsGuardIgnoreFile(normalized)) return true
   const parts = normalized.split('/').filter(Boolean)
+  const lowerParts = parts.map(part => part.toLowerCase())
   for (let index = 0; index < parts.length; index++) {
-    const lower = parts[index].toLowerCase()
+    const lower = lowerParts[index]
     if (lower === '.git') {
       if (!allowSafeCredentialPaths) return true
-      const tailLower = parts.slice(index + 1).map(p => p.toLowerCase())
+      const tailLower = lowerParts.slice(index + 1)
       if (isProtectedGitTail(tailLower)) return true
       continue
     }
@@ -113,10 +113,10 @@ function pathIsSensitive(candidate, pack, allowSafeCredentialPaths) {
       if (allowSafeCredentialPaths && isSafeCredentialTail(parts[index], parts.slice(index + 1), pack)) continue
       return true
     }
-    if (lower === '.config' && index + 1 < parts.length) {
-      const next = parts[index + 1].toLowerCase()
-      if (next === 'gh' || next === 'gcloud') return true
-    }
+    if (pack.credentialSubpaths.some(segments => (
+      index + segments.length <= lowerParts.length
+      && segments.every((segment, offset) => lowerParts[index + offset] === segment)
+    ))) return true
   }
   return false
 }

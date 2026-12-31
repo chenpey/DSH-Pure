@@ -297,6 +297,195 @@ export function getUnresolvedDecisionRun(item, runs) {
   return latestCompletedRun
 }
 
+const DECISION_CLOSED_TODO_STATUSES = new Set(['done', 'skipped', 'blocked'])
+
+function canonicalDecisionRuns(runs) {
+  if (!Array.isArray(runs)) return []
+  return runs
+    .filter(run => isPlainObject(run) && run.status !== 'aborted')
+    .slice()
+    .sort((a, b) => {
+      const diff = (a.createdAt ?? 0) - (b.createdAt ?? 0)
+      if (diff !== 0) return diff
+      return String(a.id ?? '').localeCompare(String(b.id ?? ''))
+    })
+}
+
+/** Follow-up convergence: round 1 / missing round stays unlabelled (`null`). */
+function continuedResolution(round) {
+  return { by: 'continued', round: Number.isInteger(round) && round > 1 ? round : null }
+}
+
+function boundDecisionResolution(item, runs, runId) {
+  if (item.decision?.runId === runId) {
+    return { by: 'decision', source: typeof item.decision.source === 'string' ? item.decision.source : '' }
+  }
+  const index = runs.findIndex(run => run.id === runId)
+  if (index < 0) return null
+  for (let i = index + 1; i < runs.length; i++) {
+    if (runs[i].status === 'completed') return continuedResolution(runs[i].round)
+  }
+  return null
+}
+
+/**
+ * Derive per-row pending-decision state for `agy/list` history rows using the
+ * SAME single source of truth as the todo Dock (`deriveDisplayState`) and the
+ * G1 gate (`checkDispatchGates` / `done` guard): `getUnresolvedDecisionRun`.
+ *
+ * - Todo-bound rows (runId belongs to some `todoItems[].runs[].id`, any
+ *   provider) are judged by their item: only an open item whose unresolved run
+ *   is this row keeps `pendingDecisionCount = blockedQuestions.length`; any
+ *   other row of that item is handled, with `decisionResolution` naming the
+ *   `decision` record or the next completed round when one exists.
+ * - Unbound rows are linked by `continuedFrom` into chains; only a chain's last
+ *   `completed` row can be unresolved, earlier `completed` rows converge on the
+ *   next `completed` row. `failed` / `timed_out` / `canceled` / `running`
+ *   rounds never participate (they never mask an unresolved completed round).
+ *
+ * Pure: neither `history` nor `todoItems` is mutated, and rows without
+ * `blockedQuestions` are returned untouched (the wire shape only grows for
+ * rows that actually carry historical questions). Tolerates empty / malformed
+ * `todoItems` and missing `runs` fields.
+ */
+export function annotatePendingDecisions(history, todoItems = []) {
+  if (!Array.isArray(history)) return []
+  const rowsWithQuestions = history.filter(row => (
+    isPlainObject(row) && Array.isArray(row.blockedQuestions) && row.blockedQuestions.length > 0
+  ))
+  if (rowsWithQuestions.length === 0) return history.slice()
+
+  const items = Array.isArray(todoItems) ? todoItems.filter(isPlainObject) : []
+  // runId -> owning item (all providers): a row whose runId is bound to a todo
+  // item is judged by that item, everything else by its `continuedFrom` chain.
+  const itemByRunId = new Map()
+  for (const item of items) {
+    if (!Array.isArray(item.runs)) continue
+    for (const run of item.runs) {
+      const id = isPlainObject(run) && typeof run.id === 'string' && run.id !== '' ? run.id : null
+      if (id && !itemByRunId.has(id)) itemByRunId.set(id, item)
+    }
+  }
+
+  const annotations = new Map()
+  const itemStates = new Map()
+  const stateOfItem = item => {
+    let state = itemStates.get(item)
+    if (!state) {
+      const runs = canonicalDecisionRuns(item.runs)
+      state = {
+        runs,
+        unresolved: DECISION_CLOSED_TODO_STATUSES.has(item.status)
+          ? null
+          : getUnresolvedDecisionRun(item, runs),
+      }
+      itemStates.set(item, state)
+    }
+    return state
+  }
+
+  for (const row of rowsWithQuestions) {
+    const boundItem = typeof row.runId === 'string' ? itemByRunId.get(row.runId) : undefined
+    if (!boundItem) continue
+    const { runs, unresolved } = stateOfItem(boundItem)
+    if (unresolved && unresolved.id === row.runId) {
+      annotations.set(row, { pendingDecisionCount: row.blockedQuestions.length })
+      continue
+    }
+    const resolution = boundDecisionResolution(boundItem, runs, row.runId)
+    annotations.set(row, {
+      pendingDecisionCount: 0,
+      ...(resolution ? { decisionResolution: resolution } : {}),
+    })
+  }
+
+  // Unbound rows: link by `continuedFrom` (only when the predecessor is itself
+  // an unbound history row; a missing predecessor starts its own chain).
+  const unbound = []
+  const unboundByRunId = new Map()
+  for (const row of history) {
+    if (!isPlainObject(row)) continue
+    const runId = typeof row.runId === 'string' && row.runId !== '' ? row.runId : null
+    if (runId && itemByRunId.has(runId)) continue
+    const node = { row, runId }
+    unbound.push(node)
+    if (runId && !unboundByRunId.has(runId)) unboundByRunId.set(runId, node)
+  }
+  if (unbound.length > 0) {
+    const parents = new Map()
+    const findRoot = node => {
+      let root = node
+      while (parents.has(root) && parents.get(root) !== root) root = parents.get(root)
+      let current = node
+      while (current !== root) {
+        const next = parents.get(current) ?? root
+        parents.set(current, root)
+        current = next
+      }
+      return root
+    }
+    const union = (a, b) => {
+      const rootA = findRoot(a)
+      const rootB = findRoot(b)
+      if (rootA !== rootB) parents.set(rootA, rootB)
+    }
+    for (const node of unbound) {
+      if (!node.runId) continue
+      const previousId = typeof node.row.continuedFrom === 'string' ? node.row.continuedFrom : null
+      if (!previousId || previousId === node.runId) continue
+      const previous = unboundByRunId.get(previousId)
+      if (previous) union(node, previous)
+    }
+    const chains = new Map()
+    for (const node of unbound) {
+      const root = findRoot(node)
+      let chain = chains.get(root)
+      if (!chain) {
+        chain = []
+        chains.set(root, chain)
+      }
+      chain.push(node)
+    }
+    for (const chain of chains.values()) {
+      const completed = chain
+        .filter(node => node.row.status === 'completed')
+        .sort((a, b) => {
+          const diff = (a.row.createdAt ?? 0) - (b.row.createdAt ?? 0)
+          if (diff !== 0) return diff
+          return String(a.row.runId ?? '').localeCompare(String(b.row.runId ?? ''))
+        })
+      const lastCompleted = completed[completed.length - 1] ?? null
+      for (let i = 0; i < completed.length; i++) {
+        const row = completed[i].row
+        if (!Array.isArray(row.blockedQuestions) || row.blockedQuestions.length === 0) continue
+        if (completed[i] === lastCompleted) {
+          annotations.set(row, { pendingDecisionCount: row.blockedQuestions.length })
+          continue
+        }
+        // The next completed round (not the newest row) is what resolved it.
+        const next = completed[i + 1] ?? null
+        annotations.set(row, {
+          pendingDecisionCount: 0,
+          ...(next ? { decisionResolution: continuedResolution(next.row.round) } : {}),
+        })
+      }
+      // Non-completed rows never decide convergence: only `completed` does, so
+      // a failed/timed_out/canceled/running row with questions is handled.
+      for (const node of chain) {
+        const row = node.row
+        if (row.status === 'completed') continue
+        if (!Array.isArray(row.blockedQuestions) || row.blockedQuestions.length === 0) continue
+        annotations.set(row, { pendingDecisionCount: 0 })
+      }
+    }
+  }
+
+  return history.map(row => {
+    const annotation = annotations.get(row)
+    return annotation ? { ...row, ...annotation } : row
+  })
+}
+
 /**
  * Non-aborted dev runs carrying a `writeSetViolation` that has not been
  * resolved by a later `decision` (`run.endedAt ?? run.createdAt` must be

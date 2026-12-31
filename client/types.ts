@@ -102,6 +102,19 @@ export interface AgyHistoryRow {
   resumable?: boolean
   resumeMethod?: string | null
   blockedQuestions?: BlockedQuestion[]
+  /**
+   * Host-derived unresolved decision count: equal to `blockedQuestions.length`
+   * while the round is still unresolved, `0` once a recorded `decision` or a
+   * follow-up round converged it. Derived by `agy/list` with the same rule as
+   * the TodoDock / G1 gate and only present on rows carrying `blockedQuestions`.
+   */
+  pendingDecisionCount?: number
+  /**
+   * Why a historical `blockedQuestions` row now counts as handled: `decision`
+   * names the recorded decision source, `continued` the converging follow-up
+   * round (`null` when unlabelled). Omitted while unresolved or unknown.
+   */
+  decisionResolution?: { by: 'decision'; source: string } | { by: 'continued'; round: number | null }
   outputSummary?: string
   outputTruncated?: boolean
 }

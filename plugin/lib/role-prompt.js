@@ -47,6 +47,13 @@ const TEMPLATE_ROLES = new Set(['design', 'review', 'designReview', 'standaloneR
 const REVIEW_PROMPT_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
 const SPEC_REF_MAX_CHARS = 512
 
+export const DSH_DESIGN_VERDICT_PREFIX = 'EASYDEV_DESIGN_VERDICT:'
+// G4 hard contract for the DSH designReview path: the approval verdict is read
+// from the last non-empty line of the final reply, so the brief must state the
+// exact marker grammar instead of leaving the reviewer to guess.
+const DSH_DESIGN_VERDICT_LINE = '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、无需重审且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 '
+  + `${DSH_DESIGN_VERDICT_PREFIX} approve；否则输出 ${DSH_DESIGN_VERDICT_PREFIX} reject。正文其它位置不要出现 ${DSH_DESIGN_VERDICT_PREFIX} 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。`
+
 function replaceToken(template, token, value) {
   return template.split(token).join(value)
 }
@@ -97,12 +104,13 @@ export function normalizeSpecRef(raw) {
  * for `dev`). Without it `specRef` would only flip a boolean in the run record
  * and the delegated agent would never learn where the frozen spec lives.
  */
-export function specRefBriefHeader(specRef, mode, writeSet = null) {
+export function specRefBriefHeader(specRef, mode, writeSet = null, options = null) {
   const lines = []
   if (specRef) {
     lines.push(`冻结规格（specRef）：${specRef}`)
     if (mode === 'review') {
       lines.push('审查以该冻结规格为唯一形态基准：凡该规格或本简报未定义的输入形态，findings[].specScope 标 "out-of-spec"，只记入残余边界或上呈用户决策，不要求扩写实现分支。')
+      if (options?.dshDesignVerdict === true) lines.push(DSH_DESIGN_VERDICT_LINE)
     } else if (mode === 'dev') {
       lines.push('施工硬约束：动手前先用 read 读取该冻结规格顶部《冻结施工规格》（忽略文末已排除备选方案附录）；严格按规格锁定的文件清单、复用符号、接口签名、单一校验边界、非目标与闭合 E2E 测试计划落地，内部信任区禁加重复防御分支与白盒防御单测；凡遇规格未定义输入形态或仓库现状与规格前提冲突，立即停写回报主代理，严禁擅自扩写分支或改契约。')
     }
@@ -118,6 +126,25 @@ export function specRefBriefHeader(specRef, mode, writeSet = null) {
     lines.push('写文件工具纪律：新建或整文件重写用文件写入工具（DSH 为 `write`），局部替换用 `edit`；不要把工作区文件写/改塞进 shell heredoc 或内嵌解释器脚本（`cat > f <<EOF`、`python3 - <<EOF`、`sed -i`）——多层转义易碎，且 bash 写入不在 writeSet 强约束内；确需多行脚本时先用文件工具落盘再执行。')
   }
   return lines.length > 0 ? `${lines.join('\n')}\n\n` : ''
+}
+
+/**
+ * Closed parser for the DSH designReview final-reply marker: the marker prefix
+ * must occur exactly once in the whole reply and the last non-empty line must
+ * match it as a whole line (`approve` / `reject`). Anything else fails closed.
+ */
+export function parseDshDesignVerdict(text) {
+  if (typeof text !== 'string' || text.trim() === '') {
+    return { ok: false, approved: false, verdict: 'missing_verdict' }
+  }
+  const normalized = text.replace(/\r\n?/gu, '\n')
+  const count = (normalized.match(/EASYDEV_DESIGN_VERDICT:/giu) ?? []).length
+  if (count === 0) return { ok: false, approved: false, verdict: 'missing_verdict' }
+  if (count >= 2) return { ok: false, approved: false, verdict: 'duplicate_verdict' }
+  const lastLine = normalized.split('\n').filter(line => line.trim() !== '').at(-1) ?? ''
+  const match = /^EASYDEV_DESIGN_VERDICT:[ \t]*(approve|reject)$/u.exec(lastLine.trim())
+  if (!match) return { ok: false, approved: false, verdict: 'invalid_verdict' }
+  return { ok: true, approved: match[1] === 'approve', verdict: match[1] }
 }
 
 function fenceFor(text) {

@@ -38,6 +38,7 @@ import { registerAgyFeed } from './lib/agy-feeds.js'
 import { registerTodoFeed } from './lib/todo-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
+import { parseDshDesignVerdict } from './lib/role-prompt.js'
 import { createTodoManager } from './lib/todo-manager.js'
 import {
   auditWriteSetChanges,
@@ -307,7 +308,7 @@ export function createRoleDelegation(ctx, internals = {}) {
    * persist the session-scoped `spec-` approval record. A file deleted or
    * modified during the review is always `rejected/modified_during_review`.
    */
-  const handleDesignReviewSettled = async ({ parentSessionId, runId, status, source, specContext, structured = null, blockedQuestions = [] }) => {
+  const handleDesignReviewSettled = async ({ parentSessionId, runId, status, source, specContext, structured = null, blockedQuestions = [], assistantText = null }) => {
     if (!specContext || typeof specContext.sha256 !== 'string' || specContext.sha256 === '') return
     const postHash = hashSpecFile(specContext.targetReal)
     const modifiedDuringReview = !postHash.ok || postHash.sha256 !== specContext.sha256
@@ -336,15 +337,16 @@ export function createRoleDelegation(ctx, internals = {}) {
         runId,
       }
     } else {
-      // DSH designReview has no structured verdict: a completed review with an
-      // unchanged spec file is the approval baseline.
+      // DSH designReview approves only through the strict last-line verdict
+      // marker of the final reply; anything else fails closed.
       if (status !== 'completed') return
+      const parsed = parseDshDesignVerdict(assistantText)
       record = {
         specRef: specContext.specRef,
         sha256: specContext.sha256,
-        status: 'approved',
+        status: parsed.approved ? 'approved' : 'rejected',
         source,
-        verdict: null,
+        verdict: parsed.verdict,
         runId,
       }
     }
@@ -370,12 +372,13 @@ export function createRoleDelegation(ctx, internals = {}) {
       writeSet,
       baseline,
     }),
-    onDesignReviewSettled: ({ parentSessionId, childId, status, specContext }) => handleDesignReviewSettled({
+    onDesignReviewSettled: ({ parentSessionId, childId, status, specContext, assistantText }) => handleDesignReviewSettled({
       parentSessionId,
       runId: childId,
       status,
       source: 'dsh_design_review',
       specContext,
+      assistantText,
     }),
   })
   /**
@@ -667,6 +670,23 @@ export function createRoleDelegation(ctx, internals = {}) {
     return null
   }
 
+  // Whitelisted rejection reasons only: the stored verdict is mapped here, so a
+  // legacy or unexpected value can never leak a raw reply into the error text.
+  const SPEC_REJECTION_REASONS = new Map([
+    ['modified_during_review', '（上次设计审查期间规格文件被改动或删除：modified_during_review）'],
+    ['reject', '（上次设计审查结论为不通过：reject）'],
+    ['revise', '（上次设计审查结论为需修订：revise）'],
+    ['block', '（上次设计审查结论为阻断：block）'],
+    ['missing_verdict', '（上次 DSH 设计审查回复缺少末行结论标记 EASYDEV_DESIGN_VERDICT：missing_verdict）'],
+    ['invalid_verdict', '（上次 DSH 设计审查结论标记格式非法或不在最后非空行：invalid_verdict）'],
+    ['duplicate_verdict', '（上次 DSH 设计审查回复出现多次结论标记：duplicate_verdict）'],
+  ])
+
+  const formatSpecRejectionReason = record => {
+    if (!record) return ''
+    return SPEC_REJECTION_REASONS.get(record.verdict) ?? '（上次设计审查未通过）'
+  }
+
   /**
    * G4 pre-dispatch approval gate for `delegate_dev(specRef)`: the spec file must
    * have an `approved` session-scoped `spec-` record whose sha256 still matches
@@ -693,7 +713,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
     if (!record || record.status !== 'approved') {
       return makeToolError(
-        `规格文件 ${target.displayPath} 尚未通过设计审查；请先经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审后再派发 delegate_dev。`,
+        `规格文件 ${target.displayPath} 尚未通过设计审查${formatSpecRejectionReason(record)}；请经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审（DSH 路径须在最终回复末行输出 EASYDEV_DESIGN_VERDICT: approve）后再派发 delegate_dev。`,
         'SPEC_NOT_APPROVED',
       )
     }

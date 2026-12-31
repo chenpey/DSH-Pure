@@ -15,7 +15,7 @@ test('review-bar.md is the single source of truth with a clean shared region', (
   const expected = extractReviewBar(source)
   assert.equal(extractReviewBar(source.replace(/\n/g, '\r\n')), expected, 'CRLF source must extract identically')
   assert.doesNotMatch(expected, /\]\([^)]*\.md/u, 'shared region must not contain relative links')
-  assert.ok(!existsSync(join(PACKAGE_ROOT, 'skills', 'pureagy')), 'retired skills/pureagy directory is removed')
+  assert.deepEqual(readdirSync(join(PACKAGE_ROOT, 'skills')).sort(), ['easydev', 'easyresearch'], 'skills directory carries only bundled skills')
 })
 
 test('extractReviewBar rejects missing, duplicated, or empty markers', () => {

@@ -1244,3 +1244,165 @@ test('agy runs panel: concurrent cancels keep each row disabled until its own re
     await harness.close()
   }
 })
+
+// --- agy panel × derived pending-decision state (0.46.1) --------------------
+
+const pendingQuestions = [
+  { question: '采用哪个方案？', options: ['方案 A', '方案 B'] },
+  { question: '是否保留旧接口？', default: '保留' },
+  { question: '测试范围？' },
+]
+
+function agyPanelHistoryRow(runId, patch = {}) {
+  return {
+    runId,
+    role: 'design',
+    model: 'gemini-design',
+    status: 'completed',
+    errorCode: null,
+    effectModel: 'gemini-design',
+    effectThoughtLevel: 'high',
+    createdAt: 1_000,
+    endedAt: 2_000,
+    durationMs: 1_000,
+    toolCallCount: 1,
+    deniedPermissionCount: 0,
+    outputSummary: '设计摘要',
+    ...patch,
+  }
+}
+
+function agyPanelTodoRun(id, patch = {}) {
+  return {
+    id,
+    provider: 'agy',
+    role: 'design',
+    status: 'completed',
+    createdAt: 1_000,
+    endedAt: 2_000,
+    ...patch,
+  }
+}
+
+const decisionTodoItem = (patch = {}) => todoItem({
+  id: 't1',
+  title: '设计阶段',
+  status: 'in_progress',
+  displayState: 'needs_decision',
+  latestRunStatus: 'completed',
+  unresolvedDecisionCount: 3,
+  ...patch,
+})
+
+const todoSnapshotOf = items => ({
+  version: 1,
+  nextSeq: items.length + 1,
+  updatedAt: 3_000,
+  items,
+  summary: todoSummary(items),
+})
+
+test('agy runs panel: an unresolved blockedQuestions row keeps the 待决策 badge and full question list', async () => {
+  const item = decisionTodoItem({ runs: [agyPanelTodoRun('run-unresolved', { blockedQuestionCount: 3 })] })
+  const harness = await startHarness({
+    agyRuns: {
+      'session-A': {
+        running: [],
+        history: [agyPanelHistoryRow('run-unresolved', { model: 'gemini-unresolved', blockedQuestions: pendingQuestions })],
+      },
+    },
+    todos: { 'session-A': todoSnapshotOf([item]) },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      const row = page.locator('details.easydev-agy-row').filter({ hasText: 'gemini-unresolved' })
+      await row.waitFor()
+      assert.equal(await row.locator('.easydev-agy-blocked').textContent(), '待决策 3')
+      await row.locator('summary').click()
+      assert.equal(await row.locator('.easydev-agy-questions > li').count(), 3)
+      assert.equal(await row.getByText('待决策问题', { exact: true }).count(), 1)
+      assert.equal(await row.getByText('历史待决策问题（已处理）').count(), 0)
+      assert.equal(await row.getByText(/已留痕裁决|已由.*续聊收敛/u).count(), 0)
+      assert.equal(await row.getByText('已处理', { exact: true }).count(), 0)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: a recorded decision clears the badge and marks the history questions as handled', async () => {
+  const item = decisionTodoItem({
+    displayState: 'awaiting_review',
+    unresolvedDecisionCount: 0,
+    decision: { runId: 'run-decided', source: 'user', summary: '用户确认方案 A', resolvedAt: 3_000 },
+    runs: [agyPanelTodoRun('run-decided', { blockedQuestionCount: 3 })],
+  })
+  const harness = await startHarness({
+    agyRuns: {
+      'session-A': {
+        running: [],
+        history: [agyPanelHistoryRow('run-decided', { model: 'gemini-decided', blockedQuestions: pendingQuestions })],
+      },
+    },
+    todos: { 'session-A': todoSnapshotOf([item]) },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      const row = page.locator('details.easydev-agy-row').filter({ hasText: 'gemini-decided' })
+      await row.waitFor()
+      assert.equal(await row.locator('.easydev-agy-blocked').count(), 0, 'a decided round must not keep the 待决策 badge')
+      await row.locator('summary').click()
+      assert.equal(await row.getByText('历史待决策问题（已处理）', { exact: true }).count(), 1)
+      assert.equal(await row.locator('.easydev-agy-questions > li').count(), 3, 'the historical questions stay readable')
+      assert.equal(await row.getByText('已留痕裁决（user）', { exact: true }).count(), 1)
+      assert.equal(await row.getByText('待决策问题', { exact: true }).count(), 0)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('agy runs panel: a clean follow-up round clears the badge and names the converging round', async () => {
+  const item = decisionTodoItem({
+    displayState: 'awaiting_review',
+    unresolvedDecisionCount: 0,
+    runs: [
+      agyPanelTodoRun('run-round1', { createdAt: 1_000, endedAt: 2_000, blockedQuestionCount: 3 }),
+      agyPanelTodoRun('run-round2', { createdAt: 3_000, endedAt: 4_000, round: 2 }),
+    ],
+  })
+  const harness = await startHarness({
+    agyRuns: {
+      'session-A': {
+        running: [],
+        history: [
+          agyPanelHistoryRow('run-round1', { model: 'gemini-round1', blockedQuestions: pendingQuestions }),
+          agyPanelHistoryRow('run-round2', { model: 'gemini-round2', createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'run-round1' }),
+        ],
+      },
+    },
+    todos: { 'session-A': todoSnapshotOf([item]) },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=agy&session=session-A`)
+      const round1 = page.locator('details.easydev-agy-row').filter({ hasText: 'gemini-round1' })
+      const round2 = page.locator('details.easydev-agy-row').filter({ hasText: 'gemini-round2' })
+      await round1.waitFor()
+      await round2.waitFor()
+      assert.equal(await round1.locator('.easydev-agy-blocked').count(), 0, 'a converged round must not keep the 待决策 badge')
+      assert.equal(await round2.locator('.easydev-agy-blocked').count(), 0)
+      await round1.locator('summary').click()
+      assert.equal(await round1.getByText('历史待决策问题（已处理）', { exact: true }).count(), 1)
+      assert.equal(await round1.locator('.easydev-agy-questions > li').count(), 3)
+      assert.equal(await round1.getByText('已由第 2 轮续聊收敛', { exact: true }).count(), 1)
+      await round2.locator('summary').click()
+      assert.equal(await round2.locator('.easydev-agy-questions').count(), 0, 'a clean round renders no history question block')
+      assert.equal(await round2.getByText('历史待决策问题（已处理）').count(), 0)
+    })
+  } finally {
+    await harness.close()
+  }
+})

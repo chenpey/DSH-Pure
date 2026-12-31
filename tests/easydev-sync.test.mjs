@@ -62,9 +62,9 @@ test('easydev-sync blocks on unmanaged AGENTS.md (including markerless or symlin
     writeFileSync(join(fakeHome, '.dsh', 'AGENTS.md'), '# 全局工作规则\n最高原则：正确性与安全优于速度\n')
     mkdirSync(join(fakeHome, '.agents', 'skills', 'easyresearch'), { recursive: true })
     writeFileSync(join(fakeHome, '.agents', 'skills', 'easyresearch', 'README.md'), 'unmanaged folder')
-    // Unrelated skill names (including retired names) are ignored.
-    mkdirSync(join(fakeHome, '.agents', 'skills', 'pureagy'), { recursive: true })
-    writeFileSync(join(fakeHome, '.agents', 'skills', 'pureagy', 'SKILL.md'), '---\nname: pureagy\n---\n')
+    // Unrelated skill names are ignored.
+    mkdirSync(join(fakeHome, '.agents', 'skills', 'other-skill'), { recursive: true })
+    writeFileSync(join(fakeHome, '.agents', 'skills', 'other-skill', 'SKILL.md'), '---\nname: other-skill\n---\n')
 
     const res = applySync({ home: fakeHome })
     assert.equal(res.applied, false)

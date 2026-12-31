@@ -1372,7 +1372,14 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
       listAuthorizedModels: async () => [{ provider: 'deepseek-official', model: 'deepseek-flash' }],
       startActivation: async opts => {
         capturedPrompts.push(opts.prompt?.[0]?.text ?? '')
-        return { childId: opts.childId, result: Promise.resolve({ stopReason: 'completed' }), dispose: async () => {} }
+        return {
+          childId: opts.childId,
+          result: Promise.resolve({
+            stopReason: 'completed',
+            output: [{ type: 'text', text: '审查通过。\nEASYDEV_DESIGN_VERDICT: approve' }],
+          }),
+          dispose: async () => {},
+        }
       },
     })
     applyConfig(ctx, {})
@@ -1392,7 +1399,8 @@ test('delegate_dev E2E tool execution injects specRef and canonical writeSet hea
     const parent = { id: 'parent-dev-e2e', session: { id: 'parent-dev-e2e', header: { cwd: wsDir }, events: [] } }
 
     // 0. G4: the real spec file must pass delegate_review(stage:"design") first;
-    //    a completed designReview with an unchanged file records the approval.
+    //    a completed designReview whose final reply ends with the approve marker
+    //    records the approval.
     const reviewed = await reviewTool.execute({
       stage: 'design',
       specRef: '  .easydev/task-1/design.md  ',
@@ -1714,7 +1722,7 @@ test('agy_wait/agy_cancel/agy_continue are not registered, unified tools/execute
   assert.equal(stale.stopReason, 'host_restart')
   assert.equal((await store.getAgyRun('agy-done-1')).status, 'completed')
 
-  for (const name of ['agy_wait', 'agy_cancel', 'agy_continue', 'pureagy_wait', 'pureagy_cancel', 'pureagy_continue']) {
+  for (const name of ['agy_wait', 'agy_cancel', 'agy_continue']) {
     assert.equal(registered.has(name), false, `${name} must not be registered as a standalone tool`)
   }
   assert.equal(hooks.get('tools/execute')?.length, 1, 'unified control-plane middleware must hook tools/execute')
@@ -2250,7 +2258,7 @@ test('agy state-store records drop legacy fields, abortStaleAgyRuns isolates per
 
   await store.reserveAgyRun({ runId: 'run-s1', parentSessionId: 'p1', role: 'design', provider: 'agy', model: 'm1', createdAt: clock })
   assert.ok(storage.map.has('agy-run-s1'))
-  assert.equal(storage.map.has('pureagy-run-s1'), false)
+  assert.deepEqual([...storage.map.keys()], ['agy-run-s1'])
   const rec = await store.getAgyRun('run-s1')
   assert.equal(rec.provider, 'agy')
   assert.equal(rec.status, 'running')
@@ -2281,7 +2289,7 @@ test('agy state-store records drop legacy fields, abortStaleAgyRuns isolates per
   clock += SEVEN_DAYS_MS + 10_000
   const gc = await store.runLazyGc({ force: true })
   assert.equal(gc.agyRemoved, 2)
-  assert.equal(gc.pureagyRemoved, undefined)
+  assert.deepEqual(Object.keys(gc).sort(), ['agyRemoved', 'specsRemoved', 'subagentsRemoved', 'todosRemoved'])
   assert.equal(await store.getAgyRun('run-done'), undefined)
   assert.equal(await store.getAgyRun('run-s1'), undefined, 'terminal records older than 7d are GCd')
   assert.ok(await store.getAgyRun('run-s2'), 'running agy record is never GCd')
@@ -6634,15 +6642,19 @@ function createTempGitRepo(prefix, files = {}, { ignore = [] } = {}) {
 
 function makeDeferredSubagents() {
   const resolvers = new Map()
+  const prompts = []
   const subagents = {
     listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
-    startActivation: async opts => ({
-      childId: opts.childId,
-      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
-      dispose: async () => {},
-    }),
+    startActivation: async opts => {
+      prompts.push(opts.prompt?.[0]?.text ?? '')
+      return {
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }
+    },
   }
-  return { resolvers, subagents }
+  return { resolvers, prompts, subagents }
 }
 
 function makeAgyCollector() {
@@ -7302,12 +7314,28 @@ test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 ref
   assert.equal(silentModified.error.info.code, 'SPEC_MODIFIED_AFTER_REVIEW')
   writeFileSync(specPath, V2)
 
-  // 6. DSH designReview completed approves the unchanged file; silent v3
-  //    rewrite invalidates it; DSH cold resume refreshes via persisted specPathKey.
+  // 6. DSH designReview requires the strict last-line verdict marker: header
+  //    scope, activation.result / real-host subagent/end settlement, rejected
+  //    marker shapes, modified_during_review priority and cold-resume
+  //    fingerprint refresh via real `id` payloads.
   const storageB = createMemoryStorage()
   const dshB = makeDeferredSubagents()
   const harnessB = makeHarness({ storage: storageB, subagents: dshB.subagents, now: () => clock })
   const parentB = makeDelegationAgent('sess-g4-dsh', ws)
+  const settleDshDesignReview = async (prompt, output) => {
+    const res = await harnessB.delegation.dispatchRole(parentB, 'review', {
+      stage: 'design',
+      specRef: SPEC_REL,
+      prompt,
+    })
+    assert.equal(res.isError, false, `${prompt}: ${JSON.stringify(res.error ?? {})}`)
+    assert.equal(res.value.role, 'designReview')
+    dshB.resolvers.get(res.value.childId)({ stopReason: 'completed', ...(output === null ? {} : { output }) })
+    await waitForSubagent(harnessB.store, res.value.childId, rec => rec?.status === 'completed')
+    return res
+  }
+
+  // 6a. Header contract: only DSH designReview + specRef carries the marker demand.
   const reviewB = await harnessB.delegation.dispatchRole(parentB, 'review', {
     stage: 'design',
     specRef: SPEC_REL,
@@ -7315,12 +7343,35 @@ test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 ref
   })
   assert.equal(reviewB.isError, false, JSON.stringify(reviewB.error ?? {}))
   assert.equal(reviewB.value.role, 'designReview')
-  dshB.resolvers.get(reviewB.value.childId)({ stopReason: 'completed' })
+  assert.match(
+    dshB.prompts.at(-1),
+    /^冻结规格（specRef）：docs\/spec\/design\.md\n[^\n]*out-of-spec[^\n]*\n设计过审结论标记（G4 硬契约，不可省略）：[^\n]*EASYDEV_DESIGN_VERDICT: approve[^\n]*EASYDEV_DESIGN_VERDICT: reject[^\n]*\n\n设计审查 v2$/u,
+    'DSH designReview + specRef must carry the verdict marker contract after the specRef lines',
+  )
+  for (const [label, args] of [
+    ['dev review', { stage: 'dev', specRef: SPEC_REL, prompt: '代码审查头部' }],
+    ['standalone review', { stage: 'standalone', specRef: SPEC_REL, prompt: '独立审查头部' }],
+    ['designReview without specRef', { stage: 'design', prompt: '无规格设计审查' }],
+  ]) {
+    const res = await harnessB.delegation.dispatchRole(parentB, 'review', args)
+    assert.equal(res.isError, false, `${label}: ${JSON.stringify(res.error ?? {})}`)
+    const prompt = dshB.prompts.at(-1)
+    assert.equal(prompt.includes('EASYDEV_DESIGN_VERDICT'), false, `${label} must not carry the DSH design verdict contract`)
+    if (args.specRef) assert.ok(prompt.startsWith(`冻结规格（specRef）：${SPEC_REL}\n`), `${label} must keep the specRef header`)
+    dshB.resolvers.get(res.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(harnessB.store, res.value.childId, rec => rec?.status === 'completed')
+  }
+
+  // 6b. activation.result.output approve path approves the unchanged spec.
+  dshB.resolvers.get(reviewB.value.childId)({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: '审查完成，零 P0/P1。\nEASYDEV_DESIGN_VERDICT: approve' }],
+  })
   await waitForSubagent(harnessB.store, reviewB.value.childId, rec => rec?.status === 'completed')
   const approvedB1 = listSpecRecords(storageB).find(r => r.status === 'approved')
-  assert.ok(approvedB1, 'DSH designReview completed must approve the unchanged spec')
+  assert.ok(approvedB1, 'DSH designReview with the approve marker must approve the unchanged spec')
   assert.equal(approvedB1.source, 'dsh_design_review')
-  assert.equal(approvedB1.verdict, null)
+  assert.equal(approvedB1.verdict, 'approve')
   await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after DSH review v2')
 
   writeFileSync(specPath, V3)
@@ -7328,14 +7379,132 @@ test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 ref
   assert.equal(modifiedB.isError, true)
   assert.equal(modifiedB.error.info.code, 'SPEC_MODIFIED_AFTER_REVIEW')
 
-  await harnessB.delegation.onSubagentStart({ childId: reviewB.value.childId, parentSessionId: parentB.id })
-  await harnessB.delegation.onSubagentEnd({ childId: reviewB.value.childId, stopReason: 'completed' })
+  // 6c. Cold resume refreshes the fingerprint; real host hooks carry `id`, never `runId`.
+  const resumeRunId = '8f14e45f-ea2b-4c3d-9a10-6b1c2d3e4f50'
+  assert.notEqual(resumeRunId, reviewB.value.childId)
+  const resumeInfo = {
+    id: reviewB.value.childId,
+    runId: resumeRunId,
+    provider: 'spawn',
+    parentSessionId: parentB.id,
+    local: true,
+  }
+  await harnessB.delegation.onSubagentStart(resumeInfo)
+  const coldResumeEnd = {
+    ...resumeInfo,
+    stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: '已复核 v3，无偏离。\nEASYDEV_DESIGN_VERDICT: approve' }],
+  }
+  assert.equal(Object.hasOwn(coldResumeEnd, 'childId'), false, 'real host subagent/end payload has no childId key')
+  await harnessB.delegation.onSubagentEnd(coldResumeEnd)
   await waitForSubagent(harnessB.store, reviewB.value.childId, rec => rec?.status === 'completed')
   const approvedB2 = listSpecRecords(storageB).find(r => r.status === 'approved')
   assert.ok(approvedB2, 'cold resume must persist an approved record')
   assert.notEqual(approvedB2.sha256, approvedB1.sha256, 'cold resume must refresh the fingerprint to v3')
   assert.equal(approvedB2.source, 'dsh_design_review')
+  assert.equal(approvedB2.verdict, 'approve')
   await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after DSH cold-resume v3')
+
+  // 6d. `runId` alone never matches a child: an end event keyed only by runId is a no-op.
+  const runIdOnly = await harnessB.delegation.dispatchRole(parentB, 'review', {
+    stage: 'design',
+    specRef: SPEC_REL,
+    prompt: 'runId 不应参与匹配',
+  })
+  assert.equal(runIdOnly.isError, false, JSON.stringify(runIdOnly.error ?? {}))
+  await harnessB.delegation.onSubagentEnd({
+    runId: runIdOnly.value.childId,
+    provider: 'spawn',
+    parentSessionId: parentB.id,
+    local: true,
+    stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: 'EASYDEV_DESIGN_VERDICT: approve' }],
+  })
+  assert.equal((await harnessB.store.getSubagent(runIdOnly.value.childId)).status, 'active', 'runId must never be taken for childId')
+  dshB.resolvers.get(runIdOnly.value.childId)({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: '无 runId 匹配后正常结算。\nEASYDEV_DESIGN_VERDICT: approve' }],
+  })
+  await waitForSubagent(harnessB.store, runIdOnly.value.childId, rec => rec?.status === 'completed')
+  await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after runId-only no-op')
+
+  // 6e. `subagent/end` arriving before `activation.result` settles from
+  //     lastAssistantMessage; the late activation.result must not rewrite it.
+  const endFirst = await harnessB.delegation.dispatchRole(parentB, 'review', {
+    stage: 'design',
+    specRef: SPEC_REL,
+    prompt: 'subagent/end 先到',
+  })
+  assert.equal(endFirst.isError, false, JSON.stringify(endFirst.error ?? {}))
+  const endFirstPayload = {
+    id: endFirst.value.childId,
+    runId: '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d',
+    provider: 'spawn',
+    parentSessionId: parentB.id,
+    local: true,
+    stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: '复核通过。\nEASYDEV_DESIGN_VERDICT: approve' }],
+  }
+  assert.equal(Object.hasOwn(endFirstPayload, 'childId'), false, 'real host subagent/end payload has no childId key')
+  await harnessB.delegation.onSubagentEnd(endFirstPayload)
+  await waitForSubagent(harnessB.store, endFirst.value.childId, rec => rec?.status === 'completed')
+  const approvedEndFirst = listSpecRecords(storageB).find(r => r.status === 'approved')
+  assert.equal(approvedEndFirst.verdict, 'approve', 'subagent/end-first settlement must approve from lastAssistantMessage')
+  assert.equal(approvedEndFirst.source, 'dsh_design_review')
+  dshB.resolvers.get(endFirst.value.childId)({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: '迟到的 activation.result，缺少标记' }],
+  })
+  await waitForSubagent(harnessB.store, endFirst.value.childId, rec => rec?.status === 'completed')
+  assert.equal(listSpecRecords(storageB).find(r => r.status === 'approved').verdict, 'approve', 'late activation.result must not rewrite the verdict')
+  await dispatchDevOk(harnessB, dshB.resolvers, parentB, 'dev after subagent/end-first approve')
+
+  // 6f. Missing / empty / reject / invalid / non-last-line / duplicate markers all
+  //     persist rejected and block delegate_dev with a whitelisted reason only.
+  const rejectedCases = [
+    ['missing marker', [{ type: 'text', text: '审查通过，但忘记输出标记。' }], 'missing_verdict', '（上次 DSH 设计审查回复缺少末行结论标记 EASYDEV_DESIGN_VERDICT：missing_verdict）'],
+    ['empty output', [], 'missing_verdict', '（上次 DSH 设计审查回复缺少末行结论标记 EASYDEV_DESIGN_VERDICT：missing_verdict）'],
+    ['no output field', null, 'missing_verdict', '（上次 DSH 设计审查回复缺少末行结论标记 EASYDEV_DESIGN_VERDICT：missing_verdict）'],
+    ['reject marker', [{ type: 'text', text: '原文不得回显-UNIQUE-REJECT\nEASYDEV_DESIGN_VERDICT: reject' }], 'reject', '（上次设计审查结论为不通过：reject）'],
+    ['invalid word', [{ type: 'text', text: 'EASYDEV_DESIGN_VERDICT: pass' }], 'invalid_verdict', '（上次 DSH 设计审查结论标记格式非法或不在最后非空行：invalid_verdict）'],
+    ['non-last-line', [{ type: 'text', text: 'EASYDEV_DESIGN_VERDICT: approve\n补充说明' }], 'invalid_verdict', '（上次 DSH 设计审查结论标记格式非法或不在最后非空行：invalid_verdict）'],
+    ['markdown-wrapped', [{ type: 'text', text: '**EASYDEV_DESIGN_VERDICT: approve**' }], 'invalid_verdict', '（上次 DSH 设计审查结论标记格式非法或不在最后非空行：invalid_verdict）'],
+    ['duplicate markers', [{ type: 'text', text: 'EASYDEV_DESIGN_VERDICT: reject\nEASYDEV_DESIGN_VERDICT: approve' }], 'duplicate_verdict', '（上次 DSH 设计审查回复出现多次结论标记：duplicate_verdict）'],
+  ]
+  for (const [label, output, expectedVerdict, expectedReason] of rejectedCases) {
+    await settleDshDesignReview(`标记拒绝用例 ${label}`, output)
+    const rec = listSpecRecords(storageB).find(r => r.status === 'rejected')
+    assert.ok(rec, `${label}: must persist rejected`)
+    assert.equal(rec.verdict, expectedVerdict, `${label}: rejected verdict`)
+    assert.equal(rec.source, 'dsh_design_review')
+    const blocked = await harnessB.delegation.dispatchRole(parentB, 'dev', { prompt: `dev after ${label}`, specRef: SPEC_REL })
+    assert.equal(blocked.isError, true, `${label}: delegate_dev must stay blocked`)
+    assert.equal(blocked.error.info.code, 'SPEC_NOT_APPROVED')
+    assert.ok(blocked.error.message.includes(expectedReason), `${label}: whitelisted reason expected in ${blocked.error.message}`)
+    assert.ok(blocked.error.message.includes('DSH 路径须在最终回复末行输出 EASYDEV_DESIGN_VERDICT: approve'), `${label}: message must state the DSH marker requirement`)
+    assert.equal(blocked.error.message.includes('原文不得回显'), false, `${label}: raw assistant text must never be echoed`)
+  }
+
+  // 6g. modified_during_review outranks an approve marker.
+  const modifiedDuring = await harnessB.delegation.dispatchRole(parentB, 'review', {
+    stage: 'design',
+    specRef: SPEC_REL,
+    prompt: '审中改写优先',
+  })
+  assert.equal(modifiedDuring.isError, false, JSON.stringify(modifiedDuring.error ?? {}))
+  writeFileSync(specPath, `${V3}\n<!-- changed during review -->\n`)
+  dshB.resolvers.get(modifiedDuring.value.childId)({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: 'EASYDEV_DESIGN_VERDICT: approve' }],
+  })
+  await waitForSubagent(harnessB.store, modifiedDuring.value.childId, rec => rec?.status === 'completed')
+  const recModified = listSpecRecords(storageB).find(r => r.status === 'rejected')
+  assert.equal(recModified.verdict, 'modified_during_review', 'file changes during review must outrank the approve marker')
+  const blockedModified = await harnessB.delegation.dispatchRole(parentB, 'dev', { prompt: 'dev after modified-during-review', specRef: SPEC_REL })
+  assert.equal(blockedModified.isError, true)
+  assert.equal(blockedModified.error.info.code, 'SPEC_NOT_APPROVED')
+  assert.ok(blockedModified.error.message.includes('（上次设计审查期间规格文件被改动或删除：modified_during_review）'))
+  writeFileSync(specPath, V3)
 
   // 7. Cross-session isolation: the same path in another session is unapproved.
   const parentOther = makeDelegationAgent('sess-g4-other', ws)

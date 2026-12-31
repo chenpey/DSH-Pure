@@ -42,7 +42,7 @@
 
 - **`design` 落盘**：按 [设计产物](design.md#设计产物) 从 `structured.value` 落 `design.md`（首行 `版本: vN｜冻结时间: <时间>`）：先核必填字段齐全且 `open_questions` 已裁决清零，顶部落《冻结施工规格》（`title`、`summary`、`recommendation`、`non_goals`、`validation_boundary`、`change_manifest`、`design`、`test_plan`、`decisions`、`risks`、`references`），`alternatives` 沉入文末 `## 附录：已排除备选方案（施工忽略，严禁实现）`；缺必填节不代写。
 - **`review` 映射**：审查模板运行时通过 `{{REVIEW_BAR}}` 注入 [审查标准](review-bar.md) 原文，主代理只落盘不改写：
-  - `verdict` → 结论（`verdict: "approve"` 且 `summary` 以 `[条件放行]` 起头时按确定性局部 `P2` 条件放行原地修验直交，免开二审）；设计审（`stage: "design"` 带 `specRef`）另有 G4 过审联动：仅 `status: "completed"`、`verdict: "approve"`、`findings`/`unknowns` 等 schema 齐全（`structured.shape?.ok === true`）且无 `blockedQuestions` 才记 `approved` 指纹，供 `delegate_dev(specRef)` 放行，其余写 `rejected` 并保持阻断；升版或条件放行补丁后对原审 `send_message` 续审，Host 在新轮按当前磁盘重算 `sha256` 刷新指纹（`extra` 透传），通过即放行；
+  - `verdict` → 结论（代码审 `stage: "dev"` / `normal` 下 `verdict: "approve"` 且 `summary` 以 `[条件放行]` 起头时按确定性局部 `P2` 条件放行原地修验直交，免开二审；设计审 `stage: "design"` 带 `specRef` 的条件放行补丁写回后须对原审 `send_message` 快速续审刷新 G4 `sha256` 指纹并计 1 轮 `d`，`d` 不足走 `d/2` 触顶裁决）；设计审（`stage: "design"` 带 `specRef`）另有 G4 过审联动：仅 `status: "completed"`、`verdict: "approve"`、`findings`/`unknowns` 等 schema 齐全（`structured.shape?.ok === true`）且无 `blockedQuestions` 才记 `approved` 指纹，供 `delegate_dev(specRef)` 放行，其余写 `rejected` 并保持阻断；升版或条件放行补丁后对原审 `send_message` 续审，Host 在新轮按当前磁盘重算 `sha256` 刷新指纹（`extra` 透传），通过即放行；
   - `findings` → `confidence: "high"` 确定发现（附 `reachability`/`e2eImpact`；P3 默认静默，仅 `specScope: "out-of-spec"`、brief 显式要求建议/精简或设计阶段反膨胀例外时保留；精简模式按 `category: "simplification"` 末行汇总 `精简：约可净减 N 行`）；
   - `unknowns` → 潜在 P0/P1 待验证风险（≤2 条）；`coverage` → 覆盖账；
   - 带 `specRef` 且 `out-of-spec` 发现 `N > 0` 时终态附 `outOfSpecCount` 与 `outOfSpecNotice`。

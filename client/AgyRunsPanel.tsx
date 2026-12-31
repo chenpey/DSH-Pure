@@ -71,6 +71,8 @@ interface AgyRowView {
   resumable: boolean
   resumeMethod: string | null
   blockedQuestions: BlockedQuestion[]
+  pendingDecisionCount: number
+  decisionResolution: { by: 'decision'; source: string } | { by: 'continued'; round: number | null } | null
 }
 
 function runningRowView(row: AgyRunningRow): AgyRowView {
@@ -99,6 +101,8 @@ function runningRowView(row: AgyRunningRow): AgyRowView {
     resumable: false,
     resumeMethod: null,
     blockedQuestions: [],
+    pendingDecisionCount: 0,
+    decisionResolution: null,
   }
 }
 
@@ -128,7 +132,23 @@ function historyRowView(row: AgyHistoryRow): AgyRowView {
     resumable: row.resumable === true,
     resumeMethod: row.resumeMethod ?? null,
     blockedQuestions: Array.isArray(row.blockedQuestions) ? row.blockedQuestions : [],
+    // Older Hosts (and existing fixtures) omit `pendingDecisionCount`: fall
+    // back to the historical behaviour of counting the raw questions.
+    pendingDecisionCount: typeof row.pendingDecisionCount === 'number'
+      ? row.pendingDecisionCount
+      : (Array.isArray(row.blockedQuestions) ? row.blockedQuestions.length : 0),
+    decisionResolution: row.decisionResolution ?? null,
   }
+}
+
+/** One-line note under the retained historical questions once a row is handled. */
+function decisionResolutionText(row: AgyRowView): string {
+  if (!row.decisionResolution) return '已处理'
+  if (row.decisionResolution.by === 'decision') return `已留痕裁决（${row.decisionResolution.source}）`
+  const round = row.decisionResolution.round
+  return typeof round === 'number' && Number.isInteger(round) && round > 0
+    ? `已由第 ${round} 轮续聊收敛`
+    : '已由后续轮次续聊收敛'
 }
 
 function effectModelText(row: AgyRowView): string {
@@ -305,8 +325,8 @@ export function AgyRunsPanel({
             {row.resumable && (
               <span className="easydev-agy-resumable">可续聊</span>
             )}
-            {row.blockedQuestions.length > 0 && (
-              <span className="easydev-agy-blocked">待决策 {row.blockedQuestions.length}</span>
+            {row.pendingDecisionCount > 0 && (
+              <span className="easydev-agy-blocked">待决策 {row.pendingDecisionCount}</span>
             )}
             <span className="easydev-agy-meta">
               <span className="easydev-agy-elapsed">{row.elapsedText}</span>
@@ -373,7 +393,9 @@ export function AgyRunsPanel({
             </div>
             {row.blockedQuestions.length > 0 && (
               <div className="easydev-agy-detail-line">
-                <span className="easydev-agy-detail-label">待决策问题</span>
+                <span className="easydev-agy-detail-label">
+                  {row.pendingDecisionCount > 0 ? '待决策问题' : '历史待决策问题（已处理）'}
+                </span>
                 <div className="easydev-agy-detail-value">
                   <ul className="easydev-agy-questions">
                     {row.blockedQuestions.map((item, idx) => (
@@ -388,6 +410,9 @@ export function AgyRunsPanel({
                       </li>
                     ))}
                   </ul>
+                  {row.pendingDecisionCount === 0 && (
+                    <div className="easydev-audit-sub">{decisionResolutionText(row)}</div>
+                  )}
                 </div>
               </div>
             )}

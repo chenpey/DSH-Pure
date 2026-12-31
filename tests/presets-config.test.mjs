@@ -86,7 +86,7 @@ test('unified provider role config defaults all 7 roles to inherit and enforces 
   assert.equal(flexible.roles.designReview.provider, 'deepseek-official')
   assert.equal(flexible.roles.designReview.model, 'review-model')
   // Legacy `runner` field is no longer part of the schema on write.
-  assert.throws(() => validateRoleConfig('design', { runner: 'pureagy', model: 'x' }), /unknown field "runner"/)
+  assert.throws(() => validateRoleConfig('design', { runner: 'legacy', model: 'x' }), /unknown field "runner"/)
 })
 
 test('easydevConfig supports volatile in-place updates and persists via configEditor.edit()', async () => {
@@ -224,7 +224,7 @@ test('buildCordisConfigSchema strictly validates every provider shape and never 
   // Strict validation: invalid or legacy shapes throw instead of silently recovering.
   assert.throws(() => designNode._transform({ provider: 'deepseek-official', reasoningEffort: 'off', model: 'm' }), /must be one of/)
   assert.throws(() => designNode._transform({ provider: 'agy', model: 'x', reasoningEffort: 'high', totalTimeoutSec: 1200 }), /reasoningEffort must be "inherit"/)
-  assert.throws(() => designNode._transform({ runner: 'pureagy', model: 'x' }), /unknown field "runner"/)
+  assert.throws(() => designNode._transform({ runner: 'legacy', model: 'x' }), /unknown field "runner"/)
   assert.throws(() => roleNodes.dev._transform({ provider: 'magpie', totalTimeoutSec: 60 }), /must not specify totalTimeoutSec/)
 
   const modelsNode = rootFields.models

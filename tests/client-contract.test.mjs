@@ -356,7 +356,7 @@ test('client source keeps Plugins settings registration and validated numeric dr
   const dshEffortsLine = modelHelpers.split('\n').find(line => line.startsWith('export const DSH_EFFORTS ='))
   assert.ok(dshEffortsLine && !dshEffortsLine.includes("'off'"), 'DSH_EFFORTS must not offer off')
   assert.match(modelHelpers, /reasoningEffort: 'inherit'/u, 'agy switch helper must pin reasoningEffort to inherit')
-  assert.ok(!settings.includes('lastPureagyRef') && !settings.includes('lastDshRef'), 'dual runner memory refs must be removed')
+  assert.ok(!/last[A-Za-z0-9_]*Ref/u.test(settings), 'dual runner memory refs must be removed')
   assert.ok(!bundle.includes('熔断预算'), 'generated bundle must not contain the budget section')
   assert.ok(bundle.includes('独立审查'), 'generated bundle must carry the standalone review profile')
 
@@ -594,8 +594,10 @@ test('persona, base rules and easydev skill require an independent review before
   const base = readFileSync(join(ROOT, 'rules', 'base.md'), 'utf8')
   const composed = readFileSync(join(ROOT, 'rules', 'AGENTS.md'), 'utf8')
   const profile = readFileSync(join(ROOT, 'rules', 'profile-fullstack.md'), 'utf8')
-  const floorRule = '改动前按需求难易与风险走正常分派/分流流程（跨模块、共享契约或高风险走加强档）；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查。'
+  const floorRule = '改动前按需求难易与风险走正常分派/分流流程；跨模块、共享契约或高风险改动在交付前必须有独立审查，外部或用户转贴的复核、审计只作参考、不能替代独立审查。'
   assert.ok(base.includes(floorRule), 'rules/base.md must carry the review floor rule')
+  assert.ok(!base.includes('护栏') && !base.includes('加强档'), 'rules/base.md must not use internal jargon (护栏 / 加强档)')
+  assert.ok(!composed.includes('护栏') && !composed.includes('加强档'), 'rules/AGENTS.md must not use internal jargon (护栏 / 加强档)')
   assert.ok(base.includes('「自查（非独立）」'), 'rules/base.md must keep the self-check marking rule')
   const writeToolRule = '**写文件走专用文件工具**'
   assert.ok(base.includes(writeToolRule), 'rules/base.md must carry the write-tool discipline rule')
@@ -1063,7 +1065,7 @@ test('RoleCard lists the agyCatalog in a select and falls back to free text when
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   assert.match(settings, /models\?\.agyCatalog/u)
   assert.match(settings, /models\?\.agyStatus/u)
-  assert.ok(!settings.includes('pureagyCli') && !banners.includes('pureagyCli'))
+  assert.ok(!settings.includes('agyCli') && !banners.includes('agyCli'))
   assert.match(banners, /agyStatus/u)
   assert.match(roleCard, /value="inherit">继承父会话<\/option>/u)
   assert.match(roleCard, /value="agy">Antigravity \(agy\)<\/option>/u)

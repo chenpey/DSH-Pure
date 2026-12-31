@@ -26,6 +26,7 @@
  */
 import { listAgyFeeds } from './lib/agy-feeds.js'
 import { listTodoFeeds } from './lib/todo-feeds.js'
+import { annotatePendingDecisions } from './lib/todo-manager.js'
 import { createModelCatalog } from './lib/model-catalog.js'
 import { buildRoutingSummary } from './lib/model-router.js'
 import { createUpdateChecker } from './lib/update-check.js'
@@ -68,6 +69,31 @@ function byteLength(value) {
   } catch {
     return Number.POSITIVE_INFINITY
   }
+}
+
+/**
+ * Pick the todo snapshot for one session: iterate `listTodoFeeds()` and take
+ * the first snapshot with items or a non-zero version (the same feed selection
+ * `todo/get` uses, so `agy/list` annotation judges against the snapshot the
+ * todo Dock sees). With `bestEffort`, a throwing feed is skipped instead of
+ * failing the caller: the Agy panel badge is advisory metadata and must never
+ * be taken down by a broken todo store. Returns the chosen snapshot, or `null`
+ * when no feed answered.
+ */
+async function pickTodoSnapshot(sessionId, { bestEffort = false } = {}) {
+  let chosen = null
+  for (const feed of listTodoFeeds()) {
+    let snapshot
+    try {
+      snapshot = await feed.getSnapshot(sessionId)
+    } catch (error) {
+      if (bestEffort) continue
+      throw error
+    }
+    if (!chosen) chosen = snapshot
+    if ((snapshot?.items?.length ?? 0) > 0 || (snapshot?.version ?? 0) > 0) return snapshot
+  }
+  return chosen
 }
 
 /**
@@ -162,11 +188,21 @@ export function createSettingsRpcHandler(service) {
             merged.length = AGY_HISTORY_LIMIT
             truncated = true
           }
+          // Only rows carrying `blockedQuestions` need the todo snapshot, so the
+          // steady-state poll (no pending questions) stays free of extra storage
+          // reads. Reading the snapshot is best-effort: a failing todo store
+          // degrades to "no todo items" and the unbound chain rule still
+          // converges follow-up rounds instead of failing `agy/list`.
+          let todoItems = []
+          if (merged.some(row => Array.isArray(row?.blockedQuestions) && row.blockedQuestions.length > 0)) {
+            const todoSnapshot = await pickTodoSnapshot(sessionId, { bestEffort: true })
+            todoItems = Array.isArray(todoSnapshot?.items) ? todoSnapshot.items : []
+          }
           value = {
             sessionId,
             available: true,
             running: [...running.values()].sort((a, b) => b.startedAt - a.startedAt),
-            history: merged,
+            history: annotatePendingDecisions(merged, todoItems),
             ...(truncated ? { truncated: true } : {}),
           }
         }
@@ -214,16 +250,7 @@ export function createSettingsRpcHandler(service) {
             },
           }
         } else {
-          let chosen = null
-          for (const feed of feeds) {
-            const snapshot = await feed.getSnapshot(sessionId)
-            if (!chosen) chosen = snapshot
-            if ((snapshot?.items?.length ?? 0) > 0 || (snapshot?.version ?? 0) > 0) {
-              chosen = snapshot
-              break
-            }
-          }
-          value = { ...chosen, available: true }
+          value = { ...(await pickTodoSnapshot(sessionId)), available: true }
         }
       } else {
         return failure('easydev/unknown-method', `Unknown EasyDev settings method: ${String(method)}`)

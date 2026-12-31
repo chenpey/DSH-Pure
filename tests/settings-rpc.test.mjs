@@ -8,6 +8,7 @@ import {
 } from '../plugin/settings-rpc.js'
 import { normalizeEasyDevConfig } from '../plugin/config.js'
 import { listAgyFeeds, registerAgyFeed } from '../plugin/lib/agy-feeds.js'
+import { registerTodoFeed } from '../plugin/lib/todo-feeds.js'
 
 const ownerPeer = { principal: { kind: 'owner' } }
 const guestPeer = { principal: { kind: 'guest' } }
@@ -592,4 +593,264 @@ test('update/run routes to the Host updater, stays owner-only and rejects unexpe
   assert.equal(unavailable.ok, false)
   assert.equal(unavailable.error.code, 'easydev/unavailable')
   assert.match(unavailable.error.message, /easydev-update/u)
+})
+
+// --- agy/list × pending-decision derivation (same rule as TodoDock / G1) -----
+
+const blockedQuestionList = count => Array.from(
+  { length: count },
+  (_unused, index) => ({ question: `待决策问题 ${index + 1}`, options: ['A', 'B'], default: 'A' }),
+)
+
+function todoRuns(id, patch = {}) {
+  return {
+    id,
+    provider: 'agy',
+    role: 'design',
+    status: 'completed',
+    createdAt: 1_000,
+    endedAt: 2_000,
+    ...patch,
+  }
+}
+
+function todoItemView(id, patch = {}) {
+  return {
+    id,
+    title: `任务 ${id}`,
+    status: 'in_progress',
+    displayState: 'needs_decision',
+    activeRunCount: 0,
+    hasFailedRuns: false,
+    latestRunStatus: 'completed',
+    unresolvedDecisionCount: 0,
+    stale: false,
+    createdAt: 1_000,
+    updatedAt: 2_000,
+    runs: [],
+    ...patch,
+  }
+}
+
+function todoSnapshotOf(items) {
+  return {
+    version: 1,
+    nextSeq: items.length + 1,
+    updatedAt: 3_000,
+    items,
+    summary: {
+      total: items.length,
+      pending: 0,
+      inProgress: items.filter(item => item.status === 'in_progress').length,
+      blocked: 0,
+      done: items.filter(item => item.status === 'done').length,
+      skipped: 0,
+      activeRuns: 0,
+      failedItems: 0,
+    },
+  }
+}
+
+const boundItems = (...items) => todoSnapshotOf(items)
+
+/** Only the derived fields: rows without blockedQuestions must add nothing at all. */
+function derivedDecisionFields(row) {
+  const out = {}
+  if (Object.hasOwn(row, 'pendingDecisionCount')) out.pendingDecisionCount = row.pendingDecisionCount
+  if (Object.hasOwn(row, 'decisionResolution')) out.decisionResolution = row.decisionResolution
+  return out
+}
+
+async function requestAgyList({ history, running = [], todoSnapshot = null, todoFeed = null }) {
+  const disposers = [
+    registerAgyFeed({
+      async listRuns() { return { running, history } },
+      async cancelRun() { throw notFoundError('run-1') },
+    }),
+  ]
+  try {
+    if (todoFeed) disposers.push(registerTodoFeed(todoFeed))
+    else if (todoSnapshot !== null) disposers.push(registerTodoFeed({ async getSnapshot() { return todoSnapshot } }))
+    const handler = createSettingsRpcHandler(fakeService())
+    return await handler('agy/list', { sessionId: 'sess-1' }, agySignal(), ownerPeer)
+  } finally {
+    for (const dispose of disposers.reverse()) dispose()
+  }
+}
+
+test('agy/list derives pendingDecisionCount / decisionResolution with the Dock/G1 unresolved rule', async () => {
+  const questions = blockedQuestionList(3)
+  const userDecision = { runId: 'r1', source: 'user', summary: '用户确认方案 A', resolvedAt: 3_000 }
+  const boundItem = (patch = {}) => boundItems(todoItemView('t1', patch))
+
+  const cases = [
+    {
+      name: 'unresolved item keeps the blockedQuestions count and carries no resolution',
+      history: [agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions })],
+      todoSnapshot: boundItem({ runs: [todoRuns('r1', { blockedQuestionCount: 3 })] }),
+      expected: { r1: { pendingDecisionCount: 3 } },
+    },
+    {
+      name: 'a recorded decision converges the badge with its source',
+      history: [agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions })],
+      todoSnapshot: boundItem({ decision: userDecision, runs: [todoRuns('r1', { blockedQuestionCount: 3 })] }),
+      expected: { r1: { pendingDecisionCount: 0, decisionResolution: { by: 'decision', source: 'user' } } },
+    },
+    {
+      name: 'a clean follow-up round converges the earlier blocked round',
+      history: [
+        agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions }),
+        agyHistoryRow('r2', { createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'r1' }),
+      ],
+      todoSnapshot: boundItem({
+        runs: [
+          todoRuns('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestionCount: 3 }),
+          todoRuns('r2', { createdAt: 3_000, endedAt: 4_000, round: 2 }),
+        ],
+      }),
+      expected: {
+        r1: { pendingDecisionCount: 0, decisionResolution: { by: 'continued', round: 2 } },
+        r2: {},
+      },
+    },
+    {
+      name: 'a later round asking again becomes the only unresolved row',
+      history: [
+        agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions }),
+        agyHistoryRow('r2', { createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'r1' }),
+        agyHistoryRow('r3', { createdAt: 5_000, endedAt: 6_000, round: 3, continuedFrom: 'r2', blockedQuestions: blockedQuestionList(2) }),
+      ],
+      todoSnapshot: boundItem({
+        runs: [
+          todoRuns('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestionCount: 3 }),
+          todoRuns('r2', { createdAt: 3_000, endedAt: 4_000, round: 2 }),
+          // The Host counts `row.blockedQuestions.length` (2), not the summary count.
+          todoRuns('r3', { createdAt: 5_000, endedAt: 6_000, round: 3, blockedQuestionCount: 5 }),
+        ],
+      }),
+      expected: {
+        r1: { pendingDecisionCount: 0, decisionResolution: { by: 'continued', round: 2 } },
+        r2: {},
+        r3: { pendingDecisionCount: 2 },
+      },
+    },
+    {
+      name: 'a decision on an earlier round never clears a newer unresolved round',
+      history: [
+        agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions }),
+        agyHistoryRow('r2', { createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'r1', blockedQuestions: blockedQuestionList(2) }),
+      ],
+      todoSnapshot: boundItem({
+        decision: userDecision,
+        runs: [
+          todoRuns('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestionCount: 3 }),
+          todoRuns('r2', { createdAt: 3_000, endedAt: 4_000, round: 2, blockedQuestionCount: 2 }),
+        ],
+      }),
+      expected: {
+        r1: { pendingDecisionCount: 0, decisionResolution: { by: 'decision', source: 'user' } },
+        r2: { pendingDecisionCount: 2 },
+      },
+    },
+    {
+      name: 'a failed follow-up round never masks an earlier unresolved completed round',
+      history: [
+        agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions }),
+        agyHistoryRow('r2', { status: 'failed', createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'r1' }),
+      ],
+      expected: { r1: { pendingDecisionCount: 3 }, r2: {} },
+    },
+    {
+      name: 'a terminal done todo without a decision record stays silent',
+      history: [agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions })],
+      todoSnapshot: boundItem({ status: 'done', displayState: 'done', runs: [todoRuns('r1', { blockedQuestionCount: 3 })] }),
+      expected: { r1: { pendingDecisionCount: 0 } },
+    },
+    {
+      name: 'unbound chain: a lone completed round keeps its count',
+      history: [agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions })],
+      expected: { r1: { pendingDecisionCount: 3 } },
+    },
+    {
+      name: 'unbound chain: a later clean completed round converges the earlier blocked round',
+      history: [
+        agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions }),
+        agyHistoryRow('r2', { createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'r1' }),
+      ],
+      expected: {
+        r1: { pendingDecisionCount: 0, decisionResolution: { by: 'continued', round: 2 } },
+        r2: {},
+      },
+    },
+    {
+      name: 'unbound chain: the next completed round (skipping a failed one) resolves a blocked round',
+      history: [
+        agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions }),
+        agyHistoryRow('r2', { status: 'failed', createdAt: 3_000, endedAt: 4_000, round: 2, continuedFrom: 'r1' }),
+        agyHistoryRow('r3', { createdAt: 5_000, endedAt: 6_000, round: 3, continuedFrom: 'r2' }),
+      ],
+      expected: {
+        r1: { pendingDecisionCount: 0, decisionResolution: { by: 'continued', round: 3 } },
+        r2: {},
+        r3: {},
+      },
+    },
+    {
+      name: 'an empty todo snapshot degrades to the unbound chain rule',
+      history: [agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: questions })],
+      todoSnapshot: todoSnapshotOf([]),
+      expected: { r1: { pendingDecisionCount: 3 } },
+    },
+  ]
+
+  for (const entry of cases) {
+    const res = await requestAgyList({ history: entry.history, todoSnapshot: entry.todoSnapshot ?? null })
+    assert.equal(res.ok, true, `${entry.name}: agy/list must succeed`)
+    for (const [runId, expected] of Object.entries(entry.expected)) {
+      const row = res.value.history.find(item => item.runId === runId)
+      assert.ok(row, `${entry.name}: missing history row ${runId}`)
+      assert.deepEqual(derivedDecisionFields(row), expected, `${entry.name} → ${runId}`)
+    }
+  }
+})
+
+test('agy/list stays ok when every todo feed throws (badge derivation is best-effort)', async () => {
+  const res = await requestAgyList({
+    history: [agyHistoryRow('r1', { createdAt: 1_000, endedAt: 2_000, blockedQuestions: blockedQuestionList(3) })],
+    todoFeed: {
+      async getSnapshot() { throw new Error('todo storage offline') },
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.value.available, true)
+  const row = res.value.history.find(item => item.runId === 'r1')
+  assert.deepEqual(
+    derivedDecisionFields(row),
+    { pendingDecisionCount: 3 },
+    'without a todo snapshot the unbound chain rule still surfaces the unresolved round',
+  )
+})
+
+test('agy/list leaves history rows without blockedQuestions untouched and reads no todo feed', async () => {
+  let todoReads = 0
+  const plainHistory = [
+    agyHistoryRow('h-1', { endedAt: 100 }),
+    agyHistoryRow('h-2', { status: 'failed', endedAt: 50, createdAt: 50 }),
+  ]
+  const res = await requestAgyList({
+    history: plainHistory,
+    todoFeed: {
+      async getSnapshot() {
+        todoReads += 1
+        return todoSnapshotOf([todoItemView('t1', { runs: [todoRuns('h-1')] })])
+      },
+    },
+  })
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.value.history, [plainHistory[0], plainHistory[1]], 'plain rows must come back unchanged')
+  for (const row of res.value.history) {
+    assert.equal(Object.hasOwn(row, 'pendingDecisionCount'), false)
+    assert.equal(Object.hasOwn(row, 'decisionResolution'), false)
+  }
+  assert.equal(todoReads, 0, 'normal polling without blockedQuestions must stay free of todo storage reads')
 })

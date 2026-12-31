@@ -21,9 +21,6 @@
       "api[_-]?key",
       "access[_-]?key",
       "private[_-]?key",
-      "client[_-]?secret",
-      "refresh[_-]?token",
-      "access[_-]?token",
       "bearer"
     ],
     "minLength": 20,
@@ -39,6 +36,10 @@
     ".npmrc",
     ".pypirc",
     ".ssh"
+  ],
+  "credentialSubpaths": [
+    ".config/gh",
+    ".config/gcloud"
   ],
   "envFile": {
     "flags": "i",
@@ -131,6 +132,11 @@
       "regex": "\\bGOCSPX-[A-Za-z0-9_-]{20,}\\b"
     }
   ],
+  "homeOnlyCredentialDirNames": [
+    ".claude",
+    ".codex",
+    ".gemini"
+  ],
   "safeCredentialPaths": {
     ".aws": [
       "config"
@@ -141,10 +147,6 @@
       "known_hosts",
       "known_hosts.old"
     ]
-  },
-  "sensitiveDir": {
-    "flags": "i",
-    "regex": "(?<![\\w.-])(?:(?:~[^/\\s\\\"']*|\\$\\{?HOME\\}?|/Users/[^/\\s\\\"']+|/home/[^/\\s\\\"']+)/\\.(?:ssh|aws|claude|codex|gemini|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*\\.(?:ssh|aws|gnupg|netrc|docker|kube|git-credentials|npmrc|pypirc|config/(?:gh|gcloud))/)"
   },
   "source": "plugin/guard/rules.js",
   "version": "1"

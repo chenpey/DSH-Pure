@@ -193,6 +193,54 @@ function compileContextualSecret(spec) {
   })
 }
 
+/**
+ * Credential directory lists are single-sourced from the JSON pack: reject empty,
+ * dotted, backslash or empty-segment entries once here so the downstream
+ * path-guard, command-guard and git-snapshot consumers can trust the compiled
+ * pack without repeating shape checks.
+ */
+function validateCredentialList(raw, field, { allowSlash = false } = {}) {
+  if (!Array.isArray(raw) || raw.length === 0) throw new Error(`easydev redaction pack ${field} is invalid`)
+  const items = []
+  for (const entry of raw) {
+    if (typeof entry !== 'string') throw new Error(`easydev redaction pack ${field} is invalid`)
+    const value = entry.trim().toLowerCase()
+    if (value === '' || value.includes('\\') || value === '.' || value === '..') {
+      throw new Error(`easydev redaction pack ${field} is invalid`)
+    }
+    if (!allowSlash) {
+      if (value.includes('/')) throw new Error(`easydev redaction pack ${field} is invalid`)
+      items.push(value)
+      continue
+    }
+    const segments = value.split('/')
+    if (segments.length < 2 || segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+      throw new Error(`easydev redaction pack ${field} is invalid`)
+    }
+    items.push(segments)
+  }
+  return items
+}
+
+/**
+ * Compile the `sensitiveDir` regex from the three JSON credential lists so the
+ * hand-written rule in the pack cannot drift from the lists path-guard uses.
+ */
+function compileSensitiveDir(credentialDirs, homeOnlyDirs, credentialSubpaths) {
+  const subpathStrings = credentialSubpaths.map(segments => segments.join('/'))
+  const homeAlt = [...new Set([...credentialDirs, ...homeOnlyDirs, ...subpathStrings])]
+    .sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0))
+    .map(escapeRegExp)
+    .join('|')
+  const anyAlt = [...new Set([...credentialDirs, ...subpathStrings])]
+    .sort()
+    .map(escapeRegExp)
+    .join('|')
+  const source = '(?<![\\w.-])(?:(?:~[^/\\s"\']*|\\$\\{?HOME\\}?|/Users/[^/\\s"\']+|/home/[^/\\s"\']+)/(?:'
+    + homeAlt + ')(?:/|\\b|\\s|$)|(?:\\.{1,2}/)*(?:' + anyAlt + ')/)'
+  return Object.freeze({ name: 'credential-dir', regex: new RegExp(source, 'iu') })
+}
+
 export function loadRulePack({ packFile = PACK_FILE, hashFile = HASH_FILE } = {}) {
   const raw = readFileSync(packFile)
   const hashLine = readFileSync(hashFile, 'utf8').trim().split(/\s+/u)[0].toLowerCase()
@@ -205,6 +253,9 @@ export function loadRulePack({ packFile = PACK_FILE, hashFile = HASH_FILE } = {}
   }
   const fixed = data.fixedPrefixPatterns.map(compileRule)
   const contextual = data.contextualPatterns.map(compileRule)
+  const credentialDirNames = validateCredentialList(data.credentialDirNames, 'credentialDirNames')
+  const homeOnlyCredentialDirNames = validateCredentialList(data.homeOnlyCredentialDirNames, 'homeOnlyCredentialDirNames')
+  const credentialSubpaths = validateCredentialList(data.credentialSubpaths, 'credentialSubpaths', { allowSlash: true })
   const contextualSecret = compileContextualSecret(data.contextualSecret)
   return Object.freeze({
     version: data.version,
@@ -214,8 +265,10 @@ export function loadRulePack({ packFile = PACK_FILE, hashFile = HASH_FILE } = {}
     local: [...fixed, contextualSecret, ...contextual],
     web: fixed,
     envFile: compileRule({ name: 'env-file', ...data.envFile }),
-    sensitiveDir: compileRule({ name: 'credential-dir', ...data.sensitiveDir }),
-    credentialDirNames: new Set((data.credentialDirNames ?? []).map(n => String(n).toLowerCase())),
+    sensitiveDir: compileSensitiveDir(credentialDirNames, homeOnlyCredentialDirNames, credentialSubpaths),
+    credentialDirNames: new Set(credentialDirNames),
+    homeOnlyCredentialDirNames: new Set(homeOnlyCredentialDirNames),
+    credentialSubpaths: Object.freeze(credentialSubpaths.map(segments => Object.freeze([...segments]))),
     safeCredentialPaths: data.safeCredentialPaths ?? {},
   })
 }

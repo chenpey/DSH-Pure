@@ -280,7 +280,7 @@ test('easydev-models returns the full model catalog without truncating and bound
   assert.deepEqual(labeledList.agyStatus.models, ['gemini-4-neon-high', 'bare-slug'])
   assert.deepEqual(labeledList.agyCatalog.map(e => e.modelName), ['Gemini Neon (High)', 'bare-slug'])
   assert.ok(labeledList.agyCatalog.every(e => e.provider === 'agy' && e.providerName === 'Antigravity (agy)'))
-  assert.ok(!('pureagyCli' in labeledList))
+  assert.ok(!('agyCli' in labeledList))
 })
 
 test('commands enforce the 32 KiB hard cap with a structured error envelope', async () => {

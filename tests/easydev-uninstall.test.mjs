@@ -27,7 +27,7 @@ const PATCH = [
   '  config:',
   '    roles:',
   '      design:',
-  '        runner: pureagy',
+  '        runner: legacy',
   '        model: gemini-helium-high',
   '        reasoningEffort: inherit',
   '        totalTimeoutSec: 1200',

@@ -69,24 +69,31 @@ const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904'
 const FALLBACK_CREDENTIAL_NAMES = Object.freeze([
   '.aws', '.docker', '.git-credentials', '.gnupg', '.kube', '.netrc', '.npmrc', '.pypirc', '.ssh',
 ])
+const FALLBACK_CREDENTIAL_SUBPATHS = Object.freeze(['.config/gh', '.config/gcloud'])
 
 function buildSensitiveDiffExcludes() {
   let credNames = FALLBACK_CREDENTIAL_NAMES
+  let credSubpaths = FALLBACK_CREDENTIAL_SUBPATHS
   try {
     const pack = loadRulePack()
     if (pack?.credentialDirNames instanceof Set && pack.credentialDirNames.size > 0) {
       credNames = [...pack.credentialDirNames].sort()
     }
+    if (Array.isArray(pack?.credentialSubpaths) && pack.credentialSubpaths.length > 0) {
+      credSubpaths = pack.credentialSubpaths.map(segments => segments.join('/'))
+    }
   } catch {
-    // Keep fallback list at module load; runtime isSensitivePath/redact still fail closed.
+    // Keep fallback lists at module load; runtime isSensitivePath/redact still fail closed.
   }
   const patterns = [
     ':(icase,glob,exclude)**/.env',
     ':(icase,glob,exclude)**/.env.*',
-    ':(icase,glob,exclude)**/.config/gh/**',
-    ':(icase,glob,exclude)**/.config/gcloud/**',
-    ':(icase,glob,exclude)**/.git/**',
   ]
+  for (const subpath of credSubpaths) {
+    patterns.push(`:(icase,glob,exclude)**/${subpath}`)
+    patterns.push(`:(icase,glob,exclude)**/${subpath}/**`)
+  }
+  patterns.push(':(icase,glob,exclude)**/.git/**')
   for (const name of credNames) {
     patterns.push(`:(icase,glob,exclude)**/${name}`)
     patterns.push(`:(icase,glob,exclude)**/${name}/**`)

@@ -3,11 +3,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  DSH_DESIGN_VERDICT_PREFIX,
   REVIEW_BAR_PATH,
   composeAgyFollowUp,
   composeAgyPrompt,
   extractReviewBar,
   normalizeSpecRef,
+  parseDshDesignVerdict,
   specRefBriefHeader,
   validateAgyStructuredShape,
 } from '../plugin/lib/role-prompt.js'
@@ -120,6 +122,59 @@ test('specRefBriefHeader dev writeSet header keeps anchor order, stays single-li
   assert.match(writeSetLine, /bash/u)
   assert.match(writeSetLine, /\.tmp-\*|scratch\//u)
   assert.ok(header.endsWith('\n\n'))
+})
+
+test('specRefBriefHeader appends the DSH design verdict line only for review + specRef + dshDesignVerdict', () => {
+  assert.equal(DSH_DESIGN_VERDICT_PREFIX, 'EASYDEV_DESIGN_VERDICT:')
+  const marked = specRefBriefHeader('SPEC.md', 'review', null, { dshDesignVerdict: true })
+  const lines = marked.split('\n')
+  assert.equal(lines[0], '冻结规格（specRef）：SPEC.md')
+  assert.match(lines[1], /out-of-spec/u)
+  assert.equal(
+    lines[2],
+    '设计过审结论标记（G4 硬契约，不可省略）：仅当零 P0/P1、零验收缺口、无需重审且无未决 blockedQuestions 时，在最终回复最后一个非空行单独输出 EASYDEV_DESIGN_VERDICT: approve；否则输出 EASYDEV_DESIGN_VERDICT: reject。正文其它位置不要出现 EASYDEV_DESIGN_VERDICT: 字样，末行禁止使用代码围栏、加粗、反引号或附加文字；缺失、非末行、重复或格式非法一律按不通过（rejected）阻断。',
+  )
+  assert.ok(marked.endsWith('\n\n'))
+
+  // Every other call shape stays byte-identical to the pre-verdict header.
+  assert.equal(specRefBriefHeader('SPEC.md', 'review'), '冻结规格（specRef）：SPEC.md\n审查以该冻结规格为唯一形态基准：凡该规格或本简报未定义的输入形态，findings[].specScope 标 "out-of-spec"，只记入残余边界或上呈用户决策，不要求扩写实现分支。\n\n')
+  assert.equal(specRefBriefHeader('SPEC.md', 'review', null, { dshDesignVerdict: false }), specRefBriefHeader('SPEC.md', 'review'))
+  assert.equal(specRefBriefHeader('SPEC.md', 'dev', ['src/a.js'], { dshDesignVerdict: true }), specRefBriefHeader('SPEC.md', 'dev', ['src/a.js']))
+  assert.equal(specRefBriefHeader('', 'review', null, { dshDesignVerdict: true }), '')
+  const agyReview = composeAgyPrompt({ role: 'designReview', promptText: 'Review this', specRef: 'SPEC.md' })
+  assert.equal(agyReview.includes('EASYDEV_DESIGN_VERDICT'), false, 'agy designReview prompts must not carry the DSH verdict marker contract')
+})
+
+test('parseDshDesignVerdict is a closed table-driven parser for the last-line DSH marker', () => {
+  const approved = { ok: true, approved: true, verdict: 'approve' }
+  const rejected = { ok: true, approved: false, verdict: 'reject' }
+  const missing = { ok: false, approved: false, verdict: 'missing_verdict' }
+  const invalid = { ok: false, approved: false, verdict: 'invalid_verdict' }
+  const duplicate = { ok: false, approved: false, verdict: 'duplicate_verdict' }
+  const cases = [
+    ['approve', '审查通过。\nEASYDEV_DESIGN_VERDICT: approve', approved],
+    ['reject', '审查未通过。\nEASYDEV_DESIGN_VERDICT: reject', rejected],
+    ['trailing spaces + blank lines', '结论\nEASYDEV_DESIGN_VERDICT: approve   \n\n  \n', approved],
+    ['tab separator', '结论\nEASYDEV_DESIGN_VERDICT:\tapprove', approved],
+    ['CRLF', '结论\r\nEASYDEV_DESIGN_VERDICT: reject\r\n', rejected],
+    ['null', null, missing],
+    ['undefined', undefined, missing],
+    ['empty string', '', missing],
+    ['whitespace only', '  \n\t\n', missing],
+    ['missing marker', '审查通过，可以进入施工。', missing],
+    ['non-last-line', 'EASYDEV_DESIGN_VERDICT: approve\n更多说明', invalid],
+    ['code fence', '```\nEASYDEV_DESIGN_VERDICT: approve\n```', invalid],
+    ['bold', '**EASYDEV_DESIGN_VERDICT: approve**', invalid],
+    ['backticks', '`EASYDEV_DESIGN_VERDICT: approve`', invalid],
+    ['uppercase verdict word', 'EASYDEV_DESIGN_VERDICT: APPROVE', invalid],
+    ['invalid word', 'EASYDEV_DESIGN_VERDICT: pass', invalid],
+    ['lowercase prefix', 'easydev_design_verdict: approve', invalid],
+    ['marker mentioned in body once', '正文提到 EASYDEV_DESIGN_VERDICT: 一次\nEASYDEV_DESIGN_VERDICT: approve', duplicate],
+    ['duplicate markers', 'EASYDEV_DESIGN_VERDICT: reject\nEASYDEV_DESIGN_VERDICT: approve', duplicate],
+  ]
+  for (const [label, text, expected] of cases) {
+    assert.deepEqual(parseDshDesignVerdict(text), expected, label)
+  }
 })
 
 test('composeAgyPrompt assembles design template with schema raw text, readonly rule, and brief fence after template', () => {
