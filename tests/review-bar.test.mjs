@@ -134,3 +134,23 @@ test('P3 channel contract: first-round cap, review freeze, construction-notes bo
   assert.ok(design.includes('specRef'), 'design.md must keep the specRef scope')
   assert.doesNotMatch(design, /`?design\.md`?「施工期必办项」/u, 'the retired in-design checklist must not come back')
 })
+
+test('design-review rule convergence: navigation scope, closure bar, intensity, anchor packet and resume phrasing', () => {
+  const design = readFileSync(join(REFS, 'design.md'), 'utf8')
+  const review = readFileSync(join(REFS, 'review.md'), 'utf8')
+  const full = readFileSync(join(REFS, 'full.md'), 'utf8')
+
+  for (const phrase of ['导航重点而非范围上限', 'open_questions', 'blockedQuestions', '禁附作者自评', '未覆盖处', '不构成']) {
+    assert.ok(design.includes(phrase), `design.md must include "${phrase}"`)
+  }
+  for (const phrase of ['代码施工审', '设计审默认「标准」', '风险路径', '并行', '免重列首轮完整四列覆盖账']) {
+    assert.ok(review.includes(phrase), `review.md must include "${phrase}"`)
+  }
+  for (const phrase of ['纯事实锚点包', '禁附作者自评', '两路径', 'host_error']) {
+    assert.ok(full.includes(phrase), `full.md must include "${phrase}"`)
+  }
+
+  assert.ok(design.includes('construction-notes.md'), 'design.md must keep construction-notes.md')
+  assert.ok(design.includes('specRef'), 'design.md must keep the specRef scope')
+  assert.equal(design.includes('施工期必办项'), false, 'the retired in-design checklist must not come back')
+})

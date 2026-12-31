@@ -7612,3 +7612,307 @@ test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 ref
   assert.equal(afterGc.isError, true)
   assert.equal(afterGc.error.info.code, 'SPEC_NOT_APPROVED')
 })
+
+// --- DSH settlement telemetry + host_error classification -------------------
+
+const SETTLEMENT_KEYS_SORTED = [
+  'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+  'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
+  'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+]
+
+test('DSH settlement telemetry: an approving designReview turn writes exactly one redacted settlement event, deduped across both host signals', async t => {
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-settlement-dr-'))
+  t.after(() => rmSync(ws, { recursive: true, force: true }))
+  mkdirSync(join(ws, 'docs', 'spec'), { recursive: true })
+  const SPEC_REL = 'docs/spec/design.md'
+  writeFileSync(join(ws, SPEC_REL), '# frozen spec v1\n\n## scope\n- module A\n')
+
+  const { resolvers, subagents } = makeDshRecoveryHarness()
+  const auditPath = join(ws, 'audit-events.jsonl')
+  const auditLog = createAuditLog({ filePath: auditPath, now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog, now: () => 1_000_000 })
+  const parent = makeDelegationAgent('sess-settlement-design-review', ws)
+  const PROMPT_SENTINEL = 'SENTINEL-PROMPT-3f9a'
+  const ERROR_SENTINEL = 'SENTINEL-RAW-ERROR-8c2b'
+
+  const res = await delegation.dispatchRole(parent, 'review', {
+    stage: 'design',
+    specRef: SPEC_REL,
+    prompt: `${PROMPT_SENTINEL} 审查冻结规格`,
+  })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  assert.equal(res.value.role, 'designReview')
+  const childId = res.value.childId
+  resolvers.get(childId)({
+    stopReason: 'completed',
+    output: [{ type: 'text', text: '零 P0/P1。\nEASYDEV_DESIGN_VERDICT: approve' }],
+    errorMessage: ERROR_SENTINEL,
+  })
+  const rec = await waitForSubagent(store, childId, candidate => candidate?.status === 'completed')
+  assert.equal(rec.turnSeq, 1, 'first turn must persist turnSeq 1 on the record')
+
+  // The other host signal for the same already-settled turn must add nothing.
+  await delegation.onSubagentEnd({
+    childId,
+    stopReason: 'completed',
+    lastAssistantMessage: [{ type: 'text', text: 'EASYDEV_DESIGN_VERDICT: approve' }],
+  })
+  await new Promise(resolve => setTimeout(resolve, 10))
+
+  const settlements = auditLog.recent({ kind: 'settlement' })
+  assert.equal(settlements.length, 1, 'exactly one settlement event per settled turn')
+  const ev = settlements[0]
+  assert.equal(ev.sessionId, parent.id)
+  assert.equal(ev.childId, childId)
+  assert.equal(ev.role, 'designReview')
+  assert.equal(ev.runner, 'dsh_subagent')
+  assert.equal(ev.turnSeq, 1)
+  assert.equal(ev.verdict, 'approve')
+  assert.equal(ev.status, 'completed')
+  assert.equal(ev.stopReason, 'completed')
+  assert.equal(ev.todoId, null)
+  assert.ok(Number.isInteger(ev.durationMs) && ev.durationMs >= 0, `durationMs must be a non-negative integer, got ${JSON.stringify(ev.durationMs)}`)
+  assert.ok(Number.isInteger(ev.toolCallCount) && ev.toolCallCount >= 0, `toolCallCount must be a non-negative integer, got ${JSON.stringify(ev.toolCallCount)}`)
+  assert.equal(ev.effectiveReasoningEffort, ev.requestedReasoningEffort, 'an undegraded dispatch records identical requested/effective effort')
+  assert.deepEqual(Object.keys(ev).sort(), SETTLEMENT_KEYS_SORTED)
+
+  // The serialized JSONL line carries strictly the whitelist: no prompt, no
+  // specRef path string, no raw errorMessage.
+  const onDisk = readFileSync(auditPath, 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line))
+    .filter(event => event.kind === 'settlement')
+  assert.equal(onDisk.length, 1)
+  assert.deepEqual(Object.keys(onDisk[0]).sort(), SETTLEMENT_KEYS_SORTED)
+  const serialized = JSON.stringify(onDisk[0])
+  for (const sentinel of [PROMPT_SENTINEL, SPEC_REL, ERROR_SENTINEL]) {
+    assert.equal(serialized.includes(sentinel), false, `settlement event must never leak ${sentinel}`)
+  }
+})
+
+test('DSH settlement telemetry: a cold-resumed second turn of the same childId records turnSeq 2 without duplicates', async () => {
+  const { resolvers, subagents } = makeDshRecoveryHarness()
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({ subagents, auditLog, now: () => 1_000_000 })
+  const parent = makeDelegationAgent('sess-settlement-cold-resume', process.cwd())
+
+  const res = await delegation.dispatchRole(parent, 'scout', { prompt: 'Scan repo', name: 'scout-turn-seq' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  const childId = res.value.childId
+  resolvers.get(childId)({ stopReason: 'completed' })
+  const first = await waitForSubagent(store, childId, candidate => candidate?.status === 'completed')
+  assert.equal(first.turnSeq, 1)
+  assert.equal(auditLog.recent({ kind: 'settlement' }).length, 1)
+
+  // Cold resume: `subagent/start` rebuilds the turn from the persisted record.
+  await delegation.onSubagentStart({ childId, parentSessionId: parent.id })
+  const resumed = await store.getSubagent(childId)
+  assert.equal(resumed.status, 'active')
+  await delegation.onSubagentEnd({ childId, stopReason: 'completed' })
+  const second = await store.getSubagent(childId)
+  assert.equal(second.status, 'completed')
+  assert.equal(second.turnSeq, 2, 'cold-resumed turn must persist the incremented turnSeq')
+
+  const settlements = auditLog.recent({ kind: 'settlement' }).filter(ev => ev.childId === childId)
+  assert.equal(settlements.length, 2, 'each settled turn writes exactly one settlement event')
+  assert.deepEqual(settlements.map(ev => ev.turnSeq), [1, 2])
+  assert.deepEqual(settlements.map(ev => ev.status), ['completed', 'completed'])
+})
+
+test('DSH host_error settlement: unparsable host errors recover once, keep existing classifications untouched and never trip the breaker', async () => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const { resolvers, subagents } = makeDshRecoveryHarness([{ provider: 'opencode-go', model: 'cand-primary' }])
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({
+    subagents,
+    auditLog,
+    now: () => 1_000_000,
+    config: normalizeEasyDevConfig({
+      roles: { scout: { provider: 'opencode-go', model: 'cand-primary', reasoningEffort: 'inherit' } },
+    }),
+  })
+  const middleware = createUnifiedControlMiddleware({ delegation, sleep: async () => {} })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = makeDelegationAgent('sess-host-error', process.cwd())
+  const waitExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const primaryBinding = { backend: 'dsh', provider: 'opencode-go', model: 'cand-primary' }
+
+  // 1. `{ stopReason: 'error' }` with no diagnostic/errorCode/errorMessage/status.
+  const dispatched = await delegation.dispatchRole(parent, 'scout', { prompt: 'Scan repo', name: 'scout-host-error' })
+  assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
+  const childId = dispatched.value.childId
+  resolvers.get(childId)({ stopReason: 'error' })
+  const rec = await waitForSubagent(store, childId)
+  assert.equal(rec.status, 'failed')
+  assert.equal(rec.stopReason, 'error')
+  assert.equal(rec.failureKind, 'host_error', 'an unparsable host error must classify as host_error')
+  assert.equal(Object.hasOwn(rec, 'errorCode'), false, 'host_error must not invent an errorCode')
+  assert.equal(Object.hasOwn(delegation.routeBreaker.snapshot(), breakerKeyOf(primaryBinding)), false, 'host_error must never trip the breaker')
+
+  // 2. wait_agent carries exactly one HOST_ERROR recovery notice (never the empty-reply wording).
+  const waitRes = await middleware(waitExec, async () => ({ isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'failed notice' }] }))
+  assertHostControlValue('wait_agent', waitRes.value)
+  const decision = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  assert.equal(decision.kind, 'accept')
+  const notices = decision.content.filter(part => part.type === 'text' && part.text.includes('[easydev_recovery]'))
+  assert.equal(notices.length, 1, 'exactly one recovery notice per host_error settlement')
+  const noticeText = notices[0].text
+  assert.match(noticeText, /未提供/u)
+  assert.match(noticeText, /恢复预算 0\/1/u)
+  assert.match(noticeText, /send_message/u)
+  assert.match(noticeText, /HOST_ERROR/u)
+  assert.match(noticeText, /scout-host-error/u)
+  assert.equal(noticeText.includes('空回复'), false, 'host_error must never fall back to the empty-reply wording')
+  const again = await contentMiddleware(waitExec, waitRes, async () => ({ kind: 'accept' }))
+  assert.deepEqual(again, { kind: 'accept' }, 'the recovery notice drains exactly once')
+
+  // 3. The settlement event records the failed turn with a null verdict.
+  const settlements = auditLog.recent({ kind: 'settlement' })
+  assert.equal(settlements.length, 1)
+  assert.equal(settlements[0].status, 'failed')
+  assert.equal(settlements[0].stopReason, 'error')
+  assert.equal(settlements[0].failureKind, 'host_error')
+  assert.equal(settlements[0].verdict, null)
+
+  // 4. list_agents annotates the row with hostError=HOST_ERROR and the shared budget.
+  const listed = await middleware(
+    { name: 'list_agents', arguments: {}, agent: parent },
+    async () => ({ isError: false, value: { running: 0, limit: 6, agents: [{ name: 'scout-host-error', status: 'inactive' }] }, content: [] }),
+  )
+  assertHostControlValue('list_agents', listed.value)
+  assert.match(listed.value.agents[0].description, /hostError=HOST_ERROR, recovery=0\/1/u)
+
+  // 5. One accepted send_message consumes the shared 1/1 recovery budget.
+  const sendRes = await middleware(
+    { name: 'send_message', arguments: { agent: 'scout-host-error', message: '继续' }, agent: parent },
+    async () => ({ isError: false, value: { messageId: 'msg-host-1' } }),
+  )
+  assert.equal(sendRes.isError, false, JSON.stringify(sendRes.error ?? {}))
+  assert.equal((await store.getSubagent(childId)).emptyReplyRecoveries, 1)
+
+  // 6. Existing failure classifications keep their (absent) failureKind.
+  const unchangedCases = [
+    { payload: { stopReason: 'error', errorCode: 'INVALID_REQUEST' }, label: 'INVALID_REQUEST' },
+    { payload: { stopReason: 'error', errorMessage: 'HTTP 400' }, label: 'HTTP 400' },
+    { payload: { stopReason: 'aborted' }, label: 'aborted' },
+    { payload: { stopReason: 'error', status: 400 }, label: 'status 400' },
+  ]
+  for (const [idx, c] of unchangedCases.entries()) {
+    const run = await delegation.dispatchRole(parent, 'scout', { prompt: `unchanged ${idx}`, name: `scout-unchanged-${idx}` })
+    assert.equal(run.isError, false, `${c.label}: ${JSON.stringify(run.error ?? {})}`)
+    resolvers.get(run.value.childId)(c.payload)
+    const record = await waitForSubagent(store, run.value.childId)
+    assert.equal(record.status, 'failed', `${c.label}: must stay failed`)
+    assert.equal(Object.hasOwn(record, 'failureKind'), false, `${c.label}: must not be reclassified as host_error`)
+  }
+})
+
+test('DSH activation.result reject persists stopReason and logs only an Error summary in the settlement probe', async () => {
+  const rejectors = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise((resolve, reject) => { rejectors.set(opts.childId, reject) }),
+      dispose: async () => {},
+    }),
+  }
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { ctx, delegation, store } = makeHarness({ subagents, auditLog, now: () => 1_000_000 })
+  const debugLogs = []
+  ctx.logger = { warn() {}, debug: msg => debugLogs.push(String(msg)) }
+  const parent = makeDelegationAgent('sess-reject-stop-reason', process.cwd())
+  const RAW_ERROR_MESSAGE = 'SENTINEL-REJECT-MESSAGE-5c1d'
+
+  const res = await delegation.dispatchRole(parent, 'scout', { prompt: 'Scan repo', name: 'scout-reject' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  const childId = res.value.childId
+  rejectors.get(childId)(new Error(RAW_ERROR_MESSAGE))
+  const rec = await waitForSubagent(store, childId)
+  assert.equal(rec.status, 'failed')
+  assert.equal(rec.stopReason, 'error', 'the reject branch must persist stopReason like the resolve branch')
+  assert.equal(Object.hasOwn(rec, 'errorCode'), false)
+
+  const settlements = auditLog.recent({ kind: 'settlement' })
+  assert.equal(settlements.length, 1, 'a rejected activation still settles exactly one telemetry event')
+  assert.equal(settlements[0].status, 'failed')
+  assert.equal(settlements[0].verdict, null)
+
+  const probe = debugLogs.find(line => line.includes('dsh settlement probe') && line.includes(`childId=${childId}`))
+  assert.ok(probe, `expected a settlement probe line for ${childId}, got: ${JSON.stringify(debugLogs)}`)
+  assert.match(probe, /payloadErrorName=Error/u)
+  assert.match(probe, /payloadErrorMessageLength=\d+/u)
+  assert.equal(probe.includes(RAW_ERROR_MESSAGE), false, 'the probe must never print the raw errorMessage')
+})
+
+test('DSH settlement telemetry: tools/execute hops count into toolCallCount, degraded effort keeps requested vs effective, todoId comes from the record', async () => {
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({
+    subagents,
+    auditLog,
+    now: () => 1_000_000,
+    easydevServiceOverrides: {
+      resolveDshReasoningSupport: async () => ({ known: true, source: 'catalog', efforts: [], defaultEffort: null }),
+    },
+    config: normalizeEasyDevConfig({
+      roles: { dev: { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash-eco', reasoningEffort: 'high' } },
+    }),
+  })
+  const ws = process.cwd()
+  const parent = makeDelegationAgent('sess-settlement-tools', ws)
+
+  const res = await delegation.dispatchRole(parent, 'dev', { prompt: 'Patch', name: 'dev-tools', todoId: 't-settlement' })
+  assert.equal(res.isError, false, JSON.stringify(res.error ?? {}))
+  assert.equal(res.value.reasoningEffortDegraded.effective, 'inherit')
+  const childId = res.value.childId
+
+  const executeHooks = []
+  const childAgent = {
+    id: childId,
+    session: {
+      id: childId,
+      header: { cwd: ws },
+      events: [{ type: 'subagent/descriptor', descriptor: { childId } }],
+    },
+    ctx: {
+      tools: { restrict() {}, getAll: () => [] },
+      on(ev, fn) {
+        if (ev === 'tools/execute') {
+          executeHooks.push(fn)
+          return () => {}
+        }
+      },
+      effect() {},
+    },
+  }
+  const created = await delegation.onAgentCreated({ agent: childAgent })
+  assert.equal(created.action, 'restricted')
+  assert.equal(executeHooks.length, 1, 'a managed subagent must register exactly one tools/execute counter hook')
+  for (let i = 0; i < 2; i++) {
+    const verdict = await executeHooks[0]({ name: 'read', arguments: {} }, async () => ({ kind: 'allow' }))
+    assert.deepEqual(verdict, { kind: 'allow' }, 'the counter hook must pass through next()')
+  }
+
+  resolvers.get(childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, childId, candidate => candidate?.status === 'completed')
+  const settlements = auditLog.recent({ kind: 'settlement' })
+  assert.equal(settlements.length, 1)
+  const ev = settlements[0]
+  assert.equal(ev.toolCallCount, 2, 'two tools/execute hops must count twice')
+  assert.equal(ev.todoId, 't-settlement', 'todoId must be read back from the persisted record')
+  assert.equal(ev.requestedReasoningEffort, 'high')
+  assert.equal(ev.effectiveReasoningEffort, 'inherit', 'effective effort must be the degraded value actually dispatched')
+  assert.equal(ev.role, 'dev')
+  assert.equal(ev.runner, 'dsh_subagent')
+  assert.equal(ev.provider, 'magpie')
+  assert.equal(ev.model, 'opendesign/kimi-k3.2-flash-eco')
+})

@@ -37,7 +37,7 @@ import { createRouteBreaker } from './lib/route-breaker.js'
 import { registerAgyFeed } from './lib/agy-feeds.js'
 import { registerTodoFeed } from './lib/todo-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
-import { createDshSubagentProvider } from './lib/dsh-subagent-provider.js'
+import { createDshSubagentProvider, RECOVERABLE_DSH_FAILURE_KINDS } from './lib/dsh-subagent-provider.js'
 import { parseDshDesignVerdict } from './lib/role-prompt.js'
 import { createTodoManager } from './lib/todo-manager.js'
 import {
@@ -308,9 +308,12 @@ export function createRoleDelegation(ctx, internals = {}) {
    * G4 designReview settlement: recompute the spec file's on-disk sha256 and
    * persist the session-scoped `spec-` approval record. A file deleted or
    * modified during the review is always `rejected/modified_during_review`.
+   * Returns the persisted verdict (`approve`/`reject`/`missing_verdict`/
+   * `invalid_verdict`/`duplicate_verdict`/`modified_during_review`, or `null`
+   * on an early exit) for the settlement telemetry.
    */
   const handleDesignReviewSettled = async ({ parentSessionId, runId, status, source, specContext, structured = null, blockedQuestions = [], assistantText = null }) => {
-    if (!specContext || typeof specContext.sha256 !== 'string' || specContext.sha256 === '') return
+    if (!specContext || typeof specContext.sha256 !== 'string' || specContext.sha256 === '') return null
     const postHash = hashSpecFile(specContext.targetReal)
     const modifiedDuringReview = !postHash.ok || postHash.sha256 !== specContext.sha256
     let record
@@ -324,7 +327,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         runId,
       }
     } else if (source === 'agy_design_review') {
-      if (status !== 'completed') return
+      if (status !== 'completed') return null
       const approved = structured?.ok === true
         && structured?.shape?.ok === true
         && structured.value?.verdict === 'approve'
@@ -340,7 +343,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     } else {
       // DSH designReview approves only through the strict last-line verdict
       // marker of the final reply; anything else fails closed.
-      if (status !== 'completed') return
+      if (status !== 'completed') return null
       const parsed = parseDshDesignVerdict(assistantText)
       record = {
         specRef: specContext.specRef,
@@ -356,6 +359,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     } catch (error) {
       ctx.logger?.warn?.(`easydev role-delegation: failed to persist spec approval for ${specContext.specPathKey}: ${error instanceof Error ? error.message : String(error)}`)
     }
+    return record.verdict ?? null
   }
 
   const dsh = createDshSubagentProvider({
@@ -364,6 +368,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     getHandles,
     getEasyDevService,
     presetId,
+    now,
     onRunSettled: onDshSettled,
     onDevDispatch: payload => registerDevWindow(payload.parentSessionId, payload),
     onDevSettled: ({ parentSessionId, id, cwd, writeSet, baseline }) => auditDevWriteSet({
@@ -381,6 +386,32 @@ export function createRoleDelegation(ctx, internals = {}) {
       specContext,
       assistantText,
     }),
+    // Settlement telemetry: one redacted `settlement` audit event per settled
+    // DSH turn. Telemetry must never break settlement, G3/G4 or `wait_agent`,
+    // and `recordSettlement?.()` stays optional for audit stubs.
+    onTurnSettled: async turnMeta => {
+      try {
+        const rec = await getStore().getSubagent(turnMeta.childId).catch(() => null)
+        getAuditLog()?.recordSettlement?.({
+          sessionId: turnMeta.parentSessionId,
+          childId: turnMeta.childId,
+          todoId: rec?.todoId ?? null,
+          role: turnMeta.role,
+          runner: 'dsh_subagent',
+          provider: turnMeta.provider,
+          model: turnMeta.model,
+          requestedReasoningEffort: turnMeta.requestedReasoningEffort,
+          effectiveReasoningEffort: turnMeta.effectiveReasoningEffort,
+          turnSeq: turnMeta.turnSeq,
+          status: turnMeta.status,
+          stopReason: turnMeta.stopReason,
+          failureKind: turnMeta.failureKind,
+          verdict: turnMeta.verdict,
+          durationMs: turnMeta.durationMs,
+          toolCallCount: turnMeta.toolCallCount,
+        })
+      } catch {}
+    },
   })
   /**
    * Current concrete binding of a role for a follow-up round: config saved
@@ -1378,11 +1409,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     const slot = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slot.slotError) return slot
     // Recovery accounting only applies to a settled recoverable failure
-    // (`empty_reply` / `provider_transient`, sharing the 1/1 `send_message`
-    // budget); the count is persisted by `recordDshEmptyReplyRecovery` once the
-    // host accepts.
+    // (`empty_reply` / `provider_transient` / `host_error`, sharing the 1/1
+    // `send_message` budget); the count is persisted by
+    // `recordDshEmptyReplyRecovery` once the host accepts.
     const recoveryTarget = target.status === 'failed'
-      && (target.failureKind === 'empty_reply' || target.failureKind === 'provider_transient')
+      && RECOVERABLE_DSH_FAILURE_KINDS.includes(target.failureKind)
       ? {
           childId: target.childId,
           parentSessionId,
@@ -1401,8 +1432,8 @@ export function createRoleDelegation(ctx, internals = {}) {
   /**
    * Persist one consumed recovery round after the host accepted `send_message`:
    * drop the unread `[easydev_recovery]` notice for that child, atomically bump
-   * `emptyReplyRecoveries` (the shared 1/1 budget of `empty_reply` and
-   * `provider_transient`), and audit the recovery dispatch. Never called when a
+   * `emptyReplyRecoveries` (the shared 1/1 budget of `empty_reply`,
+   * `provider_transient` and `host_error`), and audit the recovery dispatch. Never called when a
    * reservation was refused or the host rejected the call.
    */
   const recordDshEmptyReplyRecovery = async ({ childId, parentSessionId, role, provider, model, nextCount }) => {

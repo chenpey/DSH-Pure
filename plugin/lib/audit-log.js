@@ -2,12 +2,15 @@
  * Lightweight append-only JSONL audit & routing telemetry log
  * (`plugin/lib/audit-log.js`).
  *
- * Records three event kinds without ever persisting raw prompts, file contents,
+ * Records four event kinds without ever persisting raw prompts, file contents,
  * or secret values:
  *  - `guard`:    `{ ts, kind: 'guard', sessionId, dispatchId?, trigger?, tool, action, ruleId, summary }`
  *  - `routing`:  `{ ts, kind: 'routing', sessionId, dispatchId?, trigger?, role, logicalModel, attempts, resolved, failoverCount, totalLatencyMs, status }`
  *  - `dispatch`: `{ ts, kind: 'dispatch', sessionId, dispatchId, trigger, role, provider, model, reasoningEffortDegraded?, preDevSnapshot? }`
  *    where `reasoningEffortDegraded` is `{ requested, effective, reason, model }` (bounded lengths)
+ *  - `settlement`: `{ ts, kind: 'settlement', sessionId, childId, todoId, role, runner, provider, model, requestedReasoningEffort, effectiveReasoningEffort, turnSeq, status, stopReason, failureKind, verdict, durationMs, toolCallCount }`
+ *    (one DSH subagent turn: whitelisted keys only, never prompt/reply text,
+ *    paths, `errorMessage` or stacks; strings truncate instead of dropping)
  *
  * Keeps an in-memory ring buffer (default 200 events) for zero-IO inspection
  * and optionally appends to a rotated JSONL file on disk (best-effort: disk
@@ -131,6 +134,40 @@ function sanitizeDispatchEvent(raw, nowMs) {
   }
 }
 
+function settlementString(value, maxChars) {
+  return typeof value === 'string' && value !== '' ? value.slice(0, maxChars) : null
+}
+
+function settlementCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
+}
+
+// Single redaction boundary of a DSH turn settlement: fixed key whitelist,
+// bounded strings and non-negative integers only (no implicit string->number
+// coercion), unknown keys dropped.
+function sanitizeSettlementEvent(raw, nowMs) {
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'settlement',
+    sessionId: settlementString(raw?.sessionId, 128),
+    childId: settlementString(raw?.childId, 128),
+    todoId: settlementString(raw?.todoId, 200),
+    role: settlementString(raw?.role, 200),
+    runner: settlementString(raw?.runner, 200),
+    provider: settlementString(raw?.provider, 200),
+    model: settlementString(raw?.model, 200),
+    requestedReasoningEffort: settlementString(raw?.requestedReasoningEffort, 200),
+    effectiveReasoningEffort: settlementString(raw?.effectiveReasoningEffort, 200),
+    status: settlementString(raw?.status, 32),
+    stopReason: settlementString(raw?.stopReason, 32),
+    failureKind: settlementString(raw?.failureKind, 32),
+    verdict: settlementString(raw?.verdict, 32),
+    turnSeq: settlementCount(raw?.turnSeq),
+    durationMs: settlementCount(raw?.durationMs),
+    toolCallCount: settlementCount(raw?.toolCallCount),
+  }
+}
+
 export function createAuditLog(options = {}) {
   const filePath = options.filePath ?? null
   const maxBytes = options.maxBytes ?? DEFAULT_AUDIT_LOG_MAX_BYTES
@@ -181,7 +218,9 @@ export function createAuditLog(options = {}) {
     const ts = now()
     const event = raw?.kind === 'routing'
       ? sanitizeRoutingEvent(raw, ts)
-      : (raw?.kind === 'dispatch' ? sanitizeDispatchEvent(raw, ts) : sanitizeGuardEvent(raw, ts))
+      : (raw?.kind === 'dispatch'
+        ? sanitizeDispatchEvent(raw, ts)
+        : (raw?.kind === 'settlement' ? sanitizeSettlementEvent(raw, ts) : sanitizeGuardEvent(raw, ts)))
     ring.push(event)
     if (ring.length > ringCapacity) ring.shift()
     writeLine(JSON.stringify(event))
@@ -191,6 +230,7 @@ export function createAuditLog(options = {}) {
   const recordGuard = raw => record({ ...raw, kind: 'guard' })
   const recordRouting = raw => record({ ...raw, kind: 'routing' })
   const recordDispatch = raw => record({ ...raw, kind: 'dispatch' })
+  const recordSettlement = raw => record({ ...raw, kind: 'settlement' })
 
   const recent = ({ sessionId = null, kind = null, limit = 50 } = {}) => {
     const filtered = ring.filter(ev =>
@@ -234,6 +274,7 @@ export function createAuditLog(options = {}) {
     recordGuard,
     recordRouting,
     recordDispatch,
+    recordSettlement,
     recent,
     summarize,
     clear,

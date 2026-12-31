@@ -272,7 +272,7 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
   const doSleep = typeof sleep === 'function' ? sleep : defaultSleep
   /**
    * Annotate non-running DSH rows whose latest persisted record is a settled
-   * recoverable (`empty_reply` / `provider_transient`) failure. Only the
+   * recoverable (`empty_reply` / `provider_transient` / `host_error`) failure. Only the
    * model-facing `description` grows: `value` keeps the host's strict
    * `{ running, limit, agents: [{ name, status, description? }] }` shape and its
    * `status` enum. Storage failures already degrade to "no rows" inside the
@@ -295,9 +295,11 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
       if (!meta) return row
       annotated = true
       const recovery = `recovery=${meta.recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}${meta.exhausted ? ', exhausted' : ''}`
-      const suffix = meta.failureKind === 'provider_transient'
-        ? `providerError=${typeof meta.errorCode === 'string' && SAFE_RECOVERY_CODE_RE.test(meta.errorCode) ? meta.errorCode : 'HTTP_5XX'}, ${recovery}`
-        : `emptyReply=${meta.errorCode || 'EMPTY_REPLY'}, ${recovery}`
+      const suffix = meta.failureKind === 'host_error'
+        ? `hostError=HOST_ERROR, ${recovery}`
+        : (meta.failureKind === 'provider_transient'
+          ? `providerError=${typeof meta.errorCode === 'string' && SAFE_RECOVERY_CODE_RE.test(meta.errorCode) ? meta.errorCode : 'HTTP_5XX'}, ${recovery}`
+          : `emptyReply=${meta.errorCode || 'EMPTY_REPLY'}, ${recovery}`)
       const description = typeof row.description === 'string' && row.description !== ''
         ? `${row.description}, ${suffix}`
         : suffix

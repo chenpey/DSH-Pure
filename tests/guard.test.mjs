@@ -2847,3 +2847,90 @@ test('dispatch audit events keep the additive reasoningEffortDegraded field on d
   }
 })
 
+test('settlement audit events keep only the whitelisted redacted fields, truncate strings and coerce numbers to non-negative integers or null', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-audit-settlement-'))
+  try {
+    const logPath = join(dir, 'audit.jsonl')
+    const log = createAuditLog({ filePath: logPath, now: () => 1_000_000 })
+    const recorded = log.recordSettlement({
+      sessionId: 's'.repeat(300),
+      childId: 'c'.repeat(300),
+      todoId: 't'.repeat(300),
+      role: 'r'.repeat(300),
+      runner: 'n'.repeat(300),
+      provider: 'p'.repeat(300),
+      model: 'm'.repeat(300),
+      requestedReasoningEffort: 'q'.repeat(300),
+      effectiveReasoningEffort: 'e'.repeat(300),
+      status: 'x'.repeat(300),
+      stopReason: 'y'.repeat(300),
+      failureKind: 'z'.repeat(300),
+      verdict: 'v'.repeat(300),
+      turnSeq: -1,
+      durationMs: 12.9,
+      toolCallCount: '3',
+      // Never persisted: raw error text, prompt, stack and unknown keys.
+      errorMessage: 'SENTINEL-RAW-ERROR',
+      prompt: 'SENTINEL-PROMPT',
+      stack: 'SENTINEL-STACK',
+      unknownKey: 'SENTINEL-UNKNOWN',
+    })
+    assert.equal(recorded.kind, 'settlement')
+    assert.equal(recorded.ts, 1_000_000)
+    assert.equal(recorded.sessionId.length, 128)
+    assert.equal(recorded.childId.length, 128)
+    for (const key of ['todoId', 'role', 'runner', 'provider', 'model', 'requestedReasoningEffort', 'effectiveReasoningEffort']) {
+      assert.equal(recorded[key].length, 200, `${key} must be truncated to 200`)
+    }
+    for (const key of ['status', 'stopReason', 'failureKind', 'verdict']) {
+      assert.equal(recorded[key].length, 32, `${key} must be truncated to 32`)
+    }
+    assert.equal(recorded.turnSeq, null, 'a negative number must become null')
+    assert.equal(recorded.durationMs, 12, 'a finite float must be floored')
+    assert.equal(recorded.toolCallCount, null, 'a numeric string must never be coerced')
+
+    // Non-finite numbers and missing fields degrade to null; a minimal event keeps the 18-key whitelist.
+    const sparse = log.recordSettlement({ sessionId: 'sess-sparse', turnSeq: Number.NaN, durationMs: Number.POSITIVE_INFINITY, toolCallCount: 1.7 })
+    assert.equal(sparse.turnSeq, null)
+    assert.equal(sparse.durationMs, null)
+    assert.equal(sparse.toolCallCount, 1)
+    const minimal = log.recordSettlement({})
+    assert.equal(minimal.sessionId, null)
+    assert.equal(minimal.todoId, null)
+    assert.equal(minimal.verdict, null)
+    assert.deepEqual(Object.keys(minimal).sort(), [
+      'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+      'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
+      'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+    ])
+
+    const events = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(events.length, 3)
+    for (const event of events) assert.equal(event.kind, 'settlement')
+    const onDisk = events[0]
+    assert.deepEqual(Object.keys(onDisk).sort(), [
+      'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+      'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
+      'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+    ])
+    const serialized = JSON.stringify(events)
+    for (const sentinel of ['SENTINEL-RAW-ERROR', 'SENTINEL-PROMPT', 'SENTINEL-STACK', 'SENTINEL-UNKNOWN']) {
+      assert.equal(serialized.includes(sentinel), false, `settlement JSONL must never contain ${sentinel}`)
+    }
+    assert.equal(serialized.includes('errorMessage'), false)
+    assert.equal(serialized.includes('stack'), false)
+
+    const ring = log.recent({ kind: 'settlement' })
+    assert.equal(ring.length, 3)
+    assert.deepEqual(Object.keys(ring[0]).sort(), [
+      'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+      'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
+      'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+    ])
+    assert.equal(ring[0].durationMs, 12)
+    assert.equal(ring[0].turnSeq, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
