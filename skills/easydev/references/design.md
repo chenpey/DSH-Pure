@@ -32,7 +32,7 @@
 
 ## 设计产物
 
-送审前按 [分节落盘](workspace.md#任务目录与恢复) 写 `design.md`，首行 `版本: vN｜冻结时间: <时间>`（未完不填）。**禁写逐行内部实现伪代码**，但面向轻量开发模型（Flash）必须锁死**声明式施工锚点**并分层隔离决策噪音：
+送审前按 [分节落盘](workspace.md#任务目录与恢复) 写 `design.md`，首行 `版本: vN｜冻结时间: <时间>`（未完不填）；派发 `delegate_design` 时可传工作区内可选参数 `outputPath`（如 `scratch/<task-id>/design.md`），由宿主在结算前钩子将通过安全校验的输出直接原子落盘（`agy` 路径在 `wait_agent` 的 `agyResults[]` 顶置 `outputPath` 并返回精简摘要 `{ outputPath, bytes, sections, openQuestions, blockedQuestions, truncatedFields }`，DSH 路径通过 `[easydev_design_output]` 送达，避免长设计稿全文回灌主上下文）。**禁写逐行内部实现伪代码**，但面向轻量开发模型（Flash）必须锁死**声明式施工锚点**并分层隔离决策噪音：
 
 - **顶部《冻结施工规格》（开发必读）**：① 摘要与唯一推荐方案；② 复用/排除与**显式非目标（`non_goals`：含不扩写的 `out-of-spec` 形态及禁加的未要求配置/包装层/埋点）**；③ **单一校验边界（`validation_boundary`，Parse, don't validate：指明唯一外部输入解析校验入口及下游内部信任区不变量，内部调用链禁叠加重复类型/空值防御与吞错 `try/catch`）**；④ **变更锚点清单（`change_manifest`：精确路径、`modify|create|delete|verify_only` 动作、必复用既有导出符号、新增/修改签名及错误码字面量；`verify_only` 显式列出受影响但保持不改的使用方）**；⑤ 精确契约、数据归属、可达失败恢复与兼容/迁移/回滚；⑥ **闭合 E2E 测试计划（`test_plan`：用例硬配额 `budget`、走真实公开/集成入口的 `e2e_cases`、显式禁测清单 `do_not_test`）**、仅限真实可达入口的 `risks`（允许空列表，禁凑理论极端风险）；设计审非核心 P2 的施工期核销项由审后 `construction-notes.md` 承接（见 [设计审查与建议通道](#设计审查与建议通道)）。
 - **底部附录（开发忽略）**：`alternatives`（已排除备选方案）统一沉入文末 `## 附录：已排除备选方案（施工忽略，严禁实现）`（或独立存 `design.decisions.md`），防备选方案污染开发上下文。
@@ -42,7 +42,7 @@
 
 ## 设计审查与建议通道
 
-独立实例（`delegate_review` 传 `stage: "design"`，使用 `roles.designReview` 模型）按 [review-bar.md](review-bar.md) 定级与 [review.md](review.md) 流程（含强度选择）做设计方向只读审。送审 `specRef` 须用**工作区内路径**（送审路径与 G4 指纹键口径见 [收敛与施工闸](#收敛与施工闸)）。
+独立实例（`delegate_review` 传 `stage: "design"`，使用 `roles.designReview` 模型；传 `specRef` 时 `stage` 必填，不可省略且切勿对 `standaloneReview` 实例 `send_message` 企图获取过审指纹）按 [review-bar.md](review-bar.md) 定级与 [review.md](review.md) 流程（含强度选择）做设计方向只读审。送审 `specRef` 须用**工作区内路径**（送审路径与 G4 指纹键口径见 [收敛与施工闸](#收敛与施工闸)）。
 
 - **设计审范围与收口**：导航重点为 ① 验收覆盖；② 公共契约与持久数据兼容；③ 可达失败恢复；④ 未改调用方（`verify_only`）遗漏；⑤ 反膨胀删减——**导航重点而非范围上限**，并须同时按 [review-bar.md](review-bar.md) 核安全边界与护栏脱敏、`non_goals`、`validation_boundary`、`test_plan` 闭合与 `open_questions` 清零。审查者侧收口条件（覆盖账每行证据位置或**显式未覆盖因**、疑似 P0/P1 追至确认或排除、**不得以未排除的潜在 P0/P1 或未裁决 `open_questions`/`blockedQuestions` 作为通过结论**、达到软检查点仍未闭环时**停止扩散新搜索面**、**审查者不得自行 `interrupt_agent`**〔由主代理决定〕）统一见 [review.md#1-范围与覆盖账](review.md#1-范围与覆盖账)。主代理派设计审时随 brief 附**纯事实锚点包**（既有文件路径/符号/行号范围、调研来源与客观事实），**禁附作者自评**、自辩理由或上轮评分，并声明锚点包**不构成**审查范围上限。DSH 设计审以 `host_error`（或等价无诊断失败）结束时的恢复口径统一见 [engineering.md#处理审查反馈](engineering.md#处理审查反馈)。
 - **硬约束与反膨胀把关**：遵 [阻断门槛](review-bar.md#2-阻断门槛)；不满足门槛的内部实现细节默认静默不报（仅潜在 P0/P1 记待验证风险）。若设计含内部信任区重复防御校验、未要求的配置开关/兼容层/埋点、不可达风险缓解，或违背 E2E 原则的白盒碎片测试计划，审查者须按 [review-bar 设计阶段反膨胀例外](review-bar.md#5-明确不报) 在开闸前以 P3 `category: "simplification"` 列出删减建议（防过度防御流入施工期）；该例外仅在首轮设计审输出，主代理按下方首轮 P3 一次裁决处理，非阻断（构成 E2E 缺陷/验收缺口按 §4 正常定级）。

@@ -50,6 +50,7 @@ import {
   resolveGitRepoRoot,
 } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
+import { renderDesignMarkdown, writeDesignFileAtomically } from './lib/design-output.js'
 
 export const name = 'easydev-role-delegation'
 // Cordis inject is a service-key array; agentPresets/subagents are optional
@@ -342,8 +343,12 @@ export function createRoleDelegation(ctx, internals = {}) {
         && !hasConditionalPassPrefix
       const verdict = approved
         ? 'approve'
-        : (hasConditionalPassPrefix && structured?.value?.verdict === 'approve'
-          ? 'conditional_pass'
+        : (structured?.value?.verdict === 'approve'
+          ? (hasConditionalPassPrefix
+            ? 'conditional_pass'
+            : (blockedQuestions.length > 0
+              ? 'blocked_questions'
+              : (structured?.shape?.ok !== true ? 'invalid_shape' : 'rejected')))
           : (typeof structured?.value?.verdict === 'string' ? structured.value.verdict : null))
       record = {
         specRef: specContext.specRef,
@@ -372,7 +377,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     } catch (error) {
       ctx.logger?.warn?.(`easydev role-delegation: failed to persist spec approval for ${specContext.specPathKey}: ${error instanceof Error ? error.message : String(error)}`)
     }
-    return record.verdict ?? null
+    return {
+      verdict: record.verdict ?? null,
+      specApprovalOutcome: record.status === 'approved' ? 'approved' : 'rejected',
+    }
   }
 
   // Late-bound: the DSH/agy providers are created before the todo manager, and
@@ -435,6 +443,8 @@ export function createRoleDelegation(ctx, internals = {}) {
           verdict: turnMeta.verdict,
           durationMs: turnMeta.durationMs,
           toolCallCount: turnMeta.toolCallCount,
+          outputChars: turnMeta.outputChars ?? 0,
+          specApprovalOutcome: turnMeta.specApprovalOutcome ?? 'none',
         })
       } catch {}
     },
@@ -468,7 +478,30 @@ export function createRoleDelegation(ctx, internals = {}) {
     return agyBindings.find(binding => binding.model === hint.model) ?? agyBindings[0]
   }
 
-  const onAgySettled = ({ parentSessionId, provider, model, status, errorCode }) => {
+  const onAgySettled = ({ parentSessionId, runId, role, todoId = null, round = 1, provider, model, status, errorCode, durationMs = 0, toolCallCount = 0, structured = null, textLength = 0, specApprovalOutcome = 'none', settledVerdict }) => {
+    try {
+      const effectiveVerdict = settledVerdict !== undefined
+        ? (typeof settledVerdict === 'string' ? settledVerdict : null)
+        : (typeof structured?.value?.verdict === 'string' ? structured.value.verdict : null)
+      getAuditLog()?.recordSettlement?.({
+        sessionId: parentSessionId ?? null,
+        childId: runId ?? null,
+        todoId: todoId ?? null,
+        role: role ?? '',
+        runner: 'agy',
+        provider: provider ?? 'agy',
+        model: model ?? '',
+        turnSeq: round ?? 1,
+        status: status ?? 'unknown',
+        stopReason: errorCode ?? status ?? null,
+        failureKind: errorCode ?? null,
+        verdict: effectiveVerdict,
+        durationMs,
+        toolCallCount,
+        outputChars: textLength ?? 0,
+        specApprovalOutcome: specApprovalOutcome ?? 'none',
+      })
+    } catch {}
     const binding = { provider: provider ?? 'agy', model: model ?? '' }
     if (status === 'completed') {
       routeBreaker.recordSuccess(binding)
@@ -503,8 +536,38 @@ export function createRoleDelegation(ctx, internals = {}) {
         outcome.writeSetViolation = violation
         outcome.suppressNextRequiredStep = true
       }
+    } else if (handle.role === 'design' && handle.outputTarget && handle.status === 'completed') {
+      const structured = pendingResult?.structured
+      if (structured?.ok === true && structured?.shape?.ok === true && structured.value && typeof structured.value === 'object') {
+        const rendered = renderDesignMarkdown(structured.value, {
+          version: handle.round ?? 1,
+          frozenAt: new Date(now()).toISOString(),
+        })
+        const writeRes = writeDesignFileAtomically({
+          workspaceReal: handle.outputTarget.workspaceReal,
+          targetReal: handle.outputTarget.targetReal,
+          outputPath: handle.outputTarget.outputPath,
+          content: rendered.markdown,
+          allowOverwrite: (handle.round ?? 1) > 1 && handle.ownsOutputPath === true,
+        })
+        if (writeRes.ok) {
+          outcome.ownsOutputPath = true
+          outcome.designOutputSummary = {
+            outputPath: writeRes.outputPath,
+            bytes: writeRes.bytes,
+            sections: rendered.sections,
+            openQuestions: Array.isArray(structured.value.open_questions) ? structured.value.open_questions : [],
+            blockedQuestions: Array.isArray(pendingResult?.blockedQuestions) ? pendingResult.blockedQuestions : [],
+            truncatedFields: rendered.truncatedFields,
+          }
+        } else {
+          outcome.warnings = [`DESIGN_OUTPUT_WRITE_FAILED (${writeRes.code}): ${writeRes.reason}`]
+        }
+      } else {
+        outcome.warnings = ['DESIGN_OUTPUT_TRUNCATED: 结构化设计输出解析或形状校验失败，已拒绝写入 outputPath，请查看原始输出或 overflowPath。']
+      }
     } else if (handle.role === 'designReview' && handle.specContext) {
-      await handleDesignReviewSettled({
+      const settled = await handleDesignReviewSettled({
         parentSessionId: handle.parentSessionId,
         runId: handle.runId,
         status: handle.status,
@@ -513,6 +576,10 @@ export function createRoleDelegation(ctx, internals = {}) {
         structured: pendingResult?.structured ?? null,
         blockedQuestions: Array.isArray(pendingResult?.blockedQuestions) ? pendingResult.blockedQuestions : [],
       })
+      if (settled && typeof settled === 'object') {
+        outcome.specApprovalOutcome = settled.specApprovalOutcome ?? 'none'
+        outcome.settledVerdict = settled.verdict ?? null
+      }
     }
     return outcome
   }
@@ -666,6 +733,21 @@ export function createRoleDelegation(ctx, internals = {}) {
       : dsh.dispatch(agent, role, binding, args, signal, releasePending, extra)
   )
 
+  const stageOf = (role, args) => ((role === 'review' || REVIEW_ROLES.has(role)) && typeof args?.stage === 'string' && args.stage.trim() !== '' ? args.stage.trim() : null)
+
+  const recordDispatchRejected = ({ sessionId = null, role = '', stage = null, code = 'DELEGATION_ERROR', reasonClass = null, runner = null }) => {
+    try {
+      getAuditLog()?.recordDispatchRejected?.({
+        sessionId,
+        role,
+        ...(stage ? { stage } : {}),
+        code,
+        reasonClass: reasonClass ?? String(code || 'unknown').toLowerCase(),
+        ...(runner ? { runner } : {}),
+      })
+    } catch {}
+  }
+
   const recordDispatchSuccess = ({ sessionId, result, role, provider, model, trigger = 'delegation', preDevSnapshot = null }) => {
     if (!result || result.isError) return
     if (role === 'dev' && preDevSnapshot) {
@@ -774,7 +856,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
     if (!record || record.status !== 'approved') {
       return makeToolError(
-        `规格文件 ${target.displayPath} 尚未通过设计审查${formatSpecRejectionReason(record)}；请经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审（DSH 路径须在最终回复末行输出 EASYDEV_DESIGN_VERDICT: approve）或对上轮设计审 send_message 续审过审后再派发 delegate_dev。`,
+        `规格文件 ${target.displayPath} 尚未通过设计审查${formatSpecRejectionReason(record)}；请经 delegate_review(stage:"design", specRef:"${target.displayPath}") 过审（DSH 路径须在最终回复末行输出 EASYDEV_DESIGN_VERDICT: approve）或仅对上轮 designReview 续审（send_message）；切勿对 standaloneReview 实例 send_message（必须新派 delegate_review(stage:"design", specRef)），过审后再派发 delegate_dev。`,
         'SPEC_NOT_APPROVED',
       )
     }
@@ -877,7 +959,9 @@ export function createRoleDelegation(ctx, internals = {}) {
       nowMs: startedAt,
       role: effectiveRole,
     })
+    const reviewStage = stageOf(effectiveRole, args)
     if (!plan.ok) {
+      const code = `ROUTING_${plan.code}`
       getAuditLog()?.recordRouting?.({
         sessionId: parentSessionId,
         role: effectiveRole,
@@ -888,7 +972,8 @@ export function createRoleDelegation(ctx, internals = {}) {
         totalLatencyMs: 0,
         status: 'error',
       })
-      return makeToolError(plan.message, `ROUTING_${plan.code}`)
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code })
+      return makeToolError(plan.message, code)
     }
     // Pre-check probe: only the currently resolved preferred candidate, only
     // when ejected and its probe window is due, only once (single flight).
@@ -924,6 +1009,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         totalLatencyMs: Math.max(0, now() - startedAt),
         status: 'error',
       })
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: 'ROUTING_ALL_CANDIDATES_VETOED' })
       return makeToolError(
         `模型路由：角色 ${effectiveRole} 的逻辑模型 "${roleCfg.model}" 所有候选均被策略否决`,
         'ROUTING_ALL_CANDIDATES_VETOED',
@@ -943,10 +1029,12 @@ export function createRoleDelegation(ctx, internals = {}) {
     let specApprovalError = null
     for (const binding of candidates) {
       const attemptStart = now()
+      const bindingRunner = binding.provider === 'agy' ? 'agy' : 'dsh_subagent'
       if (binding.provider === 'agy') {
         const agySpecError = precheckAgySpecRef(agent, effectiveRole, args)
         if (agySpecError) {
-          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code: failureCodeOf(agySpecError), latencyMs: 0 })
+          const code = failureCodeOf(agySpecError) || 'INVALID_ARGS'
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code, latencyMs: 0 })
           getAuditLog()?.recordRouting?.({
             sessionId: parentSessionId,
             role: effectiveRole,
@@ -957,6 +1045,7 @@ export function createRoleDelegation(ctx, internals = {}) {
             totalLatencyMs: Math.max(0, now() - startedAt),
             status: 'error',
           })
+          recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code, runner: 'agy' })
           return agySpecError
         }
       }
@@ -965,7 +1054,8 @@ export function createRoleDelegation(ctx, internals = {}) {
         specApprovalError = await precheckSpecApproval(agent, effectiveRole, args, parentSessionId)
       }
       if (specApprovalError) {
-        attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code: failureCodeOf(specApprovalError), latencyMs: 0 })
+        const code = failureCodeOf(specApprovalError) || 'SPEC_NOT_APPROVED'
+        attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code, latencyMs: 0 })
         getAuditLog()?.recordRouting?.({
           sessionId: parentSessionId,
           role: effectiveRole,
@@ -976,12 +1066,14 @@ export function createRoleDelegation(ctx, internals = {}) {
           totalLatencyMs: Math.max(0, now() - startedAt),
           status: 'error',
         })
+        recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code, runner: bindingRunner })
         return specApprovalError
       }
       if (snapshots === null) {
         snapshots = captureSnapshots ? await captureSnapshots() : { err: null, preDevSnapshot: null, reviewDiff: null }
         if (snapshots.err) {
-          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code: failureCodeOf(snapshots.err), latencyMs: 0 })
+          const code = failureCodeOf(snapshots.err) || 'SNAPSHOT_ERROR'
+          attempts.push({ provider: binding.provider, model: binding.model, outcome: 'error', code, latencyMs: 0 })
           getAuditLog()?.recordRouting?.({
             sessionId: parentSessionId,
             role: effectiveRole,
@@ -992,11 +1084,13 @@ export function createRoleDelegation(ctx, internals = {}) {
             totalLatencyMs: Math.max(0, now() - startedAt),
             status: 'error',
           })
+          recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code, runner: bindingRunner })
           return snapshots.err
         }
       }
       const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingWriteSet)
       if (slotError) {
+        const code = failureCodeOf(slotError) || 'CONCURRENCY_LIMIT_REACHED'
         getAuditLog()?.recordRouting?.({
           sessionId: parentSessionId,
           role: effectiveRole,
@@ -1007,6 +1101,7 @@ export function createRoleDelegation(ctx, internals = {}) {
           totalLatencyMs: Math.max(0, now() - startedAt),
           status: 'error',
         })
+        recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code, runner: bindingRunner })
         return slotError
       }
       let devWindow = null
@@ -1070,6 +1165,7 @@ export function createRoleDelegation(ctx, internals = {}) {
             totalLatencyMs: Math.max(0, now() - startedAt),
             status: 'error',
           })
+          recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: code || 'DELEGATION_ERROR', runner: bindingRunner })
           return result
         }
         routeBreaker.recordFailure(binding, result, now())
@@ -1116,6 +1212,7 @@ export function createRoleDelegation(ctx, internals = {}) {
       totalLatencyMs: Math.max(0, now() - startedAt),
       status: 'error',
     })
+    recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: 'ROUTING_ALL_CANDIDATES_FAILED' })
     return makeToolError(
       `模型路由：角色 ${effectiveRole} 的逻辑模型 "${roleCfg.model}" 全部候选均失败（${failures.join('；')}）`,
       'ROUTING_ALL_CANDIDATES_FAILED',
@@ -1123,8 +1220,19 @@ export function createRoleDelegation(ctx, internals = {}) {
   }
 
   const dispatchRole = async (agent, role, args, signal = null) => {
+    const rawStage = stageOf(role, args)
     const resolved = resolveRoleForArgs(role, args)
-    if (!resolved.ok) return makeToolError(resolved.reason, resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS')
+    if (!resolved.ok) {
+      const code = resolved.unknown ? 'INVALID_ROLE' : 'INVALID_ARGS'
+      recordDispatchRejected({
+        sessionId: agent?.session?.id ?? agent?.id ?? null,
+        role: String(role ?? ''),
+        stage: rawStage,
+        code,
+        reasonClass: resolved.reasonClass ?? (resolved.unknown ? 'unknown_role' : 'invalid_stage'),
+      })
+      return makeToolError(resolved.reason, code)
+    }
     const effectiveRole = resolved.role
     const roleCfg = getConfig().getRole(effectiveRole)
     let maxActiveShards
@@ -1139,8 +1247,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (typeof parentSessionId !== 'string' || parentSessionId.trim().length === 0) {
       return makeToolError('Cannot dispatch a delegated role without a valid parentSessionId', 'MISSING_PARENT_SESSION')
     }
+    const reviewStage = stageOf(effectiveRole, args)
+    const directRunner = roleCfg.provider === 'agy' ? 'agy' : (roleCfg.provider === 'auto' ? null : 'dsh_subagent')
     const requestedName = typeof args?.name === 'string' && args.name.trim() ? args.name.trim() : null
     if (requestedName !== null && (!/^[a-z][a-z0-9-]{0,31}$/u.test(requestedName) || requestedName === 'lead')) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: 'INVALID_ARGS', reasonClass: 'invalid_name', runner: directRunner })
       return makeToolError('name must be 1-32 lower-case letters, digits or hyphens, starting with a letter, and must not be "lead"', 'INVALID_ARGS')
     }
 
@@ -1149,6 +1260,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     const rawBaseRef = args?.baseRef
     const hasExplicitBaseRef = rawBaseRef !== undefined && rawBaseRef !== null && rawBaseRef !== ''
     if (REVIEW_ROLES.has(effectiveRole) && hasExplicitBaseRef && !isSafeSingleGitRef(rawBaseRef)) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: 'INVALID_ARGS', reasonClass: 'invalid_base_ref', runner: directRunner })
       return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
     }
 
@@ -1182,14 +1294,20 @@ export function createRoleDelegation(ctx, internals = {}) {
 
     if (roleCfg.provider === 'agy') {
       const agySpecError = precheckAgySpecRef(agent, effectiveRole, effectiveArgs)
-      if (agySpecError) return agySpecError
+      if (agySpecError) {
+        recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: failureCodeOf(agySpecError) || 'INVALID_ARGS', runner: 'agy' })
+        return agySpecError
+      }
     }
 
     // G1/G2/G3 gate: strictly before snapshots, shard-slot reservation and any
     // provider start. The already-read `todoRecord` is reused (single read).
     if (explicitTodoId !== null) {
       const gate = await todoManager.checkDispatchGates(parentSessionId, explicitTodoId, effectiveRole, { todoRecord })
-      if (!gate.ok) return makeToolError(gate.reason, gate.code)
+      if (!gate.ok) {
+        recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: gate.code || 'TODO_GATE_BLOCKED', runner: directRunner })
+        return makeToolError(gate.reason, gate.code)
+      }
     }
 
     const incomingDevScope = resolveIncomingDevScope(agent, effectiveRole, effectiveArgs)
@@ -1197,7 +1315,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     // G4 designReview spec fingerprint context: rejects SENSITIVE_PATH/INVALID_ARGS
     // before snapshots and slots; a missing spec file never blocks designReview.
     const { specContext, error: designReviewSpecError } = resolveDesignReviewSpecContext(agent, effectiveRole, effectiveArgs)
-    if (designReviewSpecError) return designReviewSpecError
+    if (designReviewSpecError) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: failureCodeOf(designReviewSpecError) || 'INVALID_ARGS', runner: directRunner })
+      return designReviewSpecError
+    }
 
     // Adapted lazily: snapshots run only after the provider-specific boundary
     // prechecks pass (agy specRef above, routed candidates inside
@@ -1258,14 +1379,23 @@ export function createRoleDelegation(ctx, internals = {}) {
     // G4 dev approval gate: after the direct agy `precheckAgySpecRef` above and
     // strictly before snapshots / shard-slot reservation.
     const specApprovalError = await precheckSpecApproval(agent, effectiveRole, effectiveArgs, parentSessionId)
-    if (specApprovalError) return specApprovalError
+    if (specApprovalError) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: failureCodeOf(specApprovalError) || 'SPEC_NOT_APPROVED', runner: directRunner })
+      return specApprovalError
+    }
 
     const captured = await captureSnapshots()
-    if (captured.err) return captured.err
+    if (captured.err) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: failureCodeOf(captured.err) || 'SNAPSHOT_ERROR', runner: directRunner })
+      return captured.err
+    }
     const { preDevSnapshot, reviewDiff } = captured
 
     const { slotError, releasePending } = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
-    if (slotError) return slotError
+    if (slotError) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: failureCodeOf(slotError) || 'CONCURRENCY_LIMIT_REACHED', runner: directRunner })
+      return slotError
+    }
     let devWindow = null
     try {
       const built = await buildDispatchExtra({
@@ -1282,17 +1412,21 @@ export function createRoleDelegation(ctx, internals = {}) {
       const result = await dispatchWithBinding(agent, effectiveRole, roleCfg, effectiveArgs, signal, releasePending, built.extra)
       reconcileDevWindow(parentSessionId, devWindow, result)
       devWindow = null
-      recordDispatchSuccess({
-        sessionId: parentSessionId,
-        result,
-        role: effectiveRole,
-        provider: roleCfg.provider,
-        model: roleCfg.model,
-        trigger: 'delegation',
-        preDevSnapshot,
-      })
-      if (!result?.isError && typeof effectiveArgs?.todoId === 'string' && effectiveArgs.todoId.trim() !== '') {
-        try { await todoManager.markInProgressIfPending(parentSessionId, effectiveArgs.todoId) } catch { /* best-effort */ }
+      if (result?.isError) {
+        recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: failureCodeOf(result) || 'DELEGATION_ERROR', runner: directRunner })
+      } else {
+        recordDispatchSuccess({
+          sessionId: parentSessionId,
+          result,
+          role: effectiveRole,
+          provider: roleCfg.provider,
+          model: roleCfg.model,
+          trigger: 'delegation',
+          preDevSnapshot,
+        })
+        if (typeof effectiveArgs?.todoId === 'string' && effectiveArgs.todoId.trim() !== '') {
+          try { await todoManager.markInProgressIfPending(parentSessionId, effectiveArgs.todoId) } catch { /* best-effort */ }
+        }
       }
       return result
     } catch (error) {
@@ -1498,7 +1632,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     drainDshEmptyReplyNoticeText: parentSessionId => dsh.drainEmptyReplyNoticeText(parentSessionId),
     hasPendingWriteSetNotices: parentSessionId => dsh.hasPendingWriteSetNotices(parentSessionId),
     drainWriteSetNoticeText: parentSessionId => dsh.drainWriteSetNoticeText(parentSessionId),
+    hasPendingDesignOutputNotices: parentSessionId => dsh.hasPendingDesignOutputNotices(parentSessionId),
+    drainDesignOutputNoticeText: parentSessionId => dsh.drainDesignOutputNoticeText(parentSessionId),
     listDshEmptyReplyRows: parentSessionId => dsh.listEmptyReplyFailedRows(parentSessionId),
+    activeDshSummaries: parentSessionId => dsh.activeSummaries(parentSessionId),
+    getAuditLog,
     dispatchRole,
     handleGetConfig,
     handleGitRead,

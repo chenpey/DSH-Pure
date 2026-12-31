@@ -23,6 +23,7 @@ import { classifySession } from './session-classifier.js'
 import { reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { captureWriteSetBaseline, resolveGitRepoRoot } from './git-snapshot.js'
+import { writeDesignFileAtomically } from './design-output.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -281,6 +282,13 @@ function formatWriteSetViolationNotice({ name, role, violation }) {
     + '已记录 writeSetViolation 并阻断自动流转：核对 git diff 并回滚/确认越界改动后，用 easydev_todo(op:"update", id, decision:"parent: <摘要>") 核销；未核销前阻断同 todoId 的标 done、delegate_review(stage:"dev") 与下游派发。'
 }
 
+function formatDesignOutputNotice({ name, result }) {
+  if (result?.ok) {
+    return `[easydev_design_output] DSH 子代理 ${name}（role=design）已自动写入 ${result.outputPath}（${result.bytes} bytes）。`
+  }
+  return `[easydev_design_output] DSH 子代理 ${name}（role=design）未能写入 ${result?.outputPath ?? 'outputPath'}（${result?.code ?? 'WRITE_FAILED'}）：${result?.reason ?? '写入失败'}`
+}
+
 function parseBindingFromRecord(record) {
   if (!record || typeof record !== 'object') return { provider: '', model: '' }
   if (typeof record.provider === 'string' && record.provider.trim() !== '') {
@@ -399,6 +407,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // once per dev settlement that produced an out-of-writeSet violation and
   // drained by `wait_agent` (same bounded pattern as the recovery notices).
   const pendingWriteSetNotices = new Map()
+  // Parent session id -> FIFO of unread `[easydev_design_output]` notices.
+  const pendingDesignOutputNotices = new Map()
 
   const enqueueEmptyReplyNotice = (parentSessionId, notice) => {
     if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
@@ -425,6 +435,21 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       }
       queue = []
       pendingWriteSetNotices.set(parentSessionId, queue)
+    }
+    if (queue.length >= MAX_PENDING_RECOVERY_PER_SESSION) queue.shift()
+    queue.push(notice)
+  }
+
+  const enqueueDesignOutputNotice = (parentSessionId, notice) => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
+    let queue = pendingDesignOutputNotices.get(parentSessionId)
+    if (!queue) {
+      if (pendingDesignOutputNotices.size >= MAX_PENDING_RECOVERY_SESSIONS) {
+        const oldestKey = pendingDesignOutputNotices.keys().next().value
+        if (oldestKey !== undefined) pendingDesignOutputNotices.delete(oldestKey)
+      }
+      queue = []
+      pendingDesignOutputNotices.set(parentSessionId, queue)
     }
     if (queue.length >= MAX_PENDING_RECOVERY_PER_SESSION) queue.shift()
     queue.push(notice)
@@ -523,18 +548,58 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         })
       }
     }
+    const assistantText = extractDshAssistantText(payload, source)
+    const outputChars = typeof assistantText === 'string' ? assistantText.length : 0
+    let ownsOutputPath = turn.ownsOutputPath === true
+    if (turn.role === 'design' && turn.outputTarget && status === 'completed') {
+      if (typeof assistantText === 'string' && assistantText.trim() !== '') {
+        const writeRes = writeDesignFileAtomically({
+          workspaceReal: turn.outputTarget.workspaceReal,
+          targetReal: turn.outputTarget.targetReal,
+          outputPath: turn.outputTarget.outputPath,
+          content: assistantText,
+          allowOverwrite: turn.turnSeq > 1 && turn.ownsOutputPath === true,
+        })
+        if (writeRes.ok) {
+          ownsOutputPath = true
+          enqueueDesignOutputNotice(parentSessionId, {
+            name: handleNames.get(childId) ?? childId,
+            result: writeRes,
+          })
+        } else {
+          enqueueDesignOutputNotice(parentSessionId, {
+            name: handleNames.get(childId) ?? childId,
+            result: { ok: false, outputPath: turn.outputTarget.outputPath, code: writeRes.code, reason: writeRes.reason },
+          })
+        }
+      } else {
+        enqueueDesignOutputNotice(parentSessionId, {
+          name: handleNames.get(childId) ?? childId,
+          result: { ok: false, outputPath: turn.outputTarget.outputPath, code: 'DESIGN_OUTPUT_EMPTY', reason: '设计输出为空，已拒绝写入 outputPath。' },
+        })
+      }
+    }
     let designVerdict = null
+    let specApprovalOutcome = 'none'
     if (turn.role === 'designReview' && turn.specContext && typeof onDesignReviewSettled === 'function') {
       try {
-        designVerdict = (await onDesignReviewSettled({
+        const settled = await onDesignReviewSettled({
           parentSessionId,
           childId,
           status,
           specContext: turn.specContext,
-          assistantText: extractDshAssistantText(payload, source),
-        })) ?? null
+          assistantText,
+        })
+        if (settled && typeof settled === 'object') {
+          designVerdict = settled.verdict ?? null
+          specApprovalOutcome = settled.specApprovalOutcome ?? 'none'
+        } else {
+          designVerdict = settled ?? null
+          specApprovalOutcome = designVerdict === 'approve' ? 'approved' : (designVerdict ? 'rejected' : 'none')
+        }
       } catch (error) {
         designVerdict = null
+        specApprovalOutcome = 'none'
         ctx.logger?.warn?.(`easydev role-delegation: designReview spec settlement failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
@@ -553,6 +618,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       turnSeq: turn.turnSeq,
       durationMs: Math.max(0, now() - turn.startedAt),
       toolCallCount: turn.toolCallCount,
+      outputChars,
+      specApprovalOutcome,
       requestedReasoningEffort: turn.requestedReasoningEffort,
       effectiveReasoningEffort: turn.effectiveReasoningEffort,
       verdict: designVerdict,
@@ -560,7 +627,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     try {
       await onTurnSettled?.(turnMeta)
     } catch {}
-    return { writeSetViolation, turnSeq: turn.turnSeq }
+    return { writeSetViolation, turnSeq: turn.turnSeq, ...(ownsOutputPath ? { ownsOutputPath: true } : {}) }
   }
   // Per-agent disposer for the writeSet pre-execute guard so re-entrant
   // `agent/created` calls replace rather than stack duplicate hooks.
@@ -923,6 +990,14 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           ...(typeof specContext.sha256 === 'string' && specContext.sha256 !== '' ? { specSha256: specContext.sha256 } : {}),
         }
       : {}
+    const outputTarget = scope.outputTarget ?? null
+    const outputRecordFields = outputTarget
+      ? {
+          outputPath: outputTarget.outputPath,
+          outputTargetReal: outputTarget.targetReal,
+          outputWorkspaceReal: outputTarget.workspaceReal,
+        }
+      : {}
 
     // 2. Pre-allocate & persist childId BEFORE startActivation (fail-closed if storage fails)
     let activation
@@ -943,6 +1018,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           writeSetCwd,
           ...(scope.todoId ? { todoId: scope.todoId } : {}),
           ...specRecordFields,
+          ...outputRecordFields,
           preDevSnapshot: extra?.preDevSnapshot ?? null,
         })
       } catch (error) {
@@ -1018,6 +1094,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             writeSetCwd,
             ...(scope.todoId ? { todoId: scope.todoId } : {}),
             ...specRecordFields,
+            ...outputRecordFields,
           })
           await store.updateSubagentStatus(childId, 'aborted')
           activeTurns.delete(childId)
@@ -1092,6 +1169,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         devTracked,
         writeSetBaseline,
         specContext,
+        outputTarget,
+        ownsOutputPath: false,
         startedAt: now(),
         turnSeq: 1,
         toolCallCount: 0,
@@ -1124,6 +1203,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
                 ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
                 ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
                 ...(outcome.writeSetViolation ? { writeSetViolation: outcome.writeSetViolation } : {}),
+                ...(outcome.ownsOutputPath ? { ownsOutputPath: true } : {}),
                 ...(outcome.turnSeq ? { turnSeq: outcome.turnSeq } : {}),
               })
               // Only after the terminal write is persisted can a read-time
@@ -1216,6 +1296,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       role,
       runner: 'dsh_subagent',
       model,
+      ...(outputTarget ? { outputPath: outputTarget.outputPath } : {}),
       ...(extra?.preDevSnapshot ? { preDevSnapshot: extra.preDevSnapshot } : {}),
       ...(reviewDiffSummary ? { reviewDiff: reviewDiffSummary } : {}),
       ...(effortDegrade ? { reasoningEffortDegraded: effortDegrade.degraded } : {}),
@@ -1385,6 +1466,16 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         sha256: hashed.ok ? hashed.sha256 : null,
       }
     }
+    const outputTarget = record.role === 'design'
+      && typeof record.outputPath === 'string' && record.outputPath !== ''
+      && typeof record.outputTargetReal === 'string' && record.outputTargetReal !== ''
+      && typeof record.outputWorkspaceReal === 'string' && record.outputWorkspaceReal !== ''
+      ? {
+          outputPath: record.outputPath,
+          targetReal: record.outputTargetReal,
+          workspaceReal: record.outputWorkspaceReal,
+        }
+      : null
     // Cold resume reuses the dispatch-time effort cache; a missing entry stays
     // `null` (no second capability probe on a resumed turn).
     const effort = turnEffortByChild.get(childId) ?? null
@@ -1396,6 +1487,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       devTracked,
       writeSetBaseline,
       specContext,
+      outputTarget,
+      ownsOutputPath: record.ownsOutputPath === true,
       startedAt: now(),
       turnSeq: (record.turnSeq ?? 0) + 1,
       toolCallCount: 0,
@@ -1454,6 +1547,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
           ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
           ...(violation ? { writeSetViolation: violation } : {}),
+          ...(outcome.ownsOutputPath ? { ownsOutputPath: true } : {}),
           ...(outcome.turnSeq ? { turnSeq: outcome.turnSeq } : {}),
         })
       } else if (violation) {
@@ -1577,6 +1671,33 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     return queue.map(formatWriteSetViolationNotice).join('\n')
   }
 
+  const hasPendingDesignOutputNotices = parentSessionId => (
+    (pendingDesignOutputNotices.get(parentSessionId)?.length ?? 0) > 0
+  )
+
+  const drainDesignOutputNoticeText = parentSessionId => {
+    const queue = pendingDesignOutputNotices.get(parentSessionId)
+    if (!queue || queue.length === 0) return ''
+    pendingDesignOutputNotices.delete(parentSessionId)
+    return queue.map(formatDesignOutputNotice).join('\n')
+  }
+
+  const activeSummaries = parentSessionId => {
+    const currentMs = now()
+    const out = []
+    for (const [childId, turn] of activeTurns) {
+      if (handleParents.get(childId) !== parentSessionId) continue
+      out.push({
+        childId,
+        name: handleNames.get(childId) ?? childId,
+        role: turn.role ?? '',
+        elapsedSec: Math.max(0, Math.round((currentMs - turn.startedAt) / 1000)),
+        toolCallCount: turn.toolCallCount ?? 0,
+      })
+    }
+    return out
+  }
+
   /**
    * Persisted recoverable failures (`empty_reply` / `provider_transient` /
    * `host_error`) of `parentSessionId` that are no longer tracked by a live handle, for
@@ -1634,6 +1755,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     drainEmptyReplyNoticeText,
     hasPendingWriteSetNotices,
     drainWriteSetNoticeText,
+    hasPendingDesignOutputNotices,
+    drainDesignOutputNoticeText,
+    activeSummaries,
     listEmptyReplyFailedRows,
     clearPendingEmptyReplyNotice,
     getStartingChildIds: () => new Set(startingChildIds),

@@ -11,6 +11,8 @@ license: LicenseRef-MITNC-1.1
 
 默认已配套全局 `AGENTS.md`（日常局部低风险改动直接遵之）。`quick` 单写由主代理；`normal`/`full` 写入者见 [triage](references/triage.md#角色与写入者)；角色索引见 [roles](references/roles.md)。
 
+> **渐进式披露（禁开局批量通读）**：严禁会话启动时用 `bash` 批量 `cat` 或一次连读全部 `references/*.md`。按需分阶段加载：分流/建账仅读 `triage.md`、`full.md`、`roles.md`；进入对应阶段再按需单读 `design.md`、`engineering.md`、`review.md`、`debug.md`、`agy.md`、`parallel.md` 或 `workspace.md`；主代理查 `review-bar.md` 仅 `grep` 定位 `## 3. 定级` 分段读取。
+
 ## 入口与任务分流
 
 用户消息含提问时，先在可见正文首段直答再调工具（含在途 `wait_agent` 期间）；无具体低风险改动目标则只答不改（细节与判例见 [意图判定](references/triage.md#意图判定)），具体可逆的礼貌请求同轮先答后按下方分流实施。

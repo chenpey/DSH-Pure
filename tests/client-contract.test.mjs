@@ -584,10 +584,10 @@ test('persona, base rules and easydev skill require an independent review before
   }
   const triageBullet = lines.find(line => line.startsWith('                - Follow easydev triage'))
   assert.ok(triageBullet && triageBullet.includes('`delegate_review`'), 'the triage bullet must sit at top-level indent')
-  assert.match(yaml, /omit stage or pass stage: "standalone" so it routes to `standaloneReview` instead of `review`/u)
+  assert.match(yaml, /pass stage: "standalone" \(or omit without specRef; stage is required with specRef\) to route to `standaloneReview`/u)
   const boundarySource = readFileSync(join(ROOT, 'plugin', 'lib', 'delegation-boundary.js'), 'utf8')
   assert.match(boundarySource, /"dev" ONLY for pre-delivery code review of changes implemented in THIS session/u)
-  assert.match(boundarySource, /omit or pass "standalone" for user-initiated standalone reviews/u)
+  assert.match(boundarySource, /"standalone" \(or omit without specRef\) for user-initiated standalone reviews\. Required when specRef is set\./u)
 
   // The tool-agnostic floor rule lives in rules/base.md and reaches AGENTS.md
   // through `npm run compose-rules`.

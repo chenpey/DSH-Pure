@@ -26,7 +26,8 @@
  *    expose `totalTimeoutSec`; non-`agy` roles expose DSH effort and never send
  *    `totalTimeoutSec`.
  *  - `delegate_review` selects `designReview` (stage "design"), `review`
- *    (stage "dev") or `standaloneReview` (stage omitted / "standalone").
+ *    (stage "dev") or `standaloneReview` (stage "standalone", or omitted when
+ *    `specRef` is not set).
  */
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import type { HostSettingsRpcClient, UpdateCheckResult } from './types.ts'
@@ -76,7 +77,7 @@ function roleMeta(key: string): RoleMeta {
 const SCENARIOS: readonly ScenarioMeta[] = [
   { key: 'design', title: '设计', hint: '设计模型 + 对应的设计审查模型', roles: [roleMeta('design'), roleMeta('designReview')] },
   { key: 'dev', title: '开发', hint: '开发模型 + 对应的开发审查模型', roles: [roleMeta('dev'), roleMeta('review')] },
-  { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查（已有 diff / PR / 存量代码；delegate_review 省略 stage 或 stage="standalone"）', roles: [roleMeta('standaloneReview')] },
+  { key: 'standaloneReview', title: '独立审查', hint: '单独发起的审查（已有 diff / PR / 存量代码；delegate_review 传 stage="standalone"，无 specRef 时可省略）', roles: [roleMeta('standaloneReview')] },
 ]
 
 /**
@@ -715,7 +716,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           <div className="easydev-grid">{AUX_ROLES.map(renderRoleCard)}</div>
 
           <p className="easydev-footnote">
-            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，不带 stage 走独立审查模型。
+            Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，stage="standalone"（无 specRef 时可省略）走独立审查模型；传 specRef 时 stage 必填。
           </p>
         </>
       )}

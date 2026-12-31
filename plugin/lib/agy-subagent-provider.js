@@ -134,6 +134,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
       reviewDiff,
       specContext: extra?.specContext ?? null,
       writeSetBaseline: extra?.writeSetBaseline ?? null,
+      outputTarget: scope.outputTarget ?? null,
     })
   }
 

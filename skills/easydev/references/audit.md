@@ -4,7 +4,7 @@
 
 ## 全仓审计（`audit`）
 
-按模块/信任边界分片，按 [roles.md](roles.md) 调 `delegate_review`（独立审计省略 `stage` 或传 `"standalone"`），按 [review-bar.md](review-bar.md) 定级（被审存量即本次范围，历史静默只约束增量审）；另核文档对能力、路径与全局规则声明是否漂移（漂移计确定缺陷）；正文 ≤30 条按严重度排，全量存 `findings.md`，超正文 P0/P1 在摘要明示数量与影响。
+按模块/信任边界分片，按 [roles.md](roles.md) 调 `delegate_review`（独立审计传 `stage: "standalone"`，无 `specRef` 时可省略），按 [review-bar.md](review-bar.md) 定级（被审存量即本次范围，历史静默只约束增量审）；另核文档对能力、路径与全局规则声明是否漂移（漂移计确定缺陷）；正文 ≤30 条按严重度排，全量存 `findings.md`，超正文 P0/P1 在摘要明示数量与影响。
 
 ## 瘦身审计（`audit lean` / `review lean`）
 

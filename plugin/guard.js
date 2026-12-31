@@ -30,9 +30,11 @@
  *
  * This file only wires the five `tools/*` hooks and adapts their envelopes.
  */
-import { basename } from 'node:path'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { basename, join, resolve } from 'node:path'
 import { getService } from './ctx-service.js'
-import { isPlainObject, isRecord } from './lib/shared.js'
+import { isPlainObject, isRecord, PACKAGE_ROOT } from './lib/shared.js'
 import { loadRulePack, redactText } from './guard/rules.js'
 import { cwdOf, isSensitivePath } from './guard/path-guard.js'
 import { checkCommand } from './guard/command-guard.js'
@@ -40,6 +42,104 @@ import { checkWritePayload } from './guard/write-guard.js'
 import { evaluateToolResult } from './guard/result-guard.js'
 
 export { checkCommand, checkWritePayload, isSensitivePath, loadRulePack, redactText }
+
+const REPEAT_READ_LRU_MAX = 256
+let cachedRulesVersion = null
+
+function getRulesVersion() {
+  if (cachedRulesVersion !== null) return cachedRulesVersion
+  try {
+    const text = readFileSync(join(PACKAGE_ROOT, 'rules', 'AGENTS.md'), 'utf8')
+    cachedRulesVersion = createHash('sha256').update(text).digest('hex').slice(0, 12)
+  } catch {
+    cachedRulesVersion = 'unknown'
+  }
+  return cachedRulesVersion
+}
+
+export function classifyBashCommand(command) {
+  if (typeof command !== 'string') {
+    return { commandClass: 'other', isSimpleCommand: false, classifierVersion: 'v1_simple' }
+  }
+  const trimmed = command.trim()
+  const isSimpleCommand = trimmed !== '' && !/(&&|\|\||[;|`\n]|\$\()/u.test(trimmed)
+  // Strip leading simple ENV=VAL assignments to inspect primary command.
+  const primary = trimmed.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=[^\s]+\s+)+/u, '')
+  let commandClass = 'other'
+  if (/^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b|^(?:pytest|python3?\s+-m\s+(?:pytest|unittest)|vitest|jest|mocha|node\s+--test|go\s+test|cargo\s+test|rspec)\b/u.test(primary)) {
+    commandClass = 'test'
+  } else if (/^(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:build|typecheck|lint|compile|tsc|compose-rules)\b|^(?:tsc|vite|webpack|esbuild|rollup|cargo\s+build|go\s+build|make|cmake)\b/u.test(primary)) {
+    commandClass = 'build'
+  } else if (/^git\b/u.test(primary)) {
+    commandClass = 'git'
+  } else if (/^(?:cat|head|tail|sed|awk|less|more|wc|nl)\b/u.test(primary)) {
+    commandClass = 'doc_read'
+  } else if (/^(?:ls|find|rg|grep|ag|fd|tree|stat|file|which|whereis|pwd|env|printenv|uname|ps|lsof|du|df)\b/u.test(primary)) {
+    commandClass = 'probe'
+  }
+  return { commandClass, isSimpleCommand, classifierVersion: 'v1_simple' }
+}
+
+function measureChars(val) {
+  if (typeof val === 'string') return val.length
+  if (val === null || val === undefined) return 0
+  try { return JSON.stringify(val).length } catch { return 0 }
+}
+
+const REPEAT_READ_SESSION_MAX = 64
+const REPEAT_READ_RANGES_MAX = 32
+
+function extractReadLineRange(args) {
+  const rawStart = args.start_line ?? args.startLine ?? args.offset
+  const rawEnd = args.end_line ?? args.endLine
+  const rawLimit = args.limit
+  const start = Number.isInteger(rawStart) && rawStart >= 1 ? rawStart : null
+  const end = Number.isInteger(rawEnd) && rawEnd >= 1 ? rawEnd : null
+  const limit = Number.isInteger(rawLimit) && rawLimit >= 1 ? rawLimit : null
+  if (start !== null && end !== null) return [start, Math.max(start, end)]
+  if (start !== null && limit !== null) return [start, start + limit - 1]
+  if (start !== null) return [start, Infinity]
+  if (limit !== null) return [1, limit]
+  return [1, Infinity]
+}
+
+function trackRepeatRead(historyBySession, sessionId, rawPath, range, cwd) {
+  if (typeof sessionId !== 'string' || sessionId.trim() === '') return undefined
+  if (typeof rawPath !== 'string' || rawPath.trim() === '') return undefined
+  const sid = sessionId.trim()
+  let lru = historyBySession.get(sid)
+  if (lru) {
+    historyBySession.delete(sid)
+    historyBySession.set(sid, lru)
+  } else {
+    lru = new Map()
+    historyBySession.set(sid, lru)
+    if (historyBySession.size > REPEAT_READ_SESSION_MAX) {
+      const oldestSid = historyBySession.keys().next().value
+      if (oldestSid !== undefined) historyBySession.delete(oldestSid)
+    }
+  }
+  const trimmedPath = rawPath.trim()
+  const normalizedPath = typeof cwd === 'string' && cwd.trim() !== '' ? resolve(cwd, trimmedPath) : trimmedPath
+  const key = createHash('sha256').update(normalizedPath).digest('hex').slice(0, 24)
+  const [s, e] = Array.isArray(range) ? range : [1, Infinity]
+  const prevRanges = lru.get(key)
+  let isRepeat = false
+  if (Array.isArray(prevRanges)) {
+    isRepeat = prevRanges.some(([ps, pe]) => s <= pe && ps <= e)
+    lru.delete(key)
+    const nextRanges = prevRanges.length >= REPEAT_READ_RANGES_MAX ? prevRanges.slice(1) : [...prevRanges]
+    nextRanges.push([s, e])
+    lru.set(key, nextRanges)
+  } else {
+    lru.set(key, [[s, e]])
+  }
+  if (lru.size > REPEAT_READ_LRU_MAX) {
+    const oldest = lru.keys().next().value
+    if (oldest !== undefined) lru.delete(oldest)
+  }
+  return isRepeat
+}
 
 export const name = 'easydev-guard'
 export const inject = ['tools']
@@ -206,11 +306,59 @@ export function apply(ctx, config = {}, internals = {}) {
     logger?.warn?.(`easydev guard: static redaction pack unavailable; fail-closed active: ${error instanceof Error ? error.message : String(error)}`)
   }
 
+  const readHistoryBySession = new Map()
   ctx.on('tools/post-execute', async (exec, result, next) =>
     applyResultGuard(exec, result, next, pack, logger, getAuditLog()))
   ctx.on('tools/execute', async (exec, next) => {
+    const startedAt = Date.now()
     const result = await next()
-    return sanitizeToolResult(exec, result, pack, logger, getAuditLog())
+    const auditLog = getAuditLog()
+    const sanitized = sanitizeToolResult(exec, result, pack, logger, auditLog)
+    if (auditLog?.recordToolIo) {
+      try {
+        const tool = typeof exec?.name === 'string' ? exec.name : 'unknown'
+        const sessionId = sessionIdOf(exec)
+        const args = isRecord(exec?.arguments) ? exec.arguments : {}
+        const val = sanitized?.value
+        const extra = {}
+        if (tool === 'bash' || tool === 'execute') {
+          const cmd = typeof args.command === 'string' ? args.command : (typeof args.cmd === 'string' ? args.cmd : '')
+          Object.assign(extra, classifyBashCommand(cmd))
+          const exitCode = Number.isInteger(val?.exitCode) ? val.exitCode : (Number.isInteger(val?.code) ? val.code : undefined)
+          if (exitCode !== undefined) extra.exitCode = exitCode
+        } else if (tool === 'grep') {
+          if (Number.isInteger(val?.matchCount)) extra.matchCount = val.matchCount
+          else if (Array.isArray(val?.matches)) extra.matchCount = val.matches.length
+          if (typeof val?.truncated === 'boolean') extra.truncated = val.truncated
+        } else if (tool === 'read') {
+          extra.hasRange = args.offset !== undefined || args.limit !== undefined || args.start_line !== undefined || args.end_line !== undefined || args.startLine !== undefined || args.endLine !== undefined
+          if (Number.isInteger(val?.returnedLines)) extra.returnedLines = val.returnedLines
+          if (Number.isInteger(val?.totalLines)) extra.totalLines = val.totalLines
+          const targetPath = typeof args.file_path === 'string' ? args.file_path : (typeof args.path === 'string' ? args.path : '')
+          const isRepeatRead = trackRepeatRead(readHistoryBySession, sessionId, targetPath, extractReadLineRange(args), cwdOf(exec))
+          if (typeof isRepeatRead === 'boolean') extra.isRepeatRead = isRepeatRead
+        }
+        const valueChars = measureChars(sanitized?.value)
+        const hasContent = sanitized?.content !== undefined && sanitized?.content !== null
+        const modelChars = hasContent ? measureChars(sanitized.content) : valueChars
+        const modelCharsSource = hasContent ? 'content' : 'estimated'
+        auditLog.recordToolIo({
+          sessionId,
+          tool,
+          rulesVersion: getRulesVersion(),
+          durationMs: Math.max(0, Date.now() - startedAt),
+          inputChars: measureChars(args),
+          outputChars: modelChars,
+          valueChars,
+          modelChars,
+          modelCharsSource,
+          compactedChars: null,
+          isError: sanitized?.isError === true,
+          ...extra,
+        })
+      } catch { /* best-effort telemetry */ }
+    }
+    return sanitized
   })
 
   // Sensitive path pre-execute guardrail for file/search tools

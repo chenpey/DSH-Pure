@@ -7791,8 +7791,9 @@ test('G4 E2E: design-review conditional-pass patches stay blocking (agy revise +
 
 const SETTLEMENT_KEYS_SORTED = [
   'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
-  'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
-  'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+  'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
+  'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts',
+  'turnSeq', 'verdict',
 ]
 
 test('DSH settlement telemetry: an approving designReview turn writes exactly one redacted settlement event, deduped across both host signals', async t => {

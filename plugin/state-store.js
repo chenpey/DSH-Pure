@@ -363,6 +363,15 @@ export function createStateStore(ctx, options = {}) {
           ? record.cwd.trim()
           : null
         const specFields = specRecordFields(record)
+        const normalizedOutputPath = typeof record.outputPath === 'string' && record.outputPath.trim().length > 0
+          ? record.outputPath.trim()
+          : null
+        const normalizedOutputTargetReal = typeof record.outputTargetReal === 'string' && record.outputTargetReal.trim().length > 0
+          ? record.outputTargetReal.trim()
+          : null
+        const normalizedOutputWorkspaceReal = typeof record.outputWorkspaceReal === 'string' && record.outputWorkspaceReal.trim().length > 0
+          ? record.outputWorkspaceReal.trim()
+          : null
         const payload = {
           childId: record.childId,
           parentSessionId: record.parentSessionId ?? null,
@@ -376,6 +385,10 @@ export function createStateStore(ctx, options = {}) {
           ...(normalizedName ? { name: normalizedName } : {}),
           ...(normalizedCwd ? { cwd: normalizedCwd } : {}),
           ...(normalizedTodoId ? { todoId: normalizedTodoId } : {}),
+          ...(normalizedOutputPath ? { outputPath: normalizedOutputPath } : {}),
+          ...(normalizedOutputTargetReal ? { outputTargetReal: normalizedOutputTargetReal } : {}),
+          ...(normalizedOutputWorkspaceReal ? { outputWorkspaceReal: normalizedOutputWorkspaceReal } : {}),
+          ...(record.ownsOutputPath === true ? { ownsOutputPath: true } : {}),
           ...specFields,
           ...(record.preDevSnapshot && typeof record.preDevSnapshot === 'object' ? { preDevSnapshot: record.preDevSnapshot } : {}),
           createdAt: ts,

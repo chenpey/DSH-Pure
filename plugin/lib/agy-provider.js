@@ -10,6 +10,7 @@ import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createAgyAcpClient, mapStopReasonToStatus } from './agy-acp-client.js'
+import { repairIsolatedBackslashesInJson } from './design-output.js'
 
 export const AGY_RUN_DEFAULTS = Object.freeze({
   timeoutSec: 1200,
@@ -86,6 +87,12 @@ export function extractAgyStructuredOutput(text) {
   try {
     return { ok: true, value: JSON.parse(candidate) }
   } catch (error) {
+    const { repaired, changed } = repairIsolatedBackslashesInJson(candidate)
+    if (changed) {
+      try {
+        return { ok: true, value: JSON.parse(repaired), repairedBackslashes: true }
+      } catch { /* fall through to fail-closed error */ }
+    }
     return { ok: false, error: `JSON 解析失败：${error instanceof Error ? error.message : String(error)}` }
   }
 }
@@ -548,11 +555,19 @@ export function createAgyProvider(options = {}) {
           onRunSettled({
             runId: handle.runId,
             parentSessionId: handle.parentSessionId,
+            todoId: handle.todoId ?? null,
+            round: handle.round ?? 1,
             role: handle.role,
             provider: 'agy',
             model: handle.model,
             status: handle.status,
             errorCode: handle.failureCode ?? null,
+            durationMs: pending.durationMs ?? 0,
+            toolCallCount: pending.toolCallCount ?? 0,
+            structured: pending.structured ?? null,
+            textLength: roundTextOf(handle).length,
+            specApprovalOutcome: handle.specApprovalOutcome ?? 'none',
+            ...(Object.hasOwn(handle, 'settledVerdict') ? { settledVerdict: handle.settledVerdict } : {}),
             warnings: handle.result?.warnings ?? [],
           })
         } catch { /* best-effort */ }
@@ -579,6 +594,23 @@ export function createAgyProvider(options = {}) {
           if (hookPatch && typeof hookPatch === 'object') {
             if (hookPatch.writeSetViolation) pending.writeSetViolation = hookPatch.writeSetViolation
             if (hookPatch.suppressNextRequiredStep === true) delete pending.nextRequiredStep
+            if (hookPatch.ownsOutputPath === true) handle.ownsOutputPath = true
+            if (typeof hookPatch.specApprovalOutcome === 'string') handle.specApprovalOutcome = hookPatch.specApprovalOutcome
+            if (Object.hasOwn(hookPatch, 'settledVerdict')) handle.settledVerdict = hookPatch.settledVerdict
+            if (Array.isArray(hookPatch.warnings)) {
+              for (const w of hookPatch.warnings) {
+                if (typeof w === 'string' && w !== '' && !pending.warnings.includes(w)) pending.warnings.push(w)
+              }
+            }
+            if (hookPatch.designOutputSummary && typeof hookPatch.designOutputSummary === 'object') {
+              pending.outputPath = hookPatch.designOutputSummary.outputPath
+              pending.text = ''
+              pending.structured = {
+                ok: true,
+                value: hookPatch.designOutputSummary,
+                shape: pending.structured?.shape ?? { ok: true, missing: [] },
+              }
+            }
           }
         }
         await store?.updateAgyRun?.(handle.runId, buildStorePatch())
@@ -591,7 +623,7 @@ export function createAgyProvider(options = {}) {
     })()
   }
 
-  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null, specContext = null, writeSetBaseline = null }) => {
+  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null, specContext = null, writeSetBaseline = null, outputTarget = null }) => {
     // A follow-up round (`send_message` / `handleAgyContinue`) resumes the same
     // agy conversation: its role, mode, cwd, writeSet scope, name and slug must
     // come from the settled source handle, never from the caller.
@@ -606,6 +638,8 @@ export function createAgyProvider(options = {}) {
     // fresh per-turn git baseline) wins over the settled source handle's copy.
     const effectiveSpecContext = specContext ?? (continueFrom ? (continueFrom.specContext ?? null) : null)
     const effectiveWriteSetBaseline = writeSetBaseline ?? (continueFrom ? (continueFrom.writeSetBaseline ?? null) : null)
+    const effectiveOutputTarget = outputTarget ?? (continueFrom ? (continueFrom.outputTarget ?? null) : null)
+    const inheritedOwnsOutputPath = continueFrom ? continueFrom.ownsOutputPath === true : false
     const cwdRes = resolveWorkspaceCwd(agent, continueFrom ? continueFrom.cwd : args?.cwd)
     if (!cwdRes?.ok) return makeToolError(cwdRes?.reason ?? 'Invalid cwd', 'INVALID_CWD')
     const cwd = cwdRes.cwd
@@ -700,10 +734,13 @@ export function createAgyProvider(options = {}) {
       preDevSnapshot: preDevSnapshot ?? null,
       reviewDiffPath,
       roundText: null,
-      // G4 spec fingerprint context (`designReview`) and G3 per-turn git
-      // baseline (`dev`): persisted/injected by the caller, never by the model.
+      // G4 spec fingerprint context (`designReview`), G3 per-turn git
+      // baseline (`dev`) and P0-2 design outputTarget: injected by caller.
       specContext: effectiveSpecContext,
       writeSetBaseline: effectiveWriteSetBaseline,
+      outputTarget: effectiveOutputTarget,
+      ownsOutputPath: inheritedOwnsOutputPath,
+      specApprovalOutcome: 'none',
       // Aggregation & bounded read-only shell allowlist auto-recovery state.
       priorToolCallCount: 0,
       priorDeniedPermissionCount: 0,

@@ -293,8 +293,13 @@ def main() -> int:
         action="append", default=[], metavar="ISSUE=USED", help="继承的已用尝试次数，可重复（如 normal 转 full）",
     )
 
-    bump_cmd = sub.add_parser("bump", help="递增计数，达上限时以 3 退出", parents=[common])
-    bump_cmd.add_argument("kind", choices=("d", "r", "attempt"))
+    bump_cmd = sub.add_parser(
+        "bump",
+        help="递增计数（用法：bump {d,r,attempt} --dir DIR），达上限时以 3 退出",
+        usage="%(prog)s {d,r,attempt} --dir DIR [--issue ISSUE] [--note NOTE] [--verbose]",
+        parents=[common],
+    )
+    bump_cmd.add_argument("kind", choices=("d", "r", "attempt"), help="位置参数：计数类别 d / r / attempt（直接跟在 bump 后，无需 --kind）")
     bump_cmd.add_argument("--dir", required=True, help="任务目录")
     bump_cmd.add_argument("--issue", help="尝试计数的问题标识（attempt 必填）")
     bump_cmd.add_argument("--note", default="", help="事件备注")

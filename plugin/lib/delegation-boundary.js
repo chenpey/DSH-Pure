@@ -15,6 +15,7 @@ import { REVIEW_STAGE_ROLES, ROLES } from '../config.js'
 import { isSensitivePath } from '../guard/path-guard.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { normalizeSpecRef } from './role-prompt.js'
+import { validateDesignOutputPath } from './design-output.js'
 
 const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_git_read'])
 export const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
@@ -25,7 +26,7 @@ export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   dev: Object.freeze(['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill']),
   review: REVIEW_ALLOWLIST,
   // designReview / standaloneReview are review model profiles selected by
-  // `delegate_review` stage="design" / omitted-or-"standalone".
+  // `delegate_review` stage="design" / "standalone" (or omitted without specRef).
   designReview: REVIEW_ALLOWLIST,
   standaloneReview: REVIEW_ALLOWLIST,
   research: Object.freeze(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch']),
@@ -74,13 +75,23 @@ export function roleToolLabel(role) {
  * Resolve a delegation call to its configured model profile.
  * `delegate_review` keeps its single tool surface and selects `designReview`
  * (stage "design"), `review` (stage "dev") or `standaloneReview` (stage
- * omitted / "standalone").
+ * "standalone", or omitted when `specRef` is not passed).
  */
 export function resolveRoleForArgs(role, args) {
   if (role === 'designReview' || role === 'standaloneReview') return { ok: true, role }
   if (role === 'review') {
     const stage = args?.stage
-    if (stage === undefined || stage === null || stage === '') return { ok: true, role: REVIEW_STAGE_ROLES.standalone }
+    if (stage === undefined || stage === null || stage === '') {
+      if (normalizeSpecRef(args?.specRef) !== '') {
+        return {
+          ok: false,
+          unknown: false,
+          reasonClass: 'missing_stage_with_spec_ref',
+          reason: 'delegate_review 传了 specRef 但省略了 stage：设计审请传 stage: "design"（否则无法写入 G4 设计过审指纹），代码审请传 stage: "dev"，独立审请显式传 stage: "standalone"。',
+        }
+      }
+      return { ok: true, role: REVIEW_STAGE_ROLES.standalone }
+    }
     if (stage === 'design' || stage === 'dev' || stage === 'standalone') return { ok: true, role: REVIEW_STAGE_ROLES[stage] }
     return { ok: false, unknown: false, reason: 'delegate_review stage must be "design", "dev" or "standalone"' }
   }
@@ -361,10 +372,19 @@ export function resolveDelegationScope(agent, role, args) {
   if (!cwdResolution.ok) return { ok: false, code: 'INVALID_CWD', reason: cwdResolution.reason }
   const writeSetResolution = role === 'dev' ? resolveWriteSet(cwdResolution.cwd, args?.writeSet) : { ok: true, paths: null }
   if (!writeSetResolution.ok) return { ok: false, code: 'INVALID_ARGS', reason: writeSetResolution.reason }
+  const outputTargetResolution = role === 'design' ? validateDesignOutputPath(cwdResolution.cwd, args?.outputPath) : { ok: true, target: null }
+  if (!outputTargetResolution.ok) return { ok: false, code: outputTargetResolution.code || 'INVALID_ARGS', reason: outputTargetResolution.reason }
   const todoIdResolution = normalizeTodoId(args?.todoId)
   if (!todoIdResolution.ok) return { ok: false, code: 'INVALID_ARGS', reason: todoIdResolution.reason }
   const specRef = (REVIEW_ROLES.has(role) || role === 'dev') ? normalizeSpecRef(args?.specRef) : ''
-  return { ok: true, cwd: cwdResolution.cwd, writeSet: writeSetResolution.paths, specRef, todoId: todoIdResolution.todoId }
+  return {
+    ok: true,
+    cwd: cwdResolution.cwd,
+    writeSet: writeSetResolution.paths,
+    outputTarget: outputTargetResolution.target ?? null,
+    specRef,
+    todoId: todoIdResolution.todoId,
+  }
 }
 
 /**
@@ -547,6 +567,12 @@ export function buildDelegationTools(delegation) {
           : 'Optional workspace-relative subdir.',
       }
     }
+    if (role === 'design') {
+      properties.outputPath = {
+        type: 'string',
+        description: 'Optional workspace-relative path (e.g. "scratch/<task>/design.md") to persist design directly.',
+      }
+    }
     if (role === 'dev') {
       properties.specRef = {
         type: 'string',
@@ -564,7 +590,7 @@ export function buildDelegationTools(delegation) {
       properties.stage = {
         type: 'string',
         enum: ['design', 'dev', 'standalone'],
-        description: 'Review routing by workflow stage: "design" for design/architecture review; "dev" ONLY for pre-delivery code review of changes implemented in THIS session; omit or pass "standalone" for user-initiated standalone reviews (existing diff/PR/codebase, or an explicit user request).',
+        description: 'Review routing by workflow stage: "design" for design/architecture review; "dev" ONLY for pre-delivery code review of changes implemented in THIS session; "standalone" (or omit without specRef) for user-initiated standalone reviews. Required when specRef is set.',
       }
       properties.specRef = {
         type: 'string',
@@ -681,7 +707,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'easydev_todo',
-    description: 'Session-scoped todo list: init for >=3-step tasks, update incrementally, get after compaction. Pass todoId to delegate_*; separate ids for parallel shards. Mark an item done only after verification or review passes; ALWAYS batch-update remaining completed items via op:"update" before reporting completion.',
+    description: 'Session-scoped todo list: init for >=3-step tasks, update incrementally, get after compaction. Pass todoId to delegate_*; separate ids for parallel shards. Mark done only after verification or review passes; ALWAYS batch-update remaining completed items via op:"update" before reporting completion.',
     parameters: {
       type: 'object',
       required: ['op'],
@@ -719,7 +745,7 @@ export function buildDelegationTools(delegation) {
               },
             },
           },
-          description: 'init/add items.',
+          description: 'init/add items (not "todos").',
         },
         updates: {
           type: 'array',

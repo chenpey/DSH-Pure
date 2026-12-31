@@ -81,12 +81,13 @@ function agyControlResult(exec, value, payload) {
   return { isError: false, value }
 }
 
-function buildAgyWaitResult(exec, { aborted, timedOut, results, remaining, running }) {
+function buildAgyWaitResult(exec, { aborted, timedOut, results, remaining, running, runningDsh }) {
   const payload = {
     ...(aborted === true ? { aborted: true } : {}),
     timedOut: timedOut === true,
     ...(Array.isArray(results) && results.length > 0 ? { agyResults: results } : {}),
     ...(Array.isArray(running) && running.length > 0 ? { runningAgy: running } : {}),
+    ...(Array.isArray(runningDsh) && runningDsh.length > 0 ? { runningDsh } : {}),
     ...(typeof remaining === 'number' && remaining > 0 ? { pendingAgyResults: remaining } : {}),
   }
   return agyControlResult(exec, { timedOut: payload.timedOut }, payload)
@@ -206,6 +207,42 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       return null
     }
   }
+  const pendingDesignOutputSession = (exec, result) => {
+    if (exec?.name !== 'wait_agent') return null
+    if (result?.isError === true) return null
+    if (typeof delegation?.hasPendingDesignOutputNotices !== 'function') return null
+    const parentSessionId = parentSessionIdOf(exec)
+    if (!parentSessionId) return null
+    return delegation.hasPendingDesignOutputNotices(parentSessionId) ? parentSessionId : null
+  }
+  const drainDesignOutputNotice = async parentSessionId => {
+    try {
+      const text = await delegation.drainDesignOutputNoticeText(parentSessionId)
+      return typeof text === 'string' && text.trim() !== '' ? text : null
+    } catch {
+      return null
+    }
+  }
+  const buildDshProgressNotice = (exec, result) => {
+    if (exec?.name !== 'wait_agent') return null
+    if (result?.isError === true || result?.value?.timedOut !== true) return null
+    if (typeof delegation?.activeDshSummaries !== 'function') return null
+    const parentSessionId = parentSessionIdOf(exec)
+    if (!parentSessionId) return null
+    try {
+      const rows = delegation.activeDshSummaries(parentSessionId)
+      if (!Array.isArray(rows) || rows.length === 0) return null
+      const parts = rows.map(r => {
+        const label = r.name || r.childId || 'unknown'
+        const secs = Number.isFinite(r.elapsedSec) ? Math.max(0, Math.round(r.elapsedSec)) : 0
+        const tools = Number.isInteger(r.toolCallCount) ? r.toolCallCount : 0
+        return `${label}(${r.role || 'unknown'}, elapsed=${secs}s, tools=${tools})`
+      })
+      return `[easydev_progress] 仍有 ${rows.length} 个 DSH 子代理运行中：${parts.join('；')}`
+    } catch {
+      return null
+    }
+  }
   return async (exec, result, next) => {
     const decision = await next()
     const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
@@ -214,6 +251,7 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
 
     const recoverySessionId = pendingRecoverySession(exec, result)
     const writeSetSessionId = pendingWriteSetSession(exec, result)
+    const designOutputSessionId = pendingDesignOutputSession(exec, result)
 
     if (payload === undefined) {
       const baseContent = Array.isArray(decision.content)
@@ -228,9 +266,13 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       const writeSetNotice = writeSetSessionId === null || !baseContent
         ? null
         : await drainWriteSetNotice(writeSetSessionId)
+      const designOutputNotice = designOutputSessionId === null || !baseContent
+        ? null
+        : await drainDesignOutputNotice(designOutputSessionId)
+      const progressNotice = buildDshProgressNotice(exec, result)
       const todoReminder = await maybeTodoReminder(exec, result)
       if (!baseContent) return decision
-      const additions = [recoveryNotice, writeSetNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
+      const additions = [recoveryNotice, writeSetNotice, designOutputNotice, progressNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
       if (additions.length === 0) return decision
       const content = [...baseContent, ...additions.map(text => ({ type: 'text', text }))]
       return decision.additionalContexts === undefined
@@ -243,11 +285,13 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       : null
     const recoveryNotice = recoverySessionId === null ? null : await drainRecoveryNotice(recoverySessionId)
     const writeSetNotice = writeSetSessionId === null ? null : await drainWriteSetNotice(writeSetSessionId)
+    const designOutputNotice = designOutputSessionId === null ? null : await drainDesignOutputNotice(designOutputSessionId)
     const todoReminder = await maybeTodoReminder(exec, result)
     const additions = {
       ...(decisionNotice ? { decisionNotice } : {}),
       ...(recoveryNotice ? { dshRecoveryNotice: recoveryNotice } : {}),
       ...(writeSetNotice ? { dshWriteSetNotice: writeSetNotice } : {}),
+      ...(designOutputNotice ? { dshDesignOutputNotice: designOutputNotice } : {}),
       ...(todoReminder ? { todoReminder } : {}),
     }
     const enrichedPayload = Object.keys(additions).length > 0 ? { ...payload, ...additions } : payload
@@ -394,18 +438,72 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
       timeoutMs = rawTimeout
     }
 
+    const waitStartedAt = Date.now()
+    const rolesOf = (...lists) => lists.flat().map(r => r?.role).filter(r => typeof r === 'string' && r !== '')
+    const emitWaitCycle = ({ mode, timedOut, settledCount, activeCount, activeRoles = [] }) => {
+      try {
+        delegation.getAuditLog?.()?.recordWaitCycle?.({
+          sessionId: parentSessionId,
+          timeoutMs,
+          waitedMs: Math.max(0, Date.now() - waitStartedAt),
+          timedOut: timedOut === true,
+          settledCount,
+          activeCount,
+          activeRoles,
+          mode,
+        })
+      } catch { /* best-effort telemetry */ }
+    }
+    const safeActiveDshSummaries = () => {
+      if (typeof delegation.activeDshSummaries !== 'function') return []
+      try {
+        const rows = delegation.activeDshSummaries(parentSessionId)
+        return Array.isArray(rows) ? rows : []
+      } catch {
+        return []
+      }
+    }
+    const safeActiveAgySummaries = () => {
+      if (typeof delegation.activeAgySummaries !== 'function') return []
+      try {
+        const rows = delegation.activeAgySummaries(parentSessionId)
+        return Array.isArray(rows) ? rows : []
+      } catch {
+        return []
+      }
+    }
+
     if (!delegation.hasAgyPendingOrActive(parentSessionId)) {
-      return next()
+      const dshRes = await next()
+      const timedOut = dshRes?.value?.timedOut === true
+      const runningDsh = safeActiveDshSummaries()
+      emitWaitCycle({
+        mode: 'dsh',
+        timedOut,
+        settledCount: dshRes?.isError === true || timedOut ? 0 : 1,
+        activeCount: runningDsh.length,
+        activeRoles: rolesOf(runningDsh),
+      })
+      return dshRes
     }
 
     // 1. Drain any already-settled uncollected agy runs immediately.
     const immediate = delegation.collectSettledAgyRuns(parentSessionId)
     if (immediate.results.length > 0) {
+      const runningAgy = safeActiveAgySummaries()
+      const runningDsh = safeActiveDshSummaries()
+      emitWaitCycle({
+        mode: 'immediate',
+        timedOut: false,
+        settledCount: immediate.results.length,
+        activeCount: runningAgy.length + runningDsh.length,
+        activeRoles: rolesOf(runningAgy, runningDsh),
+      })
       return buildAgyWaitResult(exec, {
         timedOut: false,
         results: immediate.results,
         remaining: immediate.remaining,
-        running: delegation.activeAgySummaries(parentSessionId),
+        running: runningAgy,
       })
     }
 
@@ -422,6 +520,14 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
         parentSessionId,
         timeoutMs,
         signal: exec?.signal ?? null,
+      })
+      const runningAgy = Array.isArray(waited?.running) ? waited.running : safeActiveAgySummaries()
+      emitWaitCycle({
+        mode: 'agy',
+        timedOut: waited?.timedOut === true,
+        settledCount: Array.isArray(waited?.results) ? waited.results.length : 0,
+        activeCount: runningAgy.length,
+        activeRoles: rolesOf(runningAgy),
       })
       return buildAgyWaitResult(exec, waited)
     }
@@ -463,16 +569,51 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
       }
 
       if (raced.winner === 'agy') {
-        return buildAgyWaitResult(exec, raced.value)
+        const runningAgy = Array.isArray(raced.value?.running) ? raced.value.running : safeActiveAgySummaries()
+        const runningDsh = safeActiveDshSummaries()
+        emitWaitCycle({
+          mode: 'mixed',
+          timedOut: raced.value?.timedOut === true,
+          settledCount: Array.isArray(raced.value?.results) ? raced.value.results.length : 0,
+          activeCount: runningAgy.length + runningDsh.length,
+          activeRoles: rolesOf(runningAgy, runningDsh),
+        })
+        return buildAgyWaitResult(exec, { ...raced.value, runningDsh })
       }
 
       agyAbort.abort()
       const dshResult = raced.value
       if (dshResult && !dshResult.isError && dshResult.value?.timedOut === true) {
-        const runningAgy = delegation.activeAgySummaries(parentSessionId)
-        if (runningAgy.length > 0) {
-          return agyControlResult(exec, { timedOut: true }, { timedOut: true, runningAgy })
+        const runningAgy = safeActiveAgySummaries()
+        const runningDsh = safeActiveDshSummaries()
+        emitWaitCycle({
+          mode: 'mixed',
+          timedOut: true,
+          settledCount: 0,
+          activeCount: runningAgy.length + runningDsh.length,
+          activeRoles: rolesOf(runningAgy, runningDsh),
+        })
+        if (runningAgy.length > 0 || runningDsh.length > 0) {
+          return agyControlResult(
+            exec,
+            { timedOut: true },
+            {
+              timedOut: true,
+              ...(runningAgy.length > 0 ? { runningAgy } : {}),
+              ...(runningDsh.length > 0 ? { runningDsh } : {}),
+            },
+          )
         }
+      } else {
+        const runningAgy = safeActiveAgySummaries()
+        const runningDsh = safeActiveDshSummaries()
+        emitWaitCycle({
+          mode: 'mixed',
+          timedOut: false,
+          settledCount: dshResult?.isError === true ? 0 : 1,
+          activeCount: runningAgy.length + runningDsh.length,
+          activeRoles: rolesOf(runningAgy, runningDsh),
+        })
       }
       return dshResult
     } finally {

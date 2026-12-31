@@ -165,6 +165,79 @@ function sanitizeSettlementEvent(raw, nowMs) {
     turnSeq: settlementCount(raw?.turnSeq),
     durationMs: settlementCount(raw?.durationMs),
     toolCallCount: settlementCount(raw?.toolCallCount),
+    outputChars: settlementCount(raw?.outputChars),
+    specApprovalOutcome: settlementString(raw?.specApprovalOutcome, 32),
+  }
+}
+
+const VALID_REVIEW_STAGES = new Set(['design', 'dev', 'standalone'])
+const VALID_MODEL_CHARS_SOURCES = new Set(['content', 'estimated'])
+
+function sanitizeDispatchRejectedEvent(raw, nowMs) {
+  const rawStage = settlementString(raw?.stage, 32)
+  const stage = rawStage !== null && VALID_REVIEW_STAGES.has(rawStage) ? rawStage : null
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'dispatch_rejected',
+    sessionId: settlementString(raw?.sessionId, 128),
+    role: settlementString(raw?.role, 64),
+    ...(stage !== null ? { stage } : {}),
+    reasonClass: settlementString(raw?.reasonClass, 64),
+    code: settlementString(raw?.code, 64),
+    runner: settlementString(raw?.runner, 32),
+  }
+}
+
+function sanitizeWaitCycleEvent(raw, nowMs) {
+  const activeRoles = Array.isArray(raw?.activeRoles)
+    ? raw.activeRoles.map(r => settlementString(r, 32)).filter(Boolean).slice(0, 16)
+    : []
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'wait_cycle',
+    sessionId: settlementString(raw?.sessionId, 128),
+    timeoutMs: settlementCount(raw?.timeoutMs),
+    waitedMs: settlementCount(raw?.waitedMs),
+    timedOut: raw?.timedOut === true,
+    settledCount: settlementCount(raw?.settledCount),
+    activeCount: settlementCount(raw?.activeCount),
+    activeRoles,
+    mode: settlementString(raw?.mode, 32),
+  }
+}
+
+function sanitizeToolIoEvent(raw, nowMs) {
+  const commandClass = settlementString(raw?.commandClass, 32)
+  const classifierVersion = settlementString(raw?.classifierVersion, 32)
+  const matchCount = settlementCount(raw?.matchCount)
+  const returnedLines = settlementCount(raw?.returnedLines)
+  const totalLines = settlementCount(raw?.totalLines)
+  const rawSource = settlementString(raw?.modelCharsSource, 16)
+  const modelCharsSource = rawSource !== null && VALID_MODEL_CHARS_SOURCES.has(rawSource) ? rawSource : null
+  return {
+    ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
+    kind: 'tool_io',
+    sessionId: settlementString(raw?.sessionId, 128),
+    tool: settlementString(raw?.tool, 64) ?? 'unknown',
+    rulesVersion: settlementString(raw?.rulesVersion, 32),
+    durationMs: settlementCount(raw?.durationMs),
+    inputChars: settlementCount(raw?.inputChars),
+    outputChars: settlementCount(raw?.outputChars),
+    valueChars: settlementCount(raw?.valueChars),
+    modelChars: settlementCount(raw?.modelChars),
+    modelCharsSource,
+    compactedChars: raw?.compactedChars === null || raw?.compactedChars === undefined ? null : settlementCount(raw?.compactedChars),
+    isError: raw?.isError === true,
+    ...(commandClass !== null ? { commandClass } : {}),
+    ...(typeof raw?.isSimpleCommand === 'boolean' ? { isSimpleCommand: raw.isSimpleCommand } : {}),
+    ...(classifierVersion !== null ? { classifierVersion } : {}),
+    ...(Number.isInteger(raw?.exitCode) ? { exitCode: raw.exitCode } : {}),
+    ...(matchCount !== null ? { matchCount } : {}),
+    ...(typeof raw?.truncated === 'boolean' ? { truncated: raw.truncated } : {}),
+    ...(typeof raw?.hasRange === 'boolean' ? { hasRange: raw.hasRange } : {}),
+    ...(returnedLines !== null ? { returnedLines } : {}),
+    ...(totalLines !== null ? { totalLines } : {}),
+    ...(typeof raw?.isRepeatRead === 'boolean' ? { isRepeatRead: raw.isRepeatRead } : {}),
   }
 }
 
@@ -175,8 +248,10 @@ export function createAuditLog(options = {}) {
     ? options.maxBackups
     : DEFAULT_AUDIT_MAX_BACKUPS
   const ringCapacity = options.ringCapacity ?? DEFAULT_AUDIT_RING_CAPACITY
+  const toolIoRingCapacity = options.toolIoRingCapacity ?? DEFAULT_AUDIT_RING_CAPACITY
   const now = typeof options.now === 'function' ? options.now : (() => Date.now())
   const ring = []
+  const toolIoRing = []
   let dirReady = false
 
   const rotateFile = () => {
@@ -216,13 +291,23 @@ export function createAuditLog(options = {}) {
 
   const record = raw => {
     const ts = now()
-    const event = raw?.kind === 'routing'
-      ? sanitizeRoutingEvent(raw, ts)
-      : (raw?.kind === 'dispatch'
-        ? sanitizeDispatchEvent(raw, ts)
-        : (raw?.kind === 'settlement' ? sanitizeSettlementEvent(raw, ts) : sanitizeGuardEvent(raw, ts)))
-    ring.push(event)
-    if (ring.length > ringCapacity) ring.shift()
+    let event
+    switch (raw?.kind) {
+      case 'routing': event = sanitizeRoutingEvent(raw, ts); break
+      case 'dispatch': event = sanitizeDispatchEvent(raw, ts); break
+      case 'settlement': event = sanitizeSettlementEvent(raw, ts); break
+      case 'dispatch_rejected': event = sanitizeDispatchRejectedEvent(raw, ts); break
+      case 'wait_cycle': event = sanitizeWaitCycleEvent(raw, ts); break
+      case 'tool_io': event = sanitizeToolIoEvent(raw, ts); break
+      default: event = sanitizeGuardEvent(raw, ts); break
+    }
+    if (event.kind === 'tool_io') {
+      toolIoRing.push(event)
+      if (toolIoRing.length > toolIoRingCapacity) toolIoRing.shift()
+    } else {
+      ring.push(event)
+      if (ring.length > ringCapacity) ring.shift()
+    }
     writeLine(JSON.stringify(event))
     return event
   }
@@ -231,9 +316,13 @@ export function createAuditLog(options = {}) {
   const recordRouting = raw => record({ ...raw, kind: 'routing' })
   const recordDispatch = raw => record({ ...raw, kind: 'dispatch' })
   const recordSettlement = raw => record({ ...raw, kind: 'settlement' })
+  const recordDispatchRejected = raw => record({ ...raw, kind: 'dispatch_rejected' })
+  const recordWaitCycle = raw => record({ ...raw, kind: 'wait_cycle' })
+  const recordToolIo = raw => record({ ...raw, kind: 'tool_io' })
 
   const recent = ({ sessionId = null, kind = null, limit = 50 } = {}) => {
-    const filtered = ring.filter(ev =>
+    const source = kind === 'tool_io' ? toolIoRing : ring
+    const filtered = source.filter(ev =>
       (sessionId === null || ev.sessionId === sessionId)
       && (kind === null || ev.kind === kind))
     return limit > 0 ? filtered.slice(-limit) : filtered
@@ -266,7 +355,7 @@ export function createAuditLog(options = {}) {
     }
   }
 
-  const clear = () => { ring.length = 0 }
+  const clear = () => { ring.length = 0; toolIoRing.length = 0 }
 
   return {
     filePath,
@@ -275,6 +364,9 @@ export function createAuditLog(options = {}) {
     recordRouting,
     recordDispatch,
     recordSettlement,
+    recordDispatchRejected,
+    recordWaitCycle,
+    recordToolIo,
     recent,
     summarize,
     clear,

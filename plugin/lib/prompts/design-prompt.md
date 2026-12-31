@@ -40,6 +40,10 @@ improvise error codes, or add defensive bloat.
 
 # Engineering & testing restraint (anti-drift & anti-bloat)
 
+- **Compactness & symbol citation**: Cite existing workspace code by file path +
+  symbol/line range instead of pasting large source blocks or long raw regular
+  expressions inside JSON strings (prevents output truncation and JSON escape
+  failures).
 - **No pseudocode, full grounding**: Do not write line-by-line implementation
   pseudocode inside `design`. Instead, pin every affected file in
   `change_manifest` (`modify`, `create`, `delete`, or `verify_only` for

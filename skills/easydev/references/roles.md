@@ -5,9 +5,9 @@
 | 语义角色 | 委派工具与配置档 | 支持 provider 路径 | 角色规范 |
 | --- | --- | --- | --- |
 | scout（侦察） | `delegate_scout`（`roles.scout`） | DSH 子代理 / `agy`（默认 `inherit`） | 本地只读侦察（DSH 路径限 `read`/`glob`/`grep`） |
-| designer（设计） | `delegate_design`（`roles.design`） | `agy` / DSH 子代理（默认 `inherit`） | 见下方「设计角色」 |
+| designer（设计） | `delegate_design`（`roles.design`，支持可选 `cwd` 与工作区内 `outputPath` 结算前原子落盘） | `agy` / DSH 子代理（默认 `inherit`） | 见下方「设计角色」 |
 | developer（开发） | `delegate_dev`（`roles.dev`） | DSH 子代理 / `agy`（默认 `inherit`） | 见下方「开发角色」 |
-| reviewer（审查） | `delegate_review`（按工作流阶段而非对象类型路由，支持可选 `cwd`/`baseRef`；若会话根目录为多仓父目录而非 Git 仓库，需显式传 `cwd` 指定目标子仓库）：`stage: "design"` → `roles.designReview`（设计审）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前审，含初审、阶段增量与终审）；省略或 `"standalone"` → `roles.standaloneReview`（用户单独发起的审查：如审已有 diff/PR/存量代码、本会话未改动代码，或用户明确要求走独立审查） | `agy` / DSH 子代理（默认 `inherit`） | [review-bar.md](review-bar.md)（DSH 路径含只读无 shell 工具 `easydev_git_read`；自动脱敏 Git Diff 快照的注入范围与降级口径见下方「自动脱敏 diff 快照」条） |
+| reviewer（审查） | `delegate_review`（按工作流阶段而非对象类型路由，支持可选 `cwd`/`baseRef`；若会话根目录为多仓父目录而非 Git 仓库，需显式传 `cwd` 指定目标子仓库）：`stage: "design"` → `roles.designReview`（设计审）；`stage: "dev"` → `roles.review`（仅限本会话实施代码改动后的交付前审，含初审、阶段增量与终审）；`stage: "standalone"`（无 `specRef` 时可省略；传 `specRef` 时 `stage` 必填，否则 `INVALID_ARGS`）→ `roles.standaloneReview`（用户单独发起的审查：如审已有 diff/PR/存量代码、本会话未改动代码，或用户明确要求走独立审查） | `agy` / DSH 子代理（默认 `inherit`） | [review-bar.md](review-bar.md)（DSH 路径含只读无 shell 工具 `easydev_git_read`；自动脱敏 Git Diff 快照的注入范围与降级口径见下方「自动脱敏 diff 快照」条） |
 | researcher（调研） | `delegate_research`（`roles.research`） | DSH 子代理 / `agy`（默认 `inherit`；两条路径均支持只读联网） | 只读联网调研 |
 
 - DSH 与 `agy` 子代理均由宿主权限策略隔离：DSH 走角色白名单 `tools.restrict`，`agy` 走 ACP `session/request_permission`（只读角色禁写、shell 仅放行可证明只读白名单命令且 macOS 叠加 OS 只读沙箱，`dev` 限工作区与 `writeSet`/命令审核）；`agy` 推理深度固定 `inherit`（档位见模型 slug）。禁经 `bash` 直启 `agy` CLI；权限与配置细节见 [agy.md](agy.md) 与 [environment.md](environment.md#模型与运行配置)。

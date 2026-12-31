@@ -2900,8 +2900,8 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     assert.equal(minimal.verdict, null)
     assert.deepEqual(Object.keys(minimal).sort(), [
       'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
-      'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
-      'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+      'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
+      'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
     ])
 
     const events = readFileSync(logPath, 'utf8').trim().split('\n').map(line => JSON.parse(line))
@@ -2910,8 +2910,8 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     const onDisk = events[0]
     assert.deepEqual(Object.keys(onDisk).sort(), [
       'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
-      'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
-      'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+      'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
+      'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
     ])
     const serialized = JSON.stringify(events)
     for (const sentinel of ['SENTINEL-RAW-ERROR', 'SENTINEL-PROMPT', 'SENTINEL-STACK', 'SENTINEL-UNKNOWN']) {
@@ -2924,8 +2924,8 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     assert.equal(ring.length, 3)
     assert.deepEqual(Object.keys(ring[0]).sort(), [
       'childId', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
-      'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId', 'status',
-      'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
+      'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
+      'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts', 'turnSeq', 'verdict',
     ])
     assert.equal(ring[0].durationMs, 12)
     assert.equal(ring[0].turnSeq, null)

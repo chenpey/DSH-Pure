@@ -93,10 +93,17 @@ test('invalid config with retired fields falls back to defaults on load; writes 
 
 test('delegate_review routes design/dev/standalone to three distinct profiles', () => {
   assert.deepEqual(resolveRoleForArgs('review', {}), { ok: true, role: 'standaloneReview' })
+  assert.deepEqual(resolveRoleForArgs('review', { specRef: '   ' }), { ok: true, role: 'standaloneReview' })
   assert.deepEqual(resolveRoleForArgs('review', { stage: 'standalone' }), { ok: true, role: 'standaloneReview' })
+  assert.deepEqual(resolveRoleForArgs('review', { stage: 'standalone', specRef: 'docs/design.md' }), { ok: true, role: 'standaloneReview' })
   assert.deepEqual(resolveRoleForArgs('review', { stage: 'design' }), { ok: true, role: 'designReview' })
+  assert.deepEqual(resolveRoleForArgs('review', { stage: 'design', specRef: 'docs/design.md' }), { ok: true, role: 'designReview' })
   assert.deepEqual(resolveRoleForArgs('review', { stage: 'dev' }), { ok: true, role: 'review' })
   assert.equal(resolveRoleForArgs('review', { stage: 'qa' }).ok, false)
+  const missingStage = resolveRoleForArgs('review', { specRef: 'docs/design.md' })
+  assert.equal(missingStage.ok, false)
+  assert.equal(missingStage.reasonClass, 'missing_stage_with_spec_ref')
+  assert.match(missingStage.reason, /stage: "design"/u)
 })
 
 test('subagent records carry no circuit-breaker fields', async () => {
