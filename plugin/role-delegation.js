@@ -362,6 +362,19 @@ export function createRoleDelegation(ctx, internals = {}) {
     return record.verdict ?? null
   }
 
+  // Late-bound: the DSH/agy providers are created before the todo manager, and
+  // this hook only fires once a terminal run record is persisted. Fire-and-
+  // forget so todo auto-complete can never delay or break settlement.
+  let todoManager = null
+  const onTerminalPersisted = ({ parentSessionId, status }) => {
+    if (status !== 'completed') return
+    if (typeof parentSessionId !== 'string' || parentSessionId.trim() === '') return
+    try {
+      const pending = todoManager?.autoCompleteSettled(parentSessionId)
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+    } catch { /* best-effort: todo auto-complete never breaks settlement */ }
+  }
+
   const dsh = createDshSubagentProvider({
     ctx,
     getStore,
@@ -412,6 +425,7 @@ export function createRoleDelegation(ctx, internals = {}) {
         })
       } catch {}
     },
+    onTerminalPersisted,
   })
   /**
    * Current concrete binding of a role for a follow-up round: config saved
@@ -441,10 +455,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     return agyBindings.find(binding => binding.model === hint.model) ?? agyBindings[0]
   }
 
-  const onAgySettled = ({ provider, model, status, errorCode }) => {
+  const onAgySettled = ({ parentSessionId, provider, model, status, errorCode }) => {
     const binding = { provider: provider ?? 'agy', model: model ?? '' }
     if (status === 'completed') {
       routeBreaker.recordSuccess(binding)
+      onTerminalPersisted({ parentSessionId, status })
       return
     }
     // User cancellations and non-routing failures (e.g. tool denials) must never
@@ -499,7 +514,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     onBeforeSettle: onAgyBeforeSettle,
   })
 
-  const todoManager = createTodoManager({
+  todoManager = createTodoManager({
     getStore,
     getActiveDshIds: () => new Set(getHandles().keys()),
     getStartingDshIds: () => dsh.getStartingChildIds(),

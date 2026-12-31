@@ -20,7 +20,7 @@
 
 ## 待决策闭环
 
-`agy` 终态载荷里的 `blockedQuestions`、`wait_agent` 文本里的 `[easydev_decision]`、以及 DSH 子代理回报的「需决策/停写待裁决」，三者同一口径：**未裁决即未收敛**，不得进入下一阶段、续聊推进或标 `done`。Host 已对未裁决与越界加硬门禁（G1/G2）：存在未裁决 `blockedQuestions` 的 todo 项标 `done` 返回 `UNRESOLVED_DECISIONS`，跨角色推进与下游 `dependsOn` 派发同样拦截（依赖未满足 `DEPENDENCY_NOT_SATISFIED`、上游存在未核销 `writeSetViolation` 返回 `WRITESET_VIOLATION`）；`[easydev_decision]` 仍只负责提示送达。任务自动完成只覆盖白名单角色（`scout`/`research`/`design`/`dev`）正常结算的 todo 项——`wait_agent` 收尾把 `in_progress` 且 `awaiting_review` 的项自动写 `done`；`review`（等待主代理综合验收）、待决策、失败分片与写集越界项一律不自动完成，G1/G2 门禁不变。
+`agy` 终态载荷里的 `blockedQuestions`、`wait_agent` 文本里的 `[easydev_decision]`、以及 DSH 子代理回报的「需决策/停写待裁决」，三者同一口径：**未裁决即未收敛**，不得进入下一阶段、续聊推进或标 `done`。Host 已对未裁决与越界加硬门禁（G1/G2）：存在未裁决 `blockedQuestions` 的 todo 项标 `done` 返回 `UNRESOLVED_DECISIONS`，跨角色推进与下游 `dependsOn` 派发同样拦截（依赖未满足 `DEPENDENCY_NOT_SATISFIED`、上游存在未核销 `writeSetViolation` 返回 `WRITESET_VIOLATION`）；`[easydev_decision]` 仍只负责提示送达。任务自动完成只覆盖白名单角色（`scout`/`research`/`design`/`dev`）正常结算的 todo 项——分片正常结算且终态落库即自动把 `in_progress` 且 `awaiting_review` 的项写 `done`（`wait_agent` 收尾仍幂等兜底）；`review`（等待主代理综合验收）、待决策、失败分片与写集越界项一律不自动完成，G1/G2 门禁不变。
 
 1. **收口检查**：每个终态结果先看有无待决策（`blockedQuestions` 非空即视为有）与写集越界（`writeSetViolation`）。任务 Dock 的「待决策」派生状态（按最近 `completed` 轮判定，后续 `running`/`failed`/`timed_out` 轮不掩盖）、`[easydev_todo] 待决策：<ids>` 与 `[easydev_todo] 写集越界：<ids>` 分桶同为该检查的运行时提示。
 2. **归属分流**：可逆、等于该项 `default`、不动契约/可见行为/成本量级 → 主代理自行裁决，并在 `send_message` 续聊原 run 时写明裁决与依据；其余（涉用户意图、方案取舍、契约/数据承诺、成本量级）→ 与当前进度同轮上呈用户，按 [选项式澄清](clarify.md#选项式澄清) 一次 ≤3 题、带 `[推荐]` 与安全「未答默认」。

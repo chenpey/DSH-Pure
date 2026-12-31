@@ -368,7 +368,7 @@ async function resolveReasoningEffortDegrade(easydevService, roleCfg) {
   }
 }
 
-export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, now = () => Date.now(), onRunSettled = null, onDevDispatch = null, onDevSettled = null, onDesignReviewSettled = null, onTurnSettled = null }) {
+export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDevService, presetId, now = () => Date.now(), onRunSettled = null, onDevDispatch = null, onDevSettled = null, onDesignReviewSettled = null, onTurnSettled = null, onTerminalPersisted = null }) {
   // Child session id -> parent session id, filled at dispatch time. Untracked
   // handles are reconciled against the store record on demand.
   const handleParents = new Map()
@@ -428,6 +428,20 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     }
     if (queue.length >= MAX_PENDING_RECOVERY_PER_SESSION) queue.shift()
     queue.push(notice)
+  }
+
+  /**
+   * Notify the caller that a terminal run record is persisted (`await
+   * updateSubagentStatus` already completed, including any `writeSetViolation`
+   * patch). Best-effort: sync throws and async rejections must never affect
+   * settlement or the caller's return value.
+   */
+  const notifyTerminalPersisted = ({ parentSessionId = null, childId, status }) => {
+    if (typeof onTerminalPersisted !== 'function') return
+    try {
+      const pending = onTerminalPersisted({ parentSessionId, childId, status })
+      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+    } catch { /* best-effort */ }
   }
 
   const clearPendingEmptyReplyNotice = childId => {
@@ -1112,6 +1126,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
                 ...(outcome.writeSetViolation ? { writeSetViolation: outcome.writeSetViolation } : {}),
                 ...(outcome.turnSeq ? { turnSeq: outcome.turnSeq } : {}),
               })
+              // Only after the terminal write is persisted can a read-time
+              // snapshot see `completed` / `writeSetViolation`.
+              notifyTerminalPersisted({ parentSessionId, childId: effectiveChildId, status: finalStatus })
             }
           } catch {} finally {
             getHandles().delete(effectiveChildId)
@@ -1140,6 +1157,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
                 ...(outcome.writeSetViolation ? { writeSetViolation: outcome.writeSetViolation } : {}),
                 ...(outcome.turnSeq ? { turnSeq: outcome.turnSeq } : {}),
               })
+              notifyTerminalPersisted({ parentSessionId, childId: effectiveChildId, status: 'failed' })
             }
           } catch {} finally {
             getHandles().delete(effectiveChildId)
@@ -1158,6 +1176,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       }
       try {
         await store.updateSubagentStatus(effectiveChildId, 'failed')
+        notifyTerminalPersisted({ parentSessionId, childId: effectiveChildId, status: 'failed' })
       } catch {} finally {
         getHandles().delete(effectiveChildId)
         handleParents.delete(effectiveChildId)
@@ -1424,6 +1443,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     try {
       const record = await getStore().getSubagent(childId)
       if (!record) return
+      const parentSessionId = typeof record.parentSessionId === 'string' && record.parentSessionId.length > 0
+        ? record.parentSessionId
+        : null
       const violation = outcome.writeSetViolation ?? null
       if (record.status === 'active') {
         await getStore().updateSubagentStatus(childId, finalStatus, {
@@ -1439,6 +1461,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         // attach this turn's violation without rewriting that status.
         await getStore().updateSubagentStatus(childId, record.status, { writeSetViolation: violation })
       }
+      // Terminal status + audit verdict are persisted now, so a read-time
+      // snapshot can project `completed` / `writeSetViolation`; a failed
+      // persistence never triggers the callback.
+      notifyTerminalPersisted({ parentSessionId, childId, status: finalStatus })
     } catch { /* best-effort */ }
   }
 

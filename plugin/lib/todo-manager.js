@@ -1113,10 +1113,11 @@ export function createTodoManager({
   /**
    * Auto-advance a `pending` todo item to `in_progress` when a delegated shard
    * referencing its `todoId` is successfully dispatched. Dispatch only ever
-   * advances `pending → in_progress`; normal settlement of a whitelisted
+   * advances `pending → in_progress`. Normal settlement of a whitelisted
    * non-review role (`AUTO_DONE_RUN_ROLES`) is auto-written to `done` by
-   * `autoCompleteSettled` at `wait_agent` wrap-up, while `review` stays
-   * `awaiting_review` for the main agent's explicit acceptance.
+   * `autoCompleteSettled` as soon as the terminal run record is persisted;
+   * `wait_agent` wrap-up still calls it as an idempotent fallback, while
+   * `review` stays `awaiting_review` for the main agent's explicit acceptance.
    */
   const markInProgressIfPending = async (sessionId, todoId) => {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return false
@@ -1138,15 +1139,37 @@ export function createTodoManager({
   }
 
   /**
+   * Shared auto-complete predicate for one `in_progress` item joined with its
+   * projected runs: it must project `displayState === 'awaiting_review'` (no
+   * active run, no unresolved `blockedQuestions`, latest run `completed`) and
+   * carry neither `hasFailedRuns` (an uncovered parallel shard failure) nor an
+   * unresolved `writeSetViolation` (`deriveDisplayState` ignores the latter),
+   * and its latest run role must be in `AUTO_DONE_RUN_ROLES`. Used by both the
+   * lock-free pre-check and the locked re-check so the two can never drift.
+   */
+  const isAutoCompleteCandidate = (item, runs) => {
+    if (item?.status !== 'in_progress') return false
+    const { displayState, hasFailedRuns } = deriveDisplayState(item, runs)
+    if (displayState !== 'awaiting_review' || hasFailedRuns) return false
+    if (getUnresolvedWriteSetViolationRuns(item, runs).length > 0) return false
+    const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+    return Boolean(latestRun)
+      && latestRun.status === 'completed'
+      && AUTO_DONE_RUN_ROLES.includes(latestRun.role)
+  }
+
+  /**
    * Batch-complete `in_progress` todo items whose latest settled run completed
    * under a whitelisted non-review role (`AUTO_DONE_RUN_ROLES`). A candidate
-   * must project `displayState === 'awaiting_review'` (no active run, no
-   * unresolved `blockedQuestions`, latest run `completed`) and carry neither
-   * `hasFailedRuns` (an uncovered parallel shard failure) nor
-   * `hasWriteSetViolation` (`deriveDisplayState` ignores the latter). Zero
-   * candidates writes nothing (version unchanged); a batch is persisted in a
-   * single mutate with `version + 1`, preserving every unrelated item field.
-   * Returns the todoIds actually written to `done`.
+   * must satisfy `isAutoCompleteCandidate`. The lock-free `getSnapshot` pass is
+   * only a cheap pre-check: inside the single `mutateTodoList` lock the
+   * candidates are re-evaluated against freshly read run records, because run
+   * reservations (`reserveSubagent` / `reserveAgyRun` / `onSubagentStart`) do
+   * not take the `todo-<sid>` lock and a newly dispatched shard on the same
+   * `todoId` must keep the item open. Zero candidates writes nothing (version
+   * unchanged); a batch is persisted in a single mutate with `version + 1`,
+   * preserving every unrelated item field. Returns the todoIds actually
+   * written to `done`.
    */
   const autoCompleteSettled = async (sessionId) => {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return []
@@ -1154,23 +1177,19 @@ export function createTodoManager({
     const snap = await getSnapshot(sid)
     const candidateIds = new Set()
     for (const item of (snap?.items ?? [])) {
-      if (item.status !== 'in_progress') continue
-      if (item.displayState !== 'awaiting_review') continue
-      if (item.hasFailedRuns || item.hasWriteSetViolation) continue
-      const runs = Array.isArray(item.runs) ? item.runs : []
-      const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
-      if (!latestRun || latestRun.status !== 'completed') continue
-      if (!AUTO_DONE_RUN_ROLES.includes(latestRun.role)) continue
+      if (!isAutoCompleteCandidate(item, Array.isArray(item.runs) ? item.runs : [])) continue
       candidateIds.add(item.id)
     }
     if (candidateIds.size === 0) return []
     const store = getStore()
-    const completed = await store.mutateTodoList(sid, existing => {
+    const completed = await store.mutateTodoList(sid, async existing => {
       if (!existing || !Array.isArray(existing.items)) return { write: false, result: [] }
+      const runsByTodoId = await readSessionRuns(sid)
       const ts = now()
       const doneIds = []
       const nextItems = existing.items.map(item => {
-        if (!candidateIds.has(item.id) || item.status !== 'in_progress') return item
+        if (!candidateIds.has(item.id)) return item
+        if (!isAutoCompleteCandidate(item, runsByTodoId.get(item.id) ?? [])) return item
         doneIds.push(item.id)
         return { ...item, status: 'done', updatedAt: ts }
       })

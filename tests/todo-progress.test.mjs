@@ -378,6 +378,15 @@ test('agy follow-up (handleAgyContinue) inherits todoId and joins both rounds on
 
   clients[0].finish('{"summary":"v1","recommendation":"ok"}')
   await delegation.handleAgyWait(agent, { runId: r1.value.runId })
+  const afterR1 = await waitUntil(async () => {
+    const item = (await delegation.getTodoSnapshot(agent.id)).items[0]
+    return item.status === 'done' ? item : null
+  }, 'r1 auto-done at agy settlement')
+  assert.equal(afterR1.displayState, 'done', 'whitelisted design settlement auto-completes the todo')
+
+  // Reopen the item so round 2 can be observed running and joined onto it.
+  const reopened = await delegation.handleTodo(agent, { op: 'update', id: 't1', status: 'in_progress' })
+  assert.equal(reopened.isError, false, JSON.stringify(reopened.error ?? {}))
 
   // Advance the clock so round 2's createdAt is strictly newer than round 1's;
   // otherwise the read-time join tie-breaks by random runId and `runs[1]` is flaky.
@@ -395,9 +404,12 @@ test('agy follow-up (handleAgyContinue) inherits todoId and joins both rounds on
   clients[1].finish('{"summary":"v2","recommendation":"ship"}')
   await delegation.handleAgyWait(agent, { runId: r2.value.runId })
 
-  const snapDone = await delegation.getTodoSnapshot(agent.id)
-  assert.equal(snapDone.items[0].displayState, 'awaiting_review')
-  assert.equal(snapDone.items[0].activeRunCount, 0)
+  const snapDone = await waitUntil(async () => {
+    const item = (await delegation.getTodoSnapshot(agent.id)).items[0]
+    return item.status === 'done' ? item : null
+  }, 'r2 auto-done at agy settlement')
+  assert.equal(snapDone.displayState, 'done')
+  assert.equal(snapDone.activeRunCount, 0)
 })
 
 test('settings-rpc todo/get enforces owner auth, validates sessionId, handles missing feed, and redacts secrets', async t => {
@@ -1107,7 +1119,8 @@ test('DSH subagent cold-resume clears stale stopReason/errorCode in store and to
   assert.equal(Object.hasOwn(activeRec, 'stopReason'), false)
   assert.equal(Object.hasOwn(activeRec, 'errorCode'), false)
 
-  // Cold-resume completes via subagent/end -> completed has no residual errorCode and moves to awaiting_review.
+  // Cold-resume completes via subagent/end -> completed has no residual errorCode
+  // and the whitelisted dev settlement auto-completes the todo.
   clock += 1_000
   await delegation.onSubagentEnd({ childId: 'dev-cold-1', stopReason: 'completed' })
   const doneRec = await store.getSubagent('dev-cold-1')
@@ -1115,9 +1128,11 @@ test('DSH subagent cold-resume clears stale stopReason/errorCode in store and to
   assert.equal(Object.hasOwn(doneRec, 'stopReason'), false)
   assert.equal(Object.hasOwn(doneRec, 'errorCode'), false)
 
-  const doneSnap = await delegation.getTodoSnapshot(agent.id)
-  const doneItem = doneSnap.items.find(i => i.id === 't1')
-  assert.equal(doneItem.displayState, 'awaiting_review')
+  const doneItem = await waitUntil(async () => {
+    const item = (await delegation.getTodoSnapshot(agent.id)).items.find(i => i.id === 't1')
+    return item.status === 'done' ? item : null
+  }, 't1 auto-done after cold-resume completion')
+  assert.equal(doneItem.displayState, 'done')
   assert.equal(doneItem.hasFailedRuns, false)
   assert.equal(doneItem.runs[0].status, 'completed')
   assert.equal(Object.hasOwn(doneItem.runs[0], 'errorCode'), false, 'completed run must not project any errorCode')
@@ -1137,7 +1152,7 @@ test('DSH subagent cold-resume clears stale stopReason/errorCode in store and to
   assert.equal(fallbackRun.errorCode, 'error', 'projection must fall back to stopReason when errorCode is absent')
 })
 
-test('DSH empty-reply recovery survives restart: failureKind persists for list_agents, cold resume keeps count, completed clears count and projects awaiting_review', async () => {
+test('DSH empty-reply recovery survives restart: failureKind persists for list_agents, cold resume keeps count, completed clears count and auto-completes the todo', async () => {
   const { createUnifiedControlMiddleware } = await import('../plugin/lib/unified-control.js')
   const storage = createMemoryStorage()
   const resolvers = new Map()
@@ -1196,14 +1211,16 @@ test('DSH empty-reply recovery survives restart: failureKind persists for list_a
   assert.equal(activeItem.runs[0].status, 'running')
   assert.equal(Object.hasOwn(activeItem.runs[0], 'errorCode'), false)
 
-  // Completion clears the counter and projects awaiting_review.
+  // Completion clears the counter and the whitelisted dev settlement auto-completes the todo.
   await second.delegation.onSubagentEnd({ childId: dispatched.value.childId, stopReason: 'completed' })
   const doneRec = await second.store.getSubagent(dispatched.value.childId)
   assert.equal(doneRec.status, 'completed')
   assert.equal(Object.hasOwn(doneRec, 'emptyReplyRecoveries'), false)
-  const doneSnap = await second.delegation.getTodoSnapshot(agent.id)
-  const doneItem = doneSnap.items.find(i => i.id === 't1')
-  assert.equal(doneItem.displayState, 'awaiting_review')
+  const doneItem = await waitUntil(async () => {
+    const item = (await second.delegation.getTodoSnapshot(agent.id)).items.find(i => i.id === 't1')
+    return item.status === 'done' ? item : null
+  }, 't1 auto-done after recovered completion')
+  assert.equal(doneItem.displayState, 'done')
   assert.equal(doneItem.hasFailedRuns, false)
 
   // A later non-empty-reply failure must not inherit a stale failureKind.
@@ -1908,4 +1925,51 @@ test('autoCompleteSettled batch-completes whitelisted-role settled todos once an
   assert.deepEqual(await delegation.autoCompleteSettledTodos('   '), [])
   assert.deepEqual(await delegation.autoCompleteSettledTodos(null), [])
   assert.equal(todoWrites, 0)
+})
+
+test('autoCompleteSettled re-checks candidates under the todo lock so a shard dispatched after the snapshot keeps the item in_progress', async () => {
+  // 1. Race: the lock-free snapshot sees a settled dev shard (awaiting_review)
+  //    but a new same-todoId shard is reserved before the mutate runs.
+  const { delegation, store } = makeHarness()
+  const agent = makeAgent('sess-auto-complete-race')
+  await delegation.handleTodo(agent, { op: 'init', items: [{ title: '锁内重查竞态', status: 'in_progress' }] })
+  await store.reserveSubagent({ childId: 'race-settled', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't1' })
+  await store.updateSubagentStatus('race-settled', 'completed')
+  const before = await delegation.getTodoSnapshot(agent.id)
+  assert.equal(before.items[0].displayState, 'awaiting_review')
+
+  const originalMutate = store.mutateTodoList.bind(store)
+  let injected = 0
+  store.mutateTodoList = async (sessionId, mutator) => {
+    if (sessionId === agent.id && injected === 0) {
+      injected += 1
+      // A new shard on the same todoId reserved without the todo lock while the
+      // item is still `in_progress`: the locked re-check must see it running.
+      await store.reserveSubagent({ childId: 'race-new', parentSessionId: agent.id, role: 'dev', allowedTools: ['read'], todoId: 't1' })
+      store.activeHandles.set('race-new', { childId: 'race-new', dispose: async () => {} })
+    }
+    return originalMutate(sessionId, mutator)
+  }
+  const versionBefore = (await store.getTodoList(agent.id)).version
+  const completed = await delegation.autoCompleteSettledTodos(agent.id)
+  assert.deepEqual(completed, [], 'a shard reserved between snapshot and persist must block auto-done')
+  assert.equal(injected, 1, 'the locked re-check runs inside the single mutateTodoList call')
+  const afterRace = await delegation.getTodoSnapshot(agent.id)
+  assert.equal(afterRace.items[0].status, 'in_progress')
+  assert.equal(afterRace.items[0].displayState, 'running')
+  assert.equal((await store.getTodoList(agent.id)).version, versionBefore, 'no candidate under the lock must write nothing')
+  store.activeHandles.delete('race-new')
+
+  // 2. Control: without the interleaved dispatch the same settled state still auto-completes.
+  const control = makeHarness()
+  const controlAgent = makeAgent('sess-auto-complete-control')
+  await control.delegation.handleTodo(controlAgent, { op: 'init', items: [{ title: '无竞态对照', status: 'in_progress' }] })
+  await control.store.reserveSubagent({ childId: 'control-settled', parentSessionId: controlAgent.id, role: 'dev', allowedTools: ['read'], todoId: 't1' })
+  await control.store.updateSubagentStatus('control-settled', 'completed')
+  const controlBefore = (await control.store.getTodoList(controlAgent.id)).version
+  assert.deepEqual(await control.delegation.autoCompleteSettledTodos(controlAgent.id), ['t1'])
+  const controlSnap = await control.delegation.getTodoSnapshot(controlAgent.id)
+  assert.equal(controlSnap.items[0].status, 'done')
+  assert.equal(controlSnap.items[0].displayState, 'done')
+  assert.equal((await control.store.getTodoList(controlAgent.id)).version, controlBefore + 1)
 })

@@ -547,6 +547,7 @@ export function createAgyProvider(options = {}) {
         try {
           onRunSettled({
             runId: handle.runId,
+            parentSessionId: handle.parentSessionId,
             role: handle.role,
             provider: 'agy',
             model: handle.model,

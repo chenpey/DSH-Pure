@@ -4472,7 +4472,7 @@ test('P2-1: agy specRef boundary rejects with INVALID_ARGS before reviewDiff cap
   }
 })
 
-test('createUnifiedControlContentMiddleware auto-completes whitelisted-role settled todos before the todoReminder while review items stay awaiting and timedOut/isError never auto-complete', async t => {
+test('createUnifiedControlContentMiddleware keeps wait_agent auto-complete as an idempotent fallback before the todoReminder while settlement already completes whitelisted items, review stays awaiting and timedOut/isError never auto-complete', async t => {
   const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const { agyClientFactory, clients } = makeAgyClientFactory()
   const resolvers = new Map()
@@ -4498,6 +4498,7 @@ test('createUnifiedControlContentMiddleware auto-completes whitelisted-role sett
   const middleware = createUnifiedControlMiddleware({ delegation })
   const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
   const parent = { id: 'sess-wait-reminder', session: { id: 'sess-wait-reminder', header: { cwd: process.cwd() }, events: [] } }
+  const itemOf = async id => (await delegation.getTodoSnapshot(parent.id)).items.find(i => i.id === id)
 
   await delegation.handleTodo(parent, {
     op: 'init',
@@ -4518,26 +4519,19 @@ test('createUnifiedControlContentMiddleware auto-completes whitelisted-role sett
   const timeoutDecision = await contentMiddleware(dshExec, dshTimeoutResult, async () => ({ kind: 'accept' }))
   assert.deepEqual(timeoutDecision, { kind: 'accept' })
 
-  // 3. agy wait_agent (settled design run): `design` is whitelisted, so the item
-  //    is auto-completed to `done` before the reminder and drops out of it.
+  // 3. agy design settlement auto-completes t1 as soon as the terminal record
+  //    is persisted; wait_agent is only an idempotent fallback and writes nothing.
   const started = await delegation.dispatchRole(parent, 'design', { prompt: 'Design with todo', todoId: 't1' })
-  assert.equal(started.isError, false)
+  assert.equal(started.isError, false, JSON.stringify(started.error ?? {}))
+  const versionBeforeSettle = (await store.getTodoList(parent.id)).version
   clients[0].finish(JSON.stringify({ summary: 'ok', recommendation: 'go' }))
-  // Wait deterministically for the fake agy run to settle and project as completed.
-  const settleDeadline = Date.now() + 1000
-  let projectedRun = null
-  for (;;) {
-    const snap = await delegation.getTodoSnapshot(parent.id)
-    const item = snap.items.find(i => i.id === 't1')
-    projectedRun = (item?.runs ?? []).find(r => r.id === started.value.runId) ?? null
-    if (projectedRun?.status === 'completed') break
-    if (Date.now() > settleDeadline) {
-      throw new Error(`agy run did not project as completed within 1000ms: ${JSON.stringify(projectedRun)}`)
-    }
-    await new Promise(r => setTimeout(r, 5))
-  }
-  assert.equal((await delegation.getTodoSnapshot(parent.id)).items.find(i => i.id === 't1').displayState, 'awaiting_review')
-  const versionBeforeAgy = (await store.getTodoList(parent.id)).version
+  const settledT1 = await waitUntil(async () => {
+    const item = await itemOf('t1')
+    return item.status === 'done' ? item : null
+  }, 't1 auto-done at agy design settlement')
+  assert.equal(settledT1.displayState, 'done')
+  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeSettle + 1, 'settlement auto-complete bumps the todo version exactly once')
+  const versionAfterSettle = (await store.getTodoList(parent.id)).version
   const agyExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
   const agyRes = await middleware(agyExec, async () => ({ isError: false, value: { timedOut: true } }))
   const agyDecision = await contentMiddleware(agyExec, agyRes, async () => ({ kind: 'accept' }))
@@ -4547,14 +4541,16 @@ test('createUnifiedControlContentMiddleware auto-completes whitelisted-role sett
   const afterAgy = await delegation.getTodoSnapshot(parent.id)
   assert.equal(afterAgy.items.find(i => i.id === 't1').status, 'done')
   assert.equal(afterAgy.items.find(i => i.id === 't1').displayState, 'done')
-  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeAgy + 1, 'wait_agent auto-complete bumps the todo version exactly once')
+  assert.equal((await store.getTodoList(parent.id)).version, versionAfterSettle, 'wait_agent fallback must not rewrite an already auto-completed todo')
 
-  // 4. Add a `review` completed item (t2) and a settled DSH `dev` item (t3).
+  // 4. Add a `review` completed item (t2), a settled DSH `dev` item (t3) and a
+  //    store-settled whitelisted item (t4) that only wait_agent can pick up.
   await delegation.handleTodo(parent, {
     op: 'add',
     items: [
       { title: '待验收审查项', status: 'in_progress' }, // t2
       { title: '待同步开发项', status: 'pending' }, // t3
+      { title: 'wait_agent 兜底项', status: 'in_progress' }, // t4
     ],
   })
   await store.reserveAgyRun({ runId: 'agy-review-t2', parentSessionId: parent.id, role: 'review', model: 'm', todoId: 't2', createdAt: 1_000_100 })
@@ -4562,10 +4558,17 @@ test('createUnifiedControlContentMiddleware auto-completes whitelisted-role sett
   const dshRun = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev with todo', name: 'dev-wait', todoId: 't3' })
   assert.equal(dshRun.isError, false, JSON.stringify(dshRun.error ?? {}))
   resolvers.get(dshRun.value.childId)({ stopReason: 'completed' })
-  await waitForSubagent(store, dshRun.value.childId, rec => rec?.status === 'completed')
+  await waitUntil(async () => {
+    const item = await itemOf('t3')
+    return item.status === 'done' ? item : null
+  }, 't3 auto-done at DSH dev settlement')
+  // Seed t4 after t3 settled so the settlement callback cannot batch-complete it.
+  await store.reserveSubagent({ childId: 'dev-settled-t4', parentSessionId: parent.id, role: 'dev', allowedTools: ['read'], todoId: 't4' })
+  await store.updateSubagentStatus('dev-settled-t4', 'completed')
   const beforeGated = await delegation.getTodoSnapshot(parent.id)
   assert.equal(beforeGated.items.find(i => i.id === 't2').displayState, 'awaiting_review')
-  assert.equal(beforeGated.items.find(i => i.id === 't3').displayState, 'awaiting_review')
+  assert.equal(beforeGated.items.find(i => i.id === 't3').displayState, 'done')
+  assert.equal(beforeGated.items.find(i => i.id === 't4').displayState, 'awaiting_review')
 
   // 5. isError:true and timedOut:true wait_agent never auto-complete or remind.
   const versionBeforeGated = (await store.getTodoList(parent.id)).version
@@ -4573,20 +4576,23 @@ test('createUnifiedControlContentMiddleware auto-completes whitelisted-role sett
   assert.deepEqual(await contentMiddleware(dshExec, errorResult, async () => ({ kind: 'accept' })), { kind: 'accept' })
   assert.deepEqual(await contentMiddleware(dshExec, dshTimeoutResult, async () => ({ kind: 'accept' })), { kind: 'accept' })
   const gatedSnap = await delegation.getTodoSnapshot(parent.id)
-  assert.equal(gatedSnap.items.find(i => i.id === 't3').status, 'in_progress', 'isError/timedOut must not auto-complete')
-  assert.equal(gatedSnap.items.find(i => i.id === 't3').displayState, 'awaiting_review')
+  assert.equal(gatedSnap.items.find(i => i.id === 't4').status, 'in_progress', 'isError/timedOut must not auto-complete')
+  assert.equal(gatedSnap.items.find(i => i.id === 't4').displayState, 'awaiting_review')
   assert.equal((await store.getTodoList(parent.id)).version, versionBeforeGated, 'gated wait_agent must not write the todo list')
 
-  // 6. DSH wait_agent (timedOut: false): the whitelisted dev item auto-completes
-  //    while the completed review item stays awaiting_review in the reminder.
+  // 6. DSH wait_agent (timedOut: false): the wait_agent fallback auto-completes
+  //    the store-settled t4 while the completed review item stays awaiting_review.
   const autoDoneDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
   assert.equal(autoDoneDecision.kind, 'accept')
   assert.equal(autoDoneDecision.content.length, 2)
-  assert.match(autoDoneDecision.content[1].text, /^\[easydev_todo\] 尚有 1\/3 项未关闭（待验收：t2）/u)
+  assert.match(autoDoneDecision.content[1].text, /^\[easydev_todo\] 尚有 1\/4 项未关闭（待验收：t2）/u)
   assert.equal(autoDoneDecision.content[1].text.includes('t3'), false, 'auto-completed DSH dev item must not be listed')
+  assert.equal(autoDoneDecision.content[1].text.includes('t4'), false, 'wait_agent fallback auto-completed t4 must not be listed')
   const afterDsh = await delegation.getTodoSnapshot(parent.id)
   assert.equal(afterDsh.items.find(i => i.id === 't3').status, 'done')
   assert.equal(afterDsh.items.find(i => i.id === 't3').displayState, 'done')
+  assert.equal(afterDsh.items.find(i => i.id === 't4').status, 'done')
+  assert.equal(afterDsh.items.find(i => i.id === 't4').displayState, 'done')
   assert.equal(afterDsh.items.find(i => i.id === 't2').status, 'in_progress')
   assert.equal(afterDsh.items.find(i => i.id === 't2').displayState, 'awaiting_review')
   assert.equal((await store.getTodoList(parent.id)).version, versionBeforeGated + 1)
@@ -7915,4 +7921,204 @@ test('DSH settlement telemetry: tools/execute hops count into toolCallCount, deg
   assert.equal(ev.runner, 'dsh_subagent')
   assert.equal(ev.provider, 'magpie')
   assert.equal(ev.model, 'opendesign/kimi-k3.2-flash-eco')
+})
+
+test('分片结算落库即自动完成白名单 todo（DSH activation.result / 真实 subagent/end 与 agy design/dev，均不调用 wait_agent）', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-auto-done-'))
+  t.after(() => rmSync(wsDir, { recursive: true, force: true }))
+  const dsh = makeDeferredSubagents()
+  const agy = makeAgyCollector()
+  const config = normalizeEasyDevConfig({
+    roles: {
+      dev: { provider: 'p', model: 'm' },
+      review: { provider: 'p', model: 'm' },
+      design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+    },
+  })
+  const { delegation, store } = makeHarness({ subagents: dsh.subagents, agyClientFactory: agy.agyClientFactory, config })
+  t.after(() => delegation.abortAgyRuns())
+  const parent = makeDelegationAgent('sess-settle-auto-done', wsDir)
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [
+      { title: 'DSH activation.result 结算', status: 'pending' }, // t1
+      { title: 'DSH subagent/end 结算', status: 'pending' }, // t2
+      { title: 'agy design 结算', status: 'pending' }, // t3
+      { title: 'review 保持待验收', status: 'pending' }, // t4
+    ],
+  })
+  const itemOf = async id => (await delegation.getTodoSnapshot(parent.id)).items.find(i => i.id === id)
+
+  // 1. DSH activation.result resolve path auto-completes without wait_agent.
+  const dsh1 = await delegation.dispatchRole(parent, 'dev', { prompt: 'shard ar', name: 'dev-ar', writeSet: ['src/ar.js'], todoId: 't1' })
+  assert.equal(dsh1.isError, false, JSON.stringify(dsh1.error ?? {}))
+  dsh.resolvers.get(dsh1.value.childId)({ stopReason: 'completed' })
+  const t1 = await waitUntil(async () => {
+    const item = await itemOf('t1')
+    return item.status === 'done' ? item : null
+  }, 't1 auto-done after activation.result')
+  assert.equal(t1.displayState, 'done')
+  const versionAfterT1 = (await store.getTodoList(parent.id)).version
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal((await store.getTodoList(parent.id)).version, versionAfterT1, 'auto-done must write the todo list exactly once')
+
+  // 2. DSH real host subagent/end payload (`id`, no `childId`) auto-completes too.
+  const dsh2 = await delegation.dispatchRole(parent, 'dev', { prompt: 'shard end', name: 'dev-end', writeSet: ['src/end.js'], todoId: 't2' })
+  assert.equal(dsh2.isError, false, JSON.stringify(dsh2.error ?? {}))
+  const endPayload = {
+    id: dsh2.value.childId,
+    runId: '3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d',
+    provider: 'spawn',
+    parentSessionId: parent.id,
+    local: true,
+    stopReason: 'completed',
+    lastAssistantMessage: [],
+  }
+  assert.equal(Object.hasOwn(endPayload, 'childId'), false, 'real host subagent/end payload has no childId key')
+  await delegation.onSubagentEnd(endPayload)
+  const t2 = await waitUntil(async () => {
+    const item = await itemOf('t2')
+    return item.status === 'done' ? item : null
+  }, 't2 auto-done after subagent/end')
+  assert.equal(t2.displayState, 'done')
+  const versionAfterT2 = (await store.getTodoList(parent.id)).version
+  dsh.resolvers.get(dsh2.value.childId)({ stopReason: 'completed' })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal((await store.getTodoList(parent.id)).version, versionAfterT2, 'late activation.result must not rewrite the todo list')
+
+  // 3. agy design settlement auto-completes as soon as the terminal record is published.
+  const agyDesign = await delegation.dispatchRole(parent, 'design', { prompt: 'agy design', todoId: 't3' })
+  assert.equal(agyDesign.isError, false, JSON.stringify(agyDesign.error ?? {}))
+  agy.clients[0].finish(JSON.stringify({ summary: 'ok', recommendation: 'go' }))
+  const t3 = await waitUntil(async () => {
+    const item = await itemOf('t3')
+    return item.status === 'done' ? item : null
+  }, 't3 auto-done after agy design settlement')
+  assert.equal(t3.displayState, 'done')
+
+  // 4. review never auto-completes: still awaiting_review after settlement.
+  const review = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't4' })
+  assert.equal(review.isError, false, JSON.stringify(review.error ?? {}))
+  dsh.resolvers.get(review.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, review.value.childId, rec => rec?.status === 'completed')
+  await new Promise(r => setTimeout(r, 30))
+  const t4 = await itemOf('t4')
+  assert.equal(t4.status, 'in_progress', 'review must stay open for explicit acceptance')
+  assert.equal(t4.displayState, 'awaiting_review')
+
+  // 5. agy dev settlement auto-completes on its own harness (dev routed to agy).
+  const agyDevCollector = makeAgyCollector()
+  const agyDevHarness = makeHarness({
+    agyClientFactory: agyDevCollector.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { dev: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => agyDevHarness.delegation.abortAgyRuns())
+  const agyDevParent = makeDelegationAgent('sess-settle-auto-done-agy-dev', wsDir)
+  await agyDevHarness.delegation.handleTodo(agyDevParent, { op: 'init', items: [{ title: 'agy dev 结算', status: 'pending' }] })
+  const agyDev = await agyDevHarness.delegation.dispatchRole(agyDevParent, 'dev', { prompt: 'agy dev', writeSet: ['src/agy.js'], todoId: 't1' })
+  assert.equal(agyDev.isError, false, JSON.stringify(agyDev.error ?? {}))
+  agyDevCollector.clients[0].finish('work done')
+  const agyDevItem = await waitUntil(async () => {
+    const item = (await agyDevHarness.delegation.getTodoSnapshot(agyDevParent.id)).items.find(i => i.id === 't1')
+    return item.status === 'done' ? item : null
+  }, 'agy dev item auto-done')
+  assert.equal(agyDevItem.displayState, 'done')
+})
+
+test('结算自动 done 不放宽门禁：blockedQuestions、writeSetViolation、并行分片与失败分片均不自动完成', async t => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-auto-done-negative-'))
+  t.after(() => rmSync(wsDir, { recursive: true, force: true }))
+  const dsh = makeDeferredSubagents()
+  const agy = makeAgyCollector()
+  const { delegation, store } = makeHarness({
+    subagents: dsh.subagents,
+    agyClientFactory: agy.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        design: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+      },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const parent = makeDelegationAgent('sess-auto-done-negative', wsDir)
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [
+      { title: 'agy design 未裁决', status: 'pending' }, // t1
+      { title: '并行 dev 分片', status: 'pending' }, // t2
+      { title: '失败 dev 分片', status: 'pending' }, // t3
+    ],
+  })
+  const itemOf = async id => (await delegation.getTodoSnapshot(parent.id)).items.find(i => i.id === id)
+
+  // 1. agy design completed with blockedQuestions stays needs_decision, never auto-done.
+  const designRun = await delegation.dispatchRole(parent, 'design', { prompt: 'design with question', todoId: 't1' })
+  assert.equal(designRun.isError, false, JSON.stringify(designRun.error ?? {}))
+  agy.clients[0].finish(JSON.stringify({ summary: 'v1', recommendation: 'ok', blockedQuestions: [{ question: '选 A 还是 B？' }] }))
+  await waitUntil(async () => (await itemOf('t1')).runs.find(r => r.id === designRun.value.runId)?.status === 'completed', 'agy design run completed')
+  await new Promise(r => setTimeout(r, 30))
+  const t1 = await itemOf('t1')
+  assert.equal(t1.status, 'in_progress')
+  assert.equal(t1.displayState, 'needs_decision')
+
+  // 2. Parallel dev shards sharing todoId: first completion must not auto-done while the sibling is running.
+  const shardA = await delegation.dispatchRole(parent, 'dev', { prompt: 'shard A', name: 'dev-a', writeSet: ['src/a.js'], todoId: 't2' })
+  const shardB = await delegation.dispatchRole(parent, 'dev', { prompt: 'shard B', name: 'dev-b', writeSet: ['src/b.js'], todoId: 't2' })
+  assert.equal(shardA.isError, false, JSON.stringify(shardA.error ?? {}))
+  assert.equal(shardB.isError, false, JSON.stringify(shardB.error ?? {}))
+  const versionBeforeShardA = (await store.getTodoList(parent.id)).version
+  dsh.resolvers.get(shardA.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, shardA.value.childId, rec => rec?.status === 'completed')
+  await new Promise(r => setTimeout(r, 40))
+  const t2AfterFirst = await itemOf('t2')
+  assert.equal(t2AfterFirst.status, 'in_progress', 'an in-flight sibling shard must keep the todo open')
+  assert.equal(t2AfterFirst.displayState, 'running')
+  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeShardA, 'no candidate must write nothing')
+  dsh.resolvers.get(shardB.value.childId)({ stopReason: 'completed' })
+  const t2Done = await waitUntil(async () => {
+    const item = await itemOf('t2')
+    return item.status === 'done' ? item : null
+  }, 't2 auto-done after the last sibling settles')
+  assert.equal(t2Done.displayState, 'done')
+
+  // 3. Failed dev shard never auto-completes.
+  const failedShard = await delegation.dispatchRole(parent, 'dev', { prompt: 'shard fail', name: 'dev-fail', writeSet: ['src/fail.js'], todoId: 't3' })
+  assert.equal(failedShard.isError, false, JSON.stringify(failedShard.error ?? {}))
+  const versionBeforeFail = (await store.getTodoList(parent.id)).version
+  dsh.resolvers.get(failedShard.value.childId)({ stopReason: 'error' })
+  await waitForSubagent(store, failedShard.value.childId, rec => rec?.status === 'failed')
+  await new Promise(r => setTimeout(r, 30))
+  const t3 = await itemOf('t3')
+  assert.equal(t3.status, 'in_progress')
+  assert.equal(t3.displayState, 'shard_failed')
+  assert.equal((await store.getTodoList(parent.id)).version, versionBeforeFail, 'a failed shard must not write the todo list')
+
+  // 4. dev writeSetViolation: persisted terminal state carries the violation before the callback runs, so it stays open.
+  const repo = createTempGitRepo('easydev-auto-done-violation-', { 'src/allowed/ok.js': 'export const ok = 1\n' })
+  t.after(() => rmSync(repo.dir, { recursive: true, force: true }))
+  const vDsh = makeDeferredSubagents()
+  const violationHarness = makeHarness({ subagents: vDsh.subagents })
+  const vParent = makeDelegationAgent('sess-auto-done-violation', repo.dir)
+  await violationHarness.delegation.handleTodo(vParent, { op: 'init', items: [{ title: 'dev 写集越界', status: 'pending' }] })
+  const vRun = await violationHarness.delegation.dispatchRole(vParent, 'dev', {
+    prompt: 'write outside writeSet',
+    name: 'dev-violation',
+    writeSet: ['src/allowed'],
+    todoId: 't1',
+  })
+  assert.equal(vRun.isError, false, JSON.stringify(vRun.error ?? {}))
+  const versionBeforeViolation = (await violationHarness.store.getTodoList(vParent.id)).version
+  writeFileSync(join(repo.dir, 'src/forbidden.js'), 'export const forbidden = 1\n')
+  vDsh.resolvers.get(vRun.value.childId)({ stopReason: 'completed' })
+  const vRecord = await waitForSubagent(violationHarness.store, vRun.value.childId, rec => rec?.status === 'completed' && Boolean(rec?.writeSetViolation))
+  assert.equal(vRecord.status, 'completed')
+  await new Promise(r => setTimeout(r, 40))
+  const vItem = (await violationHarness.delegation.getTodoSnapshot(vParent.id)).items.find(i => i.id === 't1')
+  assert.equal(vItem.status, 'in_progress', 'a writeSetViolation run must never auto-complete the todo')
+  assert.equal(vItem.displayState, 'awaiting_review')
+  assert.equal(vItem.hasWriteSetViolation, true)
+  assert.equal((await violationHarness.store.getTodoList(vParent.id)).version, versionBeforeViolation, 'violation must not write the todo list')
 })
