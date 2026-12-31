@@ -2233,18 +2233,7 @@ window.__ModuleLoader__.load({
           onRenameRoute: renameRoute,
           onChange: updateModels
         }
-      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react5.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景自动压缩阈值"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按模型（provider/model）推荐并可直接修改")), /* @__PURE__ */ import_react5.default.createElement(
-        CompactionSection,
-        {
-          scope: "core",
-          rows: coreCompactionRows.filter((row) => row.editable),
-          readOnlyRows: coreCompactionRows.filter((row) => !row.editable),
-          numericDrafts,
-          numericInvalid,
-          onDraftChange: updateCompactionDraft,
-          onResetRecommended: resetCompactionOverride
-        }
-      ), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react5.default.createElement(
+      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react5.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react5.default.createElement(
         CompactionSection,
         {
           scope: "aux",
@@ -2253,6 +2242,17 @@ window.__ModuleLoader__.load({
           sharedRows: sharedCompactionRows,
           sharedOverrideCount: sharedCompactionOverrideCount,
           allAgy: auxAllAgy,
+          numericDrafts,
+          numericInvalid,
+          onDraftChange: updateCompactionDraft,
+          onResetRecommended: resetCompactionOverride
+        }
+      ), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景自动压缩阈值"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按模型（provider/model）推荐并可直接修改")), /* @__PURE__ */ import_react5.default.createElement(
+        CompactionSection,
+        {
+          scope: "core",
+          rows: coreCompactionRows.filter((row) => row.editable),
+          readOnlyRows: coreCompactionRows.filter((row) => !row.editable),
           numericDrafts,
           numericInvalid,
           onDraftChange: updateCompactionDraft,

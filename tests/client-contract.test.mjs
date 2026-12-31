@@ -495,6 +495,15 @@ test('settings page orders workflow budget → model routing → core scenarios 
   assert.ok(routingIdx < coreIdx, 'model routing must come before the core scenarios')
   assert.ok(coreIdx < auxIdx, 'core scenarios must come before the aux roles')
   assert.ok(auxIdx < footnoteIdx, 'the footnote stays last')
+  // The 核心场景自动压缩阈值 table now sits below the 辅助角色 module: aux roles
+  // and their table come first, then the core compaction table.
+  const coreCompactionTitleIdx = body.indexOf('核心场景自动压缩阈值')
+  const auxScopeIdx = body.indexOf('scope="aux"')
+  const coreScopeIdx = body.indexOf('scope="core"')
+  assert.ok(coreCompactionTitleIdx > auxIdx, 'the core compaction table heading must come after the aux roles')
+  assert.ok(auxScopeIdx >= 0 && coreScopeIdx >= 0)
+  assert.ok(auxScopeIdx < coreScopeIdx, 'the aux compaction table must come before the core compaction table')
+  assert.ok(coreCompactionTitleIdx < coreScopeIdx, 'the core compaction heading precedes its own table')
 })
 
 test('hidden non-agy timeout drafts no longer lock Save', () => {

@@ -114,6 +114,32 @@ test('settings page: per-model compaction thresholds recommend from the window, 
       assert.equal(await shared.evaluate(el => el.open), false, 'the shared block starts collapsed')
       assert.ok((await shared.locator('summary').innerText()).includes('共 3 个，已自定义 0 个'))
 
+      // Vertical order: 核心场景 cards → 辅助角色 (with its table) → 核心场景自动压缩阈值.
+      const layout = await page.evaluate(() => {
+        const top = selector => {
+          const el = document.querySelector(selector)
+          return el ? Math.round(el.getBoundingClientRect().top + window.scrollY) : null
+        }
+        const titleTop = text => {
+          const el = [...document.querySelectorAll('.easydev-section-title')].find(node => node.textContent === text)
+          return el ? Math.round(el.getBoundingClientRect().top + window.scrollY) : null
+        }
+        return {
+          design: top('[data-scenario="design"]'),
+          auxTitle: titleTop('辅助角色'),
+          auxTable: top('[data-compaction-scope="aux"]'),
+          coreTitle: titleTop('核心场景自动压缩阈值'),
+          coreTable: top('[data-compaction-scope="core"]'),
+        }
+      })
+      for (const [key, value] of Object.entries(layout)) {
+        assert.ok(typeof value === 'number', `layout probe must find ${key}`)
+      }
+      assert.ok(layout.design < layout.auxTitle, '辅助角色 must come after the 核心场景 cards')
+      assert.ok(layout.auxTitle < layout.auxTable, 'the aux table sits inside the 辅助角色 module')
+      assert.ok(layout.auxTable < layout.coreTitle, '核心场景自动压缩阈值 must come after the 辅助角色 module')
+      assert.ok(layout.coreTitle < layout.coreTable, 'the core table follows its heading')
+
       // RoleCard read-only readout at the card bottom (default roles inherit).
       const designCard = page.locator('.easydev-card[data-role="design"]')
       await designCard.waitFor()

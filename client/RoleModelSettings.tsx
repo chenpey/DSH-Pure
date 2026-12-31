@@ -14,8 +14,9 @@
  *
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
  * review), 独立审查 (standaloneReview) — plus the workflow card (review rounds +
- * per-session active shard cap `workflow.maxActiveShards`) and the read-only
- * support roles (scout, research).
+ * per-session active shard cap `workflow.maxActiveShards`), the read-only
+ * support roles (scout, research) with their compaction table, and the
+ * per-model core compaction table (核心场景自动压缩阈值) below the aux module.
  *
  * Provider rules stay enforced here and on the Host:
  *  - All 7 roles accept `provider`: `'inherit'`, `'auto'` (按模型路由), `'agy'`,
@@ -862,20 +863,6 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           ))}
 
           <div className="easydev-section-head">
-            <span className="easydev-section-title">核心场景自动压缩阈值</span>
-            <span className="easydev-section-hint">按模型（provider/model）推荐并可直接修改</span>
-          </div>
-          <CompactionSection
-            scope="core"
-            rows={coreCompactionRows.filter(row => row.editable)}
-            readOnlyRows={coreCompactionRows.filter(row => !row.editable)}
-            numericDrafts={numericDrafts}
-            numericInvalid={numericInvalid}
-            onDraftChange={updateCompactionDraft}
-            onResetRecommended={resetCompactionOverride}
-          />
-
-          <div className="easydev-section-head">
             <span className="easydev-section-title">辅助角色</span>
             <span className="easydev-section-hint">按需启用的只读支持角色</span>
           </div>
@@ -887,6 +874,20 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
             sharedRows={sharedCompactionRows}
             sharedOverrideCount={sharedCompactionOverrideCount}
             allAgy={auxAllAgy}
+            numericDrafts={numericDrafts}
+            numericInvalid={numericInvalid}
+            onDraftChange={updateCompactionDraft}
+            onResetRecommended={resetCompactionOverride}
+          />
+
+          <div className="easydev-section-head">
+            <span className="easydev-section-title">核心场景自动压缩阈值</span>
+            <span className="easydev-section-hint">按模型（provider/model）推荐并可直接修改</span>
+          </div>
+          <CompactionSection
+            scope="core"
+            rows={coreCompactionRows.filter(row => row.editable)}
+            readOnlyRows={coreCompactionRows.filter(row => !row.editable)}
             numericDrafts={numericDrafts}
             numericInvalid={numericInvalid}
             onDraftChange={updateCompactionDraft}

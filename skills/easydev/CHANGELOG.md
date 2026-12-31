@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.50.1 更新说明（2026-12-31）
+
+按小版本（修订）升级：`@local/easydev` 0.50.0→0.50.1。设置页两块模块上下换位：把「核心场景自动压缩阈值」区块整体下移到「辅助角色」模块之后，配置卡自上而下改为「更新横幅 → 工作流软预算与并发上限 → 模型路由 → 核心场景（设计 / 开发 / 独立审查三场景角色卡）→ 辅助角色（标题 + scout/research 角色卡 + 其压缩阈值表）→ 核心场景自动压缩阈值表 → Provider 说明」。只调整区块顺序，表内容、共享数据（`config.compaction.modelPolicies` 与 `compaction.<provider>/<model>` 草稿键）、回显与保存逻辑、角色卡片只读透显均不变；「见下方阈值表」等方向性文案在新顺序下仍成立（各表仍在全部角色卡下方）。不新增配置项、RPC 字段或工具。
+
+- **布局（`client/RoleModelSettings.tsx` + 重建 `client/bundle.js`）**：JSX 中 `辅助角色` 标题 + `AUX_ROLES` 卡片 + `CompactionSection scope="aux"` 与 `核心场景自动压缩阈值` 标题 + `CompactionSection scope="core"` 两个整块互换位置；文件头布局注释同步。`data-compaction-scope="core|aux"`、标题/hint 文案、Props、sticky 操作条与 loading/empty 分支均未改。
+- **测试**：`tests/client-contract.test.mjs` 的顺序断言扩展为「核心场景卡片 < 辅助角色 < 核心场景自动压缩阈值标题 < core 表，且 aux 表在 core 表之前」；`tests/browser/ui.test.mjs` 新增视口无关的纵向顺序断言（`getBoundingClientRect().top + scrollY`：设计场景卡 < 辅助角色标题 < aux 表 < 核心场景自动压缩阈值标题 < core 表）。收尾实测：`npm test` **658/658**、`npm run test:browser` **26/26**（零 console/page error、零 ≥400 响应）、`npm run check:client` 通过（`client/bundle.js matches client/index.tsx`）；独立审查（stage: dev）approve、零发现。
+- **文档 / 版本**：`README.md` 能力条目改为「「辅助角色」与「核心场景自动压缩阈值」两个区块，后者位于辅助角色下方」；`SpecDesign.md` 自上而下顺序同步；`package.json`、`package-lock.json`（顶层与 `packages[""]`）0.50.0→0.50.1；`README.md` 当前版本与 `SpecDesign.md` 版本同步为 `0.50.1` / `v0.50.1`。
+- **刻意省略与未验证项**：未改 `plugin/**`、`cordis.patch.yml`、`rules/**`、样式（`client/styles.ts` 无依赖兄弟顺序的选择器）；未在真实 DSH 宿主上目测新顺序（浏览器回归在仓库 Playwright harness 上验证）；未同步用户主目录 `~/.dsh/AGENTS.md`。
+
 ## 0.50.0 更新说明（2026-12-31）
 
 按中版本升级：`@local/easydev` 0.49.0→0.50.0。落地 `OPTIMIZATION_PLAN.md` Phase 4 的「按模型上下文自动压缩阈值」：设置页在「核心场景」与「辅助角色」两处按精确 `provider/model` 编辑 DSH 自动压缩 `thresholdRatio`，推荐值由模型上下文窗口自动带入为默认生效值、可修改；只持久化用户显式覆盖，保存时物化进宿主 `preset-easydev` 声明由 `@deepseek-ai/dsh-compaction-basic` 按路由匹配。新增顶层配置项与 RPC 只读字段，旧的 `roles`/`workflow`/`models` 配置与调用方完全兼容。
