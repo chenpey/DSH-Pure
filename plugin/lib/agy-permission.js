@@ -135,10 +135,13 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
 
     if (kind === 'read' || kind === 'search') {
       const rawPath = resolveToolCallPath(toolCall)
-      // agy's built-in `search_web` asks for permission with kind `search` and
-      // no Path (observed on agy 1.6.6): a path-less search is a workspace/web
-      // query, never filesystem access, so it is allowed outright. A `read`
-      // without a path stays denied.
+      // Measured on agy 1.6.7: the built-in `search_web` does NOT send
+      // `session/request_permission` at all (no pending entry; the tool call
+      // goes in_progress -> completed directly), so the host never sees it.
+      // Allowing a path-less `search` is therefore forward-compat only: agy
+      // 1.6.7 ships no filesystem search tool and there is no permission-request
+      // evidence for a `search` with or without a Path. A `read` without a path
+      // stays denied.
       if (rawPath === null && kind === 'search') return allow('工作区/联网搜索（无目标路径）放行')
       if (rawPath === null) {
         return deny(`${kind} 缺少目标路径，拒绝${kind === 'read' ? '读取' : '搜索'}`, 'path_missing')
@@ -193,9 +196,11 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
     }
 
     // `fetch` is granted only to roles whose DSH allowlist holds `web_fetch`
-    // (research), so both providers expose the same network surface. agy's
-    // built-in `search_web` never asks for permission (kind `search`, no Path;
-    // observed on agy 1.6.6), so this branch only governs URL fetches.
+    // (research/design — both have `canFetch=true`), so both providers expose
+    // the same network surface. agy's built-in `search_web` never asks for
+    // permission (measured on agy 1.6.7: no `session/request_permission`, so it
+    // never reaches this policy at all), hence this branch only governs URL
+    // fetches.
     if (kind === 'fetch') {
       return canFetch === true
         ? allow('联网调研角色放行网络 fetch 请求')
