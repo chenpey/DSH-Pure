@@ -11,6 +11,17 @@
  * EasyDev is mounted through DSH's session preset, so the updated code takes
  * effect only after a full DSH restart; the script prints that reminder after
  * a version change.
+ *
+ * Reliability:
+ *  - pnpm output is captured (encoding/pipe/attempt timeout) and re-printed
+ *    verbatim on the wrapper's stdout/stderr, so it stays visible in the
+ *    terminal/Host while the wrapper can classify the failure.
+ *  - Only transient failures (git/network fetch errors) are retried, with a
+ *    bounded attempt count and short backoff; deterministic failures exit at
+ *    once without running the sync.
+ *  - After every failed attempt the installed version is read back: pnpm can
+ *    replace the package and still exit non-zero, and a version that actually
+ *    moved is treated as a successful update (no retry, sync still runs).
  */
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -24,6 +35,52 @@ const profileDir = process.cwd()
 const packageDir = join(profileDir, 'node_modules', ...PACKAGE_NAME.split('/'))
 const packageFile = join(packageDir, 'package.json')
 
+// One pnpm attempt is bounded: a stuck git fetch must not hang the wrapper (and
+// the Host's outer update timeout still covers the retries + sync below).
+const ATTEMPT_TIMEOUT_MS = 90_000
+const ATTEMPT_MAX_BUFFER = 16 * 1024 * 1024
+// Total attempts = 1 + delays.length (3 by default). Overridable for tests /
+// troubleshooting via `EASYDEV_UPDATE_RETRY_DELAYS_MS` (comma-separated
+// non-negative integers; anything unparsable falls back to the default).
+const DEFAULT_RETRY_DELAYS_MS = [2000, 5000]
+
+const TRANSIENT_PNPM_CODES = new Set([
+  'ERR_PNPM_GIT_FETCH_FAILED',
+  'ERR_PNPM_GIT_RESOLVE_FAILED',
+  'ERR_PNPM_META_FETCH_FAIL',
+  'ERR_PNPM_TARBALL_FETCH',
+])
+const TRANSIENT_ERRNOS = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'ESOCKETTIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+])
+// Text pnpm/git print for transient network failures. Deterministic failures
+// (`ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`, `ERR_PNPM_IGNORED_BUILDS`, usage or
+// integrity errors, ...) match none of these and are never retried. pnpm's own
+// transient error codes and bare network errnos appear in its stderr text, not
+// in `spawnSync`'s error, so both are matched against the captured output too.
+const TRANSIENT_OUTPUT_CODE_RE = /\b(?:ERR_PNPM_GIT_FETCH_FAILED|ERR_PNPM_GIT_RESOLVE_FAILED|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_TARBALL_FETCH|ERR_PNPM_FETCH_5\d\d)\b/u
+const TRANSIENT_OUTPUT_ERRNO_RE = new RegExp(`\\b(?:${[...TRANSIENT_ERRNOS].join('|')})\\b`, 'u')
+const TRANSIENT_PATTERNS = [
+  /Could not resolve host/iu,
+  /Failed to fetch/iu,
+  /Connection reset by peer/iu,
+  /RPC failed/iu,
+  /remote end hung up/iu,
+  /early EOF/iu,
+  /unexpected disconnect/iu,
+  /network timeout/iu,
+  /The requested URL returned error: 5\d\d/iu,
+  /\bEPROTO\b/u,
+  /\b(?:TLS|SSL)\b[^\n]{0,120}(?:error|fail|handshake|certificate)/iu,
+  /(?:error|fail|handshake|certificate)[^\n]{0,120}\b(?:TLS|SSL)\b/iu,
+]
+
 function readVersion() {
   try {
     const parsed = JSON.parse(readFileSync(packageFile, 'utf8'))
@@ -31,6 +88,25 @@ function readVersion() {
   } catch {
     return ''
   }
+}
+
+function parseRetryDelays(raw) {
+  if (typeof raw !== 'string' || raw.trim() === '') return DEFAULT_RETRY_DELAYS_MS
+  const parts = raw.split(',').map(part => part.trim())
+  if (parts.some(part => !/^\d+$/u.test(part))) return DEFAULT_RETRY_DELAYS_MS
+  return parts.map(Number)
+}
+
+/** True when a failed attempt looks like a transient git/network error. */
+function isTransientFailure({ output, errorCode }) {
+  if (typeof errorCode === 'string' && errorCode !== '') {
+    if (TRANSIENT_ERRNOS.has(errorCode)) return true
+    if (TRANSIENT_PNPM_CODES.has(errorCode)) return true
+    if (/^ERR_PNPM_FETCH_5\d\d$/u.test(errorCode)) return true
+  }
+  if (TRANSIENT_OUTPUT_CODE_RE.test(output)) return true
+  if (TRANSIENT_OUTPUT_ERRNO_RE.test(output)) return true
+  return TRANSIENT_PATTERNS.some(pattern => pattern.test(output))
 }
 
 const args = process.argv.slice(2)
@@ -72,16 +148,63 @@ if (!pnpmJsEntry) {
   }
 }
 
-const result = spawnSync(command, commandArgs, {
-  cwd: profileDir,
-  stdio: 'inherit',
-  env: process.env,
-})
-if (result.error) {
-  console.error(`easydev-update: ${result.error.message}`)
-  process.exit(1)
+const retryDelaysMs = parseRetryDelays(process.env.EASYDEV_UPDATE_RETRY_DELAYS_MS)
+const totalAttempts = 1 + retryDelaysMs.length
+let lastStatus = null
+let updated = false
+
+for (let attempt = 1; attempt <= totalAttempts; attempt += 1) {
+  const captured = spawnSync(command, commandArgs, {
+    cwd: profileDir,
+    encoding: 'utf8',
+    // Capture so the failure can be classified; the captured output is written
+    // back below so the terminal/Host still sees pnpm's own messages.
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: ATTEMPT_TIMEOUT_MS,
+    maxBuffer: ATTEMPT_MAX_BUFFER,
+    env: process.env,
+  })
+  const stdout = typeof captured.stdout === 'string' ? captured.stdout : ''
+  const stderr = typeof captured.stderr === 'string' ? captured.stderr : ''
+  if (stdout !== '') process.stdout.write(stdout)
+  if (stderr !== '') process.stderr.write(stderr)
+
+  if (!captured.error && captured.status === 0) {
+    updated = true
+    break
+  }
+
+  // Read the installed version back before deciding anything: pnpm may have
+  // replaced the package and still failed afterwards (post-install git step,
+  // killed child). A version that moved means the update landed.
+  const afterAttempt = readVersion()
+  if (afterAttempt !== '' && afterAttempt !== before) {
+    const reason = captured.error ? captured.error.message : `退出码 ${captured.status ?? 'null'}`
+    console.error(`easydev-update: pnpm 退出异常（${reason}），但已安装版本已从 ${before || '未知'} 变为 ${afterAttempt}，视为更新成功`)
+    updated = true
+    break
+  }
+
+  lastStatus = captured.status ?? 1
+  const transient = isTransientFailure({
+    output: `${stdout}\n${stderr}`,
+    errorCode: captured.error?.code,
+  })
+  if (captured.error && !transient) {
+    // Non-transient spawn failure keeps the original behaviour: report and stop.
+    console.error(`easydev-update: ${captured.error.message}`)
+    process.exit(1)
+  }
+  if (!transient || attempt === totalAttempts) {
+    if (captured.error) console.error(`easydev-update: ${captured.error.message}`)
+    break
+  }
+  const delayMs = retryDelaysMs[attempt - 1]
+  console.error(`easydev-update: 第 ${attempt} 次尝试失败（共 ${totalAttempts} 次，瞬时错误），将于 ${delayMs}ms 后重试`)
+  if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs))
 }
-if (result.status !== 0) process.exit(result.status ?? 1)
+
+if (!updated) process.exit(lastStatus ?? 1)
 
 const after = readVersion()
 if (after === '') {

@@ -11,31 +11,51 @@
  * module version and derives `restartRequired` live, so the settings banner
  * keeps prompting 「已安装版本 X，重启 DSH 生效」 across reloads until DSH restarts.
  *
+ * Reliable across a DSH client hot reload: the card can be unmounted and
+ * remounted while pnpm is still replacing files (which is what changes the
+ * bundle's ctime and triggers `client-hmr`). A second `runUpdate()` therefore
+ * joins the in-flight run instead of spawning another update, the profile lock
+ * is waited out with a bounded backoff instead of failing on a short-lived
+ * holder, and each run's outcome is recorded best-effort under
+ * `$DSH_HOME/cache/easydev/update-last.json` for post-mortem diagnostics.
+ *
  * Pure Node built-ins plus local helpers only: the root-scoped settings RPC
  * imports it without Cordis or preset-isolated services.
  */
 import { spawn as spawnProcess } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { unlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { isRecord } from './shared.js'
+import { isRecord, resolveDshHome, writeFileAtomic } from './shared.js'
 
 export const EASYDEV_PACKAGE_NAME = '@local/easydev'
-export const UPDATE_TIMEOUT_MS = 180_000
+/** Covers `pnpm update` and the freshly installed `easydev-sync --apply`, including pnpm's post-update finalization. */
+export const UPDATE_TIMEOUT_MS = 300_000
+/** Bounded wait for DSH's shared `package.json.lock` and for a finishing plugin-manager run. */
+export const PROFILE_LOCK_WAIT_MS = 30_000
 
 const UPDATE_STATE_SYMBOL = Symbol.for('easydev.updateState')
 /**
  * Process-memory lock shared across module re-instantiations in the same Host
- * process, so two in-page updates can never run at the same time.
+ * process, so two in-page updates can never run at the same time. `promise` is
+ * the in-flight run: a concurrent `runUpdate()` joins it instead of spawning a
+ * second pnpm update.
  */
-export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false })
+export const defaultUpdateState = (globalThis[UPDATE_STATE_SYMBOL] ??= { inFlight: false, promise: null })
+// A module instance loaded before `promise` existed may have created the shared
+// singleton with `{ inFlight }` only; keep the object shape complete.
+if (!Object.hasOwn(defaultUpdateState, 'promise')) defaultUpdateState.promise = null
 
 const MAX_OUTPUT_CHARS = 2000
 const MAX_ANCESTOR_LEVELS = 8
 const UPDATE_CHILD_GRACE_MS = 3_000
 const UPDATE_CHILD_SETTLE_MS = 5_000
+const LOCK_RETRY_MIN_MS = 50
+const LOCK_RETRY_MAX_MS = 500
+const RECORD_DETAIL_MAX_CHARS = 2000
+const UPDATE_RECORD_SEGMENTS = ['cache', 'easydev', 'update-last.json']
 
 /** pnpm JS entries bundled with the DSH desktop runtime, relative to an ancestor of the node binary. */
 const RUNTIME_PNPM_PATHS = [
@@ -180,36 +200,99 @@ function hasActivePluginManagerRun(profileDir, { isAlive = isPidAlive, platform 
   }
 }
 
+function defaultSleep(ms) {
+  return new Promise((resolve) => { setTimeout(resolve, ms) })
+}
+
+function isThenable(value) {
+  return value !== null
+    && (typeof value === 'object' || typeof value === 'function')
+    && typeof value.then === 'function'
+}
+
 /**
  * Acquire DSH's shared `package.json.lock` in `profileDir` and verify no live
  * `.plugin-manager/run.json` run is active before mutating the profile.
+ *
+ * The wait is bounded by `lockWaitMs` (default 30s) with exponential backoff
+ * (50ms → 500ms): DSH's plugin manager holds this lock for the duration of an
+ * install/update, so a short-lived holder is waited out instead of failing the
+ * user's update immediately. A lock whose recorded pid is dead is removed only
+ * after a second read confirms the content is unchanged (DSH writes the lock
+ * non-atomically, so a momentarily empty/unparsable file counts as held).
+ * Only a lock created by this call is ever unlinked.
  */
-export async function withProfileLock(profileDir, operation, { isAlive = isPidAlive, platform = process.platform } = {}) {
+export async function withProfileLock(
+  profileDir,
+  operation,
+  {
+    isAlive = isPidAlive,
+    platform = process.platform,
+    lockWaitMs = PROFILE_LOCK_WAIT_MS,
+    sleep = defaultSleep,
+    now = Date.now,
+  } = {},
+) {
   const lockPath = join(profileDir, 'package.json.lock')
   const makeBusyError = () => Object.assign(new Error('profile package.json.lock is held by another operation'), { code: 'profile-locked' })
+  const waitMs = Number.isFinite(lockWaitMs) && lockWaitMs > 0 ? lockWaitMs : 0
+  const deadline = now() + waitMs
   let acquired = false
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  let delayMs = LOCK_RETRY_MIN_MS
+  let immediateRetries = 0
+  for (;;) {
     try {
       await writeFile(lockPath, `${process.pid}\n`, { mode: 0o600, flag: 'wx' })
       acquired = true
       break
     } catch (error) {
       if (error?.code !== 'EEXIST') throw error
-      let stale = false
-      try {
-        const holderPid = parsePidFromText(readFileSync(lockPath, 'utf8'))
-        if (holderPid !== null && !isAlive(holderPid)) {
-          await unlink(lockPath).catch(() => {})
-          stale = true
-        }
-      } catch {
-        stale = false
-      }
-      if (!stale || attempt === 1) throw makeBusyError()
     }
+    // EEXIST: clear a stale lock left by a dead owner, otherwise wait a little.
+    let cleared = false
+    try {
+      const first = readFileSync(lockPath, 'utf8')
+      const holderPid = parsePidFromText(first)
+      if (holderPid !== null && !isAlive(holderPid)) {
+        // Confirm the content did not change between the two reads before
+        // removing it: a lock that just changed owner must never be deleted.
+        if (readFileSync(lockPath, 'utf8') === first) {
+          try {
+            await unlink(lockPath)
+            cleared = true
+          } catch (error) {
+            cleared = error?.code === 'ENOENT'
+          }
+        }
+      }
+    } catch (error) {
+      // The holder released the lock between `wx` and this read, or the file is
+      // unreadable: retry within the deadline instead of failing outright.
+      if (error?.code === 'ENOENT') cleared = true
+    }
+    // A cleared stale lock (or one released under us) retries at once, even
+    // when `lockWaitMs` is 0: the profile is free now. Bound the free retries
+    // (`shortcut: 2 immediate retries; 升级触发为实测出现持续争抢`) so a
+    // pathological cycle of dead-pid locks still respects the deadline.
+    if (cleared && immediateRetries < 2) {
+      immediateRetries += 1
+      continue
+    }
+    const remainingMs = deadline - now()
+    if (remainingMs <= 0) throw makeBusyError()
+    await sleep(Math.min(delayMs, remainingMs))
+    delayMs = Math.min(delayMs * 2, LOCK_RETRY_MAX_MS)
   }
   try {
-    if (hasActivePluginManagerRun(profileDir, { isAlive, platform })) throw makeBusyError()
+    // Holding our own lock: a DSH plugin-manager run may still be finishing, so
+    // wait for it within the same deadline instead of failing immediately.
+    let pollMs = LOCK_RETRY_MIN_MS
+    while (hasActivePluginManagerRun(profileDir, { isAlive, platform })) {
+      const remainingMs = deadline - now()
+      if (remainingMs <= 0) throw makeBusyError()
+      await sleep(Math.min(pollMs, remainingMs))
+      pollMs = Math.min(pollMs * 2, LOCK_RETRY_MAX_MS)
+    }
     return await operation()
   } finally {
     if (acquired) await unlink(lockPath).catch(() => {})
@@ -240,7 +323,9 @@ function killProcessTree(child, signal, { platform = process.platform, kill = pr
  * Run the installed `easydev-update.mjs` wrapper asynchronously: it performs
  * `pnpm update @local/easydev` and then runs the freshly installed
  * `easydev-sync --apply`. Returns `{ ok: true, before, after }` or
- * `{ ok: false, code, detail }`.
+ * `{ ok: false, code, detail }`. A non-zero exit or a timeout re-reads the
+ * installed version: pnpm can replace the package and still fail afterwards, and
+ * a version that actually moved is reported as a successful update.
  */
 export function runInstalledUpdate({
   profileDir,
@@ -266,11 +351,15 @@ export function runInstalledUpdate({
     let timer = null
     let killTimer = null
     let settleTimer = null
-    const timeoutResult = () => ({
-      ok: false,
-      code: 'update-timeout',
-      detail: `更新超时（${Math.round(timeoutMs / 1000)} 秒）`,
-    })
+    // A changed installed version means the update landed even when the child
+    // exited non-zero or was killed (e.g. pnpm's post-install git step failed).
+    const recoveredResult = () => {
+      const after = readVersion(profileDir)
+      return after !== '' && after !== before ? { ok: true, before, after } : null
+    }
+    const failureResult = (code, detail) => recoveredResult() ?? { ok: false, code, detail }
+    const timeoutResult = () => recoveredResult()
+      ?? { ok: false, code: 'update-timeout', detail: `更新超时（${Math.round(timeoutMs / 1000)} 秒）` }
     const finish = (result) => {
       if (settled) return
       settled = true
@@ -288,7 +377,7 @@ export function runInstalledUpdate({
         stdio: ['ignore', 'pipe', 'pipe'],
       })
     } catch (error) {
-      finish({ ok: false, code: 'update-failed', detail: error instanceof Error ? error.message : String(error) })
+      finish(failureResult('update-failed', error instanceof Error ? error.message : String(error)))
       return
     }
     const escalateToKill = () => {
@@ -321,7 +410,7 @@ export function runInstalledUpdate({
         finish(timeoutResult())
         return
       }
-      finish({ ok: false, code: 'update-failed', detail: error instanceof Error ? error.message : String(error) })
+      finish(failureResult('update-failed', error instanceof Error ? error.message : String(error)))
     })
     child.on?.('close', (status) => {
       if (timedOut) {
@@ -332,11 +421,10 @@ export function runInstalledUpdate({
         const err = truncateText(stderrText, MAX_OUTPUT_CHARS)
         const out = truncateText(stdoutText, MAX_OUTPUT_CHARS)
         const detail = err !== '' ? err : out
-        finish({
-          ok: false,
-          code: 'update-failed',
-          detail: detail === '' ? `退出码 ${status ?? 'null'}` : `退出码 ${status ?? 'null'}：${detail}`,
-        })
+        finish(failureResult(
+          'update-failed',
+          detail === '' ? `退出码 ${status ?? 'null'}` : `退出码 ${status ?? 'null'}：${detail}`,
+        ))
         return
       }
       finish({ ok: true, before, after: readVersion(profileDir) })
@@ -344,10 +432,36 @@ export function runInstalledUpdate({
   })
 }
 
+function versionOrNull(value) {
+  return typeof value === 'string' && value !== '' ? value : null
+}
+
+/** One-line failure detail for the record file (never a stack trace). */
+function recordDetail(error) {
+  const text = error instanceof Error ? error.message : String(error ?? '')
+  return truncateText(text, RECORD_DETAIL_MAX_CHARS)
+}
+
+/**
+ * Persist the outcome of one executed update under `$DSH_HOME/cache/easydev/
+ * update-last.json`. Diagnostics only: an unwritable path never changes the
+ * update result.
+ */
+function writeUpdateRecord(recordPath, record) {
+  if (typeof recordPath !== 'string' || recordPath === '') return
+  try {
+    mkdirSync(dirname(recordPath), { recursive: true, mode: 0o700 })
+    writeFileAtomic(recordPath, `${JSON.stringify(record, null, 2)}\n`)
+  } catch {
+    // Best-effort: diagnostics must never turn into an update failure.
+  }
+}
+
 /**
  * Build the Host updater bound to one profile and the process-memory lock.
  * Injectable boundaries (`profileDir`, `pnpmPath`, `spawn`, `env`, `state`,
- * `isAlive`) keep tests local without touching a real profile.
+ * `isAlive`, `lockWaitMs`, `recordPath`) keep tests local without touching a
+ * real profile or `~/.dsh`.
  */
 export function createProfileUpdater({
   ctx,
@@ -363,6 +477,10 @@ export function createProfileUpdater({
   pnpmPath = undefined,
   readVersion = readInstalledVersion,
   isAlive = isPidAlive,
+  lockWaitMs = PROFILE_LOCK_WAIT_MS,
+  sleep = defaultSleep,
+  now = Date.now,
+  recordPath = undefined,
 } = {}) {
   const resolveProfile = () => (typeof profileDir === 'string' && profileDir !== ''
     ? profileDir
@@ -370,11 +488,96 @@ export function createProfileUpdater({
   const resolvePnpm = () => (typeof pnpmPath === 'string' && pnpmPath !== ''
     ? pnpmPath
     : resolveBundledPnpm({ env, execPath, exists }))
+  const resolveRecordPath = dir => (typeof recordPath === 'string' && recordPath !== ''
+    ? recordPath
+    : join(resolveDshHome(homedir(), { profileDir: dir, preferProfile: true, env }), ...UPDATE_RECORD_SEGMENTS))
+
+  /** Execute one update; `state.inFlight`/`state.promise` are owned by the caller. */
+  const runUpdateOnce = async (dir, pnpm, targetRecordPath) => {
+    const startedAt = Date.now()
+    const beforeVersion = versionOrNull(readVersion(dir))
+    const record = fields => writeUpdateRecord(targetRecordPath, {
+      ok: fields.ok === true,
+      status: fields.status ?? null,
+      code: fields.code ?? null,
+      detail: fields.detail ?? null,
+      before: fields.before ?? null,
+      after: fields.after ?? null,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      at: new Date().toISOString(),
+    })
+    try {
+      const execute = () => runInstalledUpdate({
+        profileDir: dir,
+        pnpmPath: pnpm,
+        env,
+        execPath,
+        ...(typeof spawn === 'function' ? { spawn } : {}),
+        platform,
+        kill,
+        timeoutMs,
+        readVersion,
+      })
+      let result
+      try {
+        result = await withProfileLock(dir, execute, { isAlive, platform, lockWaitMs, sleep, now })
+      } catch (error) {
+        if (error?.code === 'profile-locked') {
+          // Same user-facing message as before; `code` stays machine-readable
+          // for the record file.
+          throw Object.assign(new Error('另一个插件管理操作正在进行，请稍候再试。'), { code: 'profile-locked' })
+        }
+        throw error
+      }
+      if (!result?.ok) {
+        const detail = typeof result?.detail === 'string' && result.detail !== '' ? result.detail : '未知错误'
+        if (result?.code === 'update-timeout') {
+          throw Object.assign(new Error(`更新 EasyDev 超时：${detail}`), { code: 'update-timeout' })
+        }
+        throw Object.assign(new Error(`更新 EasyDev 失败：${detail}`), { code: 'update-failed' })
+      }
+      const before = versionOrNull(result.before)
+      const after = versionOrNull(result.after)
+      if (after === null) {
+        if (before === null) {
+          const outcome = { status: 'up-to-date', before: null, after: null }
+          record({ ok: true, status: outcome.status, before: null, after: null })
+          return outcome
+        }
+        throw Object.assign(
+          new Error('更新 EasyDev 后无法读取已安装版本，请检查 profile 的 node_modules/@local/easydev。'),
+          { code: 'update-failed' },
+        )
+      }
+      const status = before === after ? 'up-to-date' : 'updated'
+      const outcome = { status, before, after }
+      record({ ok: true, status, before, after })
+      return outcome
+    } catch (error) {
+      record({
+        ok: false,
+        code: typeof error?.code === 'string' && error.code !== '' ? error.code : null,
+        detail: recordDetail(error),
+        before: beforeVersion,
+        after: versionOrNull(readVersion(dir)),
+      })
+      throw error
+    }
+  }
+
   return {
     async runUpdate() {
+      // Merge concurrent runs: a card remounted mid-update (DSH client HMR
+      // swaps the bundle, so the settings card is rebuilt while pnpm is still
+      // replacing files) or a second tab joins the in-flight run and receives
+      // the very same result instead of spawning a second pnpm update.
       if (state.inFlight === true) {
+        if (isThenable(state.promise)) return state.promise
+        // Defensive: an external state carrying only `{ inFlight }` has no run
+        // to join, so keep refusing rather than starting a parallel update.
         throw Object.assign(new Error('EasyDev 正在更新，请稍候再试。'), { code: 'update-in-progress' })
       }
+      // Validation failures never occupy `inFlight`.
       const dir = resolveProfile()
       if (typeof dir !== 'string' || dir === '') {
         throw new Error('当前环境无法自动更新 EasyDev（找不到 DSH profile 目录）；请在终端运行 `dsh plugin --profile desktop exec easydev-update`。')
@@ -383,44 +586,25 @@ export function createProfileUpdater({
       if (typeof pnpm !== 'string' || pnpm === '') {
         throw new Error('当前环境找不到随 DSH 安装的 pnpm；请在终端运行 `dsh plugin --profile desktop exec easydev-update`。')
       }
+      // Mark in-flight synchronously, before the first await, so a second call
+      // in the same tick joins this run instead of starting another subprocess.
       state.inFlight = true
-      try {
-        const execute = () => runInstalledUpdate({
-          profileDir: dir,
-          pnpmPath: pnpm,
-          env,
-          execPath,
-          ...(typeof spawn === 'function' ? { spawn } : {}),
-          platform,
-          kill,
-          timeoutMs,
-          readVersion,
-        })
-        let result
+      const run = (async () => {
         try {
-          result = await withProfileLock(dir, execute, { isAlive, platform })
-        } catch (error) {
-          if (error?.code === 'profile-locked') {
-            throw new Error('另一个插件管理操作正在进行，请稍候再试。')
-          }
-          throw error
+          return await runUpdateOnce(dir, pnpm, resolveRecordPath(dir))
+        } finally {
+          // Restored on success and failure alike; the shared state never keeps
+          // a settled promise around for the next run to join.
+          state.inFlight = false
+          state.promise = null
         }
-        if (!result?.ok) {
-          const detail = typeof result?.detail === 'string' && result.detail !== '' ? result.detail : '未知错误'
-          if (result?.code === 'update-timeout') throw new Error(`更新 EasyDev 超时：${detail}`)
-          throw new Error(`更新 EasyDev 失败：${detail}`)
-        }
-        const before = typeof result.before === 'string' && result.before !== '' ? result.before : null
-        const after = typeof result.after === 'string' && result.after !== '' ? result.after : null
-        if (after === null) {
-          if (before === null) return { status: 'up-to-date', before: null, after: null }
-          throw new Error('更新 EasyDev 后无法读取已安装版本，请检查 profile 的 node_modules/@local/easydev。')
-        }
-        if (before === after) return { status: 'up-to-date', before, after }
-        return { status: 'updated', before, after }
-      } finally {
-        state.inFlight = false
-      }
+      })()
+      state.promise = run
+      return run
+    },
+    /** True while an in-page update is running (consumed by `update/check`). */
+    isUpdating() {
+      return state.inFlight === true
     },
   }
 }

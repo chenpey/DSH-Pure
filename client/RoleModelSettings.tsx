@@ -69,6 +69,30 @@ import { NOTICE_FADE_MS, noticeAutoDismisses, noticeTtlMs, type Notice } from '.
 
 const EMPTY_LIST: any[] = []
 const AUX_ROLES = ROLE_META.filter(role => !role.core)
+// While the Host reports an in-page update running (`update/check` → `updating`),
+// the card polls the (cache-backed) check so a card rebuilt by DSH's client HMR
+// mid-update recovers the busy state and the final restart banner on its own.
+// The Host invalidates its version cache before and after `update/run`, so each
+// poll gets the base comparison plus the live `updating` flag. Five consecutive
+// failed polls stop the loop instead of retrying forever; polling failures never
+// surface an error banner (`runUpdate` owns the error surface).
+const UPDATE_POLL_MS = 700
+const UPDATE_POLL_MAX_FAILURES = 5
+
+/**
+ * A transient manifest-check failure must not wipe the banner already on
+ * screen (e.g. the busy update-available banner while an update is running, or
+ * the error line of a failed run). Keep the last valid comparison and only
+ * carry the live `updating` flag from the degraded answer; a degraded answer
+ * that still proves a restart is required (installed > running) is shown as-is.
+ */
+function keepUpdateBanner(prev: UpdateCheckResult | null, next: UpdateCheckResult): UpdateCheckResult {
+  if (next.error && next.restartRequired !== true
+    && prev?.hasUpdate === true && typeof prev.latest === 'string' && prev.latest !== '') {
+    return { ...prev, updating: next.updating }
+  }
+  return next
+}
 
 interface ScenarioMeta {
   key: string
@@ -254,14 +278,18 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
   }, [loadConfig, loadModels])
 
   // Update check: one background check per card mount (the Host caches the
-  // comparison for 1 minute, so reopening the card is cheap). Deliberately no
-  // polling and no re-check on 「重新加载」; a failed check stays silent — a
-  // reminder must never become an error banner or block the form.
+  // comparison for 1 minute, so reopening the card is cheap). A failed check
+  // stays silent — a reminder must never become an error banner or block the
+  // form. If the Host reports an in-page update already running (this card was
+  // rebuilt by DSH's client HMR while pnpm was replacing bundle files), restore
+  // the busy state so the polling effect below follows the run to completion.
   useEffect(() => {
     let alive = true
     rpc.checkUpdate()
       .then(result => {
-        if (alive) setUpdate(result ?? null)
+        if (!alive || !result) return
+        setUpdate(prev => keepUpdateBanner(prev, result))
+        if (result.updating === true) setUpdating(true)
       })
       .catch(() => {})
     return () => {
@@ -269,12 +297,58 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
     }
   }, [rpc])
 
+  // Follow a running in-page update while `updating` is true: poll the cheap
+  // `update/check` (no refresh) and stop as soon as the Host reports it is done
+  // (which also delivers the fresh installed/restartRequired frame). Nothing is
+  // rendered on a failed poll; repeated failures just end the loop.
+  useEffect(() => {
+    if (updating !== true) return undefined
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let failures = 0
+    const poll = async () => {
+      timer = null
+      try {
+        const next = await rpc.checkUpdate()
+        if (!alive) return
+        failures = 0
+        if (next) {
+          setUpdate(prev => keepUpdateBanner(prev, next))
+          if (next.updating !== true) {
+            setUpdating(false)
+            return
+          }
+        }
+      } catch {
+        if (!alive) return
+        failures += 1
+        if (failures >= UPDATE_POLL_MAX_FAILURES) {
+          // The card's own runUpdate() still owns the busy state until it
+          // settles (finally sets `updating` false); never re-enable the
+          // button while updateBusyRef still swallows clicks.
+          if (!updateBusyRef.current) setUpdating(false)
+          return
+        }
+      }
+      if (!alive) return
+      timer = setTimeout(() => { void poll() }, UPDATE_POLL_MS)
+    }
+    timer = setTimeout(() => { void poll() }, UPDATE_POLL_MS)
+    return () => {
+      alive = false
+      if (timer !== null) clearTimeout(timer)
+    }
+  }, [rpc, updating])
+
   const handleUpdate = useCallback(async () => {
     if (updateBusyRef.current) return
     updateBusyRef.current = true
     setUpdating(true)
     setUpdateError(null)
     setUpToDate(false)
+    // A refresh that still reports an in-flight Host update is not final: the
+    // polling effect keeps driving the run instead of ending the busy state.
+    let stillUpdating = false
     try {
       // The in-page equivalent of running the terminal update command once.
       const result = await rpc.runUpdate()
@@ -290,8 +364,9 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
         // (not by an ordinary notice) and survives a page reload.
         const next = await rpc.checkUpdate({ refresh: true })
         if (next) {
-          setUpdate(next)
+          setUpdate(prev => keepUpdateBanner(prev, next))
           refreshed = true
+          stillUpdating = next.updating === true
         }
       } catch {
         // A failed refresh must never discard the last known update state.
@@ -299,7 +374,7 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       // The files are on disk even if that follow-up check failed: fall back to
       // the install result so the banner still says 「已安装版本 X，重启 DSH 生效」
       // instead of leaving the stale update-available prompt clickable.
-      if (!refreshed && installedAfter !== '') {
+      if (!stillUpdating && !refreshed && installedAfter !== '') {
         setUpdate(prev => {
           if (prev === null) return prev
           return prev.current === installedAfter
@@ -311,7 +386,8 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
       setUpdateError(err?.message ?? String(err))
     } finally {
       updateBusyRef.current = false
-      setUpdating(false)
+      if (stillUpdating) setUpdating(true)
+      else setUpdating(false)
     }
   }, [rpc])
 

@@ -63,9 +63,62 @@ test('update check reports a newer manifest version against the running version'
   assert.equal(result.hasUpdate, true)
   assert.equal(result.restartRequired, false)
   assert.equal(result.checkedAt, 1_000)
+  assert.equal(result.updating, false, 'the default check reports no in-page update running')
   assert.equal(result.error, undefined)
   assert.equal(calls.length, 1)
   assert.ok(calls[0].init?.signal, 'the manifest request must be bounded by an abort signal')
+})
+
+test('every update check answer carries a live updating flag, never baked into the cache', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  let clock = 1_000
+  let updating = false
+  const { calls, fetch } = fakeFetch(() => manifestResponse('999.0.0'))
+  const checker = createUpdateChecker({ fetch, now: () => clock, isUpdating: () => updating })
+
+  const idle = await checker.check()
+  assert.equal(idle.updating, false)
+  assert.equal(calls.length, 1)
+
+  // Cached base answer + live flag: a running update stays visible through the
+  // one-minute cache without re-fetching the manifest.
+  updating = true
+  const duringRun = await checker.check()
+  assert.equal(duringRun.updating, true)
+  assert.equal(duringRun.hasUpdate, true)
+  assert.equal(duringRun.installed, '')
+  assert.equal(calls.length, 1, 'the cached comparison is reused while the Host reports updating')
+
+  updating = false
+  const afterRun = await checker.check()
+  assert.equal(afterRun.updating, false)
+  assert.equal(calls.length, 1, 'the live flag was never stored in the cache')
+
+  // A fresh probe carries the live flag too.
+  clock += 61_000
+  updating = true
+  const probed = await checker.check()
+  assert.equal(probed.updating, true)
+  assert.equal(probed.hasUpdate, true)
+  assert.equal(calls.length, 2)
+  const cachedAgain = await checker.check()
+  assert.equal(cachedAgain.updating, true, 'a cached base answer still reports the live updating flag')
+  assert.equal(calls.length, 2)
+})
+
+test('a throwing isUpdating counts as not updating', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  const { fetch } = fakeFetch(() => manifestResponse('999.0.0'))
+  const checker = createUpdateChecker({
+    fetch,
+    now: () => 1,
+    isUpdating: () => { throw new Error('runner state unreadable') },
+  })
+  const probed = await checker.check()
+  assert.equal(probed.updating, false)
+  assert.equal(probed.hasUpdate, true)
+  const cached = await checker.check()
+  assert.equal(cached.updating, false)
 })
 
 test('update check stays quiet for an equal or older manifest version', async () => {
@@ -192,7 +245,7 @@ test('update checks reuse the cached answer inside the default 60-second TTL and
   assert.equal(calls.length, 3, 'refresh bypasses the cache')
 })
 
-test('invalidate() keeps an in-flight check from re-caching its pre-update answer', async () => {
+test('a check in flight across invalidate() re-probes instead of returning or caching its pre-update answer', async () => {
   const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
   let clock = 1_000
   let installed = '0.44.3'
@@ -216,16 +269,70 @@ test('invalidate() keeps an in-flight check from re-caching its pre-update answe
   installed = '0.44.4'
   checker.invalidate()
   releaseFetch()
-  const stale = await inFlight
-  assert.equal(stale.installed, '0.44.3')
+  const settled = await inFlight
+  assert.equal(fetches, 2, 'an invalidated probe must re-probe before answering')
+  assert.equal(settled.current, '0.44.3')
+  assert.equal(settled.installed, '0.44.4', 'a polling card must never settle on the pre-update snapshot')
+  assert.equal(settled.restartRequired, true)
+  assert.equal(settled.hasUpdate, false)
+
+  clock += 1_000
+  const cachedFresh = await checker.check()
+  assert.equal(fetches, 2, 'only the fresh answer is cached')
+  assert.equal(cachedFresh.current, '0.44.3')
+  assert.equal(cachedFresh.installed, '0.44.4')
+  assert.equal(cachedFresh.restartRequired, true)
+})
+
+test('a probe that keeps spanning invalidations reports updating so polling continues', async () => {
+  const { createUpdateChecker } = await import('../plugin/lib/update-check.js')
+  let clock = 1_000
+  let installed = '0.44.3'
+  let updating = true
+  let releaseFirst
+  let releaseSecond
+  let notifySecond
+  const secondStarted = new Promise((resolve) => { notifySecond = resolve })
+  let fetches = 0
+  const fetch = async () => {
+    fetches += 1
+    if (fetches === 1) return new Promise((resolve) => { releaseFirst = () => resolve(manifestResponse('0.44.4')) })
+    if (fetches === 2) {
+      notifySecond()
+      return new Promise((resolve) => { releaseSecond = () => resolve(manifestResponse('0.44.4')) })
+    }
+    return manifestResponse('0.44.4')
+  }
+  const checker = createUpdateChecker({
+    fetch,
+    now: () => clock,
+    readLocalVersion: () => '0.44.3',
+    readInstalledVersion: () => installed,
+    isUpdating: () => updating,
+  })
+
+  checker.invalidate() // update starts
+  const inFlight = checker.check()
+  // The update finishes while the first probe is still waiting on the manifest.
+  updating = false
+  installed = '0.44.4'
+  checker.invalidate()
+  releaseFirst()
+  await secondStarted
+  checker.invalidate() // another invalidation lands during the re-probe
+  releaseSecond()
+
+  const waiting = await inFlight
+  assert.equal(fetches, 2)
+  assert.equal(waiting.updating, true, 'an unsettled probe keeps a polling card polling')
+  assert.equal(installed, '0.44.4')
 
   clock += 1_000
   const fresh = await checker.check()
-  assert.equal(fetches, 2, 'the stale in-flight answer must not have been cached')
-  assert.equal(fresh.current, '0.44.3')
+  assert.equal(fetches, 3, 'nothing from an invalidated probe was cached')
+  assert.equal(fresh.updating, false)
   assert.equal(fresh.installed, '0.44.4')
   assert.equal(fresh.restartRequired, true)
-  assert.equal(fresh.hasUpdate, false)
 })
 
 test('the default 60-second TTL also caches failed answers, for both manifest and network failures', async () => {
@@ -318,6 +425,7 @@ test('the applied /easydev channel answers update/check from the real manifest e
     assert.equal(typeof answer.value.restartRequired, 'boolean')
     assert.equal(answer.value.hasUpdate, true)
     assert.equal(answer.value.latest, '999.0.0')
+    assert.equal(answer.value.updating, false, 'the applied channel reports the live in-page update flag')
     assert.deepEqual(seen, [UPDATE_MANIFEST_URL])
   } finally {
     globalThis.fetch = original
@@ -372,8 +480,9 @@ test('applied /easydev update/check keeps current on the running version and der
         latest: before.value.latest,
         hasUpdate: before.value.hasUpdate,
         restartRequired: before.value.restartRequired,
+        updating: before.value.updating,
       },
-      { current: LOCAL_VERSION, installed: LOCAL_VERSION, latest: next, hasUpdate: true, restartRequired: false },
+      { current: LOCAL_VERSION, installed: LOCAL_VERSION, latest: next, hasUpdate: true, restartRequired: false, updating: false },
     )
 
     // pnpm update swaps the installed package on disk: the next (uncached) check

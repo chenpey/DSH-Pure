@@ -15,6 +15,9 @@
  * `current` is the running module version (read once at import), `installed`
  * is read from the profile on disk, and `restartRequired` is derived live from
  * `installed > current` — nothing is persisted, so a reload keeps prompting.
+ * Every answer also carries a live `updating` flag from the updater: a settings
+ * card rebuilt by DSH's client HMR while an update is running recovers its busy
+ * state and polls until the run finishes.
  * `update/run` performs that update through
  * `lib/update-run.js` (pnpm update + freshly installed `easydev-sync --apply`,
  * the same sequence as the terminal `easydev-update` command). EasyDev is
@@ -293,8 +296,13 @@ export function apply(ctx) {
       return ''
     }
   }
-  const checker = createUpdateChecker({ readInstalledVersion })
   const updater = createProfileUpdater({ ctx })
+  // `updating` rides every `update/check` answer live, so a settings card that
+  // DSH's client HMR rebuilt mid-update recovers its busy state from the Host.
+  const checker = createUpdateChecker({
+    readInstalledVersion,
+    isUpdating: () => updater.isUpdating(),
+  })
   const catalog = createModelCatalog(ctx)
   const handler = createSettingsRpcHandler({
     ...catalog,
@@ -302,6 +310,11 @@ export function apply(ctx) {
       return checker.check(options)
     },
     async runUpdate() {
+      // Drop the pre-update answer before the runner starts and again when it
+      // finishes: a card remounted mid-update polls `update/check` while pnpm
+      // replaces files and must never be served the pre-update comparison from
+      // the one-minute cache (nor keep a mid-update frame cached afterwards).
+      checker.invalidate()
       try {
         return await updater.runUpdate()
       } finally {

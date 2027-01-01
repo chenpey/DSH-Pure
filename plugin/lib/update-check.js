@@ -24,6 +24,16 @@
  * `{ installed, restartRequired, latest: null, hasUpdate: false, error }`, never
  * a throw: a reminder must never turn into an error banner.
  *
+ * Every answer also carries `updating: boolean`, a live flag injected by the
+ * consumer (the settings RPC passes the update runner's `isUpdating()`): it is
+ * true while an in-page `update/run` is in flight, including one that started
+ * before the settings card was mounted (DSH client HMR rebuilds the card when
+ * the bundle files change), so a remounted card can recover its busy state and
+ * poll until the run finishes. `updating` is never cached — only the probe's
+ * base comparison is — and the contract is that the consumer calls `invalidate()`
+ * once when an update starts and once when it ends, so no pre-update or
+ * mid-update answer is served from the cache for the following minute.
+ *
  * Pure Node built-ins only, so both the root-realm settings RPC and tests can
  * import it without Cordis or any Host service.
  */
@@ -112,18 +122,20 @@ function shortMessage(error) {
  *
  * `internals`: `fetch` (default `globalThis.fetch`, resolved per call so a host
  * or test can swap it), `now` (default `Date.now`), `ttlMs`, `manifestUrl`,
- * `timeoutMs`, `readLocalVersion` (default: the running version), and
+ * `timeoutMs`, `readLocalVersion` (default: the running version),
  * `readInstalledVersion` (default `() => ''`: the version installed in the
- * profile on disk).
+ * profile on disk), and `isUpdating` (default `() => false`: whether an in-page
+ * update is running; the settings RPC injects the updater's `isUpdating`).
  *
  * `check({ refresh })` returns
- * `{ current, installed, latest, hasUpdate, restartRequired, checkedAt, error? }`.
+ * `{ current, installed, latest, hasUpdate, restartRequired, checkedAt, updating, error? }`.
  * Both successful and failed answers are cached on this instance for `ttlMs`, so
  * a briefly offline Host neither re-asks GitHub on every card mount nor loses
  * the cached "no update" answer (or its `installed`/`restartRequired` frame);
- * `{ refresh: true }` bypasses and rewrites it. `invalidate()` drops the cached
- * answer after an in-place update, and a check already in flight at that moment
- * never caches its pre-update answer.
+ * `{ refresh: true }` bypasses and rewrites it. `updating` is live on every
+ * answer (a throwing `isUpdating` counts as `false`) and never part of the
+ * cache. `invalidate()` drops the cached answer after an in-place update, and a
+ * check already in flight at that moment never caches its pre-update answer.
  */
 export function createUpdateChecker(internals = {}) {
   const ttlMs = internals.ttlMs ?? DEFAULT_TTL_MS
@@ -132,10 +144,21 @@ export function createUpdateChecker(internals = {}) {
   const now = internals.now ?? Date.now
   const readLocalVersion = internals.readLocalVersion ?? defaultReadLocalVersion
   const readInstalledVersion = internals.readInstalledVersion ?? (() => '')
+  const isUpdating = internals.isUpdating ?? (() => false)
   let cached = null
   // Bumped by invalidate(): a probe that started before the bump must not write
   // its pre-update answer into the cache after the update finished.
   let generation = 0
+
+  // The update flag is advisory: an unreadable runner state must never break
+  // the reminder, so any throw counts as "not updating".
+  const readUpdating = () => {
+    try {
+      return isUpdating() === true
+    } catch {
+      return false
+    }
+  }
 
   const probe = async checkedAt => {
     let current = ''
@@ -195,11 +218,25 @@ export function createUpdateChecker(internals = {}) {
   return {
     async check(options = {}) {
       const checkedAt = now()
-      if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) return cached
-      const startedAt = generation
-      const result = await probe(checkedAt)
+      // Only the probe's base comparison is cached; `updating` is read live on
+      // every answer so a running update stays visible through the cache.
+      if (options?.refresh !== true && cached && checkedAt - cached.checkedAt < ttlMs) {
+        return { ...cached, updating: readUpdating() }
+      }
+      let startedAt = generation
+      let result = await probe(checkedAt)
+      if (startedAt !== generation) {
+        // An update started or finished while the manifest fetch was in flight:
+        // the disk snapshot in `result` may predate that invalidation. Probe
+        // once more instead of handing a polling card a stale frame as final.
+        // If the generation moves again during that probe, keep `updating` true
+        // (and cache nothing) so the poll continues to the next fresh check.
+        startedAt = generation
+        result = await probe(now())
+        if (startedAt !== generation) return { ...result, updating: true }
+      }
       if (startedAt === generation) cached = result
-      return result
+      return { ...result, updating: readUpdating() }
     },
     /** Drop the cached comparison after an in-page update so the next check re-reads the installed version. */
     invalidate() {

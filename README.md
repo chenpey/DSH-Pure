@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.51.2`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.51.3`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -26,7 +26,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 安装、更新或卸载后必须重启 DSH，新版本才会生效（EasyDev 不支持热更新）。
 
-- **一键更新与重启提示**：配置卡打开时后台比对 GitHub 版本、profile 磁盘已安装版本（`installed`）与进程已加载的运行版本（`current`，不随磁盘更新变化）。设置 tab 最顶部（模型与运行配置卡之上，`.easydev-page` 首个子元素）的横幅槽位按三态渲染：① `restart-required`——磁盘已装版本比运行版本新时显示「已安装版本 X，重启 DSH 生效」（无按钮、无命令行，不落盘，刷新页面后由后端比较重新推导，直到重启 DSH 才消失）；② `up-to-date`——本次卡片会话点「直接更新」后版本未变化时显示「插件已是最新版本，无需重复更新。」；③ `update-available`——有新版本时显示版本提示（当前版本为运行版本）+ 终端命令 `dsh plugin --profile desktop exec easydev-update`，右侧提供「直接更新」按钮。点击「直接更新」等同于在终端运行一次该命令（更新安装文件并同步内置规则），随后重新检查：版本变化后横幅直接切换为重启提示，已是最新则切换为 up-to-date 提示。EasyDev 不支持热更新，必须重启 DSH 后新版本才会生效；Host 不保存待重启状态，重启后横幅自然消失。
+- **一键更新与重启提示**：配置卡打开时后台比对 GitHub 版本、profile 磁盘已安装版本（`installed`）与进程已加载的运行版本（`current`，不随磁盘更新变化）。设置 tab 最顶部（模型与运行配置卡之上，`.easydev-page` 首个子元素）的横幅槽位按三态渲染：① `restart-required`——磁盘已装版本比运行版本新时显示「已安装版本 X，重启 DSH 生效」（无按钮、无命令行，不落盘，刷新页面后由后端比较重新推导，直到重启 DSH 才消失）；② `up-to-date`——本次卡片会话点「直接更新」后版本未变化时显示「插件已是最新版本，无需重复更新。」；③ `update-available`——有新版本时显示版本提示（当前版本为运行版本）+ 终端命令 `dsh plugin --profile desktop exec easydev-update`，右侧提供「直接更新」按钮。点击「直接更新」等同于在终端运行一次该命令（更新安装文件并同步内置规则），随后重新检查：版本变化后横幅直接切换为重启提示，已是最新则切换为 up-to-date 提示。EasyDev 不支持热更新，必须重启 DSH 后新版本才会生效；Host 不保存待重启状态，重启后横幅自然消失。**更新中重建不丢进度**：pnpm 替换 `client/bundle.js` 会让 DSH 的客户端热重载重建本卡片，`update/check` 实时返回 `updating`（Host 进程内 in-flight 状态，不进 1 分钟缓存），重建后的卡片据此恢复「正在更新插件…」禁用态并每 700ms 轮询到更新结束，自动切到重启提示，无需第二次点击；并发 `update/run` 合并为同一次执行并共享结果。Host 等待 profile 锁（`package.json.lock` / 活跃 `.plugin-manager/run.json`）最多 30 秒、不再一遇占用就失败；`easydev-update` 仅对 pnpm 瞬时 git/网络错误按 2s、5s 退避重试至多 2 次（共 3 次尝试，单次 90 秒超时），失败/超时后若磁盘已安装版本已变化按更新成功处理；每次更新结果（成功/失败/超时/锁定）best-effort 记录到 `$DSH_HOME/cache/easydev/update-last.json` 便于排障。
 - **规则安全同步**：每次加载自动更新带托管标记的 `$DSH_HOME/AGENTS.md`（写前备份到 `$DSH_HOME/.easydev-backups`），不覆盖自定义文件；手动同步或清理 `~/.agents/skills/` 中遮蔽内置技能的同名副本可用 `dsh plugin --profile desktop exec easydev-sync --apply`（`--check` 预览、`--rollback` 回滚）。
 - **干净卸载**：`easydev-uninstall --apply` 一并清理插件配置、运行状态、模型缓存、备份与托管规则。
 

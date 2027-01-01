@@ -571,6 +571,119 @@ test('settings page: 直接更新 runs the update once and keeps the restart ban
   }
 })
 
+test('settings page: 直接更新 survives the card being rebuilt while the Host update is still running', async () => {
+  let notifyRunStarted
+  const runStarted = new Promise(resolve => { notifyRunStarted = resolve })
+  let releaseRun
+  const harness = await startHarness({
+    update: { current: '0.34.5', installed: '0.34.5', latest: '0.34.6', checkedAt: 42 },
+    runUpdate: () => {
+      notifyRunStarted()
+      return new Promise(resolve => {
+        releaseRun = () => resolve({ status: 'updated', before: '0.34.5', after: '0.34.6' })
+      })
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      await page.getByRole('button', { name: '直接更新' }).click()
+      // Wait until the Host really entered the in-flight update (the harness
+      // flips `updating` and records the call before awaiting the deferred).
+      const started = await Promise.race([
+        runStarted.then(() => true),
+        new Promise(resolve => { setTimeout(() => resolve(false), 5000).unref?.() }),
+      ])
+      assert.equal(started, true, 'the update run must reach the Host')
+      assert.deepEqual(harness.getUpdateRunCalls(), ['run'])
+
+      // DSH client-hmr drops the card's component state when pnpm replaces the
+      // EasyDev bundle files: simulate that rebuild with a reload while the
+      // Host update is still running.
+      await page.reload()
+      const busy = page.getByRole('button', { name: '正在更新插件…' })
+      await busy.waitFor({ timeout: 5000 })
+      assert.equal(await busy.isDisabled(), true, 'the rebuilt card must restore the busy state from the Host')
+      assert.deepEqual(harness.getUpdateRunCalls(), ['run'], 'the rebuilt card must not start a second update')
+
+      // Releasing the deferred run finishes the update: the polling card picks
+      // up the restart-required comparison without any second click.
+      releaseRun()
+      const banner = page.getByTestId('easydev-update-banner')
+      await banner.getByText('已安装版本 0.34.6，重启 DSH 生效').waitFor({ timeout: 5000 })
+      assert.equal(await banner.getAttribute('data-state'), 'restart-required')
+      assert.equal(await page.getByRole('button', { name: /直接更新/u }).count(), 0, 'the restart banner offers no update button')
+      assert.deepEqual(harness.getUpdateRunCalls(), ['run'])
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
+test('settings page: a degraded manifest check during 直接更新 keeps the busy banner and the failure error visible', async () => {
+  let notifyRunStarted
+  const runStarted = new Promise(resolve => { notifyRunStarted = resolve })
+  let rejectRun
+  const harness = await startHarness({
+    update: { current: '0.34.5', installed: '0.34.5', latest: '0.34.6', checkedAt: 42 },
+    runUpdate: () => {
+      notifyRunStarted()
+      return new Promise((_resolve, reject) => {
+        rejectRun = () => reject(new Error('更新 EasyDev 失败：模拟网络错误'))
+      })
+    },
+  })
+  try {
+    await withPage(harness, {}, async page => {
+      await page.goto(`${harness.url}/?panel=settings`)
+      await page.getByRole('button', { name: '直接更新' }).click()
+      const started = await Promise.race([
+        runStarted.then(() => true),
+        new Promise(resolve => { setTimeout(() => resolve(false), 5000).unref?.() }),
+      ])
+      assert.equal(started, true, 'the update run must reach the Host')
+
+      // Every update/check now answers with a degraded, manifest-failed result
+      // while still reporting the run as updating (Host manifest timeout/5xx).
+      let degradedChecks = 0
+      harness.setRpcFault(method => {
+        if (method !== 'update/check') return null
+        degradedChecks += 1
+        return {
+          response: {
+            ok: true,
+            value: {
+              current: '0.34.5',
+              installed: '',
+              latest: null,
+              hasUpdate: false,
+              restartRequired: false,
+              checkedAt: 43,
+              updating: true,
+              error: 'manifest request failed with HTTP 503',
+            },
+          },
+        }
+      })
+      // Wait for the 700ms poll to consume one degraded answer.
+      const deadline = Date.now() + 3000
+      while (degradedChecks === 0 && Date.now() < deadline) await new Promise(r => setTimeout(r, 25))
+      assert.ok(degradedChecks > 0, 'the polling card must have requested update/check')
+      const busy = page.getByRole('button', { name: '正在更新插件…' })
+      await busy.waitFor({ timeout: 1000 })
+      assert.equal(await busy.isDisabled(), true, 'a degraded check must not hide the busy state')
+
+      rejectRun()
+      const banner = page.getByTestId('easydev-update-banner')
+      await banner.getByText('更新失败：更新 EasyDev 失败：模拟网络错误').waitFor({ timeout: 3000 })
+      assert.equal(await banner.getAttribute('data-state'), 'update-available')
+      assert.equal(await page.getByRole('button', { name: '直接更新' }).isEnabled(), true)
+    })
+  } finally {
+    await harness.close()
+  }
+})
+
 test('settings page: 直接更新 reports up-to-date in the update banner slot when nothing changed', async () => {
   const harness = await startHarness({
     update: { current: '0.34.5', installed: '0.34.5', latest: '0.34.6', checkedAt: 42 },

@@ -1697,6 +1697,14 @@ window.__ModuleLoader__.load({
     // client/RoleModelSettings.tsx
     var EMPTY_LIST = [];
     var AUX_ROLES = ROLE_META.filter((role) => !role.core);
+    var UPDATE_POLL_MS = 700;
+    var UPDATE_POLL_MAX_FAILURES = 5;
+    function keepUpdateBanner(prev, next) {
+      if (next.error && next.restartRequired !== true && prev?.hasUpdate === true && typeof prev.latest === "string" && prev.latest !== "") {
+        return { ...prev, updating: next.updating };
+      }
+      return next;
+    }
     function roleMeta(key) {
       return ROLE_META.find((meta) => meta.key === key);
     }
@@ -1823,19 +1831,61 @@ window.__ModuleLoader__.load({
       (0, import_react5.useEffect)(() => {
         let alive = true;
         rpc.checkUpdate().then((result) => {
-          if (alive) setUpdate(result ?? null);
+          if (!alive || !result) return;
+          setUpdate((prev) => keepUpdateBanner(prev, result));
+          if (result.updating === true) setUpdating(true);
         }).catch(() => {
         });
         return () => {
           alive = false;
         };
       }, [rpc]);
+      (0, import_react5.useEffect)(() => {
+        if (updating !== true) return void 0;
+        let alive = true;
+        let timer = null;
+        let failures = 0;
+        const poll = async () => {
+          timer = null;
+          try {
+            const next = await rpc.checkUpdate();
+            if (!alive) return;
+            failures = 0;
+            if (next) {
+              setUpdate((prev) => keepUpdateBanner(prev, next));
+              if (next.updating !== true) {
+                setUpdating(false);
+                return;
+              }
+            }
+          } catch {
+            if (!alive) return;
+            failures += 1;
+            if (failures >= UPDATE_POLL_MAX_FAILURES) {
+              if (!updateBusyRef.current) setUpdating(false);
+              return;
+            }
+          }
+          if (!alive) return;
+          timer = setTimeout(() => {
+            void poll();
+          }, UPDATE_POLL_MS);
+        };
+        timer = setTimeout(() => {
+          void poll();
+        }, UPDATE_POLL_MS);
+        return () => {
+          alive = false;
+          if (timer !== null) clearTimeout(timer);
+        };
+      }, [rpc, updating]);
       const handleUpdate = (0, import_react5.useCallback)(async () => {
         if (updateBusyRef.current) return;
         updateBusyRef.current = true;
         setUpdating(true);
         setUpdateError(null);
         setUpToDate(false);
+        let stillUpdating = false;
         try {
           const result = await rpc.runUpdate();
           if (result?.status === "up-to-date") setUpToDate(true);
@@ -1844,12 +1894,13 @@ window.__ModuleLoader__.load({
           try {
             const next = await rpc.checkUpdate({ refresh: true });
             if (next) {
-              setUpdate(next);
+              setUpdate((prev) => keepUpdateBanner(prev, next));
               refreshed = true;
+              stillUpdating = next.updating === true;
             }
           } catch {
           }
-          if (!refreshed && installedAfter !== "") {
+          if (!stillUpdating && !refreshed && installedAfter !== "") {
             setUpdate((prev) => {
               if (prev === null) return prev;
               return prev.current === installedAfter ? { ...prev, installed: installedAfter, restartRequired: false, hasUpdate: false } : { ...prev, installed: installedAfter, restartRequired: true, hasUpdate: false };
@@ -1859,7 +1910,8 @@ window.__ModuleLoader__.load({
           setUpdateError(err?.message ?? String(err));
         } finally {
           updateBusyRef.current = false;
-          setUpdating(false);
+          if (stillUpdating) setUpdating(true);
+          else setUpdating(false);
         }
       }, [rpc]);
       (0, import_react5.useEffect)(() => {

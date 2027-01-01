@@ -183,6 +183,9 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
     ...update,
   })
   const updateRunCalls = []
+  // Live in-flight flag: `update/check` reports it as `updating` (like the real
+  // Host) so a card remounted while the run is pending recovers its busy state.
+  let updateInFlight = false
 
   // Fake `configEditor` for the preset-easydev compaction sync: `configuration()`
   // reports the preset row (`inherited` = bundle baseline, `entry.options.config`
@@ -240,22 +243,29 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
   })
   const rpcHandler = createSettingsRpcHandler({
     ...catalog,
-    checkUpdate: async () => structuredClone(updateState),
+    checkUpdate: async () => ({ ...structuredClone(updateState), updating: updateInFlight }),
     runUpdate: async () => {
+      // Marked before the first await: the moment `runUpdate` is called the
+      // Host is in flight, so an `update/check` arriving next sees `updating`.
+      updateInFlight = true
       updateRunCalls.push('run')
-      const result = typeof runUpdate === 'function'
-        ? await runUpdate(updateState)
-        : { status: 'up-to-date', before: updateState.current, after: updateState.current }
-      if (result?.status === 'updated') {
-        // Mirror the Host: a pnpm update replaces the profile's installed version
-        // on disk while the running version stays put, so `installed` moves to
-        // the new version and `restartRequired` is re-derived live.
-        updateState = deriveUpdateState({
-          ...updateState,
-          ...(typeof result.after === 'string' && result.after !== '' ? { installed: result.after } : {}),
-        })
+      try {
+        const result = typeof runUpdate === 'function'
+          ? await runUpdate(updateState)
+          : { status: 'up-to-date', before: updateState.current, after: updateState.current }
+        if (result?.status === 'updated') {
+          // Mirror the Host: a pnpm update replaces the profile's installed version
+          // on disk while the running version stays put, so `installed` moves to
+          // the new version and `restartRequired` is re-derived live.
+          updateState = deriveUpdateState({
+            ...updateState,
+            ...(typeof result.after === 'string' && result.after !== '' ? { installed: result.after } : {}),
+          })
+        }
+        return result
+      } finally {
+        updateInFlight = false
       }
-      return result
     },
   })
 
@@ -288,6 +298,9 @@ export async function startHarness({ initialConfig = {}, agyRuns = {}, todos = {
       const fault = rpcFault ? await rpcFault(body.method, body.payload) : null
       if (fault?.delayMs) await new Promise(r => setTimeout(r, fault.delayMs))
       const result = fault?.response ?? await rpcHandler(body.method, body.payload, undefined, { principal: { kind: 'owner' } })
+      // A page reload (or a client HMR remount) aborts the old request: never
+      // write to a destroyed response, the socket is already gone.
+      if (res.destroyed || res.writableEnded) return undefined
       return res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(result))
     }
     res.writeHead(404).end('Not Found')

@@ -27,6 +27,10 @@ export interface HostSettingsRpcClient {
  * `current` is the running (module-loaded) version and never changes while the
  * Host is up; `installed` is the version present in the profile on disk (`''`
  * when unreadable); `restartRequired` is derived live from `installed > current`.
+ * `updating` is the Host's live in-page update flag: true while an `update/run`
+ * is running, including one that started before this card was mounted (DSH
+ * client HMR rebuilds the card when the bundle files change), so the card can
+ * restore its busy state and poll until the run finishes.
  */
 export interface UpdateCheckResult {
   current: string
@@ -35,6 +39,7 @@ export interface UpdateCheckResult {
   hasUpdate: boolean
   restartRequired?: boolean
   checkedAt: number
+  updating?: boolean
   error?: string
 }
 
