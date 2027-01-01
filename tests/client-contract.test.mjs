@@ -2001,7 +2001,6 @@ test('P0 contracts: runner capabilities, preDevSnapshot, blockedQuestions, frict
 
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   const agyPanel = readFileSync(join(ROOT, 'client', 'AgyRunsPanel.tsx'), 'utf8')
-  const spec = readFileSync(join(ROOT, 'SpecDesign.md'), 'utf8')
   const rolesDoc = readFileSync(join(ROOT, 'skills', 'easydev', 'references', 'roles.md'), 'utf8')
   const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
 
@@ -2010,8 +2009,6 @@ test('P0 contracts: runner capabilities, preDevSnapshot, blockedQuestions, frict
     assert.ok(text.includes('续聊方式'), `${name} must render 续聊方式 detail`)
     assert.ok(text.includes('待决策问题'), `${name} must render 待决策问题 detail`)
   }
-  assert.ok(spec.includes('### 4.1 Runner 能力矩阵与 Enforced vs Told 治理清单'))
-  assert.ok(spec.includes('不可信数据'))
 
   // Cross-file consistency lock across cordis.patch.yml, delegation-boundary.js and roles.md.
   for (const role of Object.keys(ROLE_TOOL_ALLOWLISTS)) {

@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.51.8`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.51.9`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -74,7 +74,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
   - **行内标记**：单行加 `easydev-guard:allow`，仅豁免该行的固定前缀凭据扫描（`findFixedSecret`）与读取上下文密钥（`contextualSecret`），不影响 `env-secret-assignment` 与固定前缀读取脱敏。
   - **忽略文件**：自建 `$DSH_HOME/easydev-guard-ignore`（可用 `EASYDEV_GUARD_IGNORE_PATH` 覆盖），每行一条相对路径 glob（如 `fixtures/**`，支持 `#` 注释）；放在仓库外且禁止代理写入，防自授权绕过。
   - **硬不变量不豁免**：`[REDACTED:<Rule>]` 与占位符写回拦截、敏感路径拦截、固定前缀读取脱敏；每次豁免记审计（`action: "waive"`）。
-- **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）、`settlement`（每个 DSH 子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`、设计落盘结果 `designOutputOutcome`）、`tool_io`（工具层脱敏体积，含脱敏命令摘要 `commandSummary` 与 `largeOutput` 标记）与 `compaction`（宿主压缩事件 `start`/`summary`/`end`/`prune` 的 `shadowedCount`/`shadowedTokenCount`/`omittedCount`，用于统计压缩触发率与循环压缩）、`todo_gate`（回合结束待验收闸门的 `turn`/`pendingIds`/`injected` 与白名单 `reason`）；`settlement` 走固定白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。
+- **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）、`dispatch_rejected`（派发前置拒绝码与白名单 `reasonClass`，含 `missing_stage_with_spec_ref`）、`settlement`（每个子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`、`outputChars`、`specApprovalOutcome`、设计落盘结果 `designOutputOutcome`）、`wait_cycle`（`wait_agent` 超时周期与在途角色）、`tool_io`（工具层脱敏体积，含脱敏命令摘要 `commandSummary` 与 `largeOutput` 标记）、`compaction`（宿主压缩事件 `start`/`summary`/`end`/`prune` 的 `shadowedCount`/`shadowedTokenCount`/`omittedCount`，用于统计压缩触发率与循环压缩）与 `todo_gate`（回合结束待验收闸门的 `turn`/`pendingIds`/`injected` 与白名单 `reason`）；全部事件走固定白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。可运行 `npm run audit:report -- --all-rotations --since 7d` 离线聚合各项遥测指标。
 - **大输出运行期提示**：单次工具输出过大时（shell 输出 > 8192 字符，读取/搜索类及 `easydev_git_read` / `easydev_todo` / `web_search` / `web_fetch` > 32768 字符）Host 会在结果末尾追加一条模型可见提示，提醒后续只取所需片段或先落盘再按需读取（不改动工具返回值，审计记 `tool_io.largeOutput`）。
 - **`agy` 结算遥测**：`audit-events.jsonl` 的 `settlement` 事件在 DSH 同名白名单键之外，按需附带 `agy` 可选字段 `tokens`（`input`/`output`/`cachedRead`/`cachedWrite`/`thought`/`total`，来自每轮与自动纠偏轮的 `usage`，缺失时省略不造零）、`toolKindCounts`（10 个 ToolKind 的调用汇总）与 `deniedPermissionCount`；空值省略，DSH 事件键集合不变。
 
@@ -176,6 +176,7 @@ npm --prefix tests/browser install    # 安装浏览器回归测试依赖（首�
 npm run test:browser                  # 浏览器回归测试（驱动本机 Chrome）；debug:browser 有头调试
 npm run compose-rules                 # 由 rules/base.md + profile 重新合成 rules/AGENTS.md
 npm run sync:check                    # 规则同步预览（sync / sync:rollback 应用或回滚）
+npm run audit:report -- --all-rotations --since 7d  # 聚合审计遥测报告（支持 --json）
 npm run smoke                         # 隔离 SDK 实机冒烟测试
 ```
 

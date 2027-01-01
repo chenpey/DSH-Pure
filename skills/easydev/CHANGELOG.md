@@ -2,6 +2,14 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.51.9 更新说明（2027-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.51.8→0.51.9。新增离线审计遥测聚合脚本，重构 `SpecDesign.md` 为纯正向架构参考文档并解除测试对其文本耦合，同步对齐 `README.md` / `DETAIL.md` / `OPTIMIZATION_PLAN.md`。不改插件运行时逻辑、配置 schema、存储 schema、RPC 契约、前端产物与内置规则，不新增依赖。
+
+- **离线审计遥测聚合（`scripts/audit-report.mjs` 新增、`package.json`、`tests/optimization-phase012.test.mjs`）**：新增零依赖 CLI 脚本与 `npm run audit:report`（支持 `--file`、`--all-rotations`、`--since`、`--session`、`--top`、`--json`），按审批健康、设计交接与审查打回率、工具 I/O 效率、等待周期与压缩健康、Phase 3/P2-5 门控信号输出汇总报告；补充 2 条回归用例覆盖文本与 JSON 输出及轮转文件聚合。
+- **架构文档重构与测试解耦（`SpecDesign.md`、`tests/client-contract.test.mjs`）**：`SpecDesign.md` 重构为 7 节纯正向架构设计文档（移除迁移史、演进过程与历史版本表述），仅作为工程架构备忘；`tests/client-contract.test.mjs` 移除对 `SpecDesign.md` 文本内容的读取与断言，测试不再依赖该文档。
+- **文档与版本对齐（`README.md`、`DETAIL.md`、`OPTIMIZATION_PLAN.md`、`package.json`、`package-lock.json`）**：`README.md` 补充 `audit:report` 入口与最新能力对齐；`DETAIL.md` 与 `OPTIMIZATION_PLAN.md` 对齐当前已落地实现与 0.51.8 遥测收口基线；`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号同步至 `0.51.9`。
+
 ## 0.51.8 更新说明（2027-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.51.7→0.51.8。设计产物质量与告警闭环：`renderDesignMarkdown` fence 感知标题归一化与非阻断告警、DSH 路径只读 `inspectDesignMarkdown` 与续聊版本头守卫、设计提示词/schema/DSH 规则/文档口径校准，并收尾独立审查的非阻断观察项。不改配置 schema、存储 schema、RPC 契约、权限策略与只读 shell 硬白名单，不新增依赖。

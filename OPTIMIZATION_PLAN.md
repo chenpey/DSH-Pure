@@ -1,7 +1,14 @@
-# EasyDev 全链路效率与编排优化方案（修订版 v7）
+# EasyDev 全链路效率与编排优化方案（修订版 v7 · 0.51.8 结项对齐）
 
-> **适用基线**：`@local/easydev` `0.48.2` · DSH `>=0.4.0-rc.1`  
+> **适用基线**：制定于 `@local/easydev` `0.48.2`，已对齐落地至 `0.51.8` · DSH `>=0.4.0-rc.1`  
 > **制定原则**：正确性与安全优先（对齐 `rules/base.md` 最高原则）、实测数据驱动优先级、先修确定性编排缺陷再做数据门控的工具层优化、每一步显式区分 **实测证据 / 代码实证 / 理论推断**。
+>
+> **执行结项状态（截至 `0.51.8`，基于 7 天真实遥测 `4,793` 事件 / `216` 会话，`npm run audit:report -- --all-rotations --since 7d`）**：
+> - **Phase 0（P0-1 / P0-2 / P1-3 / P1-4）**：**已全部落地**；实测 7 天内 `SPEC_NOT_APPROVED=0`、`missing_stage_with_spec_ref=0`、`designOutputOutcome: written=4`。
+> - **Phase 1（全链路埋点 + 离线聚合 + 脱敏早于溢盘单测）**：**已全部落地**（含 `scripts/audit-report.mjs` / `npm run audit:report` 与 `tests/optimization-phase012.test.mjs` 安全探针回归测试）。
+> - **Phase 2（P2-6 / P2-7 / 规则微调）**：**已落地**；仅 **P2-5（高累积 references 文档瘦身）** 为可选后续项（当前 14 份 `skills/easydev/references/` 合计 `139,876 B ≈ 136.6 KiB`，其中 6 份 >15 KB，7 天内 `read` 占工具 I/O `36.3%`、`bash/doc_read` 占 `5.6%`）。
+> - **Phase 3（`easydev_search` / 测试折叠 / 无损清洗）**：**按实测数据正式关闭（不做）**——7 天实测 `grep` 截断率 `0%`（占全量 `11.7%`）、`bash/test` 仅占全量 `0.4%`（`largeOutput=0`）、`bash largeOutput=69` 主要来自 `cat`/`sed`/`git diff` 等大段文本而非 ANSI 进度条。
+> - **Phase 4（按模型自动压缩阈值 + 加载/保存自动物化）**：**已全部落地并经真实宿主保存验证**（设置页保存回执绿色正常：`压缩阈值无变化，未重建预设`，零预设抖动）。
 
 > **修订记录 v6 → v7**（2026-12-31，合并自洽性核查与 3 项高 ROI 补充）：
 > 1. **P1-3 工具无关切分**：消除 §2 与 §3 P1-3 的措辞冲突——`rules/base.md` 仅写工具无关表述（“已有并行调研在途时”），将 `delegate_research`/`delegate_scout` 具体工具名限定在 `skills/easydev/references/debug.md`。
@@ -159,8 +166,8 @@ flowchart LR
      - **`compaction`（上下文健康，本轮新增）**：`plugin/lib/compaction-telemetry.js` 把宿主 `session/event` 的 `compaction/start|summary|end|prune` 映射为白名单审计事件 `{ kind: 'compaction', sessionId, event, compactionId, sourceCommandId?, turn, error?, shadowedCount?, shadowedTokenCount?, omittedCount? }`（`error` 仅代码样式白名单 `/^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/` 才记录、自由文本省略，telemetry 与审计清洗同规则；`recordCompaction`，进控制 ring、不进 `toolIoRing`），用于统计压缩触发率与循环压缩；「≥30 任务采样」本身是后续观察窗口，本轮只落可执行的数据源。
      - **`todo_gate`（本轮增补，回合结束兜底）**：`agent/turn-stopping` 待验收闸门的注入/跳过遥测，白名单 `{ ts, kind: 'todo_gate', sessionId, turn, pendingIds（≤8 项、每项 ≤64 字符）, injected, reason? }`（`reason` ∈ `injected` / `already_nudged` / `no_agent_inject` / `aborted` / `no_session` / `no_pending` / `snapshot_failed` / `inject_failed`，与 `plugin/lib/todo-turn-gate.js` 同一枚举，未知值省略）；进控制 ring、不进 `toolIoRing`，常规 `no_pending` 回合不落审计；用于观测「待验收项未关闭即收尾」的触发频次与闸门续步后的关闭率。
      - **环形缓冲容量**：每工具一条 `tool_io` 会迅速冲刷 `DEFAULT_AUDIT_RING_CAPACITY = 200` 的内存 ring——评估提高容量、给 `tool_io` 单独 ring 或采样；验收脚本一律从落盘 JSONL 按 `ts`/`sessionId` 聚合（落盘不受 ring 限制）。
-  3. **一次性安全探针（同步完成）**：
-     - 手动执行一次命中 > 250 条的 `grep` 验证 `ctx.spillStore` 是否挂载，并补单测确保 `tools/execute` 脱敏严格早于任何溢出写盘。
+  3. **一次性安全探针（已完成）**：
+     - 已在 `tests/optimization-phase012.test.mjs` 补齐 >250 条 `grep` 命中下 `tools/execute` 脱敏严格早于 `spillStore` 写盘的回归单测，并同步落地离线聚合脚本 `scripts/audit-report.mjs`（`npm run audit:report`）及对应单测。
 
 ---
 
@@ -179,9 +186,9 @@ flowchart LR
 
 ---
 
-### Phase 3：工具输出层优化（改为按 Phase 1 多形态数据严格门控，暂不提前投入）
+### Phase 3：工具输出层优化（已按 7 天实测数据正式关闭）
 
-> **门控原则**：必须等 Phase 1 在多种会话形态（含大仓跨模块排查、重测试重构）下跑满基线，按 `tool_io.modelChars` 占比从大到小排序，**确认该项真实成为第一瓶颈后再启动**；若占比仍低则永久搁置。
+> **门控结论（2027-01-01，7 天 `4,793` 事件 / `216` 会话实测）**：`grep` 截断率 `0%`（占工具 I/O `11.7%`、`read` 重复率 `9.3%`）、`bash/test` 仅占全量 `0.4%`（`largeOutput=0`）、`bash largeOutput=69` 主要来自 `cat`/`sed`/`git diff` 等代码与文档整段读取而非 ANSI/重复行刷屏。三项均未构成真实瓶颈，按门控原则**正式搁置不做**；下方设计规格仅留作历史备忘。
 
 - **通用无损清洗**：剥离 ANSI 控制符、`\r` 进度条与连续重复行；风险极低，可在基线采完后顺手启用。
 - **分叉 A（精简版 `easydev_search`）**：仅当多形态采样证明内置 `grep` 截断率与紧邻重叠 `read` 占比成为显著瓶颈时启动。动工前须先验证复用宿主 `rg` 二进制的可行性（守住零外部依赖）；首版仅补 `filesOnly` / `context(<=5)` / `maxPerFile` / `exclude(仅取反)`；同步完成 6 处注册与安全补丁：① `delegation-boundary.js` `buildDelegationTools` 工具定义；② `cordis.patch.yml` `tool-policy.allow`；③ `plugin/policy.js` `OWN_TOOLS`；④ `delegation-boundary.js` `ROLE_TOOL_ALLOWLISTS`；⑤ 子代理宿主权限放行（参照 `easydev_git_read` 的注册方式）；⑥ `plugin/guard.js` `PATH_TOOLS` + `plugin/guard/result-guard.js` 的 `LOCAL_CONTENT_TOOLS`/`filterSensitivePaths` 安全补丁。采用单角色替换 A/B 灰度。
@@ -210,7 +217,7 @@ flowchart LR
   - **加载时自动物化（`plugin/lib/compaction-bootstrap.js`）**：`easydev-settings-rpc` 的 `apply()` 经 `ctx.inject(['loader', 'configEditor', 'easydevConfig'])` 调 `createCompactionBootstrap({ ctx, catalog, getConfig, logger }).run()`——先 `loader.await()` 等 Host Loader 各 fiber 就绪，再读 `readDshModelCatalog()`（`createModelCatalog` 新增只读方法，复用 30s TTL 缓存、不触发 `refresh`），`overrides` 每次尝试都从当前 `easydev-config.compaction.modelPolicies` 重读，再调 `syncPresetCompactionPolicies`。`synced` 记一条 `logger.info`、`unchanged` 静默（幂等，后续每次加载零写盘）；目录不可用 / `preset_entry_not_found` / `compaction_plugin_not_found` / `edit_failed` 按 `[300, 1200, 3000]` 毫秒有界重试（最多 3 次重试、共 4 次尝试，`setTimeout` 句柄 `unref()`），用尽后 `logger.warn` 降级并返回带 `attempts` 的结构化结果；无 `configEditor` / `configuration()` 立即跳过、零定时器零副作用；`run()` 永不抛，并发调用共享同一 in-flight promise。`0.68` 仅为未匹配路由 / 同步被跳过时的回落；保存时同步路径不变。
   - 生效值等于回落值 0.68 的条目不写入 `modelPolicies`，全空则删除该键：纯 200K 默认配置不产生任何 preset 覆盖。
 - **接口面（已落地）**：`models/list` 的 `dshCatalog[]` 条目带 `contextWindow`（`modelController.catalog()` 自带窗口优先，缺失时有界并发（上限 4）`try/catch` 用 `llm.resolveModelInfo(provider, model)` 的 `context.contextWindow` 回填，单模型失败只告警并省略该字段）；目录读取实例级 30 秒 TTL 缓存 + in-flight 去重，`models/list { refresh: true }` 绕过并刷新。**只读 `compactionSummary` 已移除（0.50.x）**——设置页由 `models/list` 的 `dshCatalog` + `config.compaction` 现算，`config/get` 仅附只读 `routing`，`config/save` 附紧凑 `compactionSync`（`{ status: 'synced' | 'unchanged' | 'skipped' | 'failed', policyCount, reason?, message? }`）；`routing` / `compactionSync`（及旧字段 `compactionSummary`）回传按未知顶层键被拒绝。客户端草稿键 `compaction.<provider>/<model>`（整数百分比），`snapshotConfig` 含 `compaction` 并排除只读字段，保存载荷 `{ roles, workflow, models, compaction }`；改 `client/*.tsx` 后已 `npm run build:client` 重建 `client/bundle.js`。
-- **仍待实测（`[待实测验证]`）**：真实 DSH 0.4.0-rc.1 的 `preset-easydev` Loader 条目 `entry.options.config` 是否总是合并后的完整配置（`override` 是否可能只含变更键）；实现已按 `entry.options.config ?? { ...inherited, ...override }` 兜底，需在真实宿主保存一次核对。若真实宿主拒绝写 `preset-easydev`，唯一残余风险是「配置已保存但常驻警告」，不以重载 preset 为代价绕过。
+- **真实宿主验证（已通过，`v0.51.8`）**：真实 DSH 宿主 Plugins 设置页保存返回绿色横幅「配置已保存，已应用到当前 Host，后续派发即用新配置（压缩阈值无变化，未重建预设）」，确认 `compaction-bootstrap` 与 `compaction-sync` 的 `canonicalDeepEqual` 幂等跳过生效，无 `skipped`/`failed` 警告且不触发 preset 重建。
 - **本次刻意省略（演进触发条件）**：不做全局 `defaultRatio` 编辑项；不支持 provider/model 前缀或通配匹配；不做 272K/1.05M 阶梯价悬崖（tariff cliff）自动识别——推荐公式只看窗口，不读计费表；不管理 `provider: 'agy'`；`RoleCard.tsx` 只读透显、卡片内不放可编辑输入；`easydev_get_config` 不输出 compaction；不新增 RPC 端点（只用 `config/get`、`config/save`、`models/list`）；`modelPolicies` 上限 64 条；缺窗口或窗口 `≤ 64K` 的模型只读、不进可编辑行（需宿主目录先给出窗口）。
 
 ---
@@ -257,7 +264,7 @@ flowchart LR
 
 | 阶段 | 核心举措 | 预期收益形态 | 质量影响 |
 | --- | --- | --- | --- |
-| **Phase 0（编排层 P0/P1）** | P0-1 审批路由 + P0-2 插件代写 `design.md`（含 `design-prompt` 减体积）+ P1-3 探针止损 + P1-4 整仓检查恰好 1 次 | 类似“诊断+中小改动”会话可省 **~28–33 步（~21%–25%）、~8–9 分钟（~15%）、~6.3–7.0M billed input tokens（~30%–33%）**，并额外压低 `agy` 设计阶段 output tokens 与生成墙钟 | **P0-1 提升审批可信度**，P0-2 减少人工抄错并拦截残缺截断产物，质量门零削弱 |
-| **Phase 2（轻量打磨）** | 渐进披露执行 + references 精简 + `wait_agent` 进度回传 + Schema 对齐 | 叠加再省 **~3%–5% billed tokens** 并减少盲等不确定性 | 中性（保持单一事实源，不删约束） |
-| **Phase 3（数据门控）** | `easydev_search` / 测试通过行折叠 / 无损清洗 | 仅在大仓跨模块排查或重测试刷屏形态下由数据触发启用 | 提升检索信噪比，防过度压缩 |
-| **Phase 4（已落地）** | 按模型可配置的自动压缩阈值（设置页按模型推荐/覆盖 + 加载时与保存时物化进 `preset-easydev` 的 `compaction-basic.modelPolicies`） | 1M 模型默认 40%（≈ 400K 线）、1.05M 38%、200K 保持 68%，守住 1M 模型 ~400K 有效注意力区 | 防止超长会话失焦与小窗口过早压缩；推荐值随窗口自动带入，目录外/窗口缺失模型只读说明（真实宿主保存核对见 Phase 4 `[待实测验证]`） |
+| **Phase 0（已落地）** | P0-1 审批路由 + P0-2 插件代写 `design.md`（含截断回收/标题归一化/DSH 版本头守卫）+ P1-3 探针止损 + P1-4 整仓检查恰好 1 次 | 类似“诊断+中小改动”会话可省 **~28–33 步（~21%–25%）、~8–9 分钟（~15%）、~6.3–7.0M billed input tokens（~30%–33%）**；7 天实测 `SPEC_NOT_APPROVED=0`、`designOutputOutcome: written=4` | **P0-1 提升审批可信度**，P0-2 减少人工抄错并拦截残缺截断产物，质量门零削弱 |
+| **Phase 2（主体已落地，P2-5 可选）** | `wait_agent` 进度回传 + Schema 对齐 + 规则微调（已落地）；references 瘦身 P2-5（待选） | 减少盲等不确定性与参数摩擦；若继续做 P2-5 预计再降 doc 读取量 | 中性（保持单一事实源，不删约束） |
+| **Phase 3（数据门控 · 已关闭）** | `easydev_search` / 测试通过行折叠 / 无损清洗 | 7 天 4,793 事件实测 `grep` 截断率 `0%`、`bash/test` 占比 `0.4%`，未触发门槛，正式搁置 | — |
+| **Phase 4（已落地并实机验证）** | 按模型可配置的自动压缩阈值（设置页按模型推荐/覆盖 + 加载时与保存时物化进 `preset-easydev` 的 `compaction-basic.modelPolicies`） | 1M 模型默认 40%（≈ 400K 线）、1.05M 38%、200K 保持 68%，守住 1M 模型 ~400K 有效注意力区 | 防止超长会话失焦与小窗口过早压缩；真实宿主保存已核验幂等跳过、零预设抖动 |

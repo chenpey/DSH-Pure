@@ -37,6 +37,14 @@ import {
 } from '../plugin/lib/unified-control.js'
 import { apply as applyRoleDelegation, createRoleDelegation } from '../plugin/role-delegation.js'
 import { createStateStore } from '../plugin/state-store.js'
+import {
+  formatAuditReport,
+  parseAuditJsonl,
+  parseCliArgs,
+  parseSinceArg,
+  resolveAuditFiles,
+  summarizeAuditEvents,
+} from '../scripts/audit-report.mjs'
 
 function createMemoryStorage() {
   const map = new Map()
@@ -1579,5 +1587,163 @@ test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, a
     assert.equal(agyAudit.recent({ sessionId: 'p-agy-p1', kind: 'settlement' }).at(-1).designOutputOutcome, 'written')
   } finally {
     rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('Phase 1 safety probe: tools/execute redacts oversized grep (>250 matches) strictly before any downstream spill write or post-execute consumer', async () => {
+  const handlers = new Map()
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  const order = []
+  const toolIoEvents = []
+  const fakeAudit = {
+    recordGuard(ev) { order.push(`guard:${ev.action}:${ev.summary}`) },
+    recordToolIo(ev) {
+      order.push(`tool_io:${ev.tool}`)
+      toolIoEvents.push(ev)
+    },
+  }
+  applyGuard(ctx, {}, { auditLog: fakeAudit })
+  const execHook = handlers.get('tools/execute')
+  const postHook = handlers.get('tools/post-execute')
+
+  const awsSecret = 'AKIAIOSFODNN7EXAMPLE'
+  const stripeSecret = `${'sk_' + 'live_'}${'z'.repeat(24)}`
+  const matches = Array.from({ length: 260 }, (_, idx) => ({
+    file: `src/mod-${idx}.js`,
+    line: idx + 1,
+    text: idx === 120
+      ? `const token = "${awsSecret}"; const stripe = "${stripeSecret}";`
+      : `const filler_${idx} = "${'a'.repeat(120)}";`,
+  }))
+  const rawText = matches.map(m => `${m.file}:${m.line}: ${m.text}`).join('\n')
+  assert.ok(rawText.length > 32_768, 'synthetic >250-match grep payload must exceed 32 KiB')
+
+  const spilled = []
+  const spillStore = {
+    write(payload) {
+      order.push('spill:write')
+      spilled.push(payload)
+    },
+  }
+
+  const exec = {
+    name: 'grep',
+    arguments: { pattern: 'const', path: 'src' },
+    agent: { session: { id: 'sess-spill-probe' } },
+  }
+  const executed = await execHook(exec, async () => ({
+    isError: false,
+    value: { matchCount: 260, truncated: true, matches },
+    content: [{ type: 'text', text: rawText }],
+  }))
+  // Downstream host spill runs on the output of `tools/execute`.
+  spillStore.write(JSON.stringify(executed))
+  const postDecision = await postHook(exec, executed, async () => ({
+    kind: 'accept',
+    value: executed.value,
+    content: executed.content,
+  }))
+
+  // Strict ordering: guard redaction completes before tool_io and before any spill write.
+  assert.equal(order[0], 'guard:redact:execute')
+  assert.equal(order[1], 'tool_io:grep')
+  assert.equal(order[2], 'spill:write')
+
+  // Neither spilled bytes, returned result, post-execute decision, nor tool_io may retain raw secrets.
+  for (const serialized of [
+    spilled[0],
+    JSON.stringify(executed),
+    JSON.stringify(postDecision),
+    JSON.stringify(toolIoEvents[0]),
+  ]) {
+    assert.equal(serialized.includes(awsSecret), false, 'AWS key must never survive to spill/post-execute/audit')
+    assert.equal(serialized.includes(stripeSecret), false, 'Stripe key must never survive to spill/post-execute/audit')
+  }
+  assert.match(spilled[0], /\[REDACTED:AWS Access Key\]/u)
+  assert.match(spilled[0], /\[REDACTED:Stripe Key\]/u)
+  assert.equal(toolIoEvents[0].matchCount, 260)
+  assert.equal(toolIoEvents[0].truncated, true)
+  assert.equal(toolIoEvents[0].largeOutput, true)
+})
+
+test('Phase 1 audit-report: parses JSONL, filters by since/session, aggregates §4 metrics, and renders report', () => {
+  const nowMs = Date.parse('2027-01-01T12:00:00.000Z')
+  assert.equal(parseSinceArg('24h', nowMs), nowMs - 86_400_000)
+  assert.equal(parseSinceArg('7d', nowMs), nowMs - 7 * 86_400_000)
+  assert.equal(parseSinceArg('2026-12-31T00:00:00.000Z', nowMs), Date.parse('2026-12-31T00:00:00.000Z'))
+  assert.throws(() => parseSinceArg('not-a-date', nowMs))
+
+  const cli = parseCliArgs(['--file', '/tmp/a.jsonl', '--all-rotations', '--since', '7d', '--session', 's1', '--top', '5', '--json'], nowMs)
+  assert.equal(cli.file, '/tmp/a.jsonl')
+  assert.equal(cli.allRotations, true)
+  assert.equal(cli.sinceMs, nowMs - 7 * 86_400_000)
+  assert.equal(cli.sessionId, 's1')
+  assert.equal(cli.top, 5)
+  assert.equal(cli.json, true)
+
+  const sampleLines = [
+    JSON.stringify({ ts: nowMs - 200_000, kind: 'dispatch_rejected', sessionId: 's1', role: 'review', code: 'INVALID_ARGS', reasonClass: 'missing_stage_with_spec_ref' }),
+    JSON.stringify({ ts: nowMs - 190_000, kind: 'dispatch_rejected', sessionId: 's1', role: 'dev', code: 'SPEC_NOT_APPROVED', reasonClass: null }),
+    JSON.stringify({ ts: nowMs - 180_000, kind: 'settlement', sessionId: 's1', role: 'design', runner: 'agy', durationMs: 12_000, outputChars: 8000, designOutputOutcome: 'written', specApprovalOutcome: 'none', verdict: null }),
+    JSON.stringify({ ts: nowMs - 170_000, kind: 'settlement', sessionId: 's1', role: 'design', runner: 'agy', durationMs: 15_000, outputChars: 20_000, designOutputOutcome: 'truncated_salvaged', specApprovalOutcome: 'none', verdict: null }),
+    JSON.stringify({ ts: nowMs - 160_000, kind: 'settlement', sessionId: 's1', role: 'designReview', runner: 'agy', durationMs: 5000, outputChars: 1200, specApprovalOutcome: 'approved', verdict: 'approve' }),
+    JSON.stringify({ ts: nowMs - 150_000, kind: 'settlement', sessionId: 's1', role: 'review', runner: 'agy', durationMs: 6000, outputChars: 1500, specApprovalOutcome: 'none', verdict: 'revise' }),
+    JSON.stringify({ ts: nowMs - 140_000, kind: 'settlement', sessionId: 's1', role: 'review', runner: 'dsh_subagent', durationMs: 4000, outputChars: 900, specApprovalOutcome: 'none', verdict: null }),
+    JSON.stringify({ ts: nowMs - 130_000, kind: 'tool_io', sessionId: 's1', tool: 'bash', modelChars: 10_000, commandClass: 'test', isSimpleCommand: true, largeOutput: true, commandSummary: 'npm test' }),
+    JSON.stringify({ ts: nowMs - 120_000, kind: 'tool_io', sessionId: 's1', tool: 'bash', modelChars: 2000, commandClass: 'doc_read', isSimpleCommand: true }),
+    JSON.stringify({ ts: nowMs - 110_000, kind: 'tool_io', sessionId: 's1', tool: 'grep', modelChars: 3000, truncated: true }),
+    JSON.stringify({ ts: nowMs - 100_000, kind: 'tool_io', sessionId: 's1', tool: 'read', modelChars: 5000, hasRange: true, isRepeatRead: true }),
+    JSON.stringify({ ts: nowMs - 90_000, kind: 'wait_cycle', sessionId: 's1', mode: 'mixed', timedOut: true, waitedMs: 30_000 }),
+    JSON.stringify({ ts: nowMs - 80_000, kind: 'todo_gate', sessionId: 's1', injected: true, reason: 'injected' }),
+    JSON.stringify({ ts: nowMs - 70_000, kind: 'compaction', sessionId: 's1', event: 'start', turn: 10 }),
+    JSON.stringify({ ts: nowMs - 60_000, kind: 'compaction', sessionId: 's1', event: 'start', turn: 12 }),
+    JSON.stringify({ ts: nowMs - 50_000, kind: 'compaction', sessionId: 's1', event: 'start', turn: 14 }),
+    JSON.stringify({ ts: nowMs - 40_000, kind: 'compaction', sessionId: 's1', event: 'summary', shadowedCount: 5, shadowedTokenCount: 12_000 }),
+    JSON.stringify({ ts: nowMs - 10_000_000, kind: 'tool_io', sessionId: 's-old', tool: 'read', modelChars: 99_999 }),
+    'not valid json {',
+  ].join('\n')
+
+  const parsed = parseAuditJsonl(sampleLines)
+  assert.equal(parsed.parseErrors, 1)
+  assert.equal(parsed.events.length, 18)
+
+  const summary = summarizeAuditEvents(parsed.events, { sinceMs: nowMs - 300_000 })
+  assert.equal(summary.overview.totalEvents, 17)
+  assert.equal(summary.overview.sessionCount, 1)
+  assert.equal(summary.approvalHealth.missingStageWithSpecRef, 1)
+  assert.equal(summary.approvalHealth.specNotApproved, 1)
+  assert.equal(summary.settlements.designOutputOutcome.written, 1)
+  assert.equal(summary.settlements.designOutputOutcome.truncated_salvaged, 1)
+  // Review rejection rate excludes DSH review with `verdict: null`: 1 rejected / 2 verdicted = 50%.
+  assert.equal(summary.settlements.reviewQuality.withVerdictTotal, 2)
+  assert.equal(summary.settlements.reviewQuality.rejectedCount, 1)
+  assert.equal(summary.settlements.reviewQuality.rejectionRatePct, 50)
+  assert.equal(summary.settlements.reviewQuality.nullVerdictCount, 1)
+  assert.equal(summary.toolIo.totalModelChars, 20_000)
+  assert.equal(summary.toolIo.grep.truncatedRatePct, 100)
+  assert.equal(summary.toolIo.read.repeatRatePct, 100)
+  assert.equal(summary.toolIo.bash.largeOutputTotal, 1)
+  assert.equal(summary.orchestration.waitCycle.timedOut, 1)
+  assert.equal(summary.orchestration.todoGate.injected, 1)
+  assert.equal(summary.compaction.loopCompactionSessions.length, 1)
+  assert.equal(summary.compaction.totalShadowedTokens, 12_000)
+
+  const text = formatAuditReport(summary, { files: ['/tmp/audit.jsonl'], parseErrors: parsed.parseErrors })
+  assert.match(text, /EasyDev Audit Telemetry Report/u)
+  assert.match(text, /missing_stage_with_spec_ref=1/u)
+  assert.match(text, /loop-compaction/u)
+  assert.match(text, /Phase 3 \/ P2-5 Gate Snapshot/u)
+
+  // resolveAuditFiles returns backups oldest-first followed by active log.
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-audit-rot-'))
+  try {
+    const base = join(dir, 'audit-events.jsonl')
+    writeFileSync(`${base}.2`, '{}\n', 'utf8')
+    writeFileSync(`${base}.1`, '{}\n', 'utf8')
+    writeFileSync(base, '{}\n', 'utf8')
+    assert.deepEqual(resolveAuditFiles(base, { allRotations: false }), [base])
+    assert.deepEqual(resolveAuditFiles(base, { allRotations: true }), [`${base}.2`, `${base}.1`, base])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
   }
 })
