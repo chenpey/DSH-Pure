@@ -17,7 +17,12 @@
   only for public, read-only sources such as documentation, standards, and API or dependency
   references when public facts affect correctness. If no web search tool is
   available, skip web retrieval and record that gap in your output. Use workspace
-  evidence first; do not search for private or unpublished material.
+  evidence first; do not search for private or unpublished material. This public,
+  read-only search lane applies to every EasyDev role allowed to search the web
+  (`research`, `design`, `dev`, and the review roles); `scout` and the main
+  session have no web tools. In `agy`, `search_web` is summary-level only: there
+  is no `read_image` and no page-body fetch, so never claim to have opened a page
+  or viewed an image.
 - Never put secrets, tokens, credentials, PII, private source code, logs, private
   or identifying file paths, private URLs, or unpublished excerpts in a query. Compose queries only
   from public terms and facts. If a useful query would require non-public

@@ -39,7 +39,7 @@ test('read / search / think decision matrix on real filesystem', t => {
   assert.equal(policy({ kind: 'read', locations: [{ path: join(ws, 'src', 'b.js') }] }).action, 'allow')
   assert.equal(policy({ kind: 'read', args: {} }).action, 'deny')
 
-  assert.equal(policy({ kind: 'search', rawInput: {} }).action, 'deny')
+  assert.equal(policy({ kind: 'search', rawInput: {} }).action, 'allow', 'path-less search (built-in search_web) is allowed')
   assert.equal(policy({ kind: 'search', rawInput: { Path: 'src' } }).action, 'allow')
   assert.equal(policy({ kind: 'search', rawInput: { Path: join(ws, '..') } }).action, 'deny')
   assert.equal(policy({ kind: 'think' }).action, 'allow')
@@ -314,7 +314,7 @@ test('isReadOnlyShellCommand allowlist, metacharacters, flags, git subcommands a
   assert.equal(undefCaps({ kind: 'execute', rawInput: { CommandLine: 'npm test' } }).action, 'deny')
   assert.equal(undefCaps({ kind: 'execute', rawInput: { CommandLine: 'touch x' } }).action, 'deny')
   assert.equal(undefCaps({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
-  assert.equal(undefCaps({ kind: 'search', rawInput: {} }).action, 'deny')
+  assert.equal(undefCaps({ kind: 'search', rawInput: {} }).action, 'allow', 'path-less search is role-independent')
 })
 
 test('R3/R4: execdir/option-prefix/write-token escapes and symlink escape paths fail closed', t => {
@@ -834,4 +834,79 @@ test('git -C <dir> allows cwd-contained sub-repos and denies escapes, chaining, 
   assert.equal(cmd('git -C symlink-git-sub/nested status'), false)
   assert.equal(cmd('git -C external-gitdir-sub/nested status'), false)
   assert.equal(cmd('git -C commondir-escape status'), false)
+})
+
+test('T2: path-less search allows, escaping search denies with path_outside_workspace', t => {
+  const { ws } = makeSandbox(t)
+  const policies = [
+    buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false }),
+    buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: () => undefined }),
+  ]
+  for (const policy of policies) {
+    const bare = policy({ kind: 'search', rawInput: { query: 'ACP ToolKind' } })
+    assert.equal(bare.action, 'allow')
+    assert.equal(bare.category, undefined)
+    const escaped = policy({ kind: 'search', rawInput: { Path: join(ws, '..') } })
+    assert.equal(escaped.action, 'deny')
+    assert.equal(escaped.category, 'path_outside_workspace')
+  }
+})
+
+test('T2: execute IsDaemon truthy values deny as daemon_denied for both canShell modes; falsy values keep command audit', t => {
+  const { ws } = makeSandbox(t)
+  for (const canShell of [true, false]) {
+    const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: canShell, canShell, commandCheck: () => undefined })
+    for (const [bagName, key] of [['rawInput', 'IsDaemon'], ['args', 'IsDaemon'], ['rawInput', 'is-daemon'], ['args', 'IS_DAEMON']]) {
+      for (const value of [true, 'true', 1]) {
+        const res = policy({ kind: 'execute', rawInput: { CommandLine: 'ls' }, args: { CommandLine: 'ls' }, [bagName]: { CommandLine: 'ls', [key]: value } })
+        assert.equal(res.action, 'deny', `canShell=${canShell} ${bagName}.${key}=${JSON.stringify(value)}`)
+        assert.equal(res.category, 'daemon_denied')
+      }
+      for (const value of [false, 0, '', null, undefined]) {
+        const res = policy({ kind: 'execute', [bagName]: { CommandLine: 'ls', [key]: value } })
+        assert.equal(res.action, 'allow', `canShell=${canShell} ${bagName}.${key}=${JSON.stringify(value)} must fall through to command audit`)
+      }
+    }
+  }
+  const readonly = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false, commandCheck: () => undefined })
+  const daemon = readonly({ kind: 'execute', rawInput: { CommandLine: 'ls', IsDaemon: true } })
+  assert.equal(daemon.category, 'daemon_denied')
+  assert.notEqual(daemon.category, 'readonly_shell_allowlist')
+})
+
+test('T2: switch_mode and other/unknown kinds fail closed with unknown_kind', t => {
+  const { ws } = makeSandbox(t)
+  const policy = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: () => undefined })
+  for (const kind of ['switch_mode', 'other', 'bogus_kind', undefined]) {
+    const res = policy({ kind, rawInput: {} })
+    assert.equal(res.action, 'deny')
+    assert.equal(res.category, 'unknown_kind')
+  }
+  assert.equal(policy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category, 'fetch_denied')
+})
+
+test('T2: symlinked extraReadRoots and in-workspace symlinks into extraReadRoots allow read/search but deny edits', t => {
+  const { root, ws } = makeSandbox(t)
+  const realSkills = join(root, 'skills-real')
+  mkdirSync(join(realSkills, 'references'), { recursive: true })
+  writeFileSync(join(realSkills, 'references', 'review-bar.md'), '# bar\n')
+  // Relative symlink stored inside the workspace: only resolved against cwd
+  // when the policy passes `baseDir: cwdReal`.
+  symlinkSync(realSkills, join(ws, 'skills-link'))
+  // Absolute symlink inside the workspace pointing at the extra root.
+  symlinkSync(realSkills, join(ws, 'skills-abs-link'))
+
+  const policy = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    extraReadRoots: ['skills-link'],
+    commandCheck: () => undefined,
+  })
+  assert.equal(policy({ kind: 'read', rawInput: { Path: join(realSkills, 'references', 'review-bar.md') } }).action, 'allow')
+  assert.equal(policy({ kind: 'search', rawInput: { Path: join(realSkills, 'references') } }).action, 'allow')
+  assert.equal(policy({ kind: 'read', rawInput: { Path: 'skills-abs-link/references/review-bar.md' } }).action, 'allow')
+  for (const kind of ['edit', 'delete', 'move']) {
+    assert.equal(policy({ kind, rawInput: { Path: 'skills-abs-link/references/review-bar.md' } }).action, 'deny')
+  }
 })

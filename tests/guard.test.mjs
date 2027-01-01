@@ -95,6 +95,71 @@ test('sensitive path guard blocks .env and private SSH keys', () => {
   assert.equal(isSensitivePath('/tmp/project/src/index.js', '/tmp/project', pack), false)
 })
 
+test('easydev_git_read pre-execute path guard denies .env and .git/config and honours args.cwd', async () => {
+  const preHooks = []
+  const guardEvents = []
+  const fakeAudit = { recordGuard(ev) { guardEvents.push(ev) } }
+  applyGuard(
+    { on(event, fn) { if (event === 'tools/pre-execute') preHooks.push(fn) }, logger: { warn() {} } },
+    { enableChecker: true },
+    { auditLog: fakeAudit },
+  )
+  const runPre = async exec => {
+    const dispatch = index => (index < preHooks.length
+      ? preHooks[index](exec, () => dispatch(index + 1))
+      : Promise.resolve({ kind: 'allow' }))
+    return dispatch(0)
+  }
+  const agent = { session: { id: 'sess-gitread', header: { cwd: '/tmp/easydev-project' } } }
+  for (const [label, args] of [
+    ['root .env', { op: 'diff', path: '.env' }],
+    ['root .git/config', { op: 'show', path: '.git/config' }],
+    ['cwd + .env', { op: 'diff', cwd: 'packages/app', path: '.env' }],
+    ['cwd + .git/config', { op: 'blame', cwd: 'packages/app', path: '.git/config' }],
+  ]) {
+    const decision = await runPre({ name: 'easydev_git_read', agent, arguments: args })
+    assert.equal(decision.kind, 'deny', `${label} must be denied at pre-execute`)
+    assert.match(decision.reason, /敏感路径/u)
+    assert.equal(guardEvents.at(-1).ruleId, 'sensitive_path', `${label} must record a sensitive_path guard event`)
+    assert.equal(guardEvents.at(-1).tool, 'easydev_git_read')
+  }
+  const allowed = await runPre({ name: 'easydev_git_read', agent, arguments: { op: 'diff', cwd: 'packages/app', path: 'src/index.js' } })
+  assert.equal(allowed.kind, 'allow', 'ordinary workspace path stays allowed')
+  // read-only classification still permits safe credential paths (e.g. .ssh/config)
+  const safeCredential = await runPre({ name: 'easydev_git_read', agent, arguments: { op: 'diff', path: '.ssh/config' } })
+  assert.equal(safeCredential.kind, 'allow')
+})
+
+test('guard large-output hint covers easydev_git_read/easydev_todo/web_search/web_fetch at 32768/32769 without touching value', async () => {
+  const handlers = new Map()
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  const toolIoEvents = []
+  const fakeAudit = { recordGuard() {}, recordToolIo(ev) { toolIoEvents.push(ev) } }
+  applyGuard(ctx, {}, { auditLog: fakeAudit })
+  const execHook = handlers.get('tools/execute')
+  const agent = { session: { id: 'sess-large-new-tools' } }
+  // measureChars(content) counts the JSON envelope too, so pad to an exact total.
+  const overhead = JSON.stringify([{ type: 'text', text: '' }]).length
+  const contentAt = chars => [{ type: 'text', text: 'x'.repeat(chars - overhead) }]
+  for (const tool of ['easydev_git_read', 'easydev_todo', 'web_search', 'web_fetch']) {
+    const atLimit = await execHook(
+      { name: tool, arguments: {}, agent },
+      async () => ({ isError: false, value: { ok: true }, content: contentAt(32768) }),
+    )
+    assert.equal(atLimit.content.length, 1, `${tool}: exactly 32768 chars must not get a hint`)
+    assert.equal(Object.hasOwn(toolIoEvents.at(-1), 'largeOutput'), false, `${tool}: 32768 must not record largeOutput`)
+
+    const overLimit = await execHook(
+      { name: tool, arguments: {}, agent },
+      async () => ({ isError: false, value: { ok: true }, content: contentAt(32769) }),
+    )
+    assert.deepEqual(overLimit.value, { ok: true }, `${tool}: value (host schema) must stay untouched`)
+    assert.equal(overLimit.content.length, 2, `${tool}: 32769 chars must append exactly one hint block`)
+    assert.ok(overLimit.content[1].text.includes(`本次 ${tool} 输出 32769 字符（> 32768）`), `${tool}: hint quotes the exact count and limit`)
+    assert.equal(toolIoEvents.at(-1).largeOutput, true, `${tool}: 32769 must record tool_io.largeOutput`)
+  }
+})
+
 test('loadRulePack accepts uppercase sha256 hex digest', () => {
   const dir = mkdtempSync(join(tmpdir(), 'easydev-hash-'))
   try {

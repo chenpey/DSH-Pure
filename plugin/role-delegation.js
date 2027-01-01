@@ -482,7 +482,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     return agyBindings.find(binding => binding.model === hint.model) ?? agyBindings[0]
   }
 
-  const onAgySettled = ({ parentSessionId, runId, role, todoId = null, round = 1, provider, model, status, errorCode, durationMs = 0, toolCallCount = 0, structured = null, textLength = 0, specApprovalOutcome = 'none', designOutputOutcome = null, settledVerdict }) => {
+  const onAgySettled = ({ parentSessionId, runId, role, todoId = null, round = 1, provider, model, status, errorCode, durationMs = 0, toolCallCount = 0, deniedPermissionCount = 0, tokens = null, toolKindCounts = null, structured = null, textLength = 0, specApprovalOutcome = 'none', designOutputOutcome = null, settledVerdict }) => {
     try {
       const effectiveVerdict = settledVerdict !== undefined
         ? (typeof settledVerdict === 'string' ? settledVerdict : null)
@@ -502,6 +502,9 @@ export function createRoleDelegation(ctx, internals = {}) {
         verdict: effectiveVerdict,
         durationMs,
         toolCallCount,
+        deniedPermissionCount: deniedPermissionCount ?? 0,
+        tokens: tokens ?? null,
+        toolKindCounts: toolKindCounts ?? null,
         outputChars: textLength ?? 0,
         specApprovalOutcome: specApprovalOutcome ?? 'none',
         designOutputOutcome: designOutputOutcome ?? null,

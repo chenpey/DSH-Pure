@@ -17,13 +17,13 @@ import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { normalizeSpecRef } from './role-prompt.js'
 import { validateDesignOutputPath } from './design-output.js'
 
-const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_git_read'])
+const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_git_read', 'web_search'])
 export const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
   scout: Object.freeze(['read', 'glob', 'grep']),
-  design: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill']),
-  dev: Object.freeze(['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill']),
+  design: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill', 'web_search', 'web_fetch']),
+  dev: Object.freeze(['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill', 'web_search']),
   review: REVIEW_ALLOWLIST,
   // designReview / standaloneReview are review model profiles selected by
   // `delegate_review` stage="design" / "standalone" (or omitted without specRef).

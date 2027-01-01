@@ -1507,3 +1507,27 @@ test('incremental config_option_update omitting category still detects mode drif
     client.dispose()
   }
 })
+
+test('T4: state.toolKindCounts folds tool calls into the 10 ACP ToolKinds, mapping missing/unknown kinds to other', async () => {
+  const { client, server } = createHarness()
+  try {
+    await client.start()
+    assert.deepEqual(client.state.toolKindCounts, {})
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', kind: 'read', status: 'pending' })
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-2', kind: 'read', status: 'pending' })
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-3', kind: 'execute', status: 'pending' })
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-4', kind: 'fetch', status: 'pending' })
+    // Missing `kind` and an unknown kind both fold into `other`.
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-5', status: 'pending' })
+    server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-6', kind: 'mystery', status: 'pending' })
+    // A `tool_call_update` for an existing call must not double count.
+    server.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-3', status: 'completed' })
+    await new Promise(resolve => setImmediate(resolve))
+
+    assert.equal(client.state.toolCallCount, 6)
+    assert.deepEqual(client.state.toolKindCounts, { read: 2, execute: 1, fetch: 1, other: 2 })
+    for (const count of Object.values(client.state.toolKindCounts)) assert.ok(count > 0)
+  } finally {
+    client.dispose()
+  }
+})

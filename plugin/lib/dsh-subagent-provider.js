@@ -20,7 +20,7 @@ import { CONFIG_ROLES, EFFORTS } from '../config.js'
 import { getService } from '../ctx-service.js'
 import { cwdOf } from '../guard/path-guard.js'
 import { classifySession } from './session-classifier.js'
-import { reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
+import { dshRoleRulesHeader, reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { captureWriteSetBaseline, resolveGitRepoRoot } from './git-snapshot.js'
 import { writeDesignFileAtomically } from './design-output.js'
@@ -965,9 +965,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const specRef = scope.specRef
     const specContext = extra?.specContext ?? null
     const reviewDiff = REVIEW_ROLES.has(role) ? (extra?.reviewDiff ?? null) : null
-    const header = REVIEW_ROLES.has(role)
+    const header = (REVIEW_ROLES.has(role)
       ? `${specRef === '' ? '' : specRefBriefHeader(specRef, 'review', null, { dshDesignVerdict: role === 'designReview' })}${reviewDiffBriefHeader(reviewDiff, { runner: 'dsh' })}`
-      : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : '')
+      : (role === 'dev' ? specRefBriefHeader(specRef, 'dev', scope.writeSet) : ''))
+      + dshRoleRulesHeader(role)
     const promptText = header === '' ? rawPromptText : `${header}${rawPromptText}`
 
     let resolvedCwd = scope.cwd

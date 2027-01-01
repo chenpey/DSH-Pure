@@ -17,7 +17,8 @@
 
 ## 任务目录与恢复
 
-- 非敏感记录优先宿主 scratch/产物目录，否则系统临时目录 `easydev/<repo-id>/<task-id>/`；**但任何交给 `agy` 只读角色的材料**（`specRef`、审查证据、diff 材料等）**都须落在当前工作区内**（如 `scratch/<task-id>/`，交付前清理或 `.gitignore` 忽略）——工作区外路径会被只读围栏拒绝并终止本轮（`AGY_TOOL_DENIED`，不可续聊）；`agy` 边界还会前置拒绝工作区外 `specRef` 路径。交付 `agy`（含不传 `specRef` 的用户裁决开闸）的冻结规格与 `construction-notes.md` 须落当前工作区内，否则触发 `path_outside_workspace` → 不可续聊 `AGY_TOOL_DENIED`，字节不变副本/完整内联操作见 [design.md#收敛与施工闸](design.md#收敛与施工闸)；**送设计审的 `design.md` 也须先落工作区内并贯穿审/续审/施工/代码审同一路径**（G4 指纹键口径见 [design.md#收敛与施工闸](design.md#收敛与施工闸)）。产物含 `ledger.json`、`plan.md`、`baseline/`、`design.md`/`design.vN.md`、`construction-notes.md`、`findings.md`、`review_pack.md`；`demo/` 标 `throwaway`。
+- 非敏感记录优先宿主 scratch/产物目录，否则系统临时目录 `easydev/<repo-id>/<task-id>/`；**但任何交给 `agy` 只读角色的材料**（`specRef`、审查证据、diff 材料等）**都须落在当前工作区内**（如 `scratch/<task-id>/`，交付前清理或 `.gitignore` 忽略）——工作区外路径会被只读围栏拒绝并终止本轮（`AGY_TOOL_DENIED`，不可续聊）；`agy` 边界还会前置拒绝工作区外 `specRef` 路径。交付 `agy`（含不传 `specRef` 的用户裁决开闸）的冻结规格与 `construction-notes.md` 须落当前工作区内，否则触发 `path_outside_workspace` → 不可续聊 `AGY_TOOL_DENIED`，字节不变副本/完整内联操作见 [design.md#收敛与施工闸](design.md#收敛与施工闸)；**送设计审的 `design.md` 也须先落工作区内并贯穿审/续审/施工/代码审同一路径**（G4 指纹键口径见 [design.md#收敛与施工闸](design.md#收敛与施工闸)）。产物含 `ledger.json`、`plan.md`、`baseline/`、`design.md`/`design.vN.md`、`construction-notes.md`、`findings.md`、`review_pack.md`、`notes.md`；`demo/` 标 `throwaway`。
+- **`notes.md` 交接真源（C1）**：每阶段把目标、冻结契约摘要、审查裁决、验证证据与预算压成 **2–5 行**写入任务目录 `notes.md`；上下文压缩、续聊交接与新会话恢复都以它为准，不重读长文档与 diff；新任务开新会话，不混旧假设。
 - **分节落盘**：长产物完一节即追加，中断续写，未完不送审。恢复须凭账本与 `findings.md` 路径；缺失或无法核基线/预算时暂停报受阻，不默认新任务。
 
 ## 工作区隔离与分支收尾

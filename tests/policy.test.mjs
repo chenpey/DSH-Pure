@@ -680,6 +680,79 @@ test('deny fallback matches the configured allowlist for cua_run_code', () => {
   assert.ok(denySpecs[1].includes('cua_run_code'), 'deny fallback must deny cua_run_code when absent from allow')
 })
 
+test('cua_run_code dual contract: tools.restrict({allow}) drops it while the pre-execute fallback follows the configured allow', async () => {
+  // Main path: the host CUA tool never enters tools.restrict({allow}).
+  const layers = []
+  const restrictAgent = {
+    id: 'cua-restrict-1',
+    session: { id: 'cua-restrict-1', events: [], header: {} },
+    ctx: {
+      effect: () => {},
+      on: () => {},
+      tools: {
+        getAll: () => [...OWN_TOOLS, 'cua_run_code'].map(name => ({ name })),
+        restrict: spec => {
+          layers.push(spec)
+          return () => {}
+        },
+      },
+    },
+  }
+  applyPolicy({
+    get(name) {
+      if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
+      if (name === 'agents') return { list: () => [restrictAgent] }
+      return undefined
+    },
+    on() {},
+    effect() {},
+    logger: { warn() {} },
+  }, { presetId: 'easydev', allow: [...OWN_TOOLS, 'cua_run_code'] })
+  assert.deepEqual(layers, [{ allow: [...OWN_TOOLS] }], 'tools.restrict({allow}) must filter out cua_run_code')
+
+  // Pre-execute fallback: filters on the configured allow directly.
+  const fallbackHook = allow => {
+    const hooks = []
+    const agent = {
+      id: 'cua-fallback-1',
+      session: { id: 'cua-fallback-1', events: [], header: {} },
+      ctx: {
+        effect: () => {},
+        on: (event, fn) => {
+          if (event === 'tools/pre-execute') hooks.push(fn)
+          return () => {}
+        },
+        tools: {
+          getAll: () => [...OWN_TOOLS, 'cua_run_code', 'run_code'].map(name => ({ name })),
+          restrict: () => { throw new Error('restrict unavailable') },
+        },
+      },
+    }
+    applyPolicy({
+      get(name) {
+        if (name === 'agentPresets') return { composedPreset: () => 'easydev' }
+        if (name === 'agents') return { list: () => [agent] }
+        return undefined
+      },
+      on() {},
+      effect() {},
+      logger: { warn() {} },
+    }, { presetId: 'easydev', allow })
+    assert.equal(hooks.length, 1, 'restrict failure must install exactly one pre-execute fallback hook')
+    return hooks[0]
+  }
+  const next = async () => ({ kind: 'allow' })
+  const allowedHook = fallbackHook([...OWN_TOOLS, 'cua_run_code'])
+  assert.equal((await allowedHook({ name: 'cua_run_code' }, next)).kind, 'allow', 'configured allow must pass cua_run_code through the fallback')
+  assert.equal((await allowedHook({ name: 'easydev_todo' }, next)).kind, 'allow')
+  assert.equal((await allowedHook({ name: 'run_code' }, next)).kind, 'deny')
+  const deniedHook = fallbackHook([...OWN_TOOLS])
+  const denied = await deniedHook({ name: 'cua_run_code' }, next)
+  assert.equal(denied.kind, 'deny', 'cua_run_code absent from allow must be denied by the fallback')
+  assert.match(denied.reason, /cua_run_code/u)
+  assert.equal((await deniedHook({ name: 'easydev_todo' }, next)).kind, 'allow')
+})
+
 test('pre-execute fallback retries restrict on tools/change without stacking hooks and recovers', () => {
   const listeners = new Map()
   const layers = []

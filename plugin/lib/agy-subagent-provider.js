@@ -13,11 +13,14 @@ import { join } from 'node:path'
 import { createAgyProvider } from './agy-provider.js'
 import { canUseMacOsReadOnlySandbox } from './agy-acp-client.js'
 import { buildAgyPermissionPolicy } from './agy-permission.js'
-import { PACKAGE_ROOT } from './shared.js'
+import { PACKAGE_ROOT, resolveRealWithTail } from './shared.js'
 import { checkCommand } from '../guard/command-guard.js'
 import { loadRulePack, redactText } from '../guard/rules.js'
 
-const BUNDLED_SKILLS_ROOT = join(PACKAGE_ROOT, 'skills')
+// Normalise the bundled skills root through symlinks so a symlinked package
+// install does not make the extraReadRoot containment check reject in-workspace
+// symlinks that point at the bundled skills directory.
+const BUNDLED_SKILLS_ROOT = resolveRealWithTail(join(PACKAGE_ROOT, 'skills')) ?? join(PACKAGE_ROOT, 'skills')
 import { composeAgyFollowUp, composeAgyPrompt, composeAgyRecoveryPrompt, validateAgyStructuredShape } from './role-prompt.js'
 import {
   REVIEW_ROLES,

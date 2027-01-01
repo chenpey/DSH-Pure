@@ -60,6 +60,24 @@ export function findBypassRequest(toolCall) {
   return null
 }
 
+// `agy` can request a long-running background command via an `IsDaemon` flag
+// (case/separator variants such as `is-daemon` or `is_daemon`): such a command
+// outlives the turn outside every read-only shell and sandbox check, so it is
+// refused for every role regardless of `canShell`.
+const DAEMON_KEY_RE = /^is[-_ ]?daemon$/iu
+
+function isDaemonRequest(toolCall) {
+  for (const bag of [toolCall?.rawInput, toolCall?.args]) {
+    if (bag === null || typeof bag !== 'object') continue
+    for (const [key, value] of Object.entries(bag)) {
+      if (DAEMON_KEY_RE.test(key) && value !== false && value !== null && value !== undefined && value !== '' && value !== 0) {
+        return true
+      }
+    }
+  }
+  return false
+}
+
 export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = false, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [] }) {
   const cwdReal = resolveRealWithTail(cwd)
   const extraReadRootReals = []
@@ -67,7 +85,7 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
     for (const root of extraReadRoots) {
       if (typeof root !== 'string' || root.trim() === '') continue
       try {
-        const real = resolveRealWithTail(root)
+        const real = resolveRealWithTail(root, { baseDir: cwdReal })
         if (typeof real === 'string' && real !== '') extraReadRootReals.push(real)
       } catch { /* ignore unresolvable extra read root */ }
     }
@@ -117,6 +135,11 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
 
     if (kind === 'read' || kind === 'search') {
       const rawPath = resolveToolCallPath(toolCall)
+      // agy's built-in `search_web` asks for permission with kind `search` and
+      // no Path (observed on agy 1.6.6): a path-less search is a workspace/web
+      // query, never filesystem access, so it is allowed outright. A `read`
+      // without a path stays denied.
+      if (rawPath === null && kind === 'search') return allow('工作区/联网搜索（无目标路径）放行')
       if (rawPath === null) {
         return deny(`${kind} 缺少目标路径，拒绝${kind === 'read' ? '读取' : '搜索'}`, 'path_missing')
       }
@@ -144,6 +167,9 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
     if (kind === 'execute') {
       const cmd = toolCall?.rawInput?.CommandLine ?? toolCall?.args?.CommandLine
       if (typeof cmd !== 'string' || cmd.trim() === '') return deny('execute 缺少 CommandLine，拒绝执行', 'execute_missing_command')
+      if (isDaemonRequest(toolCall)) {
+        return deny('禁止 agy 启动后台常驻命令（IsDaemon），拒绝执行', 'daemon_denied')
+      }
       if (typeof commandCheck !== 'function') return deny('命令审核器不可用，fail-closed 拒绝执行', 'command_guard_unavailable')
       // Always enforce the strict read-only shell allowlist whenever `canShell !== true`:
       // macOS `readOnlySandbox` (Seatbelt) blocks writes as OS-level defense-in-depth

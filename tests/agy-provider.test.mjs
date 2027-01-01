@@ -82,10 +82,10 @@ function createFakeClient(behavior = {}) {
   const client = {
     state,
     calls,
-    finish(text = '', extra = {}, stopReason = 'end_turn') {
+    finish(text = '', extra = {}, stopReason = 'end_turn', usage = undefined) {
       state.text = text
       Object.assign(state, extra)
-      resolvePrompt({ stopReason })
+      resolvePrompt(usage === undefined ? { stopReason } : { stopReason, usage })
     },
     failPrompt(error) {
       rejectPrompt(error)
@@ -2292,4 +2292,91 @@ test('S-C: disposeAll synchronously finalizes an in-flight async onBeforeSettle 
   assert.equal(provider.hasPendingOrActive('parent-1'), false)
   releaseHook()
   await nextTick()
+})
+
+test('T4: usage maps to tokens on the normal round, and a null usage omits tokens instead of fabricating zeroes', async t => {
+  const settledEvents = []
+  const { provider, clients, store, agent } = setup(t, { providerOptions: { onRunSettled: ev => settledEvents.push(ev) } })
+
+  const res1 = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work' })
+  await nextTick()
+  clients[0].finish('done', {
+    toolCalls: [{ kind: 'read' }, { kind: 'read' }, { kind: 'execute' }],
+    deniedPermissionCount: 1,
+  }, 'end_turn', {
+    inputTokens: 100,
+    outputTokens: 20.9,
+    cachedReadTokens: 40,
+    cachedWriteTokens: -3,
+    thoughtTokens: 7,
+    totalTokens: 172,
+    extraTokens: 999,
+  })
+  const w1 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res1.value.runId, timeoutSec: 2 } })
+  const expectedTokens = { input: 100, output: 20, cachedRead: 40, thought: 7, total: 172 }
+  assert.equal(w1.value.status, 'completed')
+  assert.deepEqual(w1.value.tokens, expectedTokens)
+  assert.deepEqual(w1.value.toolKindCounts, { read: 2, execute: 1 }, 'test-double toolCalls fold into toolKindCounts')
+  assert.deepEqual(store.records.get(res1.value.runId).tokens, expectedTokens)
+  assert.deepEqual(store.records.get(res1.value.runId).toolKindCounts, { read: 2, execute: 1 })
+  assert.equal(settledEvents.length, 1)
+  assert.equal(settledEvents[0].deniedPermissionCount, 1)
+  assert.deepEqual(settledEvents[0].tokens, expectedTokens)
+  assert.deepEqual(settledEvents[0].toolKindCounts, { read: 2, execute: 1 })
+  const listed1 = await provider.listRuns('parent-1')
+  const row1 = listed1.history.find(item => item.runId === res1.value.runId)
+  assert.deepEqual(row1.tokens, expectedTokens)
+  assert.deepEqual(row1.toolKindCounts, { read: 2, execute: 1 })
+
+  // usage=null: tokens omitted everywhere, client-supplied toolKindCounts honored.
+  const res2 = await provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work' })
+  await nextTick()
+  clients[1].finish('ok', { toolKindCounts: { search: 2 }, deniedPermissionCount: 0 }, 'end_turn', null)
+  const w2 = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res2.value.runId, timeoutSec: 2 } })
+  assert.equal(w2.value.status, 'completed')
+  assert.equal(Object.hasOwn(w2.value, 'tokens'), false)
+  assert.deepEqual(w2.value.toolKindCounts, { search: 2 })
+  assert.equal(Object.hasOwn(store.records.get(res2.value.runId), 'tokens'), false)
+  assert.equal(settledEvents[1].tokens, null)
+  assert.equal(settledEvents[1].deniedPermissionCount, 0)
+  assert.deepEqual(settledEvents[1].toolKindCounts, { search: 2 })
+  const listed2 = await provider.listRuns('parent-1')
+  const row2 = listed2.history.find(item => item.runId === res2.value.runId)
+  assert.equal(Object.hasOwn(row2, 'tokens'), false)
+  assert.deepEqual(row2.toolKindCounts, { search: 2 })
+})
+
+test('T4: auto-recovery folds round-1 toolKindCounts and both rounds of usage tokens into settlement', async t => {
+  const settledEvents = []
+  const { provider, clients, store, agent } = setup(t, { providerOptions: { onRunSettled: ev => settledEvents.push(ev) } })
+  const res = await provider.dispatchAgy({ agent, role: 'review', mode: 'review', roleCfg: {}, args: {}, promptText: 'review' })
+  await nextTick()
+  clients[0].finish('', {
+    toolCalls: [{ kind: 'read' }, { kind: 'zap' }],
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'awk 1 a.js', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 1 }],
+  }, 'end_turn', { inputTokens: 30, totalTokens: 30 })
+  for (let i = 0; i < 20 && clients.length < 2; i++) await nextTick()
+  assert.equal(clients.length, 2, 'recovery round must spawn a resumed client')
+  for (let i = 0; i < 20 && clients[1].calls.prompt.length === 0; i++) await nextTick()
+  clients[1].finish('```json\n{"verdict":"approve","summary":"ok"}\n```', {
+    toolCalls: [{ kind: 'execute' }, { kind: 'search' }],
+    deniedPermissionCount: 0,
+  }, 'end_turn', { inputTokens: 10, outputTokens: 5, totalTokens: 15 })
+  const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 2 } })
+  assert.equal(waited.value.status, 'completed')
+  assert.equal(waited.value.autoRecovered, true)
+  assert.deepEqual(waited.value.tokens, { input: 40, output: 5, total: 45 })
+  assert.deepEqual(waited.value.toolKindCounts, { read: 1, other: 1, execute: 1, search: 1 })
+  const rec = store.records.get(res.value.runId)
+  assert.deepEqual(rec.tokens, { input: 40, output: 5, total: 45 })
+  assert.deepEqual(rec.toolKindCounts, { read: 1, other: 1, execute: 1, search: 1 })
+  assert.equal(settledEvents.length, 1)
+  assert.equal(settledEvents[0].deniedPermissionCount, 1)
+  assert.deepEqual(settledEvents[0].tokens, { input: 40, output: 5, total: 45 })
+  assert.deepEqual(settledEvents[0].toolKindCounts, { read: 1, other: 1, execute: 1, search: 1 })
+  const listed = await provider.listRuns('parent-1')
+  const row = listed.history.find(item => item.runId === res.value.runId)
+  assert.deepEqual(row.tokens, { input: 40, output: 5, total: 45 })
+  assert.deepEqual(row.toolKindCounts, { read: 1, other: 1, execute: 1, search: 1 })
 })

@@ -1275,3 +1275,93 @@ test('Round 2 P2 regressions: guard cwd path normalization, agy designReview rej
     rmSync(ws, { recursive: true, force: true })
   }
 })
+
+test('T4: settlement whitelists agy deniedPermissionCount/tokens/toolKindCounts and keeps DSH key set unchanged', () => {
+  const DSH_SETTLEMENT_KEYS_SORTED = [
+    'childId', 'designOutputOutcome', 'durationMs', 'effectiveReasoningEffort', 'failureKind', 'kind', 'model',
+    'outputChars', 'provider', 'requestedReasoningEffort', 'role', 'runner', 'sessionId',
+    'specApprovalOutcome', 'status', 'stopReason', 'todoId', 'toolCallCount', 'ts',
+    'turnSeq', 'verdict',
+  ]
+  const log = createAuditLog()
+
+  // agy settlement: valid values kept, unknown keys / invalid types / non-positive
+  // tool-kind counts dropped, token/key values floored to non-negative integers.
+  const agy = log.recordSettlement({
+    sessionId: 's1',
+    childId: 'agy-dev-1',
+    role: 'dev',
+    runner: 'agy',
+    provider: 'agy',
+    status: 'completed',
+    deniedPermissionCount: 2,
+    tokens: {
+      input: 100,
+      output: 20.9,
+      cachedRead: 3,
+      cachedWrite: 0,
+      thought: 7,
+      total: 130,
+      secretTokens: 999,
+      bogus: '42',
+    },
+    toolKindCounts: {
+      read: 2,
+      execute: 1.9,
+      other: 1,
+      move: 0,
+      edit: -1,
+      delete: '3',
+      bogusKind: 4,
+    },
+    prompt: 'SECRET_PROMPT',
+    file_path: '/etc/shadow',
+  })
+  assert.equal(agy.deniedPermissionCount, 2)
+  assert.deepEqual(agy.tokens, { input: 100, output: 20, cachedRead: 3, cachedWrite: 0, thought: 7, total: 130 })
+  assert.deepEqual(agy.toolKindCounts, { read: 2, execute: 1, other: 1 })
+  assert.equal(Object.hasOwn(agy.tokens, 'secretTokens'), false)
+  assert.equal(Object.hasOwn(agy.toolKindCounts, 'bogusKind'), false)
+  assert.equal(Object.hasOwn(agy, 'prompt'), false)
+  assert.equal(Object.hasOwn(agy, 'file_path'), false)
+
+  // Empty / invalid value bags and negative counts omit the optional keys entirely.
+  const empty = log.recordSettlement({
+    sessionId: 's1',
+    runner: 'agy',
+    status: 'completed',
+    deniedPermissionCount: -1,
+    tokens: { secretTokens: 5 },
+    toolKindCounts: { move: 0, bogusKind: 1 },
+  })
+  for (const key of ['deniedPermissionCount', 'tokens', 'toolKindCounts']) {
+    assert.equal(Object.hasOwn(empty, key), false, `empty agy telemetry must omit ${key}`)
+  }
+
+  // DSH settlement (no agy fields) keeps the byte-identical fixed key set.
+  const dsh = log.recordSettlement({
+    sessionId: 's1',
+    childId: 'dsh-1',
+    todoId: 't1',
+    role: 'dev',
+    runner: 'dsh_subagent',
+    provider: 'dsh',
+    model: 'm1',
+    requestedReasoningEffort: 'high',
+    effectiveReasoningEffort: 'high',
+    turnSeq: 1,
+    status: 'completed',
+    stopReason: 'end_turn',
+    failureKind: null,
+    verdict: null,
+    durationMs: 10,
+    toolCallCount: 2,
+    outputChars: 100,
+    specApprovalOutcome: 'none',
+    designOutputOutcome: null,
+  })
+  assert.deepEqual(Object.keys(dsh).sort(), DSH_SETTLEMENT_KEYS_SORTED)
+  for (const key of ['deniedPermissionCount', 'tokens', 'toolKindCounts']) {
+    assert.equal(Object.hasOwn(dsh, key), false)
+  }
+})

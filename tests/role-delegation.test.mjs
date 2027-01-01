@@ -27,6 +27,7 @@ import {
 } from '../plugin/lib/todo-turn-gate.js'
 import { breakerKeyOf } from '../plugin/lib/route-breaker.js'
 import { resolveGitRepoRoot } from '../plugin/lib/git-snapshot.js'
+import { dshRoleRulesHeader } from '../plugin/lib/role-prompt.js'
 
 function createMemoryStorage({ failOnGet = false } = {}) {
   const map = new Map()
@@ -1354,7 +1355,9 @@ test('dsh_subagent review injects normalized specRef header into prompt without 
     prompt: 'Check plain diff',
   })
   assert.equal(resPlain.isError, false)
-  assert.equal(capturedPrompts[1], 'Check plain diff')
+  // T1: even without specRef/reviewDiff headers the Host injects the shared DSH
+  // role rules header ahead of the raw brief (single source with agy).
+  assert.equal(capturedPrompts[1], `${dshRoleRulesHeader('review')}Check plain diff`)
 })
 
 test('delegate_dev E2E tool execution injects specRef and canonical writeSet headers and rejects escaping writeSet paths', async () => {
@@ -1649,7 +1652,7 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'touch src/new.txt' } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'ls', BypassSandbox: true } }).action, 'deny')
   assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'rm -rf src' } }).action, 'deny')
-  assert.equal(policy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category, 'fetch_denied', 'only the research role may fetch')
+  assert.equal(policy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).action, 'allow', 'design now carries web_fetch (canFetch derived from ROLE_TOOL_ALLOWLISTS)')
 
   // agy research is the networked read-only role: fetch allowed, writes still denied.
   const research = makeAgyClientFactory()
@@ -1665,6 +1668,20 @@ test('provider agy routes to agy provider with composed prompt and never calls s
   const researchPolicy = research.factoryOpts[0].permissionPolicy
   assert.equal(researchPolicy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).action, 'allow')
   assert.equal(researchPolicy({ kind: 'edit', rawInput: { Path: 'src/a.js' } }).action, 'deny')
+
+  // agy review only exposes web_search: fetch stays denied.
+  const review = makeAgyClientFactory()
+  const reviewHarness = makeHarness({
+    agyClientFactory: review.agyClientFactory,
+    config: normalizeEasyDevConfig({
+      roles: { review: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => reviewHarness.delegation.abortAgyRuns())
+  const reviewRes = await reviewHarness.delegation.dispatchRole(agent, 'review', { stage: 'dev', prompt: 'Review ACP clients' })
+  assert.equal(reviewRes.isError, false, JSON.stringify(reviewRes.error ?? {}))
+  const reviewPolicy = review.factoryOpts[0].permissionPolicy
+  assert.equal(reviewPolicy({ kind: 'fetch', rawInput: { Url: 'https://example.com' } }).category, 'fetch_denied', 'review keeps web_search only; fetch denied')
 
   const rec = await store.getAgyRun(res.value.runId)
   assert.equal(rec.status, 'running')
@@ -3605,10 +3622,11 @@ test('wait_agent defaults to 180s for active agy runs when timeout_ms is omitted
   assert.deepEqual(seenTimeouts, [180_000, 180_000, 15_000])
 })
 
-test('Option A+B: review allowlists include easydev_git_read while remaining strictly read-only and shell-free, and non-review roles exclude it', () => {
+test('Option A+B+T6: review allowlists include easydev_git_read and web_search while remaining strictly read-only and shell-free, and non-review roles exclude easydev_git_read', () => {
   for (const role of ['review', 'designReview', 'standaloneReview']) {
     assert.ok(ROLE_TOOL_ALLOWLISTS[role].includes('easydev_git_read'), `${role} must include easydev_git_read`)
-    for (const forbidden of ['bash', 'write', 'edit', 'skill', 'web_search', 'web_fetch']) {
+    assert.ok(ROLE_TOOL_ALLOWLISTS[role].includes('web_search'), `${role} must expose web_search`)
+    for (const forbidden of ['bash', 'write', 'edit', 'skill', 'web_fetch']) {
       assert.equal(ROLE_TOOL_ALLOWLISTS[role].includes(forbidden), false, `${role} must not include ${forbidden}`)
     }
   }
@@ -7445,10 +7463,26 @@ test('G4 E2E: specRef approval gate covers agy/DSH designReview verdicts, v2 ref
   })
   assert.equal(reviewB.isError, false, JSON.stringify(reviewB.error ?? {}))
   assert.equal(reviewB.value.role, 'designReview')
+  const designReviewPrompt = dshB.prompts.at(-1)
   assert.match(
-    dshB.prompts.at(-1),
-    /^冻结规格（specRef）：docs\/spec\/design\.md\n[^\n]*out-of-spec[^\n]*\n设计过审结论标记（G4 硬契约，不可省略）：[^\n]*EASYDEV_DESIGN_VERDICT: approve[^\n]*EASYDEV_DESIGN_VERDICT: reject[^\n]*\n\n设计审查 v2$/u,
+    designReviewPrompt,
+    /^冻结规格（specRef）：docs\/spec\/design\.md\n[^\n]*out-of-spec[^\n]*\n设计过审结论标记（G4 硬契约，不可省略）：[^\n]*EASYDEV_DESIGN_VERDICT: approve[^\n]*EASYDEV_DESIGN_VERDICT: reject[^\n]*/u,
     'DSH designReview + specRef must carry the verdict marker contract after the specRef lines',
+  )
+  assert.ok(
+    designReviewPrompt.includes(dshRoleRulesHeader('designReview')),
+    'DSH designReview must inject the shared role rules header after the specRef header',
+  )
+  assert.ok(designReviewPrompt.endsWith('\n\n设计审查 v2'), 'the raw prompt must stay last')
+  assert.equal(
+    dshRoleRulesHeader('designReview').includes('EASYDEV_DESIGN_VERDICT'),
+    false,
+    'the injected role rules must never contain the EASYDEV_DESIGN_VERDICT literal (G4 uniqueness contract)',
+  )
+  assert.equal(
+    designReviewPrompt.match(/EASYDEV_DESIGN_VERDICT: (approve|reject)/gu)?.length,
+    2,
+    'only the specRef verdict contract may carry the approve/reject marker grammar',
   )
   for (const [label, args] of [
     ['dev review', { stage: 'dev', specRef: SPEC_REL, prompt: '代码审查头部' }],
@@ -8101,6 +8135,73 @@ test('DSH settlement telemetry: tools/execute hops count into toolCallCount, deg
   assert.equal(ev.runner, 'dsh_subagent')
   assert.equal(ev.provider, 'magpie')
   assert.equal(ev.model, 'opendesign/kimi-k3.2-flash-eco')
+})
+
+test('agy settlement telemetry: tokens, toolKindCounts and deniedPermissionCount reach the audit settlement, while a usage-less turn omits the optional agy keys', async t => {
+  const usage = {
+    inputTokens: 120,
+    outputTokens: 30,
+    cachedReadTokens: 40,
+    cachedWriteTokens: 2,
+    thoughtTokens: 7,
+    totalTokens: 199,
+  }
+  let withTelemetry = true
+  const agyClientFactory = () => {
+    const client = createFakeAgyClient({
+      promptResult: withTelemetry
+        ? { stopReason: 'end_turn', text: 'agy research done', usage }
+        : { stopReason: 'end_turn', text: 'agy research done' },
+    })
+    if (withTelemetry) {
+      client.state.toolCallCount = 3
+      client.state.toolCalls = [
+        { toolCallId: 'c1', kind: 'read' },
+        { toolCallId: 'c2', kind: 'search' },
+        { toolCallId: 'c3' },
+      ]
+      client.state.deniedPermissionCount = 1
+    }
+    return client
+  }
+  const auditLog = createAuditLog({ now: () => 1_000_000 })
+  const { delegation, store } = makeHarness({
+    agyClientFactory,
+    auditLog,
+    now: () => 1_000_000,
+    config: normalizeEasyDevConfig({
+      roles: { research: { provider: 'agy', model: '', reasoningEffort: 'inherit', totalTimeoutSec: 300 } },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const parent = makeDelegationAgent('sess-agy-settlement-telemetry', process.cwd())
+
+  // 1. A turn with prompt() usage + tool calls + one denied permission.
+  const first = await delegation.dispatchRole(parent, 'research', { prompt: 'Survey ACP clients' })
+  assert.equal(first.isError, false, JSON.stringify(first.error ?? {}))
+  await waitUntil(() => auditLog.recent({ kind: 'settlement' }).length === 1, 'agy settlement with telemetry recorded')
+  const ev = auditLog.recent({ kind: 'settlement' })[0]
+  assert.equal(ev.runner, 'agy')
+  assert.equal(ev.childId, first.value.runId)
+  assert.equal(ev.deniedPermissionCount, 1)
+  assert.deepEqual(ev.tokens, { input: 120, output: 30, cachedRead: 40, cachedWrite: 2, thought: 7, total: 199 })
+  assert.deepEqual(ev.toolKindCounts, { read: 1, search: 1, other: 1 }, 'missing ToolKind folds into other')
+  assert.equal(ev.toolCallCount, 3)
+  const rec = await store.getAgyRun(first.value.runId)
+  assert.equal(rec.status, 'completed')
+  assert.deepEqual(rec.tokens, ev.tokens)
+  assert.deepEqual(rec.toolKindCounts, ev.toolKindCounts)
+
+  // 2. A usage-less turn omits tokens/toolKindCounts instead of fabricating zeroes.
+  withTelemetry = false
+  const second = await delegation.dispatchRole(parent, 'research', { prompt: 'Survey ACP clients again' })
+  assert.equal(second.isError, false, JSON.stringify(second.error ?? {}))
+  await waitUntil(() => auditLog.recent({ kind: 'settlement' }).length === 2, 'agy settlement without usage recorded')
+  const ev2 = auditLog.recent({ kind: 'settlement' }).find(event => event.childId === second.value.runId)
+  assert.ok(ev2, 'the usage-less agy turn must still settle an audit event')
+  assert.equal(ev2.deniedPermissionCount, 0)
+  assert.equal(Object.hasOwn(ev2, 'tokens'), false, 'a usage-less turn must omit tokens')
+  assert.equal(Object.hasOwn(ev2, 'toolKindCounts'), false, 'a turn with no tool calls must omit toolKindCounts')
 })
 
 test('分片结算落库即自动完成白名单 todo（DSH activation.result / 真实 subagent/end 与 agy design/dev，均不调用 wait_agent）', async t => {

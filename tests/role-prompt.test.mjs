@@ -1,12 +1,13 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { join } from 'node:path'
 import {
   DSH_DESIGN_VERDICT_PREFIX,
   REVIEW_BAR_PATH,
   composeAgyFollowUp,
   composeAgyPrompt,
+  dshRoleRulesHeader,
   extractReviewBar,
   normalizeSpecRef,
   parseDshDesignVerdict,
@@ -247,11 +248,26 @@ test('composeAgyPrompt for dev/scout/research skips templates and prepends specR
   assert.equal(dev.includes('out-of-workspace material'), false, 'dev does not use the read-only template')
 
   const scout = composeAgyPrompt({ role: 'scout', promptText: 'Scan repo' })
-  assert.equal(scout, 'Scan repo')
-  assert.equal(scout.includes('out-of-workspace material'), false, 'scout does not use the read-only template')
+  assert.ok(scout.startsWith('## Access rules (strictly read-only)\n\n'), 'scout gets the read-only header first')
+  assert.ok(scout.includes('never create, edit, or delete files'), 'scout reuses READONLY_ACCESS_RULE')
+  assert.match(scout, /`read_file` tool \(offset\/limit\)/u)
+  assert.match(scout, /git log -n 1/u)
+  for (const refused of ['`sed`', '`awk`', '`node`', '`python`', '`python3`', '`find`', '`rg -a`', '`--count-matches`', '`git --text`', '`git --no-index`', '`||`', '`echo $?`', '`BypassSandbox`', '`wc -c <file>`']) {
+    assert.ok(scout.includes(refused), `READONLY_ACCESS_RULE must list ${refused}`)
+  }
+  assert.ok(scout.endsWith('\n\nScan repo'))
+  assert.equal(scout.includes('agy:brief:begin'), false, 'scout has no brief fence')
+  assert.equal(scout.includes('search_web'), false, 'READONLY_ACCESS_RULE must never mention search_web')
+  assert.equal(scout.includes('"title"'), false, 'scout has no output schema')
+
   const research = composeAgyPrompt({ role: 'research', promptText: 'Find facts' })
-  assert.equal(research, 'Find facts')
-  assert.equal(research.includes('out-of-workspace material'), false, 'research does not use the read-only template')
+  assert.ok(research.startsWith('## Access rules (strictly read-only)\n\n'), 'research gets the read-only header first')
+  assert.ok(research.includes('never create, edit, or delete files'), 'research reuses READONLY_ACCESS_RULE')
+  assert.match(research, /Web search \(public, read-only sources only\)/u, 'research adds the public read-only search rule')
+  assert.ok(research.endsWith('\n\nFind facts'))
+  assert.equal(research.includes('agy:brief:begin'), false, 'research has no brief fence')
+  assert.equal(research.includes('search_web'), false, 'no search_web literal in the read-only header')
+  assert.equal(research.includes('"title"'), false, 'research has no output schema')
 })
 
 test('composeAgyPrompt never template-substitutes inside brief content (injection safe)', () => {
@@ -298,6 +314,47 @@ test('composeAgyFollowUp frames the follow-up as untrusted data with a fresh non
   const secondNonce = /nonce=([0-9a-f]{32})/u.exec(second)[1]
   assert.notEqual(secondNonce, leakedNonce)
   assert.equal(second.split(leakedNonce).length - 1, 1, 'the leaked nonce appears only inside the data body')
+})
+
+test('dshRoleRulesHeader covers all 7 DSH roles within 1.5 KB, ends with a blank line, and never leaks the design verdict literal', () => {
+  const roles = ['review', 'designReview', 'standaloneReview', 'dev', 'design', 'scout', 'research']
+  for (const role of roles) {
+    const header = dshRoleRulesHeader(role)
+    assert.ok(header.length > 0, `${role} must get a rules header`)
+    assert.ok(Buffer.byteLength(header, 'utf8') <= 1536, `${role} header must stay <= 1.5 KB, got ${Buffer.byteLength(header, 'utf8')} B`)
+    assert.ok(header.endsWith('\n\n'), `${role} header must end with a blank line`)
+    assert.equal(header.includes('EASYDEV_DESIGN_VERDICT'), false, `${role} header must not leak the DSH verdict literal`)
+  }
+  assert.equal(dshRoleRulesHeader('unknownRole'), '')
+  assert.equal(dshRoleRulesHeader(undefined), '')
+  assert.equal(dshRoleRulesHeader(''), '')
+
+  const reviewBarReal = realpathSync(REVIEW_BAR_PATH)
+  for (const role of ['review', 'designReview', 'standaloneReview']) {
+    const header = dshRoleRulesHeader(role)
+    assert.ok(header.includes('review-bar.md'), `${role} header must point at review-bar.md`)
+    assert.ok(header.includes(reviewBarReal), `${role} header must cite the realpath of review-bar.md`)
+    for (const term of ['P3', 'reachability', 'e2eImpact', 'out-of-spec', 'easydev_git_read', 'web_search']) {
+      assert.ok(header.includes(term), `${role} header must keep ${term}`)
+    }
+    assert.ok(header.includes('简报头部'), `${role} header must defer the verdict format to the brief header`)
+  }
+
+  const dev = dshRoleRulesHeader('dev')
+  for (const term of ['writeSet', 'change_manifest', 'edit', 'git diff --stat', '--test-name-pattern', 'npm test', 'web_search']) {
+    assert.ok(dev.includes(term), `dev header must keep ${term}`)
+  }
+  const design = dshRoleRulesHeader('design')
+  for (const term of ['冻结施工规格', 'file:line', '8-15 KB', 'references/*.md', 'web_search', 'web_fetch']) {
+    assert.ok(design.includes(term), `design header must keep ${term}`)
+  }
+  const scout = dshRoleRulesHeader('scout')
+  assert.ok(scout.includes('严格只读') && scout.includes('不可信数据'))
+  assert.equal(scout.includes('web_search'), false, 'scout stays local-only')
+  const research = dshRoleRulesHeader('research')
+  for (const term of ['严格只读', '不可信数据', 'web_search', 'web_fetch', 'URL']) {
+    assert.ok(research.includes(term), `research header must keep ${term}`)
+  }
 })
 
 test('composeAgyFollowUp keeps non-template roles (dev / scout / research) plain: no schema demand, no untrusted-data fence', () => {

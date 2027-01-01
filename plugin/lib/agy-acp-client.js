@@ -288,6 +288,19 @@ export function createAgyAcpClient(options = {}) {
     deniedEvents.length = 0
   }
 
+  const TOOL_KINDS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']
+
+  // Aggregate the recorded tool calls by ACP `ToolKind` for audit telemetry:
+  // missing or unknown kinds fold into `other`; only non-zero counts are kept.
+  function summarizeToolKindCounts() {
+    const counts = {}
+    for (const item of toolCalls) {
+      const kind = typeof item?.kind === 'string' && TOOL_KINDS.includes(item.kind) ? item.kind : 'other'
+      counts[kind] = (counts[kind] ?? 0) + 1
+    }
+    return counts
+  }
+
   let cancelSent = false
   let sigtermSent = false
   let termTimer = null
@@ -951,6 +964,7 @@ export function createAgyAcpClient(options = {}) {
         text,
         toolCalls: toolCalls.map(item => ({ ...item })),
         toolCallCount: toolCalls.length,
+        toolKindCounts: summarizeToolKindCounts(),
         deniedPermissionCount,
         deniedEvents: deniedEvents.map(item => ({ ...item })),
         warnings: [...warnings],

@@ -144,7 +144,7 @@ function trackRepeatRead(historyBySession, sessionId, rawPath, range, cwd) {
 export const name = 'easydev-guard'
 export const inject = ['tools']
 
-const PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'grep', 'glob'])
+const PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'grep', 'glob', 'easydev_git_read'])
 const WRITE_TOOLS = new Set(['write', 'edit'])
 
 function normalizeConfig(config = {}) {
@@ -191,6 +191,10 @@ const LARGE_OUTPUT_LIMITS = new Map([
   ['read_image', 32768],
   ['grep', 32768],
   ['glob', 32768],
+  ['easydev_git_read', 32768],
+  ['easydev_todo', 32768],
+  ['web_search', 32768],
+  ['web_fetch', 32768],
 ])
 const SHELL_TOOLS = new Set(['bash', 'execute'])
 
@@ -431,8 +435,10 @@ export function apply(ctx, config = {}, internals = {}) {
       : args.path
     if (typeof value !== 'string' || value.trim().length === 0) return next()
     const cwd = cwdOf(exec)
-    const readOnly = exec.name === 'read' || exec.name === 'read_image' || exec.name === 'grep' || exec.name === 'glob'
-    if (isSensitivePath(value, cwd, pack, { allowSafeCredentialPaths: readOnly })) {
+    const subdir = typeof args.cwd === 'string' ? args.cwd.trim() : ''
+    const baseCwd = subdir === '' ? cwd : resolve(cwd ?? process.cwd(), subdir)
+    const readOnly = !WRITE_TOOLS.has(exec.name)
+    if (isSensitivePath(value, baseCwd, pack, { allowSafeCredentialPaths: readOnly })) {
       getAuditLog()?.recordGuard?.({
         sessionId: sessionIdOf(exec),
         tool: exec?.name ?? '',

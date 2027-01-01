@@ -251,6 +251,58 @@ function lastToolLabelOf(client) {
   return null
 }
 
+const AGY_USAGE_KEYS = Object.freeze({
+  input: 'inputTokens',
+  output: 'outputTokens',
+  cachedRead: 'cachedReadTokens',
+  cachedWrite: 'cachedWriteTokens',
+  thought: 'thoughtTokens',
+  total: 'totalTokens',
+})
+
+// Fold one ACP `usage` bag into the cumulative token counters. Only finite
+// non-negative integers count; a null/missing/object-less usage returns the
+// original accumulator so a usage-less turn settles with `tokens: null` rather
+// than fabricated zeroes.
+function accumulateAgyUsage(acc, rawUsage) {
+  if (rawUsage === null || typeof rawUsage !== 'object') return acc
+  let next = null
+  for (const [key, rawKey] of Object.entries(AGY_USAGE_KEYS)) {
+    const value = rawUsage[rawKey]
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) continue
+    if (next === null) next = { ...(acc ?? {}) }
+    next[key] = (next[key] ?? 0) + Math.floor(value)
+  }
+  return next ?? acc
+}
+
+const AGY_TOOL_KINDS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']
+
+// Same 10-value ToolKind fold as `agy-acp-client.js#state.toolKindCounts`,
+// recomputed from `state.toolCalls` for client test doubles that only expose
+// the raw tool-call list.
+function toolKindCountsOfClient(client) {
+  const state = client?.state
+  if (state?.toolKindCounts && typeof state.toolKindCounts === 'object') return state.toolKindCounts
+  if (!Array.isArray(state?.toolCalls)) return {}
+  const counts = {}
+  for (const item of state.toolCalls) {
+    const kind = typeof item?.kind === 'string' && AGY_TOOL_KINDS.includes(item.kind) ? item.kind : 'other'
+    counts[kind] = (counts[kind] ?? 0) + 1
+  }
+  return counts
+}
+
+function mergeToolKindCounts(base, addition) {
+  const merged = { ...(base ?? {}) }
+  for (const [kind, count] of Object.entries(addition ?? {})) {
+    merged[kind] = (merged[kind] ?? 0) + count
+  }
+  return merged
+}
+
+const isNonEmptyObject = value => value !== null && typeof value === 'object' && Object.keys(value).length > 0
+
 function normalizeCallInput(input, maybeArgs) {
   if (maybeArgs !== undefined || (input && typeof input === 'object' && !('args' in input) && !('parentSessionId' in input))) {
     return { parentSessionId: input?.session?.id ?? input?.id, args: maybeArgs }
@@ -329,6 +381,7 @@ export function createAgyProvider(options = {}) {
   }
   const toolCallCountOf = handle => (handle.priorToolCallCount ?? 0) + (handle.client?.state?.toolCallCount ?? 0)
   const deniedPermissionCountOf = handle => (handle.priorDeniedPermissionCount ?? 0) + (handle.client?.state?.deniedPermissionCount ?? 0)
+  const toolKindCountsOf = handle => mergeToolKindCounts(handle.priorToolKindCounts, toolKindCountsOfClient(handle.client))
   const lastDeniedEventOf = handle => {
     const events = handle.client?.state?.deniedEvents
     if (Array.isArray(events) && events.length > 0) return sanitizeDeniedEvent(events[events.length - 1])
@@ -433,6 +486,7 @@ export function createAgyProvider(options = {}) {
     }
     const toolCallCount = toolCallCountOf(handle)
     const deniedPermissionCount = deniedPermissionCountOf(handle)
+    const toolKindCounts = toolKindCountsOf(handle)
     const lastDenied = lastDeniedEventOf(handle)
     if (handle.failureCode === 'AGY_TOOL_DENIED') {
       if (lastDenied && (lastDenied.target || lastDenied.reason)) {
@@ -465,6 +519,8 @@ export function createAgyProvider(options = {}) {
       durationMs: Math.max(0, (handle.settledAt ?? now()) - handle.startedAt),
       toolCallCount,
       deniedPermissionCount,
+      ...(isNonEmptyObject(handle.tokens) ? { tokens: handle.tokens } : {}),
+      ...(isNonEmptyObject(toolKindCounts) ? { toolKindCounts } : {}),
       ...(deniedPermissionCount > 0 && lastDenied
         ? { lastDenied: { kind: lastDenied.kind ?? null, target: lastDenied.target ?? null, reason: lastDenied.reason ?? null } }
         : {}),
@@ -531,6 +587,8 @@ export function createAgyProvider(options = {}) {
       effectThoughtLevel: handle.effectThoughtLevel ?? null,
       toolCallCount: pending.toolCallCount,
       deniedPermissionCount: pending.deniedPermissionCount,
+      ...(isNonEmptyObject(pending.tokens) ? { tokens: pending.tokens } : {}),
+      ...(isNonEmptyObject(pending.toolKindCounts) ? { toolKindCounts: pending.toolKindCounts } : {}),
       ...(handle.resumeMethod ? { resumeMethod: handle.resumeMethod } : {}),
       ...(Array.isArray(pending.blockedQuestions) && pending.blockedQuestions.length > 0
         ? { blockedQuestions: pending.blockedQuestions }
@@ -564,6 +622,9 @@ export function createAgyProvider(options = {}) {
             errorCode: handle.failureCode ?? null,
             durationMs: pending.durationMs ?? 0,
             toolCallCount: pending.toolCallCount ?? 0,
+            deniedPermissionCount: pending.deniedPermissionCount ?? 0,
+            tokens: pending.tokens ?? null,
+            toolKindCounts: pending.toolKindCounts ?? null,
             structured: pending.structured ?? null,
             textLength: roundTextOf(handle).length,
             specApprovalOutcome: handle.specApprovalOutcome ?? 'none',
@@ -757,6 +818,8 @@ export function createAgyProvider(options = {}) {
       // Aggregation & bounded read-only shell allowlist auto-recovery state.
       priorToolCallCount: 0,
       priorDeniedPermissionCount: 0,
+      priorToolKindCounts: {},
+      tokens: null,
       lastDeniedEvent: null,
       autoRecoveryCount: 0,
       autoRecoveryAttempted: false,
@@ -942,6 +1005,7 @@ export function createAgyProvider(options = {}) {
       const finalAttempt = handle.autoRecoveryCount >= MAX_READONLY_SHELL_RECOVERIES
       handle.priorToolCallCount += handle.client?.state?.toolCallCount ?? 0
       handle.priorDeniedPermissionCount += handle.client?.state?.deniedPermissionCount ?? 0
+      handle.priorToolKindCounts = mergeToolKindCounts(handle.priorToolKindCounts, toolKindCountsOfClient(handle.client))
       handle.lastDeniedEvent = lastDenied
       const deniedLabel = lastDenied?.target || 'command'
       handle.warnings.push(
@@ -1001,6 +1065,7 @@ export function createAgyProvider(options = {}) {
             })
         const recResult = await recoveryClient.prompt(recoveryPrompt)
         if (isSettled(handle)) return
+        handle.tokens = accumulateAgyUsage(handle.tokens, recResult?.usage)
         handle.roundText = typeof recResult?.text === 'string' ? recResult.text : null
         const recStopStatus = mapStopReasonToStatus(recResult?.stopReason)
         if (recStopStatus === 'completed' && roundTextOf(handle).trim() !== '') {
@@ -1045,6 +1110,7 @@ export function createAgyProvider(options = {}) {
           }
           // Keep only this round's text (a resumed session's replay lands in the
           // client accumulator, never in this delta).
+          handle.tokens = accumulateAgyUsage(handle.tokens, result?.usage)
           handle.roundText = typeof result?.text === 'string' ? result.text : null
           const stopStatus = mapStopReasonToStatus(result?.stopReason)
           const lastDenied = lastDeniedEventOf(handle)
@@ -1285,6 +1351,8 @@ export function createAgyProvider(options = {}) {
           : {}),
         toolCallCount: handle.result?.toolCallCount ?? 0,
         deniedPermissionCount: handle.result?.deniedPermissionCount ?? 0,
+        ...(isNonEmptyObject(handle.result?.tokens) ? { tokens: handle.result.tokens } : {}),
+        ...(isNonEmptyObject(handle.result?.toolKindCounts) ? { toolKindCounts: handle.result.toolKindCounts } : {}),
         ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
         ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
         ...(handle.autoRecovered ? { autoRecovered: true } : {}),
@@ -1320,6 +1388,8 @@ export function createAgyProvider(options = {}) {
           : {}),
         ...(Number.isFinite(record.toolCallCount) ? { toolCallCount: record.toolCallCount } : {}),
         ...(Number.isFinite(record.deniedPermissionCount) ? { deniedPermissionCount: record.deniedPermissionCount } : {}),
+        ...(isNonEmptyObject(record.tokens) ? { tokens: record.tokens } : {}),
+        ...(isNonEmptyObject(record.toolKindCounts) ? { toolKindCounts: record.toolKindCounts } : {}),
         ...(typeof record.errorMessage === 'string' && record.errorMessage !== '' ? { errorMessage: record.errorMessage } : {}),
         ...(typeof record.lastDeniedTarget === 'string' && record.lastDeniedTarget !== '' ? { lastDeniedTarget: record.lastDeniedTarget } : {}),
         ...(typeof record.lastDeniedReason === 'string' && record.lastDeniedReason !== '' ? { lastDeniedReason: record.lastDeniedReason } : {}),

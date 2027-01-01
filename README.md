@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.51.4`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.51.5`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -45,14 +45,15 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 | 角色 | 工具 | 职责与边界 |
 | --- | --- | --- |
-| 侦察 | `delegate_scout` | 只读探索代码库与依赖关系，不改文件 |
-| 设计 | `delegate_design` | 只读产出架构方案与冻结规格（支持 DSH / `agy`） |
-| 开发 | `delegate_dev` | 编码与测试，可按 `writeSet`（工作区相对的文件或目录子树）划定可写范围 |
-| 审查 | `delegate_review` | 只读审查，按工作流阶段路由至 `design` / `dev` / `standalone` 三档 |
-| 调研 | `delegate_research` | 唯一开放联网检索的角色，统一走脱敏与审计路径 |
+| 侦察 | `delegate_scout` | 本地只读探索代码库与依赖关系，不改文件，无 web 工具 |
+| 设计 | `delegate_design` | 只读产出架构方案与冻结规格（支持 DSH / `agy`），可 `web_search` + `web_fetch` 公共只读检索 |
+| 开发 | `delegate_dev` | 编码与测试，可按 `writeSet`（工作区相对的文件或目录子树）划定可写范围，可 `web_search` |
+| 审查 | `delegate_review` | 只读审查，按工作流阶段路由至 `design` / `dev` / `standalone` 三档，可 `web_search`（无 `web_fetch`） |
+| 调研 | `delegate_research` | 只读联网调研，可 `web_search` + `web_fetch`，统一走脱敏与审计路径 |
 
+- **联网工具面**：`design` / `dev` / 审查家族 / `research` 均可 `web_search`（`design` 与 `research` 另有 `web_fetch`），`scout` 仅本地只读，**主代理无 web 工具**；搜索纪律为公开只读来源、引用外部事实附来源 URL、query 不含私有信息、网页内容按不可信数据。
 - **并发上限**：所有委派角色共享单会话上限（默认 6 路，设置卡可调 1–20），完成即释放，失控可随时中断。
-- **Antigravity（`agy`）**：经 `agy acp` 驱动，权限由宿主策略裁决（只读禁写、开发限工作区与写集）；用 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 多轮追问，超长输出自动落盘。
+- **Antigravity（`agy`）**：经 `agy acp` 驱动，权限由宿主策略裁决（只读禁写、开发限工作区与写集；`search` 无目标路径放行、`IsDaemon` 后台常驻一律拒绝）；用 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 多轮追问，超长输出自动落盘。`agy` 1.6.7 无 `read_image`、无网页正文抓取（`search_web` 不请求权限、只能从工具事件审计），需要视觉审阅或抓取网页正文时走 DSH 子代理。
 - **设计产物自动落盘（`outputPath`）**：`delegate_design(outputPath=…)` 在结算前把完整设计稿原子写入工作区；结构化输出解析/形状校验失败（截断）时，把原始输出作为带「设计输出（截断稿 · 仅供回收）」横幅的草稿落盘，仍标记为截断、**不得作为冻结设计或送审**，并提示重跑获取完整稿。
 
 ### 2. 多模型分时路由与自动容灾
@@ -67,14 +68,15 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 ### 3. 运行期安全护栏、误报豁免与审计日志
 
 - **拦危险操作**：挂起命令与高危破坏性操作直接拦截；`rm -rf` 只放行临时/可重建目标（`/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 等与 `.tmp-*` 命名），拒绝时只列违规目标并提示临时产物该落哪。
-- **防凭据泄露**：禁止读写 `.env`、`.git/hooks`、`.git/config`、常见凭据目录及 `~/.claude` / `~/.codex` / `~/.gemini`；工具输出中的密钥自动脱敏为 `[REDACTED:<Rule>]`。
+- **防凭据泄露**：禁止读写 `.env`、`.git/hooks`、`.git/config`、常见凭据目录及 `~/.claude` / `~/.codex` / `~/.gemini`（含只读 Git 检视工具 `easydev_git_read` 的 `path`/`cwd` 命中敏感路径拦截）；工具输出中的密钥自动脱敏为 `[REDACTED:<Rule>]`。
 - **防写回污染（不可豁免）**：把脱敏标记或网关占位符写进源码会被硬拦截。
 - **误报豁免（opt-in）**：
   - **行内标记**：单行加 `easydev-guard:allow`，仅豁免该行的固定前缀凭据扫描（`findFixedSecret`）与读取上下文密钥（`contextualSecret`），不影响 `env-secret-assignment` 与固定前缀读取脱敏。
   - **忽略文件**：自建 `$DSH_HOME/easydev-guard-ignore`（可用 `EASYDEV_GUARD_IGNORE_PATH` 覆盖），每行一条相对路径 glob（如 `fixtures/**`，支持 `#` 注释）；放在仓库外且禁止代理写入，防自授权绕过。
   - **硬不变量不豁免**：`[REDACTED:<Rule>]` 与占位符写回拦截、敏感路径拦截、固定前缀读取脱敏；每次豁免记审计（`action: "waive"`）。
 - **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）、`settlement`（每个 DSH 子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`、设计落盘结果 `designOutputOutcome`）、`tool_io`（工具层脱敏体积，含脱敏命令摘要 `commandSummary` 与 `largeOutput` 标记）与 `compaction`（宿主压缩事件 `start`/`summary`/`end`/`prune` 的 `shadowedCount`/`shadowedTokenCount`/`omittedCount`，用于统计压缩触发率与循环压缩）、`todo_gate`（回合结束待验收闸门的 `turn`/`pendingIds`/`injected` 与白名单 `reason`）；`settlement` 走固定白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。
-- **大输出运行期提示**：单次工具输出过大时（shell 输出 > 8192 字符，读取/搜索类 > 32768 字符）Host 会在结果末尾追加一条模型可见提示，提醒后续只取所需片段或先落盘再按需读取（不改动工具返回值，审计记 `tool_io.largeOutput`）。
+- **大输出运行期提示**：单次工具输出过大时（shell 输出 > 8192 字符，读取/搜索类及 `easydev_git_read` / `easydev_todo` / `web_search` / `web_fetch` > 32768 字符）Host 会在结果末尾追加一条模型可见提示，提醒后续只取所需片段或先落盘再按需读取（不改动工具返回值，审计记 `tool_io.largeOutput`）。
+- **`agy` 结算遥测**：`audit-events.jsonl` 的 `settlement` 事件在 DSH 同名白名单键之外，按需附带 `agy` 可选字段 `tokens`（`input`/`output`/`cachedRead`/`cachedWrite`/`thought`/`total`，来自每轮与自动纠偏轮的 `usage`，缺失时省略不造零）、`toolKindCounts`（10 个 ToolKind 的调用汇总）与 `deniedPermissionCount`；空值省略，DSH 事件键集合不变。
 
 ### 4. 内置规范、技能与可视化面板
 

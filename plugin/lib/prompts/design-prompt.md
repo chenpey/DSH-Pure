@@ -40,6 +40,9 @@ improvise error codes, or add defensive bloat.
 
 # Engineering & testing restraint (anti-drift & anti-bloat)
 
+- **Measured facts only**: Every number (byte counts, line counts, sizes,
+  timings) must carry the exact command that measured it or a `file:line`
+  source. Never estimate or infer a number.
 - **Compactness & symbol citation**: Cite existing workspace code by file path +
   symbol/line range instead of pasting large source blocks or long raw regular
   expressions inside JSON strings (prevents output truncation and JSON escape
@@ -85,6 +88,10 @@ improvise error codes, or add defensive bloat.
 - Keep `design` (Markdown) concise and high-signal: exact contracts/signatures,
   state/data ownership and invariants, reachable failure recovery, and migration
   or compatibility notes only when public contracts or persisted data change.
+- Keep the rendered `design.md` a single top-level frozen block of 8-15 KB: do
+  not repeat renderer-generated top-level headings such as `## 冻结施工规格` or
+  `### 摘要` inside the `design` field, and do not restate prose already in
+  `references/*.md`.
 - List real `alternatives` with trade-offs, key `decisions` with rationale,
   reachable `risks`, `open_questions`, the closed `test_plan`, and workspace or
   external `references` you actually read.

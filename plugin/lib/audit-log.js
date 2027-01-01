@@ -10,7 +10,12 @@
  *  - `dispatch`: `{ ts, kind: 'dispatch', sessionId, dispatchId, trigger, role, provider, model, reasoningEffortDegraded?, preDevSnapshot? }`
  *    where `reasoningEffortDegraded` is `{ requested, effective, reason, model }` (bounded lengths)
  *  - `settlement`: `{ ts, kind: 'settlement', sessionId, childId, todoId, role, runner, provider, model, requestedReasoningEffort, effectiveReasoningEffort, turnSeq, status, stopReason, failureKind, verdict, durationMs, toolCallCount, outputChars, specApprovalOutcome, designOutputOutcome }`
- *    (one DSH subagent turn: whitelisted keys only, never prompt/reply text,
+ *    plus optional agy-only `deniedPermissionCount?` (non-negative integer),
+ *    `tokens?` (whitelisted `input`/`output`/`cachedRead`/`cachedWrite`/
+ *    `thought`/`total` non-negative integers) and `toolKindCounts?`
+ *    (whitelisted 10 ACP `ToolKind` keys, positive integers only); each is
+ *    omitted when null/empty so DSH rows keep the fixed key set
+ *    (one subagent turn: whitelisted keys only, never prompt/reply text,
  *    paths, `errorMessage` or stacks; strings truncate instead of dropping)
  *  - `tool_io`: tool-layer telemetry incl. optional redacted `commandSummary`
  *    (first command line, ≤120 chars) and `largeOutput: true` when the guard
@@ -155,10 +160,40 @@ function settlementCount(value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.floor(value) : null
 }
 
+const SETTLEMENT_TOKEN_KEYS = ['input', 'output', 'cachedRead', 'cachedWrite', 'thought', 'total']
+const SETTLEMENT_TOOL_KIND_KEYS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']
+
+// agy token counters: 6-key whitelist of non-negative integers; empty -> null
+// so the key is omitted from the event.
+function sanitizeSettlementTokens(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const out = {}
+  for (const key of SETTLEMENT_TOKEN_KEYS) {
+    const count = settlementCount(raw[key])
+    if (count !== null) out[key] = count
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
+// agy tool-kind histogram: 10 ToolKind whitelist, positive integers only;
+// empty -> null so the key is omitted from the event.
+function sanitizeToolKindCounts(raw) {
+  if (raw === null || typeof raw !== 'object') return null
+  const out = {}
+  for (const key of SETTLEMENT_TOOL_KIND_KEYS) {
+    const count = settlementCount(raw[key])
+    if (count !== null && count > 0) out[key] = count
+  }
+  return Object.keys(out).length > 0 ? out : null
+}
+
 // Single redaction boundary of a DSH turn settlement: fixed key whitelist,
 // bounded strings and non-negative integers only (no implicit string->number
 // coercion), unknown keys dropped.
 function sanitizeSettlementEvent(raw, nowMs) {
+  const deniedPermissionCount = settlementCount(raw?.deniedPermissionCount)
+  const tokens = sanitizeSettlementTokens(raw?.tokens)
+  const toolKindCounts = sanitizeToolKindCounts(raw?.toolKindCounts)
   return {
     ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
     kind: 'settlement',
@@ -181,6 +216,9 @@ function sanitizeSettlementEvent(raw, nowMs) {
     outputChars: settlementCount(raw?.outputChars),
     specApprovalOutcome: settlementString(raw?.specApprovalOutcome, 32),
     designOutputOutcome: settlementString(raw?.designOutputOutcome, 32),
+    ...(deniedPermissionCount !== null ? { deniedPermissionCount } : {}),
+    ...(tokens !== null ? { tokens } : {}),
+    ...(toolKindCounts !== null ? { toolKindCounts } : {}),
   }
 }
 

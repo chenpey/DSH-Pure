@@ -861,18 +861,32 @@ test('persona, rules, easydev references and allowlists enforce research-before-
   const allowBlock = yaml.slice(allowStart, yaml.indexOf('\n\n', allowStart))
   assert.doesNotMatch(allowBlock, /^\s*-\s*web_(?:search|fetch)\s*$/mu, 'main session allowlist must not expose web tools')
 
-  // Only the dedicated research role may hold web_search / web_fetch.
+  // T6 web tool matrix: scout and the main session stay local-only; design and
+  // research hold web_search + web_fetch; dev and the review roles hold
+  // web_search only.
+  const webExpectation = {
+    scout: [],
+    design: ['web_search', 'web_fetch'],
+    dev: ['web_search'],
+    review: ['web_search'],
+    designReview: ['web_search'],
+    standaloneReview: ['web_search'],
+    research: ['web_search', 'web_fetch'],
+  }
   for (const [role, tools] of Object.entries(ROLE_TOOL_ALLOWLISTS)) {
-    const hasWeb = tools.includes('web_search') || tools.includes('web_fetch')
+    const expected = webExpectation[role]
+    assert.ok(Array.isArray(expected), `allowlist matrix must cover role ${role}`)
+    assert.equal(tools.includes('web_search'), expected.includes('web_search'), `role ${role} web_search mismatch`)
+    assert.equal(tools.includes('web_fetch'), expected.includes('web_fetch'), `role ${role} web_fetch mismatch`)
     if (role === 'research') {
-      assert.ok(tools.includes('web_search') && tools.includes('web_fetch'), 'research role must retain web_search and web_fetch')
       assert.ok(!tools.includes('write') && !tools.includes('edit') && !tools.includes('bash'), 'research role must stay read-only')
       assert.equal(tools.includes('skill'), false, 'research role must not expose skill')
-    } else {
-      assert.equal(hasWeb, false, `role ${role} must not expose web tools`)
     }
     if (role === 'review' || role === 'designReview' || role === 'standaloneReview') {
       assert.equal(tools.includes('skill'), false, `${role} must not expose skill`)
+      for (const forbidden of ['bash', 'write', 'edit']) {
+        assert.equal(tools.includes(forbidden), false, `${role} must stay read-only (${forbidden})`)
+      }
     }
     if (role === 'dev' || role === 'design') {
       assert.equal(tools.includes('skill'), true, `${role} retains skill`)
