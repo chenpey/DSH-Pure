@@ -2,6 +2,15 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.51.2 更新说明（2027-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.51.1→0.51.2。仅 CI 供应链加固与版本号同步，不改插件运行时、schema、RPC 或 client。
+
+- **CI action 升级并固定到 release tag commit SHA（`.github/workflows/ci.yml`）**：`actions/setup-node@v4` → `@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce`（v7.2.0，两处 job），`actions/setup-python@v5` → `@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0`（v7.1.0，一处）；两者 `action.yml` 的 `runs.using` 均为 `node24`，消除 GitHub 强制 Node 24 运行时产生的「Node.js 20 is deprecated」非阻断 annotation（上一提交 `30611b6` 已先用 `@v7` 主版本验证通过）。固定到 release tag 的 commit SHA（行尾保留 `# v7.2.0` / `# v7.1.0` 注释便于升级审计）避免主版本标签被重指带来的供应链风险；所用输入 `node-version`/`cache`/`cache-dependency-path`/`python-version` 在 v7 均受支持（v7 移除的 `pip-install` 未被使用）。
+- **验证**：`npm test` **679/679**、`npm run check:client` 通过、`node scripts/compose-rules.mjs --check` 通过（本批无插件代码变更，测试计数与 0.51.1 相同）；推送后 CI `test` 与 `browser-test` 两个 job 全绿且 annotations 为空（无 Node 20 弃用告警）。
+- **版本**：`package.json`、`package-lock.json`（顶层与 `packages[""]`）0.51.1→0.51.2；`README.md` 当前版本 `0.51.2`、`SpecDesign.md` 版本 `v0.51.2`。
+- **刻意省略与未验证项**：未引入 Dependabot/Renovate 自动升级配置（保持仓库既有手工升级 + 行尾版本注释方式）；`ci.yml` 中除上述两个 action 外无其它 `uses` 需要固定（`actions/checkout` 未使用，checkout 为手写 SHA-256 git 流程）；未在本地复跑浏览器回归（本批无 client/plugin 改动，由 CI `browser-test` job 覆盖）。
+
 ## 0.51.1 更新说明（2027-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.51.0→0.51.1。修复「按模型推荐压缩阈值只在设置页保存时物化」的生效缺口：**Host 加载时自动把当前模型目录的推荐阈值（叠加用户显式 `compaction.modelPolicies` 覆盖）物化进 `preset-easydev`**，全新安装、升级或模型目录新增模型后无需先点保存即按推荐值生效（`1M → 0.40`、`1.05M → 0.38` 等）；`thresholdRatio: 0.68` 仅保留为未匹配路由/目录不可用时的回落。不新增 RPC 端点或配置项，不改 client。
