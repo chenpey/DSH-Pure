@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.52.2 更新说明（2027-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.52.1→0.52.2。纯文档对齐与小版本发布：补齐 `0.52.0` 落地的四项确定性护栏（G-Web / G-Agy / G-Git / G-Turn）在 `SpecDesign.md` 与 `README.md` 中的缺失规格说明，修正 `skills/easydev/references/agy.md` 过期章节引用并同步版本号；不改任何运行时代码、配置/存储 schema、RPC 契约、内置规则与前端产物，不新增依赖。
+
+- **`SpecDesign.md` 规格补齐**：版本号 0.52.1→0.52.2；§3.4 补齐 DSH `onAgentCreated` 对所有非 `aborted` `dev` 子代理注册 `attachDevPreExecuteGuard` 施加 G-Git 只读 `git` 拦截（覆盖首轮与冷恢复，无 `writeSet` 或关闭 `enableChecker` 仍生效）；§4.2 `execute` 补齐 `agy dev` 透传 `gitReadOnly: true`；§5.3 扩展为「回合结束待验收与越界闸门（G-Turn）」，涵盖 `pendingAwaitingReviewIds` 与 `pendingWriteSetViolationIds`（合并去重最多 8 项，`unlinkedInProgress` 仍排除）；§7.1 补齐 G-Web（无条件挂在 `enableChecker` 前、规则包不可用 fail-closed、覆盖 `web_search`/`web_fetch` 密钥与本地/工作区路径）、G-Agy（禁 `bash` 直启 `agy` CLI、仅放行单参数探针）与 G-Git（15 个只读子命令 `DEV_GIT_SUBCOMMANDS`、不含 `symbolic-ref`、禁 `--output`）；§7.3 `todo_gate` 同步「待验收/越界 ID」；§7.4 同步 Runner 能力矩阵、Enforced #3/#6 与 Told #4 边界。
+- **`README.md` 同步**：当前版本 0.52.1→0.52.2；§3 补齐 G-Agy、G-Git 与 G-Web 防出网泄密说明及 `todo_gate` 写集越界覆盖；§4 任务清单补齐 `agent/turn-stopping` 对未核销 `writeSet` 越界项的提醒。
+- **`skills/easydev/references/agy.md` 引用修正**：第 5 行 `Host 实现细节见 SpecDesign.md §3.3` 修正为 `§4`（实测 **9,729 B**，低于 14,500 B 告警阈值）。
+- **版本同步**：`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号 0.52.1→0.52.2。
+- **验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`git diff --check` 退出码 0；版本号与 `package-lock.json` 三处一致性核对通过；`agy.md` 体积 9,729 B 核对通过。
+- **未验证项**：当前执行环境沙箱未暴露本机 `node`/`npm`（`zsh: operation not permitted: node`），`npm test`、`npm run check:client` 与 `npm run compose-rules -- --check` 留待推送后由 GitHub Actions CI（Node 22）验证（本次仅改 Markdown 与版本 JSON，未改任何 JS/TS/规则源文件）。
+
 ## 0.52.1 更新说明（2027-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.52.0→0.52.1。为 DSH 代码审「局部 P2 条件放行」补一个固定的首行标记约定并同步文档与断言；不改运行时代码、配置/存储 schema、RPC 契约与前端产物，不新增依赖。

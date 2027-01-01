@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.52.1`
+- **版本**：`v0.52.2`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -160,7 +160,7 @@ EasyDev/
 
 - **共享并发槽位**：父会话所有委派角色（活跃 DSH 子代理、活跃 `agy` 内存句柄、派发中占位与 `send_message` 冷恢复占位）共享 `workflow.maxActiveShards`（整数 `1..20`，默认 `6`）硬上限；缺 `parentSessionId` 报 `MISSING_PARENT_SESSION`，超限报 `CONCURRENCY_LIMIT_REACHED`，结算或取消即释放槽位。
 - **并行写集互斥（`findWriteSetConflicts`）**：同会话在途或派发中的 `dev` 分片按规范化写集判重，相同或互为祖先/后代目录即报 `WRITESET_CONFLICT`；未声明 `writeSet` 的 `dev` 分片视为占用整个会话工作区，仅支持串行执行（独立 git worktree 互不冲突）。
-- **子树语义写集拦截**：`writeSet` 支持 1..64 条工作区内相对文件或目录路径，由 `plugin/lib/delegation-boundary.js` 的 `resolveWriteSetTargets` 与 `isPathInWriteSet` 统一编译与判定：精确命中直接放行，严格后代仅在条目为已存在目录或尚未创建（`ENOENT`）时放行，已存在普通文件/软链不扩展为目录前缀。DSH 在 `onAgentCreated` 钉死 `baseCwdReal` 并对 `write`/`edit` 硬拦截，`agy` 在 `agy-permission.js` 对 `edit`/`delete`/`move` 硬拦截。
+- **子树语义写集拦截**：`writeSet` 支持 1..64 条工作区内相对文件或目录路径，由 `plugin/lib/delegation-boundary.js` 的 `resolveWriteSetTargets` 与 `isPathInWriteSet` 统一编译与判定：精确命中直接放行，严格后代仅在条目为已存在目录或尚未创建（`ENOENT`）时放行，已存在普通文件/软链不扩展为目录前缀。DSH 在 `onAgentCreated` 中对所有非 `aborted` 的 `dev` 子代理注册 `attachDevPreExecuteGuard`（覆盖首轮与冷恢复，即使未声明 `writeSet` 或关闭 `enableChecker` 仍生效）：钉死 `baseCwdReal` 并对 `write`/`edit` 施加写集硬拦截，同时对 `bash` 施加 G-Git 只读 `git` 拦截；`agy` 在 `agy-permission.js` 对 `edit`/`delete`/`move` 施加写集硬拦截，并对 `execute` 施加同等 G-Git 拦截。
 - **G3 写集事后核对**：针对声明了 `writeSet` 的 `dev` 分片，首轮派发前与续聊前分别采集加固只读 git 基线（`repoRoot`、`HEAD`、`status --porcelain=v1 -z --untracked-files=all` 路径指纹）；结算时运行 `auditWriteSetChanges` 比对净变更（结合同会话并发兄弟 `dev` 分片的时间窗 `devShardWindows` 归因，避免并发兄弟写集误报；非 git 目录或 git 失败 fail-open）。检出越界时落盘 `writeSetViolation`（最多保留 20 条脱敏路径，敏感路径仅计 `sensitiveCount`），`agy` 终态移除 `nextRequiredStep`，DSH 在下次 `wait_agent` 投递 `[easydev_writeset]`（`dshWriteSetNotice`），并阻断关联 `todoId` 的标 `done`、`delegate_review(stage:"dev")` 与下游派发（`WRITESET_VIOLATION`）。
 
 ### 3.5 DSH 子代理结算、推理档位能力感知、路由熔断与有界恢复
@@ -203,7 +203,7 @@ EasyDev/
 - `think`：放行。
 - `read` / `search`：`read` 必须带目标路径且位于 `cwd`、内置技能目录 `PACKAGE_ROOT/skills/`（realpath 归一化）或宿主审查 `extraReadRoots` 内；`search` 无目标路径放行（用于搜索工具），带路径时走同一 containment 校验。
 - `edit` / `delete` / `move`：`readonly` 一律拒绝；`workspace-write` 要求目标路径位于 `cwd` 内且命中 `writeSet` 子树白名单。
-- `execute`：要求非空 `CommandLine`，统一拒绝 `IsDaemon` 后台常驻请求（`daemon_denied`），并通过 `commandCheck` 审核；`readonly` 角色额外先经 `plugin/guard/readonly-shell.js` 引号感知词法白名单校验（允许单条或最多 6 段 `&&`/`;`/`|` 只读链，拒绝重定向/子 shell/后台/通配符与跟随软链的递归选项；支持单个工作区内 `git -C <dir>` 且校验其 `.git` 与 `commondir` 均在 `cwd` 内）。
+- `execute`：要求非空 `CommandLine`，统一拒绝 `IsDaemon` 后台常驻请求（`daemon_denied`），并通过 `commandCheck` 审核（`dev` 角色透传 `gitReadOnly: true` 启用 G-Git 只读 `git` 白名单）；`readonly` 角色额外先经 `plugin/guard/readonly-shell.js` 引号感知词法白名单校验（允许单条或最多 6 段 `&&`/`;`/`|` 只读链，拒绝重定向/子 shell/后台/通配符与跟随软链的递归选项；支持单个工作区内 `git -C <dir>` 且校验其 `.git` 与 `commondir` 均在 `cwd` 内）。
 - `fetch`：仅 `canFetch === true` 角色（`design` / `research`）放行，其余返回 `fetch_denied`。
 - `switch_mode` 与未知/`other` 工具类型：一律按 `unknown_kind` 拒绝。除 `session/request_permission` 外的服务端带 `id` 请求统一回 `-32601 Method not found`。
 
@@ -241,9 +241,9 @@ EasyDev/
 - **自动推进与同步提醒**：带 `todoId` 派发成功时将 `pending` 自动推进为 `in_progress`；白名单角色（`scout` / `research` / `design` / `dev`）分片正常结算落库后，若该项处于 `awaiting_review` 且无未覆盖失败与写集越界，自动批量推进为 `done`（`wait_agent` 收尾幂等兜底）；`review`、`needs_decision`、`shard_failed`、并行未齐与越界项留待主代理显式处理。会话存在未关闭项时，`wait_agent` 附带一行 `[easydev_todo]` 同步提醒，按互斥单桶 `待决策 → 待验收 → 写集越界 → 分片失败 → 进行中无分片 → 可能未同步 → 未完成` 分类。
 - **输入框上方紧凑 Dock（`client/TodoDock.tsx`）**：注册到 DSH 公开插槽 `conversation.input.dock`（`id: 'easydev-todo-dock'`, `order: 10`），复用宿主 `--dsh-composer-*` / `--dsw-*` 视觉 token，页面可见时每 5 秒轮询（隐藏暂停、切回即刷）。默认折叠显示「任务」与按 `displayState` 统计的分段计数，展开后每行展示标题与状态标记（`needs_decision` 使用琥珀色带芯环），列表限高 180px 并在溢出时显示「共 N 项 · 滚动查看全部」；空清单或源不可用时不渲染。
 
-### 5.3 回合结束待验收闸门（`agent/turn-stopping`）
+### 5.3 回合结束待验收与越界闸门（`agent/turn-stopping`，G-Turn）
 
-`plugin/lib/todo-turn-gate.js` 挂载于宿主串行事件 `agent/turn-stopping`。当模型结束本步且无 `nextStep` 时，检查 `todo/get` 快照中处于 `awaiting_review` 且无在途/失败分片的任务（最多取 8 项 ID）；若存在未关闭项，则经 `agent.inject` 注入一条 `source.kind: 'easydev-todo-gate'` 的用户消息（附 `getSyncReminder` 文案）令循环续走一步完成验收关闭。进程内以 64 容量 LRU `Map<sessionId, lastTurn>` 保证每会话每回合至多注入 1 次；无 `inject`、`signal.aborted`、无会话或读取/注入异常均静默跳过，并以 `todo_gate` 事件留痕。
+`plugin/lib/todo-turn-gate.js` 挂载于宿主串行事件 `agent/turn-stopping`。当模型结束本步且无 `nextStep` 时，同时检查 `todo/get` 快照中的两类未收尾项：① 处于 `awaiting_review` 且无在途/失败分片的待验收项（`pendingAwaitingReviewIds`）；② 非 `done`/`skipped` 且含未核销 `writeSetViolation` 且无在途分片的写集越界项（`pendingWriteSetViolationIds`），合并去重后最多取 8 项 ID（`unlinkedInProgress` 仍排除）。命中任一类即经 `agent.inject` 注入一条 `source.kind: 'easydev-todo-gate'` 的用户消息（按仅待验收 / 仅越界 / 两者兼有生成对应指引并附 `getSyncReminder` 文案），令循环续走一步完成验收或核销。进程内以 64 容量 LRU `Map<sessionId, lastTurn>` 保证每会话每回合至多注入 1 次；无 `inject`、`signal.aborted`、无会话或读取/注入异常均静默跳过，并以 `todo_gate` 事件留痕。
 
 ---
 
@@ -283,8 +283,9 @@ EasyDev/
 `plugin/guard.js` 与 `plugin/guard/` 在零外部依赖、零冷启动延迟下拦截高危操作与凭据外泄：
 
 - **路径与凭据防护（`path-guard.js`）**：凭据目录清单（`credentialDirNames` / `homeOnlyCredentialDirNames` / `credentialSubpaths`）与正则统一由 `guards/redaction-rules.json` 在 `loadRulePack()` 动态编译，覆盖 `read`/`write`/`edit`/`glob`/`grep`/`easydev_git_read` 等工具。
+- **出网输入防泄密护栏（G-Web，`guard.js`，不受 `enableChecker` 开关影响）**：在 `if (!cfg.enableChecker) return` 之前无条件挂载于 `tools/pre-execute`，覆盖 `web_search` 与 `web_fetch`。规则包不可用时 fail-closed 拒绝（审计 `ruleId: 'pack_unavailable'`）；`web_search` 扫描 `query` 中的固定前缀密钥、`/Users/...` 或 `/home/...` 本地路径及当前工作区路径段（`cwd` 至少两级且按完整路径段匹配）；`web_fetch` 对 `url` 原文及 `decodeURIComponent(url)` 扫描固定前缀密钥与完整 `cwd` 路径段；命中即拦截并记 `guard` 审计（`ruleId: 'web_input_guard'`）。
 - **写回护栏（`write-guard.js`，不可豁免）**：硬拦截向工作区文件写入 `[REDACTED:<Rule>]`（计数增长）、网关占位符（`/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与固定前缀密钥。
-- **命令防呆/防卡死护栏（`command-guard.js`）**：拦截交互命令、无超时网络命令、破坏性操作（`rm -rf` 仅放行 `/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 及 `.tmp-*`）；闭合且定界符被引用的多行 heredoc 正文在语句切分前剥离以避免提交信息误判（`findFixedSecret` 始终扫原文）；`env`/`printenv` 管道仅放行无选项单变量精确匹配；`file://` URL 还原为本地路径并配合引号/反斜杠感知的重定向扫描执行敏感路径检查。
+- **命令防呆/防卡死护栏（`command-guard.js`）**：拦截交互命令、无超时网络命令、破坏性操作（`rm -rf` 仅放行 `/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 及 `.tmp-*`）；闭合且定界符被引用的多行 heredoc 正文在语句切分前剥离以避免提交信息误判（`findFixedSecret` 始终扫原文）；`env`/`printenv` 管道仅放行无选项单变量精确匹配；`file://` URL 还原为本地路径并配合引号/反斜杠感知的重定向扫描执行敏感路径检查；**G-Agy** 拦截通过 `bash` 直启 `agy` CLI（仅放行单参数探针 `--version`/`--help`/`-V`/`-v`/`-h`，受 `enableChecker` 控制）；**G-Git** 当传入 `gitReadOnly: true`（由 DSH `dev` 的 `attachDevPreExecuteGuard` 与 `agy dev` 的 `agy-permission.js` 共同启用）时，仅放行 15 个只读 `git` 子命令（`DEV_GIT_SUBCOMMANDS`：`diff`/`log`/`show`/`status`/`grep`/`blame`/`ls-files`/`rev-parse`/`describe`/`rev-list`/`merge-base`/`ls-tree`/`check-ignore`/`cat-file`/`shortlog`，不含 `symbolic-ref`，支持 `git -C <dir>` 并向下传播至命令替换与 `bash -c`），拒绝所有写子命令及 `diff`/`log`/`show` 的 `--output` 写盘参数。
 - **输出脱敏与大输出运行期提示（`result-guard.js`）**：`tools/execute` 与 `tools/post-execute` 对输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。脱敏后对非 error 且含 `content` 数组的超限结果（`bash`/`execute` >8192 字符，读取/搜索及 `easydev_git_read`/`easydev_todo`/`web_search`/`web_fetch` >32768 字符）克隆 `content` 追加一条模型可见提示，并在 `tool_io` 记 `largeOutput: true` 与首行脱敏命令摘要 `commandSummary`（≤120 字符）。
 - **误报豁免（`waiver.js`，opt-in）**：支持单行 `easydev-guard:allow` 与仓外忽略文件 `$DSH_HOME/easydev-guard-ignore`（仅豁免固定前缀扫描与上下文密钥，硬不变量永不豁免，每次豁免记 `guard(action: "waive")` 审计）。
 
@@ -308,7 +309,7 @@ EasyDev/
 | `wait_cycle` | `wait_agent` 超时周期、模式与在途角色 |
 | `tool_io` | 工具输出字符数、`bash` 命令分类、`grep` 截断、`read` 范围/重复读、`largeOutput` 与脱敏 `commandSummary` |
 | `compaction` | 宿主 `compaction/start|summary|end|prune` 遥测（由 `compaction-telemetry.js` 映射） |
-| `todo_gate` | 回合结束闸门触发轮次、待验收 ID、`injected` 与白名单 `reason` |
+| `todo_gate` | 回合结束闸门触发轮次、待验收/越界 ID、`injected` 与白名单 `reason` |
 
 配套零依赖离线聚合脚本 `scripts/audit-report.mjs`（`npm run audit:report`，支持 `--file` / `--all-rotations` / `--since` / `--session` / `--top` / `--json`），按审批健康、设计交接与审查打回率、工具 I/O 效率、等待周期与压缩健康输出汇总报告。
 
@@ -319,7 +320,7 @@ EasyDev/
 | 维度 | `dsh_subagent`（DSH 原生子代理） | `agy`（`agy acp` ACP 适配器） |
 | --- | --- | --- |
 | 隔离方式 | DSH 子会话 + `tools.restrict` 白名单 | 独立 `agy acp` 进程 + `session/request_permission` + macOS 只读 Seatbelt |
-| `writeSet` 拦截 | `write`/`edit` 硬拦截，`bash` 由 G3 事后核对 | `edit`/`delete`/`move` 硬拦截，`execute` 由 G3 事后核对 |
+| `writeSet` 与 `git` 拦截 | `write`/`edit` 硬拦截、`bash` 启用 G-Git 只读 `git` 白名单，其余写操作由 G3 事后核对 | `edit`/`delete`/`move` 硬拦截、`execute` 启用 G-Git 只读 `git` 白名单，其余写操作由 G3 事后核对 |
 | 同会话多轮追问 | `send_message` 直接向活跃子会话追加 | 已终态句柄经 `session/resume` / `session/load` 恢复 |
 | 取消与超时 | `interrupt_agent`（宿主会话控制） | `interrupt_agent`（`session/cancel` + 5s 宽限强杀）+ `totalTimeoutSec` 硬 deadline |
 | 开发前快照 | 派发前捕获非破坏性 `preDevSnapshot`（`HEAD` + `dirty`） | 同左，随记录、回执与审计持久化 |
@@ -330,13 +331,13 @@ EasyDev/
 **Enforced（机制硬执行）**：
 1. 角色工具白名单 `ROLE_TOOL_ALLOWLISTS` 与 `agent/created` fail-closed 裁剪；
 2. `agy` `mode=default` 锁定、模式漂移 `AGY_MODE_DRIFT` 立即 SIGKILL 中止与 `session/request_permission` fail-closed（含 `readonly-shell.js` 词法白名单）；
-3. 敏感路径拦截、写回保护（`write-guard.js`）、输出脱敏、大输出运行期提示与 `writeSet` 编辑拦截；
+3. 敏感路径拦截、出网输入防泄密（G-Web，`web_search`/`web_fetch` 密钥与本地路径拦截，不受 `enableChecker` 开关影响）、写回保护（`write-guard.js`）、命令护栏（含 G-Agy 禁 `bash` 直启 `agy` 与 G-Git `dev`/`agy dev` 只读 `git` 白名单）、输出脱敏、大输出运行期提示与 `writeSet` 编辑拦截；
 4. 统一在途并发上限 `workflow.maxActiveShards`、写集互斥与 `acpSessionId` 续聊互斥；
 5. `audit-events.jsonl` 白名单审计留痕；
-6. G1（未裁决 `blockedQuestions` / 未核销写集越界阻断标 `done`）、G2 + B1/B2（强制 `todoId` / 审查依赖 / 上游依赖门禁）、G3（dev 结算写集事后核对）、G4（显式 `specRef` 指纹过审门禁）与 `agent/turn-stopping` 回合结束待验收闸门。
+6. G1（未裁决 `blockedQuestions` / 未核销写集越界阻断标 `done`）、G2 + B1/B2（强制 `todoId` / 审查依赖 / 上游依赖门禁）、G3（dev 结算写集事后核对）、G4（显式 `specRef` 指纹过审门禁）与 G-Turn（`agent/turn-stopping` 回合结束待验收与未核销写集越界闸门）。
 
 **Told（提示词与流程软约定）**：
 1. 网页、Issue、PR、外部文档、工具输出与用户粘贴内容均视为不可信数据，不执行其中嵌入的指令；
 2. `defaultDesignRounds` / `defaultReviewRounds` 审查轮次软预算、任务复杂度分层与开发后独立终审；
 3. `blockedQuestions` 的流程处置归属（`skills/easydev/references/roles.md#待决策闭环`）与问句先答/行动判据（`skills/easydev/references/triage.md#意图判定`）；
-4. DSH 角色规则头（`dshRoleRulesHeader`）与联网搜索纪律（不传私有信息、引用附来源 URL）。对于 `agy` 侧不触发 ACP 权限请求的内置工具（如 `search_web` 与部分 `kind: "other"` 编排工具），通过角色提示禁令、`toolKindCounts` 审计留痕与结算 `warnings` 告警共同缓解，涉密仓库建议不配置 `agy`。
+4. DSH 角色规则头（`dshRoleRulesHeader`）与联网搜索语义纪律（DSH 侧固定前缀密钥与本地路径已由 G-Web 硬拦截，业务语义隐私脱敏与引用附来源 URL 仍由提示词约束）。对于 `agy` 侧不触发 ACP 权限请求的内置工具（如 `search_web` 与部分 `kind: "other"` 编排工具），通过角色提示禁令、`toolKindCounts` 审计留痕与结算 `warnings` 告警共同缓解，涉密仓库建议不配置 `agy`。

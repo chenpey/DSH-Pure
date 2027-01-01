@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.52.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.52.2`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -67,14 +67,15 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 
 ### 3. 运行期安全护栏、误报豁免与审计日志
 
-- **拦危险操作**：挂起命令与高危破坏性操作直接拦截；`rm -rf` 只放行临时/可重建目标（`/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 等与 `.tmp-*` 命名），拒绝时只列违规目标并提示临时产物该落哪。
+- **拦危险操作**：挂起命令与高危破坏性操作直接拦截；`rm -rf` 只放行临时/可重建目标（`/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 等与 `.tmp-*` 命名），拒绝时只列违规目标并提示临时产物该落哪；禁止经 `bash` 直启 `agy` CLI（仅放行 `--version`/`--help`/`-V`/`-v`/`-h` 单参数探针）；`dev` 与 `agy dev` 的 `git` 命令仅放行 15 个只读子命令（拒绝写子命令与 `--output` 写盘）。
 - **防凭据泄露**：禁止读写 `.env`、`.git/hooks`、`.git/config`、常见凭据目录及 `~/.claude` / `~/.codex` / `~/.gemini`（含只读 Git 检视工具 `easydev_git_read` 的 `path`/`cwd` 命中敏感路径拦截）；工具输出中的密钥自动脱敏为 `[REDACTED:<Rule>]`。
+- **防出网泄密（G-Web，不受 `enableChecker` 开关影响）**：`web_search` 拦截含固定前缀密钥、`/Users|/home` 本地路径或当前工作区路径段的查询；`web_fetch` 拦截 URL 中含固定前缀密钥或完整工作区路径段的请求，规则包不可用时 fail-closed 拒绝。
 - **防写回污染（不可豁免）**：把脱敏标记或网关占位符写进源码会被硬拦截。
 - **误报豁免（opt-in）**：
   - **行内标记**：单行加 `easydev-guard:allow`，仅豁免该行的固定前缀凭据扫描（`findFixedSecret`）与读取上下文密钥（`contextualSecret`），不影响 `env-secret-assignment` 与固定前缀读取脱敏。
   - **忽略文件**：自建 `$DSH_HOME/easydev-guard-ignore`（可用 `EASYDEV_GUARD_IGNORE_PATH` 覆盖），每行一条相对路径 glob（如 `fixtures/**`，支持 `#` 注释）；放在仓库外且禁止代理写入，防自授权绕过。
   - **硬不变量不豁免**：`[REDACTED:<Rule>]` 与占位符写回拦截、敏感路径拦截、固定前缀读取脱敏；每次豁免记审计（`action: "waive"`）。
-- **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）、`dispatch_rejected`（派发前置拒绝码与白名单 `reasonClass`，含 `missing_stage_with_spec_ref`）、`settlement`（每个子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`、`outputChars`、`specApprovalOutcome`、设计落盘结果 `designOutputOutcome`）、`wait_cycle`（`wait_agent` 超时周期与在途角色）、`tool_io`（工具层脱敏体积，含脱敏命令摘要 `commandSummary` 与 `largeOutput` 标记）、`compaction`（宿主压缩事件 `start`/`summary`/`end`/`prune` 的 `shadowedCount`/`shadowedTokenCount`/`omittedCount`，用于统计压缩触发率与循环压缩）与 `todo_gate`（回合结束待验收闸门的 `turn`/`pendingIds`/`injected` 与白名单 `reason`）；全部事件走固定白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。可运行 `npm run audit:report -- --all-rotations --since 7d` 离线聚合各项遥测指标。
+- **JSONL 审计**：默认 `$DSH_HOME/cache/easydev/audit-events.jsonl`（`EASYDEV_AUDIT_LOG_PATH` 可覆盖），满 2 MiB 轮转保留 3 代（`.1`–`.3`）；记录 `guard`（`deny` / `withhold` / `redact` / `waive`）、`routing`（候选尝试、切换次数、耗时）、`dispatch`（派发归因、`preDevSnapshot` 与推理档位降级 `reasoningEffortDegraded`）、`dispatch_rejected`（派发前置拒绝码与白名单 `reasonClass`，含 `missing_stage_with_spec_ref`）、`settlement`（每个子代理结算的一轮：`role`/`runner`/`provider`/`model`、`requestedReasoningEffort`/`effectiveReasoningEffort`、`turnSeq`、`status`/`stopReason`/`failureKind`、设计审 `verdict`、`durationMs`、`toolCallCount`、`outputChars`、`specApprovalOutcome`、设计落盘结果 `designOutputOutcome`）、`wait_cycle`（`wait_agent` 超时周期与在途角色）、`tool_io`（工具层脱敏体积，含脱敏命令摘要 `commandSummary` 与 `largeOutput` 标记）、`compaction`（宿主压缩事件 `start`/`summary`/`end`/`prune` 的 `shadowedCount`/`shadowedTokenCount`/`omittedCount`，用于统计压缩触发率与循环压缩）与 `todo_gate`（回合结束待验收与写集越界闸门的 `turn`/`pendingIds`/`injected` 与白名单 `reason`）；全部事件走固定白名单与限长截断，不含提示词、回复正文、文件路径、原始错误消息（`errorMessage`）、堆栈或密钥原文。可运行 `npm run audit:report -- --all-rotations --since 7d` 离线聚合各项遥测指标。
 - **大输出运行期提示**：单次工具输出过大时（shell 输出 > 8192 字符，读取/搜索类及 `easydev_git_read` / `easydev_todo` / `web_search` / `web_fetch` > 32768 字符）Host 会在结果末尾追加一条模型可见提示，提醒后续只取所需片段或先落盘再按需读取（不改动工具返回值，审计记 `tool_io.largeOutput`）。
 - **`agy` 结算遥测**：`audit-events.jsonl` 的 `settlement` 事件在 DSH 同名白名单键之外，按需附带 `agy` 可选字段 `tokens`（`input`/`output`/`cachedRead`/`cachedWrite`/`thought`/`total`，来自每轮与自动纠偏轮的 `usage`，缺失时省略不造零）、`toolKindCounts`（10 个 ToolKind 的调用汇总）与 `deniedPermissionCount`；空值省略，DSH 事件键集合不变。
 
@@ -123,7 +124,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 任务进度只在对话输入框上方以紧凑 Dock 呈现（自带的 5 秒轮询规则，读 EasyDev 账本）；会话右侧边栏只保留 Agy 智能体面板：
 
 - **输入框上方任务 Dock**：与 DSH 官方待办卡片同位置同外观（注册在 DSH 的 `conversation.input.dock` 插槽，默认折叠），标题「任务」加「已完成 / 待决策 / 待验收 / 进行中 / 已阻塞 / 分片失败 / 待处理 / 已跳过」分段计数（按投影状态 `displayState` 统计：分片跑完待验收不再计入进行中，最新已完成分片带未裁决 `blockedQuestions` 时显示为「待决策」而非「待验收」，零计数不显示），展开后每项一行只显示标题与状态标记（进行中为转动环、待决策为琥珀色带芯环、待验收为琥珀色空心环、失败与阻塞为红点）；列表沿用官方 180px 滚动上限，超出时在列表下方显示一行「共 N 项 · 滚动查看全部」，避免尾部任务看起来没写进去；仅在本会话确有任务时出现，空清单或进度源不可用时不留空卡片。每 5 秒刷新（页面隐藏时暂停，切回立即刷新）。
-- **任务清单（`easydev_todo`）**：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），Dock 按读时拼接反映每个任务的子代理运行状态并以状态点/环与分段计数表达；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；白名单角色（`scout`/`research`/`design`/`dev`）分片正常结算且终态落库的那一刻即自动把该项写为 `done`（Dock 随之显示「已完成」；`wait_agent` 收尾仍幂等兜底），`review` 仍停在待验收等主代理综合验收，待决策、失败分片、并行未全部完成与写集越界项也仍由主代理处置后再标 `done`；**任务项粒度按「1 item = 1 settleable unit」**（同一分片多个子问题合为一项，并行 dev 分片可共享同一 `todoId`），存在未终态项时 `delegate_dev` 与 `delegate_review(stage:"dev")` 必须传入清单内既有 `todoId`（缺失 `TODO_ID_REQUIRED`、未知 `TODO_ITEM_NOT_FOUND`），且 `delegate_review(stage:"dev")` 的项必须已声明 `dependsOn`（否则 `REVIEW_DEPENDS_ON_REQUIRED`）；`wait_agent` 收尾的同步提醒新增「进行中无分片：<ids>」分桶，对 `in_progress` 且从未绑定任何分片的孤立项即时提示补派或关闭；若模型在一轮结束时仍留有「待验收」项未关闭，宿主回合结束闸门（`agent/turn-stopping`）会自动注入一条提醒并让本轮续走一步（每会话每轮最多 1 次），模型据此补 `easydev_todo(op:"update")` 关闭或继续处理；空列表也会持续轮询以便新清单自动出现。
+- **任务清单（`easydev_todo`）**：主会话用 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，委派分片时传对应 `todoId`（如 `t1`），Dock 按读时拼接反映每个任务的子代理运行状态并以状态点/环与分段计数表达；任务项可带可选 `writeSet` 与 `dependsOn`（拒绝自依赖、悬空引用与循环依赖，`delegate_dev` 传 `todoId` 且省略 `writeSet` 时自动继承任务写集），每次响应附带只读 `parallelHint`（就绪任务、可并行批次与剩余槽位）；白名单角色（`scout`/`research`/`design`/`dev`）分片正常结算且终态落库的那一刻即自动把该项写为 `done`（Dock 随之显示「已完成」；`wait_agent` 收尾仍幂等兜底），`review` 仍停在待验收等主代理综合验收，待决策、失败分片、并行未全部完成与写集越界项也仍由主代理处置后再标 `done`；**任务项粒度按「1 item = 1 settleable unit」**（同一分片多个子问题合为一项，并行 dev 分片可共享同一 `todoId`），存在未终态项时 `delegate_dev` 与 `delegate_review(stage:"dev")` 必须传入清单内既有 `todoId`（缺失 `TODO_ID_REQUIRED`、未知 `TODO_ITEM_NOT_FOUND`），且 `delegate_review(stage:"dev")` 的项必须已声明 `dependsOn`（否则 `REVIEW_DEPENDS_ON_REQUIRED`）；`wait_agent` 收尾的同步提醒新增「进行中无分片：<ids>」分桶，对 `in_progress` 且从未绑定任何分片的孤立项即时提示补派或关闭；若模型在一轮结束时仍留有「待验收」或未核销 `writeSet` 越界项未关闭，宿主回合结束闸门（`agent/turn-stopping`）会自动注入一条提醒并让本轮续走一步（每会话每轮最多 1 次），模型据此补 `easydev_todo(op:"update")` 关闭或核销处理；空列表也会持续轮询以便新清单自动出现。
 - **Agy 智能体**（侧边栏）：面板可见时每 5 秒刷新状态、生效模型、轮次与拒绝计数（页面隐藏时暂停，切回立即刷新），新起的 `agy` 子智能体即使从空列表也能自动出现，支持一键取消。角标「待决策 n」由宿主 `agy/list` 按与任务 Dock / G1 门禁同一未裁决口径派生（`pendingDecisionCount`）：最新 `completed` 轮带 `blockedQuestions` 且未留痕裁决时显示，留痕裁决或后续轮次续聊收敛后角标消失；展开明细保留历史问题并标注已处理与裁决来源/收敛轮次。
 
 ## 模型路由配置示例
