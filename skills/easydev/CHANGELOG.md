@@ -2,6 +2,12 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.51.10 更新说明（2027-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.51.9→0.51.10。移除已结项的 `OPTIMIZATION_PLAN.md` 并同步版本号，无运行时代码、配置 schema、存储 schema、RPC 契约、前端产物与内置规则变更。
+
+- **仓库清理与版本同步**：删除已结项的 `OPTIMIZATION_PLAN.md`；`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号同步至 `0.51.10`。
+
 ## 0.51.9 更新说明（2027-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.51.8→0.51.9。新增离线审计遥测聚合脚本，重构 `SpecDesign.md` 为纯正向架构参考文档并解除测试对其文本耦合，同步对齐 `README.md` / `DETAIL.md` / `OPTIMIZATION_PLAN.md`。不改插件运行时逻辑、配置 schema、存储 schema、RPC 契约、前端产物与内置规则，不新增依赖。
