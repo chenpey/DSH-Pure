@@ -364,7 +364,7 @@ test('dshRoleRulesHeader covers all 7 DSH roles within 1.5 KB, ends with a blank
     assert.ok(dev.includes(term), `dev header must keep ${term}`)
   }
   const design = dshRoleRulesHeader('design')
-  for (const term of ['冻结施工规格', 'file:line', '8-15 KB', 'references/*.md', 'web_search', 'web_fetch']) {
+  for (const term of ['冻结施工规格', 'file:line', '版本: vN', '校验边界', '变更清单', '未决问题', '8 KB', '16 KB', 'references/*.md', 'web_search', 'web_fetch']) {
     assert.ok(design.includes(term), `design header must keep ${term}`)
   }
   const scout = dshRoleRulesHeader('scout')

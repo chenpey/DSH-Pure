@@ -26,6 +26,29 @@ import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 
 export const DESIGN_RENDER_TEMPLATE_VERSION = 'v1'
 export const DESIGN_OUTPUT_PATH_MAX_CHARS = 256
+// Host-side automatic soft-cap warnings uniformly check 16 KB (the `full` cap);
+// the 8 KB local-change cap stays prompt- and A3-precheck-enforced so
+// `delegate_design` does not need an extra scope parameter.
+export const DESIGN_SOFT_CAP_FULL_BYTES = 16 * 1024
+export const DESIGN_VERSION_LINE_RE = /^版本[:：]\s*[vV]\d+/u
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/u
+const ATX_HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/u
+const RENDERER_SECTION_TITLES = new Set([
+  '冻结施工规格',
+  '摘要',
+  '唯一推荐方案',
+  '显式非目标',
+  '单一校验边界',
+  '变更锚点清单',
+  '详细契约与设计',
+  '闭合 e2e 测试计划',
+  '关键决策',
+  '可达风险',
+  '未决问题',
+  '待决策问题',
+  '参考依据',
+  '附录：已排除备选方案',
+])
 const UNSAFE_PATH_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u
 const REDACTED_MARKER_RE = /\[REDACTED:[^\]\n]+\]/u
 const HEX_4_RE = /^[0-9a-fA-F]{4}$/u
@@ -137,6 +160,180 @@ function escapeCell(value) {
   return String(value ?? '').replace(/\|/gu, '\\|').replace(/\r?\n/gu, ' ').trim()
 }
 
+function normalizeDuplicateHeadingKey(rawTitle) {
+  return String(rawTitle ?? '')
+    .trim()
+    .replace(/\s+/gu, ' ')
+    .toLowerCase()
+}
+
+function normalizeSectionCollisionKey(rawTitle) {
+  return normalizeDuplicateHeadingKey(rawTitle)
+    .replace(/[（(][^）)]*[）)]\s*$/u, '')
+    .trim()
+}
+
+function updateFenceState(line, fence) {
+  if (!fence) {
+    const open = FENCE_OPEN_RE.exec(line)
+    if (open) return { char: open[1][0], length: open[1].length }
+    return null
+  }
+  const closeRe = new RegExp(`^ {0,3}${fence.char === '`' ? '`' : '~'}{${fence.length},}[ \t]*$`, 'u')
+  return closeRe.test(line) ? null : fence
+}
+
+/**
+ * Fence-aware normalization for the `design` Markdown body inside
+ * `renderDesignMarkdown`:
+ *  - Demotes `#` / `##` / `###` headings outside code fences to `####` so the
+ *    rendered document keeps a single top-level `## 冻结施工规格` block.
+ *  - Emits non-destructive warnings on headings that collide with renderer
+ *    section titles or repeat under the same parent section (evaluated on the
+ *    post-demotion heading level while preserving parenthetical qualifiers).
+ *  - Never deletes body paragraphs or touches lines inside fenced code blocks.
+ */
+export function normalizeDesignBodyMarkdown(markdown) {
+  if (typeof markdown !== 'string' || markdown === '') {
+    return { markdown: '', warnings: [] }
+  }
+  const lines = markdown.replace(/\r\n/gu, '\n').split('\n')
+  const out = []
+  const warnings = []
+  const seenWarnings = new Set()
+  const addWarning = msg => {
+    if (!seenWarnings.has(msg)) {
+      seenWarnings.add(msg)
+      warnings.push(msg)
+    }
+  }
+  const stack = []
+  const seenByParent = new Map()
+  let fence = null
+
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence)
+    if (fence || nextFence) {
+      fence = nextFence
+      out.push(line)
+      continue
+    }
+    const match = ATX_HEADING_RE.exec(line)
+    if (!match) {
+      out.push(line)
+      continue
+    }
+    const rawLevel = match[1].length
+    const demotedLevel = rawLevel < 4 ? 4 : rawLevel
+    const rawTitle = match[2].trim()
+    const dupKey = normalizeDuplicateHeadingKey(rawTitle)
+    const collisionKey = normalizeSectionCollisionKey(rawTitle)
+
+    if (RENDERER_SECTION_TITLES.has(collisionKey)) {
+      addWarning(`DESIGN_HEADING_COLLISION: design 字段包含与渲染器标准节同名的标题「${rawTitle}」（已自动降级为 ####，未删除正文）`)
+    }
+
+    while (stack.length > 0 && stack[stack.length - 1].rawLevel >= rawLevel) {
+      stack.pop()
+    }
+    const parentPath = stack.map(s => `${s.rawLevel}:${s.key}`).join('>')
+    const bucketKey = `${parentPath}|${demotedLevel}`
+    let siblings = seenByParent.get(bucketKey)
+    if (!siblings) {
+      siblings = new Set()
+      seenByParent.set(bucketKey, siblings)
+    }
+    const isSameDemotedParent = stack.length > 0
+      && stack[stack.length - 1].demotedLevel === demotedLevel
+      && stack[stack.length - 1].key === dupKey
+    if (siblings.has(dupKey) || isSameDemotedParent) {
+      addWarning(`DESIGN_DUPLICATE_HEADING: design 字段在同一父节下出现重复标题「${rawTitle}」`)
+    } else {
+      siblings.add(dupKey)
+    }
+    stack.push({ rawLevel, demotedLevel, key: dupKey })
+
+    out.push(`${'#'.repeat(demotedLevel)} ${rawTitle}`)
+  }
+
+  return { markdown: out.join('\n'), warnings }
+}
+
+/**
+ * Read-only, fence-aware static inspector for raw Markdown design outputs
+ * (used on the DSH path before/after atomic write). Never mutates content.
+ */
+export function inspectDesignMarkdown(markdown, { softCapBytes = DESIGN_SOFT_CAP_FULL_BYTES } = {}) {
+  const text = typeof markdown === 'string' ? markdown : ''
+  const bytes = Buffer.byteLength(text, 'utf8')
+  const lines = text.replace(/\r\n/gu, '\n').split('\n')
+  const firstNonEmpty = lines.find(l => l.trim() !== '') ?? ''
+  const hasVersionHeader = DESIGN_VERSION_LINE_RE.test(firstNonEmpty.trim())
+
+  const warnings = []
+  const seenWarnings = new Set()
+  const addWarning = msg => {
+    if (!seenWarnings.has(msg)) {
+      seenWarnings.add(msg)
+      warnings.push(msg)
+    }
+  }
+
+  const stack = []
+  const seenByParent = new Map()
+  let frozenBlockCount = 0
+  let fence = null
+
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence)
+    if (fence || nextFence) {
+      fence = nextFence
+      continue
+    }
+    const match = ATX_HEADING_RE.exec(line)
+    if (!match) continue
+    const level = match[1].length
+    const rawTitle = match[2].trim()
+    const dupKey = normalizeDuplicateHeadingKey(rawTitle)
+    const collisionKey = normalizeSectionCollisionKey(rawTitle)
+    const isTopFrozenHeading = level === 2 && collisionKey === '冻结施工规格'
+
+    if (isTopFrozenHeading) {
+      frozenBlockCount += 1
+    }
+
+    while (stack.length > 0 && stack[stack.length - 1].level >= level) {
+      stack.pop()
+    }
+    // Kept on raw heading levels: the DSH path writes Markdown verbatim (no
+    // demotion), so nested headings with the same title are legitimate.
+    const parentPath = stack.map(s => `${s.level}:${s.key}`).join('>')
+    const bucketKey = `${parentPath}|${level}`
+    let siblings = seenByParent.get(bucketKey)
+    if (!siblings) {
+      siblings = new Set()
+      seenByParent.set(bucketKey, siblings)
+    }
+    if (siblings.has(dupKey)) {
+      if (!isTopFrozenHeading) {
+        addWarning(`同父节下存在重复标题「${rawTitle}」`)
+      }
+    } else {
+      siblings.add(dupKey)
+    }
+    stack.push({ level, key: dupKey })
+  }
+
+  if (frozenBlockCount > 1) {
+    addWarning(`检测到 ${frozenBlockCount} 个顶层「## 冻结施工规格」块（应唯一）`)
+  }
+  if (Number.isFinite(softCapBytes) && softCapBytes > 0 && bytes > softCapBytes) {
+    addWarning(`体积 ${bytes} bytes 超过软上限 ${softCapBytes} bytes（请核对摘要是否说明原因或精简重复内容）`)
+  }
+
+  return { hasVersionHeader, bytes, warnings }
+}
+
 /**
  * Deterministically render a validated `design.schema.json` object into a
  * structured `design.md` document.
@@ -187,9 +384,12 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
     lines.push('')
   }
 
+  const renderWarnings = []
   if (typeof value?.design === 'string' && value.design.trim() !== '') {
-    lines.push('### 详细契约与设计', '', value.design.trim(), '')
+    const normalized = normalizeDesignBodyMarkdown(value.design.trim())
+    lines.push('### 详细契约与设计', '', normalized.markdown, '')
     sections.push('详细契约与设计')
+    for (const w of normalized.warnings) renderWarnings.push(w)
   }
 
   const testPlan = value?.test_plan && typeof value.test_plan === 'object' ? value.test_plan : null
@@ -226,11 +426,9 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
   }
 
   const risks = Array.isArray(value?.risks) ? value.risks : []
-  lines.push('### 可达风险（risks）', '')
-  sections.push('可达风险（risks）')
-  if (risks.length === 0) {
-    lines.push('- （无）', '')
-  } else {
+  if (risks.length > 0) {
+    lines.push('### 可达风险（risks）', '')
+    sections.push('可达风险（risks）')
     for (const r of risks) {
       lines.push(`- **${String(r?.risk ?? '').trim()}**（影响：${String(r?.impact ?? '').trim()}；缓解：${String(r?.mitigation ?? '').trim()}）`)
     }
@@ -283,6 +481,7 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
     markdown: `${lines.join('\n').trimEnd()}\n`,
     sections,
     truncatedFields: [],
+    warnings: renderWarnings,
     templateVersion: DESIGN_RENDER_TEMPLATE_VERSION,
   }
 }

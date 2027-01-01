@@ -33,7 +33,7 @@
     },
     "change_manifest": {
       "type": "array",
-      "description": "Exhaustive file- and symbol-level implementation anchors.",
+      "description": "Exhaustive file- and symbol-level index anchors (one line per file: path, action, exact symbol names, one-sentence responsibility; put complex signatures and error-code contracts in design only).",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -51,7 +51,7 @@
     },
     "design": {
       "type": "string",
-      "description": "Concise Markdown contract body: exact interfaces/signatures/error-code literals, data/state invariants, reachable failure recovery, and migration/compatibility when public contracts change. No line-by-line pseudocode or unrequested boilerplate."
+      "description": "Concise Markdown contract body: complex interfaces/signatures, data structures, error-code literals and semantics, data/state invariants, reachable failure recovery, and migration/compatibility when public contracts change. Do not repeat change_manifest rows, summary/recommendation, or renderer top-level headings. No line-by-line pseudocode or unrequested boilerplate."
     },
     "test_plan": {
       "type": "object",
@@ -81,6 +81,7 @@
     },
     "alternatives": {
       "type": "array",
+      "description": "Excluded alternatives with trade-offs; required for multi-option selection tasks, otherwise return [] when there is no substantive alternative.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -95,6 +96,7 @@
     },
     "decisions": {
       "type": "array",
+      "description": "Key non-obvious architectural decisions with rationale; return [] when none.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -107,6 +109,7 @@
     },
     "risks": {
       "type": "array",
+      "description": "Reachable end-to-end risks only; return [] when none.",
       "items": {
         "type": "object",
         "additionalProperties": false,

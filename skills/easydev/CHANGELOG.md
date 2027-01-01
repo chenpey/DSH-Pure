@@ -2,6 +2,19 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.51.8 更新说明（2027-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.51.7→0.51.8。设计产物质量与告警闭环：`renderDesignMarkdown` fence 感知标题归一化与非阻断告警、DSH 路径只读 `inspectDesignMarkdown` 与续聊版本头守卫、设计提示词/schema/DSH 规则/文档口径校准，并收尾独立审查的非阻断观察项。不改配置 schema、存储 schema、RPC 契约、权限策略与只读 shell 硬白名单，不新增依赖。
+
+- **设计稿渲染与检查（`plugin/lib/design-output.js`）**：新增导出 `DESIGN_SOFT_CAP_FULL_BYTES = 16 * 1024`、`DESIGN_VERSION_LINE_RE = /^版本[:：]\s*[vV]\d+/u`（接受全角冒号与大写 `V`）；`normalizeDesignBodyMarkdown` 对 `design` 正文做 fence 感知归一化（围栏外 `#`/`##`/`###` 降级为 `####`、不删正文、围栏内原样保留），对渲染节同名标题产出 `DESIGN_HEADING_COLLISION`、对同一父节下重复标题产出 `DESIGN_DUPLICATE_HEADING`（按降级后层级判定、保留尾括号限定词、跨父节同名不告警）；`inspectDesignMarkdown` 只读检查首行非空行版本头、多个顶层 `## 冻结施工规格` 块（重复顶层块仅保留一条专用告警）、同父节重复标题（按原始层级，DSH 原文直写不降级，嵌套同名合法不告警）与 >16 KB 体积软上限；`renderDesignMarkdown` 接入归一化并返回 `warnings`，`risks` 为空时省略该节、`open_questions` 恒输出。
+- **DSH 续聊版本头守卫与告警送达（`plugin/lib/dsh-subagent-provider.js`）**：续聊回复（`turnSeq > 1` 且本 run 自有 `outputPath`）首行缺版本头时拒绝覆盖既有设计稿（`MISSING_VERSION_HEADER`，`designOutputOutcome: 'write_failed'`，原稿保持不变）；写入成功时把 `inspectDesignMarkdown` 告警以「告警：…」追加到 `[easydev_design_output]` notice；首轮写入不受影响。
+- **agy 路径软上限告警（`plugin/role-delegation.js`）**：渲染告警（`rendered.warnings`）与渲染后字节 >16 KB 的 `DESIGN_OUTPUT_SOFT_CAP` 一并写入 `outcome.warnings`（宿主自动超限告警统一按 16 KB 兜底，局部 8 KB 软上限由提示词与 A3 预检把关，`delegate_design` 不新增 scope 参数）。
+- **设计提示词 / schema / 规则 / 文档口径（`plugin/lib/prompts/design-prompt.md`、`plugin/lib/prompts/design.schema.json`、`plugin/lib/role-prompt.js`、`skills/easydev/references/{design,roles,agy}.md`）**：`change_manifest` 收敛为精确路径/动作/符号/一句话职责索引，复杂签名、数据结构与错误码语义独放 `design`（禁双写）；`summary`+`recommendation` 合计 ≤5 句；软上限改为局部 ≤8 KB / full ≤16 KB（无下限，超限摘要末尾说明原因）；`open_questions` 固定保留，`decisions`/`risks`/`alternatives` 仅在有实质内容时填写（JSON 路径无则填 `[]`，DSH 原文路径可省略；`risks` 仅限真实可达入口、允许空列表、禁凑理论极端风险；多方案选型任务必写 `alternatives`）；DSH design 规则头改为面向原文 Markdown 的准确措辞（首行 `版本: vN｜冻结时间: <时间>`、修订输出完整新版）；`roles.md` 开发口径同步签名归详细契约，`agy.md` 字段枚举补 `open_questions` 与条件渲染的 `blockedQuestions`。
+- **审查收尾（非阻断观察项）**：补 `### 显式非目标（non_goals）`/`### 摘要（summary）` 带尾括号渲染节标题的碰撞告警回归断言；`inspectDesignMarkdown` 增加原始层级 bucket 注释说明（保持 DSH 原文合法嵌套不告警）；恢复 `risks` 真实可达口径与 `construction-notes.md` 严格边界中 `design` 契约签名/`change_manifest` 锚点表述；同步 `SpecDesign.md` 第 9 条与 `README.md` 设计产物说明。
+- **文档 / 版本**：`SpecDesign.md` 升 `v0.51.8` 并同步第 9 条设计产物落盘/渲染/校验/告警口径；`README.md` 当前版本升 `0.51.8` 并补充设计稿渲染降级与续聊版本头守卫说明；`package.json`、`package-lock.json`（顶层与 `packages[""]`）0.51.7→0.51.8。
+- **测试与验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`node --test tests/optimization-phase012.test.mjs tests/role-prompt.test.mjs` 退出码 0、**35/35**（含新增 P1 归一化/检查/DSH+agy 端到端用例与设计规则头 ≤1.5 KB 断言）。整仓 `npm test`、`npm run check:client`、`node scripts/compose-rules.mjs --check`、`npm run test:py` 与浏览器回归由主代理提交前/CI 执行。
+- **未验证项与残余风险**：真实模型对 prompt 软上限（局部 8 KB）与「首行版本行」的遵循度只能靠流程约束，未实测；版本头正则以首行非空行 `版本[:：] v/V<数字>` 为准，Markdown 加粗包裹等装饰写法按设计拒绝；宿主自动软上限告警只按 16 KB，局部 8 KB 无机器告警（用户确认的预期设计）。
+
 ## 0.51.7 更新说明（2026-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.51.6→0.51.7。A/B 审查（`agy` `standaloneReview` 条件放行 + DSH `designReview` P3）发现的**零行为文本/注释/文档修正** + 第 3 轮 `agy` 1.6.7 ACP 探针事实校准 + 版本号。不改任何运行时逻辑、配置 schema、存储 schema、RPC 契约、权限判定与只读 shell 硬白名单，不新增依赖。

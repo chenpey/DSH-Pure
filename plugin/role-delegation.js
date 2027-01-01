@@ -51,7 +51,7 @@ import {
   resolveGitRepoRoot,
 } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
-import { renderDesignMarkdown, renderTruncatedDesignDraft, writeDesignFileAtomically } from './lib/design-output.js'
+import { DESIGN_SOFT_CAP_FULL_BYTES, renderDesignMarkdown, renderTruncatedDesignDraft, writeDesignFileAtomically } from './lib/design-output.js'
 import { createCompactionTelemetry } from './lib/compaction-telemetry.js'
 import { createTodoTurnGate } from './lib/todo-turn-gate.js'
 
@@ -570,6 +570,13 @@ export function createRoleDelegation(ctx, internals = {}) {
             openQuestions: Array.isArray(structured.value.open_questions) ? structured.value.open_questions : [],
             blockedQuestions: Array.isArray(pendingResult?.blockedQuestions) ? pendingResult.blockedQuestions : [],
             truncatedFields: rendered.truncatedFields,
+          }
+          const designWarnings = Array.isArray(rendered.warnings) ? [...rendered.warnings] : []
+          if (writeRes.bytes > DESIGN_SOFT_CAP_FULL_BYTES) {
+            designWarnings.push(`DESIGN_OUTPUT_SOFT_CAP: 渲染后设计稿体积 ${writeRes.bytes} bytes 超过软上限 ${DESIGN_SOFT_CAP_FULL_BYTES} bytes（请核对摘要是否说明原因或精简重复内容）`)
+          }
+          if (designWarnings.length > 0) {
+            outcome.warnings = designWarnings
           }
         } else {
           outcome.designOutputOutcome = 'write_failed'

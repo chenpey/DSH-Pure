@@ -23,7 +23,7 @@ import { classifySession } from './session-classifier.js'
 import { dshRoleRulesHeader, reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { captureWriteSetBaseline, resolveGitRepoRoot } from './git-snapshot.js'
-import { writeDesignFileAtomically } from './design-output.js'
+import { inspectDesignMarkdown, writeDesignFileAtomically } from './design-output.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -284,7 +284,9 @@ function formatWriteSetViolationNotice({ name, role, violation }) {
 
 function formatDesignOutputNotice({ name, result }) {
   if (result?.ok) {
-    return `[easydev_design_output] DSH 子代理 ${name}（role=design）已自动写入 ${result.outputPath}（${result.bytes} bytes）。`
+    const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w.trim() !== '') : []
+    const warnSuffix = warnings.length > 0 ? ` 告警：${warnings.join('；')}。` : ''
+    return `[easydev_design_output] DSH 子代理 ${name}（role=design）已自动写入 ${result.outputPath}（${result.bytes} bytes）。${warnSuffix}`
   }
   return `[easydev_design_output] DSH 子代理 ${name}（role=design）未能写入 ${result?.outputPath ?? 'outputPath'}（${result?.code ?? 'WRITE_FAILED'}）：${result?.reason ?? '写入失败'}`
 }
@@ -554,26 +556,41 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     let designOutputOutcome = null
     if (turn.role === 'design' && turn.outputTarget && status === 'completed') {
       if (typeof assistantText === 'string' && assistantText.trim() !== '') {
-        const writeRes = writeDesignFileAtomically({
-          workspaceReal: turn.outputTarget.workspaceReal,
-          targetReal: turn.outputTarget.targetReal,
-          outputPath: turn.outputTarget.outputPath,
-          content: assistantText,
-          allowOverwrite: turn.turnSeq > 1 && turn.ownsOutputPath === true,
-        })
-        if (writeRes.ok) {
-          ownsOutputPath = true
-          designOutputOutcome = 'written'
-          enqueueDesignOutputNotice(parentSessionId, {
-            name: handleNames.get(childId) ?? childId,
-            result: writeRes,
-          })
-        } else {
+        const isContinuationOverwrite = turn.turnSeq > 1 && turn.ownsOutputPath === true
+        const inspection = inspectDesignMarkdown(assistantText)
+        if (isContinuationOverwrite && !inspection.hasVersionHeader) {
           designOutputOutcome = 'write_failed'
           enqueueDesignOutputNotice(parentSessionId, {
             name: handleNames.get(childId) ?? childId,
-            result: { ok: false, outputPath: turn.outputTarget.outputPath, code: writeRes.code, reason: writeRes.reason },
+            result: {
+              ok: false,
+              outputPath: turn.outputTarget.outputPath,
+              code: 'MISSING_VERSION_HEADER',
+              reason: '续聊回复首行缺少「版本: vN｜冻结时间: …」，已拒绝覆盖既有设计稿；请要求设计者输出完整新版后再落盘。',
+            },
           })
+        } else {
+          const writeRes = writeDesignFileAtomically({
+            workspaceReal: turn.outputTarget.workspaceReal,
+            targetReal: turn.outputTarget.targetReal,
+            outputPath: turn.outputTarget.outputPath,
+            content: assistantText,
+            allowOverwrite: isContinuationOverwrite,
+          })
+          if (writeRes.ok) {
+            ownsOutputPath = true
+            designOutputOutcome = 'written'
+            enqueueDesignOutputNotice(parentSessionId, {
+              name: handleNames.get(childId) ?? childId,
+              result: inspection.warnings.length > 0 ? { ...writeRes, warnings: inspection.warnings } : writeRes,
+            })
+          } else {
+            designOutputOutcome = 'write_failed'
+            enqueueDesignOutputNotice(parentSessionId, {
+              name: handleNames.get(childId) ?? childId,
+              result: { ok: false, outputPath: turn.outputTarget.outputPath, code: writeRes.code, reason: writeRes.reason },
+            })
+          }
         }
       } else {
         designOutputOutcome = 'empty'

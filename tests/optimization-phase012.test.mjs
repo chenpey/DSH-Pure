@@ -22,6 +22,9 @@ import { compactionAuditEvent } from '../plugin/lib/compaction-telemetry.js'
 import { resolveRoleForArgs } from '../plugin/lib/delegation-boundary.js'
 import {
   DESIGN_RENDER_TEMPLATE_VERSION,
+  DESIGN_SOFT_CAP_FULL_BYTES,
+  inspectDesignMarkdown,
+  normalizeDesignBodyMarkdown,
   renderDesignMarkdown,
   renderTruncatedDesignDraft,
   repairIsolatedBackslashesInJson,
@@ -1363,5 +1366,218 @@ test('T4: settlement whitelists agy deniedPermissionCount/tokens/toolKindCounts 
   assert.deepEqual(Object.keys(dsh).sort(), DSH_SETTLEMENT_KEYS_SORTED)
   for (const key of ['deniedPermissionCount', 'tokens', 'toolKindCounts']) {
     assert.equal(Object.hasOwn(dsh, key), false)
+  }
+})
+
+
+test('P1: normalizeDesignBodyMarkdown demotes headings outside fences, ignores code comments, and warns on collisions and same-parent duplicates only', () => {
+  const raw = [
+    '## 冻结施工规格',
+    '保留正文字段内容，不可删除。',
+    '### 接口 A（一）',
+    '#### 错误码',
+    '```bash',
+    '# bash comment must stay untouched',
+    '## another comment',
+    '```',
+    '### 接口 A（二）',
+    '#### 错误码',
+    '~~~python',
+    '# python comment must stay untouched',
+    '~~~',
+    '### 接口 A（一）',
+    '## 分组 C',
+    '### 边界条件',
+    '#### 边界条件',
+  ].join('\n')
+
+  const { markdown, warnings } = normalizeDesignBodyMarkdown(raw)
+  assert.match(markdown, /^#### 冻结施工规格$/mu)
+  assert.match(markdown, /^#### 接口 A（一）$/mu)
+  assert.match(markdown, /^#### 接口 A（二）$/mu)
+  assert.match(markdown, /保留正文字段内容，不可删除。/u)
+  assert.match(markdown, /^# bash comment must stay untouched$/mu)
+  assert.match(markdown, /^## another comment$/mu)
+  assert.match(markdown, /^# python comment must stay untouched$/mu)
+  assert.ok(warnings.some(w => w.includes('DESIGN_HEADING_COLLISION') && w.includes('冻结施工规格')))
+  assert.ok(warnings.some(w => w.includes('DESIGN_DUPLICATE_HEADING') && w.includes('接口 A（一）')))
+  assert.ok(warnings.some(w => w.includes('DESIGN_DUPLICATE_HEADING') && w.includes('边界条件')), '### and #### with same title under same parent both demote to #### and must warn')
+  // Parenthetical qualifiers stay distinct (`接口 A（一）` vs `接口 A（二）`) and cross-parent subheadings (`#### 错误码`) must NOT warn.
+  assert.equal(warnings.some(w => w.includes('接口 A（二）')), false)
+  assert.equal(warnings.some(w => w.includes('错误码')), false)
+
+  // Renderer section titles with parenthetical qualifiers still hit the collision set.
+  const sectionTitles = normalizeDesignBodyMarkdown('### 显式非目标（non_goals）\n### 摘要（summary）\n')
+  assert.match(sectionTitles.markdown, /^#### 显式非目标（non_goals）$/mu)
+  assert.ok(sectionTitles.warnings.some(w => w.includes('DESIGN_HEADING_COLLISION') && w.includes('显式非目标（non_goals）')))
+  assert.ok(sectionTitles.warnings.some(w => w.includes('DESIGN_HEADING_COLLISION') && w.includes('摘要（summary）')))
+  assert.equal(sectionTitles.warnings.some(w => w.includes('DESIGN_DUPLICATE_HEADING')), false)
+
+  const rendered = renderDesignMarkdown({
+    title: 'Demo',
+    summary: 'Short summary.',
+    recommendation: 'Do X.',
+    non_goals: [],
+    validation_boundary: 'CLI only',
+    change_manifest: [],
+    design: raw,
+    test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+    decisions: [],
+    risks: [],
+    open_questions: [],
+    references: [],
+    alternatives: [],
+  }, { version: 1, frozenAt: '2026-12-31T00:00:00.000Z' })
+  assert.ok(rendered.warnings.length >= 3)
+  assert.equal(rendered.markdown.includes('### 可达风险（risks）'), false, 'empty risks section is omitted')
+  assert.equal(rendered.markdown.includes('### 未决问题（open_questions）'), true, 'open_questions section is always kept')
+})
+
+test('P1: inspectDesignMarkdown detects version line variants, duplicate frozen blocks without double warning, same-parent duplicates, and >16KB soft cap', () => {
+  const clean = [
+    '版本：V2｜冻结时间: 2026-12-31T00:00:00Z',
+    '',
+    '## 冻结施工规格',
+    '### 接口 A（一）',
+    '#### 错误码',
+    '### 接口 A（二）',
+    '#### 错误码',
+  ].join('\n')
+  const ok = inspectDesignMarkdown(clean)
+  assert.equal(ok.hasVersionHeader, true, 'full-width colon and uppercase V must be accepted')
+  assert.deepEqual(ok.warnings, [])
+
+  assert.equal(inspectDesignMarkdown('**版本: v1｜冻结时间: 2026-12-31T00:00:00Z**\n').hasVersionHeader, false, 'markdown bold wrapper is not a valid version header')
+
+  const noisy = [
+    '# Missing version line',
+    '## 冻结施工规格',
+    '### 契约',
+    '### 契约',
+    '## 冻结施工规格',
+    'x'.repeat(DESIGN_SOFT_CAP_FULL_BYTES + 128),
+  ].join('\n')
+  const bad = inspectDesignMarkdown(noisy)
+  assert.equal(bad.hasVersionHeader, false)
+  assert.ok(bad.warnings.some(w => w.includes('重复标题「契约」')))
+  assert.ok(bad.warnings.some(w => w.includes('顶层「## 冻结施工规格」块')))
+  assert.equal(bad.warnings.some(w => w.includes('重复标题「冻结施工规格」')), false, 'duplicate top frozen block must not emit a redundant generic duplicate warning')
+  assert.ok(bad.warnings.some(w => w.includes('超过软上限')))
+})
+
+test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, and DSH continuation version-header guard)', async t => {
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-dsh-p1-'))
+  try {
+    const subagents = {
+      async startActivation(opts) {
+        const id = opts.id ?? opts.childId
+        return {
+          id,
+          childId: id,
+          name: opts.name,
+          result: new Promise(() => {}),
+        }
+      },
+    }
+    const { delegation } = makeDelegationHarness({ subagents })
+    const parent = { session: { id: 'sess-dsh-p1', header: { cwd: ws } } }
+
+    const res = await delegation.dispatchRole(parent, 'design', {
+      prompt: 'Design feature',
+      name: 'designer-p1',
+      outputPath: 'scratch/p1/design.md',
+    })
+    assert.equal(res.isError, false)
+    const childId = res.value.childId
+
+    // Round 1: valid write with duplicate sibling heading + >16KB soft cap -> written + both warnings in notice
+    const v1Content = [
+      '版本: v1｜冻结时间: 2026-12-31T00:00:00Z',
+      '',
+      '## 冻结施工规格',
+      '### 契约',
+      'A'.repeat(DESIGN_SOFT_CAP_FULL_BYTES + 64),
+      '### 契约',
+      'B',
+    ].join('\n')
+    await delegation.onSubagentEnd({
+      id: childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: v1Content }],
+    })
+    assert.equal(readFileSync(join(ws, 'scratch', 'p1', 'design.md'), 'utf8'), v1Content)
+
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const wait1 = await contentMw(
+      { name: 'wait_agent', agent: parent },
+      { isError: false, value: { timedOut: false } },
+      async () => ({ kind: 'accept', content: [{ type: 'text', text: 'settled' }] }),
+    )
+    assert.ok(wait1.content.some(c => c.text.includes('[easydev_design_output]') && c.text.includes('告警：') && c.text.includes('重复标题「契约」') && c.text.includes('超过软上限')))
+
+    // Round 2: short reply missing version header -> refuse overwrite, keep v1 intact
+    await delegation.onSubagentStart({ id: childId })
+    await delegation.onSubagentEnd({
+      id: childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: '好的，已按审查意见确认。' }],
+    })
+    assert.equal(readFileSync(join(ws, 'scratch', 'p1', 'design.md'), 'utf8'), v1Content)
+
+    const wait2 = await contentMw(
+      { name: 'wait_agent', agent: parent },
+      { isError: false, value: { timedOut: false } },
+      async () => ({ kind: 'accept', content: [{ type: 'text', text: 'settled' }] }),
+    )
+    assert.ok(wait2.content.some(c => c.text.includes('MISSING_VERSION_HEADER')))
+
+    // Round 3: full-width colon + uppercase V version header -> allowed to overwrite
+    const v2Content = '版本：V2｜冻结时间: 2026-12-31T01:00:00Z\n\n## 冻结施工规格\n### 摘要\n已精简。\n'
+    await delegation.onSubagentStart({ id: childId })
+    await delegation.onSubagentEnd({
+      id: childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: v2Content }],
+    })
+    assert.equal(readFileSync(join(ws, 'scratch', 'p1', 'design.md'), 'utf8'), v2Content)
+
+    // agy path: rendered heading collision + >16KB DESIGN_OUTPUT_SOFT_CAP propagate to outcome.warnings while designOutputOutcome stays 'written'
+    const agyConfig = {
+      ...DEFAULT_CONFIG,
+      roles: {
+        ...DEFAULT_CONFIG.roles,
+        design: { ...DEFAULT_CONFIG.roles.design, provider: 'agy', model: 'des-high' },
+      },
+    }
+    const { agyClientFactory, clients } = makeAgyClientFactory()
+    const agyAudit = createAuditLog()
+    const { delegation: agyDelegation } = makeDelegationHarness({ config: agyConfig, agyClientFactory, auditLog: agyAudit })
+    t.after(() => agyDelegation.abortAgyRuns())
+    const agyParent = { id: 'p-agy-p1', session: { id: 'p-agy-p1', header: { cwd: ws } } }
+    const dAgy = await agyDelegation.dispatchRole(agyParent, 'design', { prompt: 'Big design', outputPath: 'scratch/agy-p1/design.md' })
+    assert.equal(dAgy.isError, false)
+    clients[0].finish(JSON.stringify({
+      title: 'Oversized Design',
+      summary: 'Short summary.',
+      recommendation: 'Use X.',
+      non_goals: [],
+      validation_boundary: 'CLI only',
+      change_manifest: [],
+      design: `## 摘要\n\n${'z'.repeat(DESIGN_SOFT_CAP_FULL_BYTES + 128)}`,
+      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      decisions: [],
+      risks: [],
+      open_questions: [],
+      references: [],
+      alternatives: [],
+    }))
+    const wAgy = await agyDelegation.handleAgyWait(agyParent, { runId: dAgy.value.runId })
+    assert.equal(wAgy.value.terminal, true)
+    assert.equal(wAgy.value.outputPath, 'scratch/agy-p1/design.md')
+    assert.ok(wAgy.value.warnings.some(w => w.includes('DESIGN_HEADING_COLLISION')))
+    assert.ok(wAgy.value.warnings.some(w => w.includes('DESIGN_OUTPUT_SOFT_CAP')))
+    assert.equal(agyAudit.recent({ sessionId: 'p-agy-p1', kind: 'settlement' }).at(-1).designOutputOutcome, 'written')
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
   }
 })
