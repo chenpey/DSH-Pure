@@ -28,6 +28,17 @@ import { expandHomePath, isSensitivePath, isStrictSubpath, normalizePath, resolv
 
 const MAX_CMD_DEPTH = 4
 
+// Read-only git subcommands permitted for dev subagents under G-Git.
+// `symbolic-ref` is deliberately omitted because it can mutate refs.
+export const DEV_GIT_SUBCOMMANDS = Object.freeze(new Set([
+  'diff', 'log', 'show', 'status', 'grep', 'blame', 'ls-files',
+  'rev-parse', 'describe', 'rev-list', 'merge-base', 'ls-tree',
+  'check-ignore', 'cat-file', 'shortlog',
+]))
+const GIT_TWO_TOKEN_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix'])
+const GIT_OUTPUT_OPT_SUBCMDS = new Set(['diff', 'log', 'show'])
+const AGY_PROBE_FLAGS = new Set(['--version', '--help', '-V', '-v', '-h'])
+
 // --- Lightweight command guard tables ---
 const INTERACTIVE_CMDS = new Set([
   'vim', 'vi', 'nano', 'emacs', 'less', 'more', 'htop', 'script', 'telnet', 'ftp',
@@ -702,16 +713,31 @@ function checkDiskAndPerms(base, args, cwd) {
   return undefined
 }
 
-function checkGit(args) {
+function checkGit(args, { gitReadOnly = false } = {}) {
   const clean = stripRedirects(args)
   let i = 0
   while (i < clean.length && clean[i].startsWith('-')) {
     const f = clean[i]
-    i += (f === '-C' || f === '-c' || f === '--git-dir' || f === '--work-tree') ? 2 : 1
+    if (f === '--') { i++; break }
+    i += GIT_TWO_TOKEN_FLAGS.has(f) ? 2 : 1
   }
   const sub = clean[i]
   if (!sub) return undefined
   const rest = clean.slice(i + 1)
+  if (gitReadOnly) {
+    if (!DEV_GIT_SUBCOMMANDS.has(sub)) {
+      return `dev 子代理仅允许只读 git 子命令（禁止 \`git ${sub}\`）；提交、切分支与历史变更须由主代理执行。`
+    }
+    if (GIT_OUTPUT_OPT_SUBCMDS.has(sub)) {
+      for (const tok of rest) {
+        if (tok === '--') break
+        if (tok === '--output' || tok.startsWith('--output=')) {
+          return `dev 子代理禁止使用 \`git ${sub} --output\` 写文件。`
+        }
+      }
+    }
+    return undefined
+  }
   if (sub === 'reset' && rest.includes('--hard')) return '拒绝执行不可逆的 `git reset --hard`。'
   if (sub === 'clean' && rest.some(a => a === '--force' || (/^-[^-]*f/u.test(a))) && !rest.some(a => a === '--dry-run' || /^-[^-]*n/u.test(a))) {
     return '拒绝执行不可逆的 `git clean -f`。'
@@ -902,7 +928,7 @@ function stripQuotedHeredocBodies(command) {
   return out.join('\n')
 }
 
-export function checkCommand(command, { cwd = process.cwd(), pack = undefined, platform = process.platform, depth = 0 } = {}) {
+export function checkCommand(command, { cwd = process.cwd(), pack = undefined, platform = process.platform, depth = 0, gitReadOnly = false } = {}) {
   if (typeof command !== 'string' || command.trim().length === 0) return undefined
   if (depth > MAX_CMD_DEPTH) return '命令嵌套过深，已阻断。'
   let activePack = pack
@@ -924,7 +950,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
 
   // Nested substitutions (`$(...)`, backticks) run as real commands of their own.
   for (const nested of collectCommandSubstitutions(inspectable)) {
-    const nestedError = checkCommand(nested, { cwd, pack: activePack, platform, depth: depth + 1 })
+    const nestedError = checkCommand(nested, { cwd, pack: activePack, platform, depth: depth + 1, gitReadOnly })
     if (nestedError) return nestedError
   }
 
@@ -991,8 +1017,16 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
       if (SHELL_CMDS.has(base)) {
         const cIdx = args.findIndex(a => a === '-c' || /^-[^-]*c[^-]*$/u.test(a))
         if (cIdx >= 0 && typeof args[cIdx + 1] === 'string') {
-          const nested = checkCommand(args[cIdx + 1], { cwd, pack: activePack, platform, depth: depth + 1 })
+          const nested = checkCommand(args[cIdx + 1], { cwd, pack: activePack, platform, depth: depth + 1, gitReadOnly })
           if (nested) return nested
+        }
+      }
+
+      // G-Agy: block direct `agy` execution via bash (allow single-flag version/help probes only).
+      if (base === 'agy') {
+        const clean = stripRedirects(args)
+        if (!(clean.length === 1 && AGY_PROBE_FLAGS.has(clean[0]))) {
+          return '禁止在 bash 中直接调用 `agy` 执行子代理或任务，请使用 EasyDev 的 delegate_* 工具派发（仅放行 `agy --version`/`--help` 等单参数探针）。'
         }
       }
 
@@ -1025,7 +1059,7 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
         }
       }
       if (base === 'git') {
-        const gitErr = checkGit(args)
+        const gitErr = checkGit(args, { gitReadOnly })
         if (gitErr) return gitErr
       }
 

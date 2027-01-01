@@ -19,6 +19,7 @@ import { relative, resolve, sep } from 'node:path'
 import { CONFIG_ROLES, EFFORTS } from '../config.js'
 import { getService } from '../ctx-service.js'
 import { cwdOf } from '../guard/path-guard.js'
+import { checkCommand } from '../guard/command-guard.js'
 import { classifySession } from './session-classifier.js'
 import { dshRoleRulesHeader, reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
@@ -698,6 +699,107 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   }
 
   /**
+   * Register the unified `tools/pre-execute` guard for every DSH `dev` subagent
+   * (idempotent via `writeSetDisposers`): enforces G-Git read-only git rules on
+   * `bash` regardless of `enableChecker`, and enforces `writeSet` on `write`/`edit`
+   * whenever a non-null `writeSet` is present.
+   */
+  const attachDevPreExecuteGuard = (agent, childId, record, writeSet) => {
+    const storedWriteSetCwd = typeof record.writeSetCwd === 'string' && record.writeSetCwd.trim().length > 0
+      ? record.writeSetCwd.trim()
+      : null
+    if (typeof agent.ctx?.on !== 'function') {
+      const reason = `cannot enforce dev pre-execute guard for dev subagent ${childId}: ctx.on is not available`
+      lockDownSubagent(agent, reason)
+      throw new Error(`easydev fail-closed: ${reason}`)
+    }
+    const prevDisposer = writeSetDisposers.get(agent)
+    if (typeof prevDisposer === 'function') {
+      writeSetDisposers.delete(agent)
+      try { prevDisposer() } catch {}
+    }
+    const warnedEscapedEntries = new Set()
+    const warnEscapedEntry = entry => {
+      if (warnedEscapedEntries.has(entry)) return
+      warnedEscapedEntries.add(entry)
+      ctx.logger?.warn?.(`easydev role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
+    }
+    let pinnedBaseCwdReal = null
+    let pinnedAllowedReals = null
+    if (writeSet !== null && storedWriteSetCwd) {
+      let baseCwdResolved
+      try {
+        baseCwdResolved = resolveRealWithTail(storedWriteSetCwd)
+      } catch {
+        baseCwdResolved = undefined
+      }
+      if (typeof baseCwdResolved !== 'string' || baseCwdResolved === '') {
+        const reason = `cannot resolve stored writeSetCwd for dev subagent ${childId}`
+        lockDownSubagent(agent, reason)
+        throw new Error(`easydev fail-closed: ${reason}`)
+      }
+      pinnedBaseCwdReal = baseCwdResolved
+      pinnedAllowedReals = resolveWriteSetTargets(pinnedBaseCwdReal, writeSet, { onIgnored: warnEscapedEntry })
+    }
+    let disposer
+    try {
+      disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {
+        if (exec?.name === 'bash') {
+          const args = isRecord(exec?.arguments) ? exec.arguments : {}
+          const cmd = typeof args.command === 'string' ? args.command : ''
+          const execCwd = exec?.agent?.session?.header?.cwd
+          const runtimeCwd = typeof execCwd === 'string' && execCwd.length > 0
+            ? execCwd
+            : (cwdOf({ agent }) ?? storedWriteSetCwd ?? record.cwd ?? process.cwd())
+          const denied = checkCommand(cmd, { cwd: runtimeCwd, gitReadOnly: true })
+          if (denied) return { kind: 'deny', reason: denied }
+          return next()
+        }
+        if (writeSet === null || !WRITE_TOOLS.has(exec?.name)) return next()
+        const args = isRecord(exec?.arguments) ? exec.arguments : {}
+        const rawPath = args.file_path
+        if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
+          return {
+            kind: 'deny',
+            reason: formatWriteSetDenyReason('<missing file_path>', writeSet),
+          }
+        }
+        try {
+          const execCwd = exec?.agent?.session?.header?.cwd
+          const runtimeCwd = typeof execCwd === 'string' && execCwd.length > 0 ? execCwd : cwdOf({ agent })
+          const execCwdReal = resolveRealWithTail(runtimeCwd)
+          const baseCwdReal = pinnedBaseCwdReal ?? execCwdReal
+          const allowedReals = pinnedAllowedReals ?? resolveWriteSetTargets(baseCwdReal, writeSet, { onIgnored: warnEscapedEntry })
+          const targetReal = resolveRealWithTail(rawPath.trim(), { baseDir: execCwdReal })
+          if (!targetReal || !isStrictlyInside(baseCwdReal, targetReal, { allowSame: false })) {
+            return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
+          }
+          if (!isPathInWriteSet(allowedReals, targetReal)) {
+            const relPosix = relative(baseCwdReal, targetReal).split(sep).join('/')
+            return { kind: 'deny', reason: formatWriteSetDenyReason(relPosix, writeSet) }
+          }
+          return next()
+        } catch {
+          return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
+        }
+      })
+    } catch (error) {
+      const reason = `failed to register dev pre-execute guard for dev subagent ${childId}: ${error instanceof Error ? error.message : String(error)}`
+      lockDownSubagent(agent, reason)
+      throw new Error(`easydev fail-closed: ${reason}`)
+    }
+    if (typeof disposer === 'function') {
+      writeSetDisposers.set(agent, disposer)
+      agent.ctx?.effect?.(() => () => {
+        if (writeSetDisposers.get(agent) === disposer) {
+          writeSetDisposers.delete(agent)
+          try { disposer() } catch {}
+        }
+      })
+    }
+  }
+
+  /**
    * Handle `agent/created` serially before step 1 using the single truth table.
    */
   const onAgentCreated = async ({ agent }) => {
@@ -815,92 +917,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       lockDownSubagent(agent, reason)
       throw new Error(`easydev fail-closed: ${reason}`)
     }
-    if (record.role === 'dev' && writeSetCheck.paths !== null) {
-      const writeSet = writeSetCheck.paths
-      const storedWriteSetCwd = typeof record.writeSetCwd === 'string' && record.writeSetCwd.trim().length > 0
-        ? record.writeSetCwd.trim()
-        : null
-      if (typeof agent.ctx?.on !== 'function') {
-        const reason = `cannot enforce writeSet for dev subagent ${childId}: ctx.on is not available`
-        lockDownSubagent(agent, reason)
-        throw new Error(`easydev fail-closed: ${reason}`)
-      }
-      const prevDisposer = writeSetDisposers.get(agent)
-      if (typeof prevDisposer === 'function') {
-        writeSetDisposers.delete(agent)
-        try { prevDisposer() } catch {}
-      }
-      const warnedEscapedEntries = new Set()
-      const warnEscapedEntry = entry => {
-        if (warnedEscapedEntries.has(entry)) return
-        warnedEscapedEntries.add(entry)
-        ctx.logger?.warn?.(`easydev role-delegation: ignoring stored writeSet entry "${entry}" for subagent ${childId} because it escapes writeSet base cwd`)
-      }
-      // Pin the writeSet base cwd and its compiled targets once at guard creation:
-      // a post-dispatch symlink swap can then no longer widen the grant, and each
-      // write/edit no longer re-resolves up to WRITE_SET_MAX_ITEMS entries.
-      let pinnedBaseCwdReal = null
-      let pinnedAllowedReals = null
-      if (storedWriteSetCwd) {
-        let baseCwdResolved
-        try {
-          baseCwdResolved = resolveRealWithTail(storedWriteSetCwd)
-        } catch {
-          baseCwdResolved = undefined
-        }
-        if (typeof baseCwdResolved !== 'string' || baseCwdResolved === '') {
-          const reason = `cannot resolve stored writeSetCwd for dev subagent ${childId}`
-          lockDownSubagent(agent, reason)
-          throw new Error(`easydev fail-closed: ${reason}`)
-        }
-        pinnedBaseCwdReal = baseCwdResolved
-        pinnedAllowedReals = resolveWriteSetTargets(pinnedBaseCwdReal, writeSet, { onIgnored: warnEscapedEntry })
-      }
-      let disposer
-      try {
-        disposer = agent.ctx.on('tools/pre-execute', async (exec, next) => {
-          if (!WRITE_TOOLS.has(exec?.name)) return next()
-          const args = isRecord(exec?.arguments) ? exec.arguments : {}
-          const rawPath = args.file_path
-          if (typeof rawPath !== 'string' || rawPath.trim().length === 0) {
-            return {
-              kind: 'deny',
-              reason: formatWriteSetDenyReason('<missing file_path>', writeSet),
-            }
-          }
-          try {
-            const execCwd = exec?.agent?.session?.header?.cwd
-            const runtimeCwd = typeof execCwd === 'string' && execCwd.length > 0 ? execCwd : cwdOf({ agent })
-            const execCwdReal = resolveRealWithTail(runtimeCwd)
-            const baseCwdReal = pinnedBaseCwdReal ?? execCwdReal
-            const allowedReals = pinnedAllowedReals ?? resolveWriteSetTargets(baseCwdReal, writeSet, { onIgnored: warnEscapedEntry })
-            const targetReal = resolveRealWithTail(rawPath.trim(), { baseDir: execCwdReal })
-            if (!targetReal || !isStrictlyInside(baseCwdReal, targetReal, { allowSame: false })) {
-              return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
-            }
-            if (!isPathInWriteSet(allowedReals, targetReal)) {
-              const relPosix = relative(baseCwdReal, targetReal).split(sep).join('/')
-              return { kind: 'deny', reason: formatWriteSetDenyReason(relPosix, writeSet) }
-            }
-            return next()
-          } catch {
-            return { kind: 'deny', reason: formatWriteSetDenyReason(rawPath.trim(), writeSet) }
-          }
-        })
-      } catch (error) {
-        const reason = `failed to register writeSet pre-execute guard for dev subagent ${childId}: ${error instanceof Error ? error.message : String(error)}`
-        lockDownSubagent(agent, reason)
-        throw new Error(`easydev fail-closed: ${reason}`)
-      }
-      if (typeof disposer === 'function') {
-        writeSetDisposers.set(agent, disposer)
-        agent.ctx?.effect?.(() => () => {
-          if (writeSetDisposers.get(agent) === disposer) {
-            writeSetDisposers.delete(agent)
-            try { disposer() } catch {}
-          }
-        })
-      }
+    if (record.role === 'dev') {
+      attachDevPreExecuteGuard(agent, childId, record, writeSetCheck.paths)
     }
 
     // Best-effort settlement telemetry: count each `tools/execute` hop executed
@@ -1524,6 +1542,13 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         writeSet: devWriteSet,
         cwd: devCwd,
       })
+      if (typeof payload?.agent?.ctx?.on === 'function') {
+        try {
+          attachDevPreExecuteGuard(payload.agent, childId, record, devWriteSet)
+        } catch (error) {
+          ctx.logger?.warn?.(`easydev role-delegation: cold-resume dev pre-execute guard failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
     }
     if (record.status !== 'active') {
       try { await getStore().updateSubagentStatus(childId, 'active') } catch { /* best-effort */ }

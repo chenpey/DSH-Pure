@@ -35,13 +35,13 @@ import { readFileSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 import { getService } from './ctx-service.js'
 import { isPlainObject, isRecord, PACKAGE_ROOT } from './lib/shared.js'
-import { loadRulePack, redactText } from './guard/rules.js'
+import { loadRulePack, redactText, findFixedSecret } from './guard/rules.js'
 import { cwdOf, isSensitivePath } from './guard/path-guard.js'
 import { checkCommand } from './guard/command-guard.js'
 import { checkWritePayload } from './guard/write-guard.js'
 import { evaluateToolResult } from './guard/result-guard.js'
 
-export { checkCommand, checkWritePayload, isSensitivePath, loadRulePack, redactText }
+export { checkCommand, checkWebInput, checkWritePayload, isSensitivePath, loadRulePack, redactText }
 
 const REPEAT_READ_LRU_MAX = 256
 let cachedRulesVersion = null
@@ -146,6 +146,54 @@ export const inject = ['tools']
 
 const PATH_TOOLS = new Set(['read', 'read_image', 'write', 'edit', 'grep', 'glob', 'easydev_git_read'])
 const WRITE_TOOLS = new Set(['write', 'edit'])
+const WEB_TOOLS = new Set(['web_search', 'web_fetch'])
+const LOCAL_HOME_PATH_RE = /(?<![A-Za-z0-9_.-])\/(?:Users|home)\/[^\s"'<>]+/u
+
+function matchCwdSegment(text, cwd) {
+  if (typeof text !== 'string' || typeof cwd !== 'string') return false
+  const normCwd = cwd.replaceAll('\\', '/').replace(/\/+$/u, '')
+  const parts = normCwd.split('/').filter(Boolean)
+  if (parts.length < 2) return false
+  const normText = text.replaceAll('\\', '/')
+  const escaped = normCwd.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  return new RegExp(`(?<![A-Za-z0-9_.-])${escaped}(?![A-Za-z0-9_.-])`, 'u').test(normText)
+}
+
+function checkWebInput(toolName, args, { cwd, pack } = {}) {
+  if (!WEB_TOOLS.has(toolName)) return undefined
+  if (!pack) {
+    return 'easydev guard: redaction rules unavailable (fail-closed).'
+  }
+  const safeArgs = isRecord(args) ? args : {}
+  if (toolName === 'web_search') {
+    const query = typeof safeArgs.query === 'string' ? safeArgs.query : ''
+    if (query.trim().length === 0) return undefined
+    const secretHit = findFixedSecret(query, pack)
+    if (secretHit) return `web_search 查询包含疑似敏感凭据（${secretHit}），已阻断。`
+    if (LOCAL_HOME_PATH_RE.test(query) || matchCwdSegment(query, cwd)) {
+      return 'web_search 查询包含本地绝对路径或工作区路径，已阻断。请去除本地路径后重试。'
+    }
+    return undefined
+  }
+  if (toolName === 'web_fetch') {
+    const url = typeof safeArgs.url === 'string' ? safeArgs.url : ''
+    if (url.trim().length === 0) return undefined
+    const views = [url]
+    try {
+      const decoded = decodeURIComponent(url)
+      if (decoded !== url) views.push(decoded)
+    } catch { /* ignore malformed percent-encoding */ }
+    for (const view of views) {
+      const secretHit = findFixedSecret(view, pack)
+      if (secretHit) return `web_fetch URL 包含疑似敏感凭据（${secretHit}），已阻断。`
+      if (matchCwdSegment(view, cwd)) {
+        return 'web_fetch URL 包含本地工作区路径，已阻断。'
+      }
+    }
+    return undefined
+  }
+  return undefined
+}
 
 function normalizeConfig(config = {}) {
   if (!isPlainObject(config)) throw new TypeError('easydev guard config must be an object')
@@ -488,6 +536,34 @@ export function apply(ctx, config = {}, internals = {}) {
         action: 'deny',
         ruleId: 'write_payload',
         summary: safeAuditSummary(basename(isRecord(exec?.arguments) ? String(exec.arguments.file_path ?? '') : ''), pack, 'write'),
+      })
+      return { kind: 'deny', reason: denied }
+    }
+    return next()
+  })
+
+  // Outbound web input guardrail: unconditional (never disabled by enableChecker).
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    if (!WEB_TOOLS.has(exec?.name)) return next()
+    if (pack === undefined) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'pack_unavailable',
+        summary: 'web-input-guard fail-closed',
+      })
+      return { kind: 'deny', reason: 'easydev guard: redaction rules unavailable (fail-closed).' }
+    }
+    const args = isRecord(exec?.arguments) ? exec.arguments : {}
+    const denied = checkWebInput(exec.name, args, { cwd: cwdOf(exec), pack })
+    if (denied) {
+      getAuditLog()?.recordGuard?.({
+        sessionId: sessionIdOf(exec),
+        tool: exec?.name ?? '',
+        action: 'deny',
+        ruleId: 'web_input_guard',
+        summary: `${exec.name} input blocked`,
       })
       return { kind: 'deny', reason: denied }
     }

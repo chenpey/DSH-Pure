@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { buildAgyPermissionPolicy, isReadOnlyShellCommand, resolveToolCallPath } from '../plugin/lib/agy-permission.js'
+import { checkCommand } from '../plugin/guard.js'
 
 function makeSandbox(t) {
   const root = mkdtempSync(join(tmpdir(), 'dsh-agy-perm-'))
@@ -908,5 +909,23 @@ test('T2: symlinked extraReadRoots and in-workspace symlinks into extraReadRoots
   assert.equal(policy({ kind: 'read', rawInput: { Path: 'skills-abs-link/references/review-bar.md' } }).action, 'allow')
   for (const kind of ['edit', 'delete', 'move']) {
     assert.equal(policy({ kind, rawInput: { Path: 'skills-abs-link/references/review-bar.md' } }).action, 'deny')
+  }
+})
+
+test('Step 2 G-Git: buildAgyPermissionPolicy with gitReadOnly forwards gitReadOnly to commandCheck for agy dev', t => {
+  const { ws } = makeSandbox(t)
+  const policy = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: true,
+    gitReadOnly: true,
+    commandCheck: checkCommand,
+  })
+  assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'git status' } }).action, 'allow')
+  assert.equal(policy({ kind: 'execute', rawInput: { CommandLine: 'git diff --stat' } }).action, 'allow')
+  for (const cmd of ['git commit -m x', 'git diff --output=/tmp/x', 'git symbolic-ref HEAD']) {
+    const res = policy({ kind: 'execute', rawInput: { CommandLine: cmd } })
+    assert.equal(res.action, 'deny', `agy dev must deny: ${cmd}`)
+    assert.equal(res.category, 'command_guard_rejected')
   }
 })

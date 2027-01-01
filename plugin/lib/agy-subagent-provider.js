@@ -79,6 +79,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
         commandCheck: checkCommand,
         readOnlySandbox,
         extraReadRoots: roots,
+        gitReadOnly: role === 'dev',
       })
     },
     makeToolError,

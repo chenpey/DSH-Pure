@@ -78,7 +78,7 @@ function isDaemonRequest(toolCall) {
   return false
 }
 
-export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = false, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [] }) {
+export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = false, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [], gitReadOnly = false }) {
   const cwdReal = resolveRealWithTail(cwd)
   const extraReadRootReals = []
   if (Array.isArray(extraReadRoots)) {
@@ -190,7 +190,7 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
         if (readonlyRejection) return deny(String(readonlyRejection), 'command_guard_rejected')
         return allow(readOnlySandbox === true ? '只读命令放行（通过只读白名单、命令安全检查与 OS 只读沙箱）' : '只读命令放行（通过命令安全检查）')
       }
-      const rejection = commandCheck(cmd, { cwd })
+      const rejection = commandCheck(cmd, gitReadOnly ? { cwd, gitReadOnly: true } : { cwd })
       if (rejection) return deny(String(rejection), 'command_guard_rejected')
       return allow('命令通过安全检查')
     }

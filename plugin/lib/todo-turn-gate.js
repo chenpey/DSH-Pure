@@ -58,18 +58,59 @@ export function pendingAwaitingReviewIds(snapshot) {
 }
 
 /**
- * Build the model-visible gate text: the open awaiting-review ids, the
- * close/continue instruction, the optional existing sync reminder line and the
- * "injected automatically, at most once per turn" footer.
+ * Select open todo ids carrying an unresolved `writeSetViolation` (not `done`
+ * or `skipped`, no active run). `unlinkedInProgress` items without violations
+ * stay excluded.
  */
-export function buildTurnGateText({ ids = [], total = ids.length, reminder = null } = {}) {
+export function pendingWriteSetViolationIds(snapshot) {
+  const items = Array.isArray(snapshot?.items) ? snapshot.items : []
+  const pending = []
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue
+    if (item.status === 'done' || item.status === 'skipped') continue
+    if (item.hasWriteSetViolation !== true) continue
+    if ((item.activeRunCount ?? 0) !== 0) continue
+    const id = typeof item.id === 'string' ? item.id.trim() : ''
+    if (id === '') continue
+    pending.push(id)
+  }
+  return { ids: pending.slice(0, MAX_GATE_PENDING_IDS), total: pending.length }
+}
+
+/**
+ * Build the model-visible gate text: the open awaiting-review ids, any
+ * unresolved writeSet-violation ids, the close/reconcile instruction, the
+ * optional existing sync reminder line and the "injected automatically, at
+ * most once per turn" footer.
+ */
+export function buildTurnGateText({
+  ids = [],
+  total = ids.length,
+  violationIds = [],
+  violationTotal = violationIds.length,
+  reminder = null,
+} = {}) {
+  const extra = typeof reminder === 'string' && reminder.trim() !== '' ? reminder.trim() : null
+  const footer = '本条由宿主回合结束闸门（agent/turn-stopping）自动注入，每轮最多 1 次。'
+  if (ids.length === 0 && violationIds.length > 0) {
+    const vListed = violationIds.join(', ')
+    const vCount = Number.isInteger(violationTotal) && violationTotal > violationIds.length ? `，共 ${violationTotal} 项` : ''
+    const header = `[easydev_todo] 交付前闸门：存在未核销的 writeSet 越界项（${vListed}${vCount}）`
+    const action = '请先核对 git diff 并回滚或确认越界改动，再用 easydev_todo(op:"update", items:[{id:"<id>",decision:"parent: <摘要>"}]) 核销后再结束本轮。'
+    return [header, action, ...(extra ? [extra] : []), footer].join('\n')
+  }
   const listed = ids.join(', ')
   const count = Number.isInteger(total) && total > ids.length ? `，共 ${total} 项` : ''
   const header = `[easydev_todo] 交付前闸门：仍有待验收项未关闭（${listed}${count}）`
   const action = '请先确认验证/审查已通过，再用 easydev_todo(op:"update", items:[{id:"<id>",status:"done"}]) 关闭这些待验收项；若仍在处理，继续处理后再结束本轮。'
-  const extra = typeof reminder === 'string' && reminder.trim() !== '' ? reminder.trim() : null
-  const footer = '本条由宿主回合结束闸门（agent/turn-stopping）自动注入，每轮最多 1 次。'
-  return [header, action, ...(extra ? [extra] : []), footer].join('\n')
+  const violationLine = violationIds.length > 0
+    ? (() => {
+        const vListed = violationIds.join(', ')
+        const vCount = Number.isInteger(violationTotal) && violationTotal > violationIds.length ? `，共 ${violationTotal} 项` : ''
+        return `[easydev_todo] 另存在未核销的 writeSet 越界改动（${vListed}${vCount}）：请先核对 git diff 并回滚或确认越界改动，再用 easydev_todo(op:"update", items:[{id:"<id>",decision:"parent: <摘要>"}]) 核销。`
+      })()
+    : null
+  return [header, action, ...(violationLine ? [violationLine] : []), ...(extra ? [extra] : []), footer].join('\n')
 }
 
 function resolveSessionId(agent) {
@@ -141,9 +182,11 @@ export function createTodoTurnGate({
         audit({ sessionId, turn, pendingIds: [], injected: false, reason: 'snapshot_failed' })
         return { injected: false, reason: 'snapshot_failed' }
       }
-      const { ids, total } = pendingAwaitingReviewIds(snapshot)
-      if (ids.length === 0) {
-        // Regular turn ends without open awaiting-review items stay unaudited.
+      const awaiting = pendingAwaitingReviewIds(snapshot)
+      const violations = pendingWriteSetViolationIds(snapshot)
+      const pendingIds = [...new Set([...awaiting.ids, ...violations.ids])].slice(0, MAX_GATE_PENDING_IDS)
+      if (pendingIds.length === 0) {
+        // Regular turn ends without open awaiting-review or violation items stay unaudited.
         return { injected: false, reason: 'no_pending' }
       }
       let reminder = null
@@ -161,7 +204,16 @@ export function createTodoTurnGate({
       const message = {
         id: messageId ?? randomUUID(),
         role: 'user',
-        content: [{ type: 'text', text: buildTurnGateText({ ids, total, reminder }) }],
+        content: [{
+          type: 'text',
+          text: buildTurnGateText({
+            ids: awaiting.ids,
+            total: awaiting.total,
+            violationIds: violations.ids,
+            violationTotal: violations.total,
+            reminder,
+          }),
+        }],
         source: { kind: TODO_TURN_GATE_SOURCE_KIND },
       }
       // Record the turn BEFORE injecting so a re-entrant turn-stopping (or an
@@ -171,11 +223,11 @@ export function createTodoTurnGate({
         await agent.inject(message)
       } catch (error) {
         warn(`inject failed: ${error instanceof Error ? error.message : String(error)}`)
-        audit({ sessionId, turn, pendingIds: ids, injected: false, reason: 'inject_failed' })
+        audit({ sessionId, turn, pendingIds, injected: false, reason: 'inject_failed' })
         return { injected: false, reason: 'inject_failed' }
       }
-      audit({ sessionId, turn, pendingIds: ids, injected: true, reason: 'injected' })
-      return { injected: true, reason: 'injected', pendingIds: ids }
+      audit({ sessionId, turn, pendingIds, injected: true, reason: 'injected' })
+      return { injected: true, reason: 'injected', pendingIds }
     } catch (error) {
       warn(`turn-stopping gate failed: ${error instanceof Error ? error.message : String(error)}`)
       return { injected: false, reason: 'inject_failed' }

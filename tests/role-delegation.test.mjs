@@ -22,6 +22,7 @@ import {
   createTodoTurnGate,
   MAX_GATE_PENDING_IDS,
   pendingAwaitingReviewIds,
+  pendingWriteSetViolationIds,
   TODO_TURN_GATE_REASONS,
   TODO_TURN_GATE_SOURCE_KIND,
 } from '../plugin/lib/todo-turn-gate.js'
@@ -3058,7 +3059,7 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
     assert.equal(reconciledRec.writeSetCwd, rec.writeSetCwd)
     nextChildOverride = null
 
-    // 3. Unrestricted dev (no writeSet) stores null for writeSet/writeSetCwd and registers no pre-execute hook.
+    // 3. Unrestricted dev (no writeSet) stores null for writeSet/writeSetCwd, attaches the G-Git pre-execute hook (no writeSet restriction).
     const unrestrictedParent = { id: 'parent-ws-unrestricted', session: { id: 'parent-ws-unrestricted', header: { cwd: wsDir }, events: [] } }
     const unrestricted = await delegation.dispatchRole(unrestrictedParent, 'dev', { prompt: 'Unrestricted dev' })
     assert.equal(unrestricted.isError, false)
@@ -3079,7 +3080,10 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
       },
     }
     await delegation.onAgentCreated({ agent: unrestrictedChild })
-    assert.equal(unrestrictedHooks.length, 0, 'unrestricted dev must not attach a writeSet hook')
+    assert.equal(unrestrictedHooks.length, 1, 'unrestricted dev attaches the G-Git dev pre-execute guard')
+    assert.deepEqual(await unrestrictedHooks[0]({ name: 'write', arguments: { file_path: 'src/any.js' }, agent: unrestrictedChild }, pass), { kind: 'allow' })
+    assert.deepEqual(await unrestrictedHooks[0]({ name: 'bash', arguments: { command: 'git status' }, agent: unrestrictedChild }, pass), { kind: 'allow' })
+    assert.equal((await unrestrictedHooks[0]({ name: 'bash', arguments: { command: 'git commit -m x' }, agent: unrestrictedChild }, pass)).kind, 'deny')
 
     // 4. Stored writeSet entry escaping cwd is ignored with a warning so writes are denied.
     await store.reserveSubagent({ childId: 'escape-ws-1', parentSessionId: 'p1', role: 'dev', allowedTools: ROLE_TOOL_ALLOWLISTS.dev, writeSet: ['../outside.js'], writeSetCwd: wsDir })
@@ -3180,7 +3184,7 @@ test('DSH dev writeSet is persisted across normal and reconciled reserves and en
         },
       },
     }
-    await assert.rejects(() => delegation.onAgentCreated({ agent: throwingOnChild }), /failed to register writeSet pre-execute guard.*host rejected event/u)
+    await assert.rejects(() => delegation.onAgentCreated({ agent: throwingOnChild }), /failed to register dev pre-execute guard.*host rejected event/u)
     assert.ok(
       throwingOnRestricts.some(s => Array.isArray(s?.allow) && s.allow.length === 0),
       'throwing ctx.on must trigger lockDownSubagent restrict({ allow: [] })',
@@ -8876,4 +8880,98 @@ test('C1 E2E: unlinked in_progress items project unlinkedInProgress, bucket befo
   // Settle the active shard so no pending activation lingers past the test.
   dsh.resolvers.get(activeDsh.value.childId)({ stopReason: 'completed' })
   await waitForSubagent(store, activeDsh.value.childId)
+})
+
+test('Step 2 G-Git: DSH dev cold-resume via onSubagentStart re-attaches dev pre-execute guard and denies git commit', async () => {
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-dsh-git-resume-'))
+  try {
+    const resolvers = new Map()
+    const subagents = {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    }
+    const { delegation, store } = makeHarness({
+      subagents,
+      config: normalizeEasyDevConfig({ roles: { dev: { provider: 'p', model: 'm' } } }),
+    })
+    const parent = { id: 'parent-git-resume', session: { id: 'parent-git-resume', header: { cwd: wsDir }, events: [] } }
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev cold resume' })
+    assert.equal(res.isError, false)
+    resolvers.get(res.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(store, res.value.childId)
+
+    const hooks = []
+    const resumedAgent = {
+      id: res.value.childId,
+      session: { id: res.value.childId, header: { cwd: wsDir }, events: [] },
+      ctx: {
+        tools: { restrict() {}, getAll: () => [] },
+        on(ev, fn) { if (ev === 'tools/pre-execute') hooks.push(fn); return () => {} },
+      },
+    }
+    await delegation.onSubagentStart({ childId: res.value.childId, parentSessionId: parent.id, agent: resumedAgent })
+    assert.equal(hooks.length, 1, 'cold-resume onSubagentStart must re-attach dev pre-execute guard')
+    const pass = async () => ({ kind: 'allow' })
+    assert.deepEqual(await hooks[0]({ name: 'bash', arguments: { command: 'git status' }, agent: resumedAgent }, pass), { kind: 'allow' })
+    assert.equal((await hooks[0]({ name: 'bash', arguments: { command: 'git commit -m x' }, agent: resumedAgent }, pass)).kind, 'deny')
+    await delegation.onSubagentEnd({ childId: res.value.childId })
+  } finally {
+    rmSync(wsDir, { recursive: true, force: true })
+  }
+})
+
+test('Step 2 G-Turn: pendingWriteSetViolationIds and createTodoTurnGate block stopping on unresolved writeSet violation without triggering on unlinkedInProgress', async () => {
+  const snapshot = {
+    items: [
+      { id: 't1', status: 'in_progress', displayState: 'awaiting_review', activeRunCount: 0, hasWriteSetViolation: false },
+      { id: 't2', status: 'in_progress', displayState: 'in_progress', activeRunCount: 0, hasWriteSetViolation: true },
+      { id: 't3', status: 'pending', displayState: 'failed', activeRunCount: 0, hasWriteSetViolation: true },
+      { id: 't4', status: 'in_progress', displayState: 'running', activeRunCount: 1, hasWriteSetViolation: true },
+      { id: 't5', status: 'done', displayState: 'done', activeRunCount: 0, hasWriteSetViolation: true },
+      { id: 't6', status: 'skipped', displayState: 'skipped', activeRunCount: 0, hasWriteSetViolation: true },
+      { id: 't7', status: 'in_progress', displayState: 'in_progress', activeRunCount: 0, unlinkedInProgress: true, hasWriteSetViolation: false },
+    ],
+  }
+  assert.deepEqual(pendingAwaitingReviewIds(snapshot), { ids: ['t1'], total: 1 })
+  assert.deepEqual(pendingWriteSetViolationIds(snapshot), { ids: ['t2', 't3'], total: 2 })
+
+  const awaitingOnly = buildTurnGateText({ ids: ['t1'], total: 1 })
+  assert.equal(awaitingOnly.includes('写集越界'), false, 'zero violations must preserve exact existing awaiting_review copy')
+
+  const violationOnly = buildTurnGateText({ ids: [], total: 0, violationIds: ['t2', 't3'], violationTotal: 2 })
+  assert.match(violationOnly, /存在未核销的 writeSet 越界项（t2, t3）/u)
+  assert.match(violationOnly, /核销后再结束本轮/u)
+
+  const combined = buildTurnGateText({ ids: ['t1'], total: 1, violationIds: ['t2'], violationTotal: 1 })
+  assert.match(combined, /仍有待验收项未关闭（t1）/u)
+  assert.match(combined, /未核销的 writeSet 越界改动（t2）/u)
+
+  // createTodoTurnGate: unresolved violation triggers nudge even when awaiting_review is empty; unlinkedInProgress alone does not.
+  let activeSnap = {
+    items: [{ id: 't3', status: 'pending', displayState: 'failed', activeRunCount: 0, hasWriteSetViolation: true }],
+  }
+  const gate = createTodoTurnGate({
+    getSnapshot: async () => activeSnap,
+  })
+  const pushed = []
+  const agent = { id: 'sess-gturn-ws', session: { id: 'sess-gturn-ws', events: [] }, inject: msg => pushed.push(msg) }
+  const r1 = await gate.onTurnStopping({ agent, turn: 1 })
+  assert.equal(r1.injected, true)
+  assert.equal(r1.reason, 'injected')
+  assert.deepEqual(r1.pendingIds, ['t3'])
+  assert.equal(pushed.length, 1)
+  assert.match(pushed[0].content[0].text, /writeSet 越界项（t3）/u)
+
+  // unlinkedInProgress without awaiting_review or writeSet violation must NOT trigger.
+  activeSnap = {
+    items: [{ id: 't7', status: 'in_progress', displayState: 'in_progress', activeRunCount: 0, unlinkedInProgress: true, hasWriteSetViolation: false }],
+  }
+  const r2 = await gate.onTurnStopping({ agent, turn: 2 })
+  assert.equal(r2.injected, false)
+  assert.equal(r2.reason, 'no_pending')
+  assert.equal(pushed.length, 1)
 })

@@ -9,11 +9,13 @@ import { runInNewContext } from 'node:vm'
 import {
   apply as applyGuard,
   checkCommand,
+  checkWebInput,
   checkWritePayload,
   isSensitivePath,
   loadRulePack,
   redactText,
 } from '../plugin/guard.js'
+import { DEV_GIT_SUBCOMMANDS } from '../plugin/guard/command-guard.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, sanitizeErrorObject, sanitizeJson } from '../plugin/guard/rules.js'
 import { createAuditLog } from '../plugin/lib/audit-log.js'
 import { isPathGuardIgnored } from '../plugin/guard/waiver.js'
@@ -2996,6 +2998,119 @@ test('settlement audit events keep only the whitelisted redacted fields, truncat
     assert.equal(ring[0].turnSeq, null)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('Step 2 G-Web: checkWebInput and pre-execute hook guard secrets, local home paths, and cwd boundary regardless of enableChecker', async () => {
+  const pack = loadRulePack()
+  const secret = 'ghp_' + 'a'.repeat(36)
+  const cwd = '/Users/alice/repo'
+  const webBase = 'https' + '://example.com'
+  const fileBase = 'file' + '://'
+
+  // 1. Fail-closed when pack is missing or null.
+  assert.match(checkWebInput('web_search', { query: 'hello' }, { cwd, pack: null }) ?? '', /fail-closed/u)
+  assert.match(checkWebInput('web_fetch', { url: webBase }, { cwd, pack: undefined }) ?? '', /fail-closed/u)
+
+  // 2. Raw and percent-encoded secrets blocked in both web_search and web_fetch.
+  assert.ok(checkWebInput('web_search', { query: `error ${secret}` }, { cwd, pack }))
+  assert.ok(checkWebInput('web_fetch', { url: `${webBase}/?t=${encodeURIComponent(secret)}` }, { cwd, pack }))
+  assert.ok(checkWebInput('web_fetch', { url: `${webBase}/?t=ghp%5F${'a'.repeat(36)}` }, { cwd, pack }))
+
+  // 3. /Users/ and /home/ blocked in web_search, allowed in web_fetch (unless matching cwd).
+  assert.ok(checkWebInput('web_search', { query: 'debug /Users/bob/project' }, { cwd, pack }))
+  assert.ok(checkWebInput('web_search', { query: 'debug /home/bob/project' }, { cwd, pack }))
+  assert.equal(checkWebInput('web_fetch', { url: `${webBase}/home/docs` }, { cwd, pack }), undefined)
+  assert.equal(checkWebInput('web_fetch', { url: `${webBase}/Users/bob/guide` }, { cwd, pack }), undefined)
+
+  // 4. cwd segment boundary matching: exact/subpath/file:// blocked; prefix-extended, nested, or 1-segment /app allowed.
+  assert.ok(checkWebInput('web_fetch', { url: `${fileBase}/Users/alice/repo/src/a.js` }, { cwd, pack }))
+  assert.ok(checkWebInput('web_fetch', { url: `${webBase}/?path=/Users/alice/repo/file.js` }, { cwd, pack }))
+  assert.equal(checkWebInput('web_fetch', { url: `${webBase}/docs/Users/alice/repo` }, { cwd, pack }), undefined)
+  assert.equal(checkWebInput('web_fetch', { url: `${webBase}/?path=/Users/alice/repo2/file.js` }, { cwd, pack }), undefined)
+  assert.equal(checkWebInput('web_fetch', { url: `${webBase}/?path=/app/docs` }, { cwd: '/app', pack }), undefined)
+
+  // 5. Hook runs even when enableChecker: false, fails closed if pack fails to load, and records audit event.
+  const guardEvents = []
+  const offHooks = []
+  applyGuard(
+    { on(ev, fn) { if (ev === 'tools/pre-execute') offHooks.push(fn) }, logger: { warn() {} } },
+    { enableChecker: false },
+    { auditLog: { recordGuard(ev) { guardEvents.push(ev) } } },
+  )
+  const runPre = async (hooks, exec) => {
+    const dispatch = i => (i < hooks.length ? hooks[i](exec, () => dispatch(i + 1)) : Promise.resolve({ kind: 'allow' }))
+    return dispatch(0)
+  }
+  const agent = { session: { id: 'sess-gweb', header: { cwd } } }
+  const denied = await runPre(offHooks, { name: 'web_search', agent, arguments: { query: `leak ${secret}` } })
+  assert.equal(denied.kind, 'deny')
+  assert.equal(guardEvents.at(-1).ruleId, 'web_input_guard')
+  assert.equal(guardEvents.at(-1).tool, 'web_search')
+
+  const failClosedHooks = []
+  applyGuard(
+    { on(ev, fn) { if (ev === 'tools/pre-execute') failClosedHooks.push(fn) }, logger: { warn() {} } },
+    { enableChecker: false },
+    { loadRulePack() { throw new Error('missing pack') } },
+  )
+  const fcDenied = await runPre(failClosedHooks, { name: 'web_search', agent, arguments: { query: 'normal query' } })
+  assert.equal(fcDenied.kind, 'deny')
+  assert.match(fcDenied.reason, /fail-closed/u)
+})
+
+test('Step 2 G-Agy: checkCommand allows single-flag agy probes and blocks all other agy invocations', () => {
+  const opts = { cwd: ROOT, pack: loadRulePack() }
+  for (const allowed of ['agy --version', 'agy --help', 'agy -V', 'agy -v', 'agy -h', 'agy --version 2>/dev/null']) {
+    assert.equal(checkCommand(allowed, opts), undefined, `should allow: ${allowed}`)
+  }
+  for (const blocked of [
+    'agy',
+    'agy run --prompt hi',
+    'agy --version --help',
+    'agy --version extra',
+    'bash -c "agy run hi"',
+    'echo $(agy status)',
+  ]) {
+    const reason = checkCommand(blocked, opts)
+    assert.equal(typeof reason, 'string', `should block: ${blocked}`)
+    assert.match(reason, /delegate_/u)
+  }
+})
+
+test('Step 2 G-Git: checkCommand with gitReadOnly enforces DEV_GIT_SUBCOMMANDS allowlist and blocks --output and nested git writes', () => {
+  assert.equal(DEV_GIT_SUBCOMMANDS.size, 15)
+  assert.equal(DEV_GIT_SUBCOMMANDS.has('symbolic-ref'), false)
+  const opts = { cwd: ROOT, pack: loadRulePack(), gitReadOnly: true }
+  for (const allowed of [
+    'git status',
+    'git -C sub status --short',
+    'git diff HEAD~1',
+    'git log -n 5 --oneline',
+    'git show HEAD --stat',
+    'git rev-parse --show-toplevel',
+    'git diff -- --output=file.txt',
+    'bash -c "git status"',
+  ]) {
+    assert.equal(checkCommand(allowed, opts), undefined, `should allow under gitReadOnly: ${allowed}`)
+  }
+  for (const blocked of [
+    'git commit -m x',
+    'git add .',
+    'git push origin main',
+    'git checkout -b feat',
+    'git symbolic-ref HEAD refs/heads/main',
+    'git -C ../other commit -m x',
+    'git diff --output=/tmp/x',
+    'git diff --output /tmp/x',
+    'git log --output=/tmp/x',
+    'git show --output=/tmp/x HEAD',
+    'bash -c "git commit -m x"',
+    'echo $(git commit -m x)',
+  ]) {
+    const reason = checkCommand(blocked, opts)
+    assert.equal(typeof reason, 'string', `should block under gitReadOnly: ${blocked}`)
+    assert.match(reason, /dev 子代理/u)
   }
 })
 
