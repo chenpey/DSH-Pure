@@ -28,6 +28,10 @@ import {
 } from '../plugin/lib/compaction-policy.js'
 import { CATALOG_CACHE_TTL_MS, createModelCatalog } from '../plugin/lib/model-catalog.js'
 import { canonicalDeepEqual, syncPresetCompactionPolicies } from '../plugin/lib/compaction-sync.js'
+import {
+  COMPACTION_BOOTSTRAP_RETRY_DELAYS_MS,
+  createCompactionBootstrap,
+} from '../plugin/lib/compaction-bootstrap.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -1259,6 +1263,405 @@ test('syncPresetCompactionPolicies reports every skip/failure as a structured re
   assert.match(throwingConfig.message, /loader unavailable/u)
 })
 
+// --- Load-time compaction bootstrap -----------------------------------------
+// The bootstrap reads the catalog face `createModelCatalog` exposes
+// (`readDshModelCatalog`, the same 30s-TTL cached read as `models/list`) and
+// drives the same `preset-easydev` editor fixture the sync tests above use.
+
+function bootstrapRow(declaration, inherited) {
+  return [{ entry: { options: { id: 'preset-easydev', config: declaration } }, inherited }]
+}
+
+function materializingEditor(inherited) {
+  const state = { declaration: inherited, edits: [] }
+  const editor = {
+    configuration: () => bootstrapRow(state.declaration, inherited),
+    edit: async (_entry, change) => {
+      const next = change(state.declaration, inherited)
+      state.edits.push(next)
+      state.declaration = next
+      return next
+    },
+  }
+  return { state, editor }
+}
+
+function bootstrapCatalog(read) {
+  const reads = []
+  return {
+    reads,
+    readDshModelCatalog: async () => {
+      reads.push(reads.length + 1)
+      return typeof read === 'function' ? read(reads.length) : read
+    },
+  }
+}
+
+function bootstrapCtx(services = {}, warnings = []) {
+  return { get: key => services[key], logger: { warn: message => warnings.push(message) } }
+}
+
+test('compaction bootstrap materializes catalog recommendations on load and is idempotent', async () => {
+  assert.deepEqual([...COMPACTION_BOOTSTRAP_RETRY_DELAYS_MS], [300, 1200, 3000])
+  assert.equal(Object.isFrozen(COMPACTION_BOOTSTRAP_RETRY_DELAYS_MS), true)
+
+  // Fresh install: no saved config and no materialized policies yet. The 1M and
+  // 1.05M models get their recommended ratio on load; the 200K model resolves to
+  // the 0.68 fallback and is therefore not materialized.
+  const inherited = presetInherited()
+  const { state, editor } = materializingEditor(inherited)
+  const infos = []
+  const warnings = []
+  const sleeps = []
+  const catalog = bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' })
+  const first = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: editor }, warnings),
+    catalog,
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { info: message => infos.push(message), warn: message => warnings.push(message) },
+    sleep: async ms => { sleeps.push(ms) },
+  }).run()
+  assert.deepEqual(first, { status: 'synced', policyCount: 2, attempts: 1 })
+  assert.equal(state.edits.length, 1)
+  const compactionBasic = state.edits[0].plugins[2].config[0].config
+  assert.deepEqual(compactionBasic, {
+    thresholdRatio: 0.68,
+    modelPolicies: [
+      { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 },
+      { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+    ],
+  })
+  assert.equal(
+    compactionBasic.modelPolicies.some(policy => policy.provider === 'deepseek-account'),
+    false,
+    'the 200K model resolves to the 0.68 fallback and is not materialized',
+  )
+  assert.deepEqual(sleeps, [], 'a successful load never schedules a retry timer')
+  assert.equal(warnings.length, 0)
+  assert.equal(infos.length, 1)
+  assert.match(infos[0], /materialized 2 compaction model policies/u)
+
+  // The next load finds the declaration already materialized: `unchanged`,
+  // zero edits and zero retry timers (the steady state of every later load).
+  const idleSleeps = []
+  const second = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: editor }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { info: message => infos.push(message), warn: message => warnings.push(message) },
+    sleep: async ms => { idleSleeps.push(ms) },
+  }).run()
+  assert.deepEqual(second, { status: 'unchanged', policyCount: 2, attempts: 1 })
+  assert.equal(state.edits.length, 1, 'an already materialized preset is never rewritten')
+  assert.deepEqual(idleSleeps, [])
+  assert.equal(infos.length, 1, '`unchanged` stays silent')
+  assert.equal(warnings.length, 0)
+
+  // An explicit user override wins over the catalog recommendation.
+  const override = materializingEditor(presetInherited())
+  const overridden = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: override.editor }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({
+      compaction: { modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 }] },
+    }),
+  }).run()
+  assert.deepEqual(overridden, { status: 'synced', policyCount: 2, attempts: 1 })
+  assert.deepEqual(override.state.edits[0].plugins[2].config[0].config.modelPolicies, [
+    { provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.55 },
+    { provider: 'magpie', model: 'opendesign/kimi-k3.2-flash', thresholdRatio: 0.38 },
+  ])
+})
+
+test('compaction bootstrap retries a transient catalog or edit failure with bounded delays and never throws', async () => {
+  // Catalog unavailable on the first read, recovered by the second.
+  const inherited = presetInherited()
+  const { state, editor } = materializingEditor(inherited)
+  const sleeps = []
+  const warnings = []
+  const catalog = bootstrapCatalog(count => (
+    count === 1
+      ? { models: [], source: 'unavailable' }
+      : { models: COMPACTION_SYNC_CATALOG, source: 'modelController' }
+  ))
+  const recovered = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: editor }, warnings),
+    catalog,
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { warn: message => warnings.push(message) },
+    delaysMs: [0, 0],
+    sleep: async ms => { sleeps.push(ms) },
+  }).run()
+  assert.deepEqual(recovered, { status: 'synced', policyCount: 2, attempts: 2 })
+  assert.equal(catalog.reads.length, 2)
+  assert.deepEqual(sleeps, [0], 'one retry backoff between the two attempts')
+  assert.equal(state.edits.length, 1)
+  assert.equal(warnings.length, 0)
+
+  // A catalog that never recovers degrades to a warning after the bounded retries.
+  const deadSleeps = []
+  const deadWarnings = []
+  const dead = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: materializingEditor(presetInherited()).editor }, deadWarnings),
+    catalog: bootstrapCatalog({ models: [], source: 'unavailable' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { warn: message => deadWarnings.push(message) },
+    delaysMs: [0, 0],
+    sleep: async ms => { deadSleeps.push(ms) },
+  }).run()
+  assert.deepEqual(dead, { status: 'skipped', reason: 'catalog_unavailable', attempts: 3 })
+  assert.deepEqual(deadSleeps, [0, 0])
+  assert.equal(deadWarnings.length, 1)
+  assert.match(deadWarnings[0], /catalog unavailable after 3 attempt\(s\)/u)
+
+  // `editor.edit()` rejects once, then succeeds on the retry.
+  const flakyInherited = presetInherited()
+  const flakyState = { declaration: flakyInherited, edits: [] }
+  let editCalls = 0
+  const flakyEditor = {
+    configuration: () => bootstrapRow(flakyState.declaration, flakyInherited),
+    edit: async (_entry, change) => {
+      editCalls += 1
+      if (editCalls === 1) throw new Error('preset-easydev is locked')
+      const next = change(flakyState.declaration, flakyInherited)
+      flakyState.edits.push(next)
+      flakyState.declaration = next
+      return next
+    },
+  }
+  const flakySleeps = []
+  const flakyCtxWarnings = []
+  const flaky = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: flakyEditor }, flakyCtxWarnings),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    delaysMs: [0],
+    sleep: async ms => { flakySleeps.push(ms) },
+  }).run()
+  assert.deepEqual(flaky, { status: 'synced', policyCount: 2, attempts: 2 })
+  assert.equal(editCalls, 2)
+  assert.equal(flakyState.edits.length, 1)
+  assert.deepEqual(flakySleeps, [0])
+  // Only the sync's own attempt warning lands on ctx.logger; the retry succeeded.
+  assert.equal(flakyCtxWarnings.length, 1)
+  assert.match(flakyCtxWarnings[0], /preset-easydev is locked/u)
+
+  // Always failing edit: retries exhausted, a structured `failed` is returned.
+  const lockInherited = presetInherited()
+  const lockWarnings = []
+  const lockSleeps = []
+  const locked = await createCompactionBootstrap({
+    ctx: bootstrapCtx({
+      configEditor: {
+        configuration: () => bootstrapRow(lockInherited, lockInherited),
+        edit: async () => { throw new Error('preset-easydev is locked') },
+      },
+    }, lockWarnings),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { warn: message => lockWarnings.push(message) },
+    delaysMs: [0],
+    sleep: async ms => { lockSleeps.push(ms) },
+  }).run()
+  assert.equal(locked.status, 'failed')
+  assert.equal(locked.reason, 'edit_failed')
+  assert.equal(locked.attempts, 2)
+  assert.match(locked.message, /preset-easydev is locked/u)
+  assert.deepEqual(lockSleeps, [0])
+  // Two sync-level attempt warnings plus one bootstrap-level degradation warning.
+  assert.equal(lockWarnings.length, 3)
+  assert.match(lockWarnings[2], /compaction threshold sync failed \(edit_failed\): preset-easydev is locked after 2 attempt\(s\)/u)
+
+  // The default backoff sleep resolves on a real (unref'd) timer.
+  const defaultSleepResult = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: materializingEditor(presetInherited()).editor }),
+    catalog: bootstrapCatalog({ models: [], source: 'unavailable' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { warn: () => {} },
+    delaysMs: [0],
+  }).run()
+  assert.deepEqual(defaultSleepResult, { status: 'skipped', reason: 'catalog_unavailable', attempts: 2 })
+})
+
+test('compaction bootstrap skips without timers or edits when the host has no editable preset surface', async () => {
+  const sleeps = []
+  const sleep = async ms => { sleeps.push(ms) }
+  const noEditorWarnings = []
+  const noEditor = await createCompactionBootstrap({
+    ctx: bootstrapCtx({}, noEditorWarnings),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    logger: { warn: message => noEditorWarnings.push(message) },
+    sleep,
+  }).run()
+  assert.deepEqual(noEditor, { status: 'skipped', reason: 'no_config_editor', attempts: 0 })
+  assert.deepEqual(sleeps, [], 'no configEditor must not schedule any retry timer')
+  assert.deepEqual(noEditorWarnings, [], 'a permanently unavailable preset surface stays quiet')
+
+  let editCalls = 0
+  const noConfigApi = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: { edit: async () => { editCalls += 1 } } }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    sleep,
+  }).run()
+  assert.deepEqual(noConfigApi, { status: 'skipped', reason: 'no_configuration_api', attempts: 0 })
+  assert.equal(editCalls, 0)
+  assert.deepEqual(sleeps, [])
+})
+
+test('compaction bootstrap treats a mid-mount preset as retryable, awaits the loader, and shares one in-flight run', async () => {
+  // `preset-easydev` row not visible on the first attempt (preset still mounting).
+  const rowInherited = presetInherited()
+  const rowState = { declaration: rowInherited, edits: [] }
+  let rowConfigurationCalls = 0
+  const lateRowEditor = {
+    configuration: () => {
+      rowConfigurationCalls += 1
+      return rowConfigurationCalls === 1 ? [] : bootstrapRow(rowState.declaration, rowInherited)
+    },
+    edit: async (_entry, change) => {
+      const next = change(rowState.declaration, rowInherited)
+      rowState.edits.push(next)
+      rowState.declaration = next
+      return next
+    },
+  }
+  let loaderCalls = 0
+  const rowSleeps = []
+  const rowResult = await createCompactionBootstrap({
+    ctx: bootstrapCtx({
+      configEditor: lateRowEditor,
+      loader: { await: async () => { loaderCalls += 1 } },
+    }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    delaysMs: [0],
+    sleep: async ms => { rowSleeps.push(ms) },
+  }).run()
+  assert.deepEqual(rowResult, { status: 'synced', policyCount: 2, attempts: 2 })
+  assert.equal(rowConfigurationCalls, 2)
+  assert.equal(loaderCalls, 1, 'the Host Loader is awaited once before the first attempt')
+  assert.deepEqual(rowSleeps, [0])
+  assert.equal(rowState.edits.length, 1)
+
+  // The row exists but `compaction-basic` is not visible yet.
+  const pluginInherited = presetInherited()
+  const pluginState = { declaration: pluginInherited, edits: [] }
+  let pluginConfigurationCalls = 0
+  const latePluginEditor = {
+    configuration: () => {
+      pluginConfigurationCalls += 1
+      if (pluginConfigurationCalls === 1) {
+        return [{ entry: { options: { id: 'preset-easydev', config: { id: 'easydev' } } }, inherited: { id: 'easydev' } }]
+      }
+      return bootstrapRow(pluginState.declaration, pluginInherited)
+    },
+    edit: async (_entry, change) => {
+      const next = change(pluginState.declaration, pluginInherited)
+      pluginState.edits.push(next)
+      pluginState.declaration = next
+      return next
+    },
+  }
+  const pluginSleeps = []
+  const pluginResult = await createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: latePluginEditor }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    delaysMs: [0],
+    sleep: async ms => { pluginSleeps.push(ms) },
+  }).run()
+  assert.deepEqual(pluginResult, { status: 'synced', policyCount: 2, attempts: 2 })
+  assert.equal(pluginConfigurationCalls, 2)
+  assert.deepEqual(pluginSleeps, [0])
+  assert.equal(pluginState.edits.length, 1)
+
+  // A rejecting `loader.await()` is ignored and never changes the outcome.
+  const angry = materializingEditor(presetInherited())
+  let angryLoaderCalls = 0
+  const angryResult = await createCompactionBootstrap({
+    ctx: bootstrapCtx({
+      configEditor: angry.editor,
+      loader: { await: async () => { angryLoaderCalls += 1; throw new Error('loader fiber failed') } },
+    }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+    delaysMs: [0],
+    sleep: async () => {},
+  }).run()
+  assert.deepEqual(angryResult, { status: 'synced', policyCount: 2, attempts: 1 })
+  assert.equal(angryLoaderCalls, 1)
+  assert.equal(angry.state.edits.length, 1)
+
+  // Concurrent `run()` calls share one in-flight attempt chain: exactly one edit.
+  const shared = materializingEditor(presetInherited())
+  const concurrent = createCompactionBootstrap({
+    ctx: bootstrapCtx({ configEditor: shared.editor }),
+    catalog: bootstrapCatalog({ models: COMPACTION_SYNC_CATALOG, source: 'modelController' }),
+    getConfig: () => normalizeEasyDevConfig({}),
+  })
+  const [runA, runB] = await Promise.all([concurrent.run(), concurrent.run()])
+  assert.deepEqual(runA, { status: 'synced', policyCount: 2, attempts: 1 })
+  assert.deepEqual(runB, runA)
+  assert.equal(shared.state.edits.length, 1, 'two concurrent runs must not write the preset twice')
+  // Once settled, a later call runs again (and is now `unchanged`).
+  assert.deepEqual(await concurrent.run(), { status: 'unchanged', policyCount: 2, attempts: 1 })
+  assert.equal(shared.state.edits.length, 1)
+})
+
+test('compaction bootstrap recovers when the first real catalog read is empty (an empty catalog is never TTL-cached)', async () => {
+  const inherited = presetInherited()
+  const { state, editor } = materializingEditor(inherited)
+  let catalogCalls = 0
+  const services = new Map([
+    ['modelController', {
+      catalog: async () => {
+        catalogCalls += 1
+        if (catalogCalls === 1) return { groups: [] }
+        return {
+          groups: [{
+            id: 'magpie',
+            models: [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash', contextWindow: 1_000_000 }],
+          }],
+        }
+      },
+    }],
+    ['configEditor', editor],
+  ])
+  const catalog = createModelCatalog(catalogCtx(services), {
+    listAgyModels: agyCatalogOffline,
+    now: () => 3_000_000,
+    catalogCacheTtlMs: CATALOG_CACHE_TTL_MS,
+  })
+  const sleeps = []
+  const warnings = []
+  const result = await createCompactionBootstrap({
+    ctx: catalogCtx(services, warnings),
+    catalog,
+    getConfig: () => normalizeEasyDevConfig({}),
+    delaysMs: [0],
+    sleep: async ms => { sleeps.push(ms) },
+  }).run()
+  assert.deepEqual(result, { status: 'synced', policyCount: 1, attempts: 2 })
+  assert.equal(catalogCalls, 2, 'an empty catalog read is not TTL-cached: the retry re-reads modelController.catalog()')
+  assert.deepEqual(sleeps, [0])
+  assert.deepEqual(state.edits[0].plugins[2].config[0].config, {
+    thresholdRatio: 0.68,
+    modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 }],
+  })
+  assert.deepEqual(warnings, [])
+  // The recovered non-empty catalog is cached, so the next load reuses it with
+  // zero extra `modelController.catalog()` calls and finds the preset `unchanged`.
+  const again = await createCompactionBootstrap({
+    ctx: catalogCtx(services),
+    catalog,
+    getConfig: () => normalizeEasyDevConfig({}),
+  }).run()
+  assert.deepEqual(again, { status: 'unchanged', policyCount: 1, attempts: 1 })
+  assert.equal(catalogCalls, 2, 'a non-empty catalog is still cached within the TTL')
+})
+
 test('canonicalDeepEqual ignores object key order and undefined values but keeps array order', () => {
   assert.equal(canonicalDeepEqual({ a: 1, b: undefined, c: [1, 2] }, { c: [1, 2], a: 1 }), true)
   assert.equal(canonicalDeepEqual({ a: 1 }, { a: 1, b: 0 }), false)
@@ -1307,6 +1710,13 @@ test('dshCatalog TTL cache: listModels and saveConfig share one read within TTL,
   assert.equal(listed1.dshCatalogSource, 'modelController')
   assert.equal(listed1.dshCatalog[0].contextWindow, 200_000)
   assert.equal(reads.length, 1)
+
+  // The load-time compaction bootstrap reads through the same TTL-cached read.
+  assert.equal(typeof catalog.readDshModelCatalog, 'function')
+  const bootstrapCatalogRead = await catalog.readDshModelCatalog()
+  assert.equal(bootstrapCatalogRead.source, 'modelController')
+  assert.deepEqual(bootstrapCatalogRead.models.map(entry => entry.model), ['glm-5'])
+  assert.equal(reads.length, 1, 'readDshModelCatalog must share the TTL-cached catalog read')
 
   // `saveConfig` within the TTL reuses the same catalog read for the preset sync.
   const saved = await catalog.saveConfig(normalizeEasyDevConfig({}))

@@ -502,7 +502,9 @@ export function createModelCatalog(ctx, internals = {}) {
   // Instance-level short TTL cache + in-flight de-duplication: opening the
   // settings card fires `config/get` and `models/list` back to back, and the
   // preset sync plus the ability lookup read the same catalog. Only successful
-  // reads are cached (an `unavailable` catalog never sticks), and
+  // reads are cached (an `unavailable` catalog never sticks, and neither does an
+  // empty one: an empty catalog carries no windows, and caching it would pin
+  // `models: []` for the whole TTL — same rule as `listAgyModelsCached`), and
   // `{ refresh: true }` (behind the settings card's 「刷新模型列表」 button)
   // bypasses the cache and forces a fresh read. `generation` is monotonic: a
   // refresh never reuses an older in-flight read, and a late stale read can
@@ -515,7 +517,8 @@ export function createModelCatalog(ctx, internals = {}) {
     const pending = Promise.resolve()
       .then(readDshModelCatalog)
       .then(result => {
-        if (result && result.source !== 'unavailable' && catalogCacheTtlMs > 0 && generation === catalogCache.generation) {
+        if (result && result.source !== 'unavailable' && Array.isArray(result.models) && result.models.length > 0
+          && catalogCacheTtlMs > 0 && generation === catalogCache.generation) {
           catalogCache.value = result
           catalogCache.expiresAt = now() + catalogCacheTtlMs
         }
@@ -529,6 +532,14 @@ export function createModelCatalog(ctx, internals = {}) {
   }
 
   return {
+    // Load-time compaction bootstrap reads the same 30s-TTL cached catalog as
+    // `models/list` / `saveConfig` (a never-cached read costs an in-flight
+    // de-duplicated probe of the Host registry). Internal surface only: it is
+    // not an RPC method and `listModels` keeps its exact response shape.
+    readDshModelCatalog() {
+      return getDshModelCatalog()
+    },
+
     getConfig() {
       const cfgSvc = getService(ctx, 'easydevConfig')
       return cfgSvc ? cfgSvc.get() : normalizeEasyDevConfig({})

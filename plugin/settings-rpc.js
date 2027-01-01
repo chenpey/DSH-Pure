@@ -28,6 +28,7 @@ import { listAgyFeeds } from './lib/agy-feeds.js'
 import { listTodoFeeds } from './lib/todo-feeds.js'
 import { annotatePendingDecisions } from './lib/todo-manager.js'
 import { createModelCatalog } from './lib/model-catalog.js'
+import { createCompactionBootstrap } from './lib/compaction-bootstrap.js'
 import { buildRoutingSummary } from './lib/model-router.js'
 import { createUpdateChecker } from './lib/update-check.js'
 import {
@@ -294,8 +295,9 @@ export function apply(ctx) {
   }
   const checker = createUpdateChecker({ readInstalledVersion })
   const updater = createProfileUpdater({ ctx })
+  const catalog = createModelCatalog(ctx)
   const handler = createSettingsRpcHandler({
-    ...createModelCatalog(ctx),
+    ...catalog,
     async checkUpdate(options) {
       return checker.check(options)
     },
@@ -308,6 +310,18 @@ export function apply(ctx) {
       }
     },
   })
+  // Materialize the current catalog's recommended compaction thresholds (plus
+  // the user's explicit `easydev-config.compaction.modelPolicies` overrides)
+  // once this Host loads, so a fresh install / upgrade / new catalog model
+  // gets the per-model thresholds without saving the settings card first.
+  // `run()` never throws and skips without side effects when the Host has no
+  // `configEditor`.
+  const bootstrap = createCompactionBootstrap({
+    ctx,
+    catalog,
+    getConfig: () => getService(ctx, 'easydevConfig')?.get() ?? null,
+    logger: ctx.logger,
+  })
   // Inject both `connection` and `webServer`: `connection.rpc.handle()`
   // registers a physical route through the caller scope's WebServer service,
   // so a scope with only `connection` fails with "RPC channels require a WebServer".
@@ -319,6 +333,10 @@ export function apply(ctx) {
   }
   if (typeof ctx.inject === 'function') {
     ctx.inject(['connection', 'webServer'], register)
+    // Same inject mechanism for the load-time compaction bootstrap: the Host
+    // only invokes the callback once `loader` / `configEditor` / `easydevConfig`
+    // are available. `run()` swallows every error, so `void` is safe here.
+    ctx.inject(['loader', 'configEditor', 'easydevConfig'], () => { void bootstrap.run() })
   } else {
     register(ctx)
   }

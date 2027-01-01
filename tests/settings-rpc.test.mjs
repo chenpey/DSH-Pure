@@ -251,11 +251,12 @@ test('settings RPC plugin registers the authenticated channel on connection.rpc.
       },
     }],
   ])
+  const injectCalls = []
   const ctx = {
     get: key => services.get(key),
     provide: (key, value) => services.set(key, value),
     inject(names, callback) {
-      assert.deepEqual(names, ['connection', 'webServer'])
+      injectCalls.push([...names])
       callback(ctx)
     },
     effect() {},
@@ -264,11 +265,134 @@ test('settings RPC plugin registers the authenticated channel on connection.rpc.
   }
   applySettingsRpc(ctx)
   assert.equal(registered.length, 1)
+  assert.deepEqual(injectCalls, [
+    ['connection', 'webServer'],
+    ['loader', 'configEditor', 'easydevConfig'],
+  ], 'the channel registration keeps its order and the load-time compaction bootstrap is injected too')
   assert.equal(registered[0].channel, SETTINGS_RPC_CHANNEL)
   assert.equal(SETTINGS_RPC_CHANNEL, '/easydev')
   const got = await registered[0].handler('config/get', {}, new AbortController().signal, ownerPeer)
   assert.equal(got.ok, true)
   assert.equal(got.value.roles.designReview.provider, 'inherit')
+})
+
+function waitFor(predicate, { attempts = 100 } = {}) {
+  return new Promise((resolve, reject) => {
+    const tick = index => {
+      if (predicate()) {
+        resolve()
+        return
+      }
+      if (index >= attempts) {
+        reject(new Error('condition was not met in time'))
+        return
+      }
+      setTimeout(() => tick(index + 1), 1)
+    }
+    tick(0)
+  })
+}
+
+test('apply() materializes the catalog recommended compaction thresholds on load without any config/save', async () => {
+  const inherited = {
+    id: 'easydev',
+    plugins: [{
+      id: 'compaction',
+      name: 'cordis:group',
+      group: true,
+      config: [
+        { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', config: { thresholdRatio: 0.68 } },
+        { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
+      ],
+    }],
+  }
+  const preset = { declaration: inherited, edits: [] }
+  const presetEditor = {
+    configuration: () => [{ entry: { options: { id: 'preset-easydev', config: preset.declaration } }, inherited }],
+    edit: async (_entry, change) => {
+      const next = change(preset.declaration, inherited)
+      preset.edits.push(next)
+      preset.declaration = next
+      return next
+    },
+  }
+  let configReads = 0
+  let loaderCalls = 0
+  const services = new Map([
+    ['loader', { await: async () => { loaderCalls += 1 } }],
+    ['configEditor', presetEditor],
+    ['easydevConfig', {
+      get: () => {
+        configReads += 1
+        return normalizeEasyDevConfig({})
+      },
+      async updateWithMeta() {
+        throw new Error('the load-time bootstrap must never persist easydev-config')
+      },
+    }],
+    ['modelController', {
+      catalog: async () => ({
+        groups: [
+          { id: 'deepseek-account', models: [{ id: 'deepseek-flash', name: 'DeepSeek Flash', contextWindow: 200_000 }] },
+          { id: 'magpie', models: [{ id: 'opendesign/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash', contextWindow: 1_000_000 }] },
+        ],
+      }),
+    }],
+  ])
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    inject(names, callback) { callback(ctx) },
+    effect() {},
+    on() {},
+    logger: { warn() {} },
+  }
+  applySettingsRpc(ctx)
+  // The bootstrap runs fire-and-forget after `apply()`: wait for the edit.
+  await waitFor(() => preset.edits.length > 0)
+  assert.equal(loaderCalls, 1, 'the bootstrap awaits the Host Loader before reading the catalog')
+  assert.equal(preset.edits.length, 1, 'exactly one preset edit is written on load')
+  assert.deepEqual(preset.declaration.plugins[0].config[0].config, {
+    thresholdRatio: 0.68,
+    modelPolicies: [{ provider: 'magpie', model: 'opendesign/deepseek-v4.1-flash-1214', thresholdRatio: 0.4 }],
+  })
+  assert.equal(configReads, 1, 'the bootstrap reads the current easydev-config once for its overrides')
+  assert.equal(preset.declaration.plugins[0].config[1].id, 'command-compact', 'sibling compaction plugins stay untouched')
+})
+
+test('apply() schedules no retry timer when the host has no configEditor', async () => {
+  const services = new Map([
+    ['easydevConfig', { get: () => normalizeEasyDevConfig({}) }],
+    ['modelController', { catalog: async () => ({ groups: [] }) }],
+  ])
+  const warnings = []
+  const ctx = {
+    get: key => services.get(key),
+    provide: (key, value) => services.set(key, value),
+    inject(names, callback) { callback(ctx) },
+    effect() {},
+    on() {},
+    logger: { warn: message => warnings.push(message) },
+  }
+  const timers = []
+  const originalSetTimeout = globalThis.setTimeout
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    timers.push(ms)
+    return originalSetTimeout(fn, ms, ...rest)
+  }
+  try {
+    applySettingsRpc(ctx)
+    // Let the fire-and-forget bootstrap settle.
+    await new Promise(resolve => originalSetTimeout(resolve, 25))
+  } finally {
+    globalThis.setTimeout = originalSetTimeout
+  }
+  assert.deepEqual(warnings, [], 'a host without configEditor is skipped silently')
+  assert.deepEqual(
+    timers.filter(ms => [300, 1200, 3000].includes(ms)),
+    [],
+    'no compaction bootstrap retry timer is scheduled without a configEditor',
+  )
 })
 
 const agySignal = () => new AbortController().signal
