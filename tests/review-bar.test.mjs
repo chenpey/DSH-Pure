@@ -105,9 +105,12 @@ test('design-stage anti-bloat findings survive reporting, output mapping, and ve
   )
   for (const file of ['agy.md', 'engineering.md', 'full.md', 'design.md']) {
     const text = readFileSync(join(REFS, file), 'utf8')
+    const coupled = text
+      .split('\n')
+      .some(line => line.includes('设计阶段反膨胀例外') && /review-bar\.md#(?:2-阻断门槛|3-定级|5-明确不报)/u.test(line))
     assert.ok(
-      text.includes('设计阶段反膨胀例外') && /review-bar\.md#(?:2-阻断门槛|5-明确不报)/u.test(text),
-      `${file} must reference the design-stage anti-bloat exception with a valid link to review-bar.md`,
+      coupled,
+      `${file} must mention the design-stage anti-bloat exception and link review-bar.md on the same line`,
     )
   }
   const prompt = readFileSync(join(PROMPTS_DIR, 'review-prompt.md'), 'utf8')

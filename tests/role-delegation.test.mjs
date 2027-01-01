@@ -6418,7 +6418,7 @@ test('DSH Open Design 400 [code=upstream_error] settles as provider_transient an
   assert.match(listed.value.agents[0].description, /providerError=INVALID_REQUEST, recovery=0\/2/u)
 
   // 4. The recovery send_message runs the shared 5-30s backoff once (15s default: no Retry-After)
-  //    and consumes the 1/1 budget only after the host accepts it.
+  //    and increments the shared recovery counter only after the host accepts it.
   const sendRes = await middleware(
     { name: 'send_message', arguments: { agent: 'scout-upstream-400', message: '继续' }, agent: parent },
     async () => ({ isError: false, value: { messageId: 'msg-upstream-1' } }),
