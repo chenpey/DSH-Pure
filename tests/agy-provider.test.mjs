@@ -2380,3 +2380,47 @@ test('T4: auto-recovery folds round-1 toolKindCounts and both rounds of usage to
   assert.deepEqual(row.tokens, { input: 40, output: 5, total: 45 })
   assert.deepEqual(row.toolKindCounts, { read: 1, other: 1, execute: 1, search: 1 })
 })
+
+test('T4/1a: toolKindCounts.other > 0 raises a settlement warning, while other === 0 or absent stays silent', async t => {
+  const { provider, clients, agent } = setup(t)
+  const dispatch = () => provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work' })
+  const waitOf = runId => provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 2 } })
+
+  // other derived from the raw toolCalls fold (unknown kind also folds to other).
+  const res1 = await dispatch()
+  await nextTick()
+  clients[0].finish('done', { toolCalls: [{ kind: 'read' }, { kind: 'other' }] }, 'end_turn', null)
+  const w1 = await waitOf(res1.value.runId)
+  assert.equal(w1.value.status, 'completed')
+  assert.equal(w1.value.toolKindCounts.other, 1)
+  assert.ok(w1.value.warnings.some(w => w.includes('kind=other')), 'kind=other tool calls must raise a settlement warning')
+  assert.ok(w1.value.warnings.some(w => w.includes('1 次 kind=other') && w.includes('toolKindCounts.other')), 'warning carries the count and the audit pointer')
+  assert.ok(w1.value.warnings.some(w => w.includes('session/request_permission')), 'warning explains why the host cannot block them')
+
+  // client-supplied toolKindCounts with other > 1 reports that exact count.
+  const res2 = await dispatch()
+  await nextTick()
+  clients[1].finish('done', { toolKindCounts: { other: 2, read: 1 } }, 'end_turn', null)
+  const w2 = await waitOf(res2.value.runId)
+  assert.equal(w2.value.status, 'completed')
+  assert.equal(w2.value.toolKindCounts.other, 2)
+  assert.ok(w2.value.warnings.some(w => w.includes('2 次 kind=other')), 'warning must report the merged other count')
+
+  // other === 0: no warning, toolKindCounts still carried.
+  const res3 = await dispatch()
+  await nextTick()
+  clients[2].finish('done', { toolKindCounts: { other: 0, read: 1 } }, 'end_turn', null)
+  const w3 = await waitOf(res3.value.runId)
+  assert.equal(w3.value.status, 'completed')
+  assert.equal(w3.value.toolKindCounts.other, 0)
+  assert.equal(w3.value.warnings.some(w => w.includes('kind=other')), false, 'other === 0 must not warn')
+
+  // other absent entirely: no warning.
+  const res4 = await dispatch()
+  await nextTick()
+  clients[3].finish('done', { toolCalls: [{ kind: 'read' }] }, 'end_turn', null)
+  const w4 = await waitOf(res4.value.runId)
+  assert.equal(w4.value.status, 'completed')
+  assert.deepEqual(w4.value.toolKindCounts, { read: 1 })
+  assert.equal(w4.value.warnings.some(w => w.includes('kind=other')), false, 'missing other must not warn')
+})

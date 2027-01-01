@@ -240,12 +240,24 @@ test('composeAgyPrompt assembles review templates (all review profiles) with sha
 
 test('composeAgyPrompt for dev/scout/research skips templates and prepends specRef/writeSet header', () => {
   const dev = composeAgyPrompt({ role: 'dev', promptText: 'Implement it', specRef: 'SPEC.md', writeSet: ['src/a.js'] })
-  assert.ok(dev.startsWith('冻结规格（specRef）：SPEC.md\n施工硬约束：'))
+  assert.ok(dev.startsWith('冻结规格（specRef）：SPEC.md\n施工硬约束：'), 'specRef header stays the first block')
   assert.ok(dev.includes('授权写集（writeSet）：src/a.js'))
   assert.ok(dev.includes('写文件工具纪律：'))
-  assert.ok(dev.endsWith('\n\nImplement it'))
+  assert.ok(dev.endsWith('\n\nImplement it'), 'the raw prompt text stays last')
   assert.ok(!dev.includes('agy:brief:begin'))
   assert.equal(dev.includes('out-of-workspace material'), false, 'dev does not use the read-only template')
+  const safetyStart = dev.indexOf('## 主机安全规则（agy dev）\n')
+  assert.ok(safetyStart > 0, 'dev carries the host safety rules section')
+  assert.ok(safetyStart > dev.indexOf('写文件工具纪律：'), 'the safety section follows the full brief header')
+  assert.ok(safetyStart < dev.indexOf('Implement it'), 'the safety section precedes the raw prompt text')
+  const safetyRule = dev.slice(safetyStart, dev.indexOf('\n\nImplement it'))
+  assert.ok(Buffer.byteLength(safetyRule) <= 600, 'the safety rule must stay within its 600 B budget')
+  for (const tool of ['invoke_subagent', 'swarm', 'run_workflow', 'schedule', 'manage_task', 'update_steps', 'define_subagent', 'manage_subagents', 'ask_question']) {
+    assert.ok(safetyRule.includes(tool), `dev safety rule must name ${tool}`)
+  }
+  assert.ok(safetyRule.includes('toolKindCounts.other'), 'dev safety rule ties calls to toolKindCounts.other')
+  assert.ok(safetyRule.includes('session/request_permission'), 'dev safety rule explains why the host cannot block them')
+  assert.ok(safetyRule.includes('search_web'), 'dev safety rule keeps the public read-only search_web lane')
 
   const scout = composeAgyPrompt({ role: 'scout', promptText: 'Scan repo' })
   assert.ok(scout.startsWith('## Access rules (strictly read-only)\n\n'), 'scout gets the read-only header first')
@@ -259,6 +271,7 @@ test('composeAgyPrompt for dev/scout/research skips templates and prepends specR
   assert.equal(scout.includes('agy:brief:begin'), false, 'scout has no brief fence')
   assert.equal(scout.includes('search_web'), false, 'READONLY_ACCESS_RULE must never mention search_web')
   assert.equal(scout.includes('"title"'), false, 'scout has no output schema')
+  assert.equal(scout.includes('主机安全规则（agy dev）'), false, 'scout must not carry the agy dev safety rule')
 
   const research = composeAgyPrompt({ role: 'research', promptText: 'Find facts' })
   assert.ok(research.startsWith('## Access rules (strictly read-only)\n\n'), 'research gets the read-only header first')
@@ -268,6 +281,12 @@ test('composeAgyPrompt for dev/scout/research skips templates and prepends specR
   assert.equal(research.includes('agy:brief:begin'), false, 'research has no brief fence')
   assert.equal(research.includes('search_web'), false, 'no search_web literal in the read-only header')
   assert.equal(research.includes('"title"'), false, 'research has no output schema')
+  assert.equal(research.includes('主机安全规则（agy dev）'), false, 'research must not carry the agy dev safety rule')
+
+  for (const role of ['design', 'review', 'designReview', 'standaloneReview']) {
+    const composed = composeAgyPrompt({ role, promptText: 'Template work', specRef: 'SPEC.md' })
+    assert.equal(composed.includes('主机安全规则（agy dev）'), false, `${role} template must not carry the agy dev safety rule`)
+  }
 })
 
 test('composeAgyPrompt never template-substitutes inside brief content (injection safe)', () => {

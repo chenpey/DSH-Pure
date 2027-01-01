@@ -487,6 +487,13 @@ export function createAgyProvider(options = {}) {
     const toolCallCount = toolCallCountOf(handle)
     const deniedPermissionCount = deniedPermissionCountOf(handle)
     const toolKindCounts = toolKindCountsOf(handle)
+    // Orchestration/scheduling/subagent/ask tools (agy 1.6.7) report
+    // `kind: "other"` and skip `session/request_permission`, so the host cannot
+    // block them — surface every such call in settlement warnings instead.
+    const otherToolCalls = toolKindCounts?.other
+    if (Number.isInteger(otherToolCalls) && otherToolCalls > 0) {
+      warnings.push(`检测到 ${otherToolCalls} 次 kind=other 的非权限约束工具调用（编排/调度/提问/子代理类 agentic 工具不走 session/request_permission，主机无法拦截；已计入 toolKindCounts.other 供审计）`)
+    }
     const lastDenied = lastDeniedEventOf(handle)
     if (handle.failureCode === 'AGY_TOOL_DENIED') {
       if (lastDenied && (lastDenied.target || lastDenied.reason)) {

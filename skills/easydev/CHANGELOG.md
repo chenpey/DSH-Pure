@@ -2,6 +2,16 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.51.6 更新说明（2026-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.51.5→0.51.6。批次 3 两轮 ACP 探针结论后的 1a 小增量：`agy` `dev` 提示补齐编排/调度/子代理/提问类工具禁令，并在结算 `warnings` 对 `toolKindCounts.other > 0` 主动告警。不改配置 schema、存储 schema、RPC 契约、权限策略与只读 shell 硬白名单，不新增依赖。
+
+- **`agy` dev 提示禁令（`plugin/lib/role-prompt.js`）**：新增本地常量 `AGY_DEV_SAFETY_RULE`（不导出，`## 主机安全规则（agy dev）` 段，452 B ≤ 600 B）：严禁调用编排/调度/子代理/提问类工具（`invoke_subagent`、`swarm`、`run_workflow`、`schedule`、`manage_task`、`update_steps`、`define_subagent`、`manage_subagents`、`ask_question`）——它们不走 `session/request_permission` 权限通道、主机无法拦截，调用计入结算 `toolKindCounts.other` 并触发告警，只使用内置读写工具、经审核的 shell 命令与公开只读 `search_web`。`composeAgyPrompt` 的非模板分支**仅当 `role === 'dev'`** 时把它插在 `specRefBriefHeader(...)` 与 `promptText` 之间（`specRef`/`writeSet` 头仍为第一段、原文仍在最后）；`scout`/`research`（`agyReadonlyHeader`）与 `design`/`review`/`designReview`/`standaloneReview` 模板角色输出零变化，不含 `EASYDEV_DESIGN_VERDICT` 字面量。
+- **结算 `kind=other` 主动告警（`plugin/lib/agy-provider.js`）**：`buildPayload` 在计算 `toolKindCounts` 后，若 `toolKindCounts.other` 为整数且 `> 0`，向既有 `warnings` 追加 `检测到 ${n} 次 kind=other 的非权限约束工具调用（编排/调度/提问/子代理类 agentic 工具不走 session/request_permission，主机无法拦截；已计入 toolKindCounts.other 供审计）`（仍由 `[...new Set(warnings)]` 去重）；`other` 缺失或为 0 时不加该 warning，其它 warning/字段/排序不变。
+- **文档 / 版本**：`skills/easydev/references/agy.md` 把「`agy` dev 提示尚未含该禁令（已知缺口）」改为 dev 提示已含该禁令（`composeAgyPrompt` 注入）、结算 `warnings` 在 `toolKindCounts.other > 0` 时主动告警；`SpecDesign.md` 升 `v0.51.6` 并同步 §4.1 Told #5 同句；`README.md` 当前版本升 `0.51.6`；`package.json`、`package-lock.json`（顶层与 `packages[""]`）0.51.5→0.51.6。
+- **测试与验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`tests/role-prompt.test.mjs` 更新 dev/scout/research 用例（dev 产出 = specRef/writeSet 头 + 主机安全规则 + 原文，规则段 ≤ 600 B 且含 9 个工具名与 `toolKindCounts.other`；scout/research 与四个模板角色不含该规则段）；`tests/agy-provider.test.mjs` 新增 1 条公开入口用例（`toolCalls` 折叠出 `other: 1` 与 client 显式 `toolKindCounts:{other:2}` 均告警并回报计数，`other` 为 0 或缺失时不告警）；`tests/role-delegation.test.mjs` 既有断言零改动（受影响 pattern 实跑通过）。定向结果：`node --test tests/role-prompt.test.mjs` 退出码 0、**15/15**；`node --test tests/agy-provider.test.mjs` 退出码 0、**55/55**；`node --test tests/review-bar.test.mjs` 退出码 0、**10/10**；`node --test tests/client-contract.test.mjs` 退出码 0、**32/32**；`node --test --test-name-pattern="delegate_dev E2E tool execution injects specRef and canonical writeSet headers" tests/role-delegation.test.mjs` 与 `--test-name-pattern="provider agy design terminal payload carries nextRequiredStep" tests/role-delegation.test.mjs` 各 1/1 通过。
+- **未验证项与残余风险**：A7 受控模型/runner A/B 需重启宿主后执行；D3 KPI 待安装 0.51.6 后复测；`run_workflow`/`swarm`/`define_subagent`/`manage_subagents`/`send_message` 仍未验证；提示层禁令在真实 DSH 宿主会话中对模型遵循度未实测（`dev` 角色侧主机仍无法硬拦截 `kind: "other"` 工具，仅靠提示 + 结算告警 + `toolKindCounts.other` 审计，涉密或禁外发仓仍禁配 `agy`）。整仓 `npm test`、`npm run build:client`、`npm run test:browser`、`npm run test:py` 未在本分片执行，由主代理停写后统一跑 1 次。
+
 ## 0.51.5 更新说明（2026-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.51.4→0.51.5。落地 EasyDev 全流程优化批次 1（流程规则/提示层治理）与批次 2（`agy` 权限硬化、`agy` 遥测补齐、DSH 角色规则注入、Web Search 开放一致、guard 小修、设计模板瘦身与文档/版本校准）。不改配置 schema、存储 schema、RPC 契约与只读 shell 硬白名单。
