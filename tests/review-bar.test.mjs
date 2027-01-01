@@ -148,6 +148,23 @@ test('P3 channel contract: first-round cap, review freeze, construction-notes bo
   assert.doesNotMatch(design, /`?design\.md`?「施工期必办项」/u, 'the retired in-design checklist must not come back')
 })
 
+test('code-review partial P2 conditional-pass marker: shared bar fixes the DSH leading-line wording and review.md mirrors it', () => {
+  const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
+  assert.doesNotMatch(bar, /\]\([^)]*\.md/u, 'shared region must not contain relative links')
+  for (const phrase of [
+    '结论: [条件放行] approve',
+    '不得只写「条件放行」',
+    '`verdict: "approve"`',
+    '记残余风险交付的 P2',
+    '`review.md#单次合并终审与条件放行`',
+  ]) {
+    assert.ok(bar.includes(phrase), `shared region must carry the conditional-pass marker phrase: ${phrase}`)
+  }
+  const reviewFlow = readFileSync(join(REFS, 'review.md'), 'utf8')
+  assert.ok(reviewFlow.includes('DSH 首行 `结论: [条件放行] approve`'), 'review.md must state the DSH leading-line marker')
+  assert.ok(reviewFlow.includes('review-bar.md#3-定级'), 'review.md must link the severity anchor for the marker scope')
+})
+
 test('design-review rule convergence: navigation scope, closure bar, intensity, anchor packet and resume phrasing', () => {
   const design = readFileSync(join(REFS, 'design.md'), 'utf8')
   const review = readFileSync(join(REFS, 'review.md'), 'utf8')

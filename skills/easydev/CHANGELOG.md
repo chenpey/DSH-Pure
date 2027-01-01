@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.52.1 更新说明（2027-01-01）
+
+按小版本（修订）升级：`@local/easydev` 0.52.0→0.52.1。为 DSH 代码审「局部 P2 条件放行」补一个固定的首行标记约定并同步文档与断言；不改运行时代码、配置/存储 schema、RPC 契约与前端产物，不新增依赖。
+
+- **代码审局部 P2 标记约定（`skills/easydev/references/review-bar.md` §3）**：新增「代码审局部 P2 条件放行标记（审查者必守）」条目（置于既有「设计审条件放行补丁动作」之后，共享区仍零相对链接）——满足局部 P2 条件时 DSH 首行固定写 `结论: [条件放行] approve`（`结论:` 后紧跟 `[条件放行]` 与结论词 `approve`），不得只写「条件放行」而缺结论词，也不得给 `revise`/`reject`；`agy` 给 `verdict: "approve"` 且 `summary` 以 `[条件放行]` 起头；不满足该条件、纯 P3 或记残余风险交付的 P2 不得带 `[条件放行]` 前缀，流程指向 `review.md#单次合并终审与条件放行`。首轮独立审查（`agy` gemini-helium-high，verdict `approve`）的 1 条 P3 精度建议已采纳：原措辞「首行以 `[条件放行]` 起头…（形如 `结论: [条件放行] approve`）」与设计审 L59 的「起头」语义（不剥离 `结论: ` 前缀）字面冲突，改为固定首行写法后消除歧义。改后实测 **14,383 B**，仍低于 `tests/doc-guards.test.mjs` 的非阻断体积告警阈值 15,300 B（余 917 B）。
+- **审查流程同步（`skills/easydev/references/review.md`）**：「代码审局部 P2 条件放行（单轮免再审）」条补 `DSH 首行 \`结论: [条件放行] approve\`` 与标记口径指向 `review-bar.md#3-定级`，与 `agy` 侧 `approve` + `[条件放行]` 并列（该文件 6,000 B，阈值 7,100 B）。
+- **契约断言（`tests/review-bar.test.mjs` 新增）**：新增 1 条用例断言共享区含 `结论: [条件放行] approve`、`不得只写「条件放行」`、`verdict: "approve"`、`记残余风险交付的 P2`、`review.md#单次合并终审与条件放行` 且仍无相对链接，并断言 `review.md` 同时含 `DSH 首行 \`结论: [条件放行] approve\`` 与 `review-bar.md#3-定级`。
+- **版本同步**：`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号 0.52.0→0.52.1。
+- **验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`npm run compose-rules -- --check` 退出码 0（`rules/AGENTS.md` up to date，10,087 B）；`npm test -- --test-reporter=dot` 退出码 0、**732/732**；`npm run check:client` 退出码 0；定向 `node --test tests/review-bar.test.mjs` 11/11、`node --test tests/doc-guards.test.mjs` 2/2（相对链接与 `#anchor` 全解析、体积告警未触发）。
+- **未验证项与残余风险**：约定为文本口径（无机器结算改造，DSH 代码审无 verdict 解析器），真实模型对新首行写法的遵循度未做 A/B 抽验；本次改动未推送远端、本机安装副本仍为 0.52.0（需 `easydev-sync` 或更新插件并重启 DSH 后生效）。
+
 ## 0.52.0 更新说明（2027-01-01）
 
 按中版本升级：`@local/easydev` 0.51.10→0.52.0。落地 `rules-slimdown-plan.md` v3.1 的 Step 1a/1b/2/3：规则与提示词瘦身（纳入范围 160.6 KB → 113.8 KB，-29.1%）＋ 新增确定性护栏（G-Web / G-Agy / G-Git / G-Turn）＋ 行为变更：DSH `provider_transient` 恢复上限 1/1→2/2（按**本次**故障类型分档 2/1/1，共享 `emptyReplyRecoveries` 计数器）。不改配置 schema、存储 schema、RPC 契约、只读 shell 硬白名单与 `client/bundle.js`，不新增依赖；Step 4 三项（`agy` 结构化输出自动降级/过滤、按会话计 `d/2` `r/2`、`open_questions` 非空硬阻断）明确未实施。

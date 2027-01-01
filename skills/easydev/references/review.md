@@ -19,7 +19,7 @@
 初审含 `P0/P1` 或未条件放行/未转残余风险的 `P2`（合 [review-bar.md#3-定级](review-bar.md#3-定级) 可记残余风险免终审）、修复后收口时，`full` 必新起 **1 次独立实例** `delegate_review(stage: "dev", specRef)`（禁 `send_message` 替代终审）：brief 传入 `specRef`、基线到终版完整 diff 与测试证据、上轮必关清单与修复 diff；同次运行先核终版完整 diff（防新回归），再逐条判上轮必关项「已关闭/未关闭」与前提变化（撤首轮发现须附证）。`normal` 局部 P2 复审走 [triage.md#normal-流程](triage.md#normal-流程)。
 
 - **复审防漂移（`r≥2`）**：修复 diff 及受影响路径按 [review-bar.md#3-定级](review-bar.md#3-定级) 阻断 `confidence: "high"` 新缺陷/回归；上轮未改代码仅报漏网 P0/P1 与验收缺口，禁新开阻断 P2；复审/终审 P3 禁令见 [review-bar.md#2-阻断门槛](review-bar.md#2-阻断门槛)。
-- **代码审局部 P2 条件放行（单轮免再审）**：条件以 [review-bar.md#3-定级](review-bar.md#3-定级) 为准（仅适用 `stage: "dev"` / `normal`）；审查者标「条件放行」列精确改点与验收命令（`agy` 给 `approve` + `[条件放行]`），开发按锚点修完跑绿、主代理核 `git diff` 零越界即直交（越界/动契约/实测败则取消转单次合并终审）。**设计审条件放行补丁不属直交**：本轮须给阻断态，补写并快速续审刷新 G4 指纹后才过审，见 [design.md#设计审查与建议通道](design.md#设计审查与建议通道)。
+- **代码审局部 P2 条件放行（单轮免再审）**：条件以 [review-bar.md#3-定级](review-bar.md#3-定级) 为准（仅适用 `stage: "dev"` / `normal`）；审查者标「条件放行」列精确改点与验收命令（`agy` 给 `approve` + `[条件放行]`，DSH 首行 `结论: [条件放行] approve`，标记口径见 [review-bar.md#3-定级](review-bar.md#3-定级)），开发按锚点修完跑绿、主代理核 `git diff` 零越界即直交（越界/动契约/实测败则取消转单次合并终审）。**设计审条件放行补丁不属直交**：本轮须给阻断态，补写并快速续审刷新 G4 指纹后才过审，见 [design.md#设计审查与建议通道](design.md#设计审查与建议通道)。
 - **`construction-notes.md` 核验边界（R3）**：`stage: "dev"` 仅用它核验施工期核销项落实，不当冻结验收基准或 `out-of-spec` 基准（见 [design.md#设计审查与建议通道](design.md#设计审查与建议通道)）。
 
 ## 3. 审查强度与深审探针
