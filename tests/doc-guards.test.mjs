@@ -6,7 +6,7 @@ import { PACKAGE_ROOT } from '../plugin/lib/shared.js'
 
 function collectMarkdownFiles(dir, out = []) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === '__pycache__' || entry.name === 'tests') continue
+    if (entry.name === 'node_modules' || entry.name === '__pycache__') continue
     const full = join(dir, entry.name)
     if (entry.isDirectory()) collectMarkdownFiles(full, out)
     else if (entry.isFile() && entry.name.endsWith('.md')) out.push(full)
@@ -94,7 +94,8 @@ test('all relative markdown links and #anchors in rules/ and skills/ resolve cle
   assert.deepEqual(broken, [], `Broken markdown links/anchors:\n${broken.join('\n')}`)
 })
 
-// Non-blocking size-budget warning aligned to the slimdown plan upper bounds.
+// Non-blocking size-budget warning aligned to the slimdown plan upper bounds
+// (core 87,500 + rules 10,700 + entry/secondary 32,800 + prompts 7,600 = 138,600 B).
 const DOC_WARN_THRESHOLDS_BYTES = {
   'skills/easydev/references/design.md': 20_200,
   'skills/easydev/references/review-bar.md': 15_300,
@@ -102,11 +103,11 @@ const DOC_WARN_THRESHOLDS_BYTES = {
   'skills/easydev/references/roles.md': 13_000,
   'skills/easydev/references/full.md': 11_800,
   'skills/easydev/references/engineering.md': 12_700,
-  'rules/base.md': 8_700,
-  'rules/profile-fullstack.md': 2_300,
-  'skills/easydev/SKILL.md': 6_500,
-  'skills/easydev/references/triage.md': 8_200,
-  'skills/easydev/references/review.md': 7_200,
+  'rules/base.md': 8_500,
+  'rules/profile-fullstack.md': 2_200,
+  'skills/easydev/SKILL.md': 6_400,
+  'skills/easydev/references/triage.md': 8_100,
+  'skills/easydev/references/review.md': 7_100,
   'skills/easydev/references/parallel.md': 4_800,
   'skills/easydev/references/workspace.md': 3_600,
   'skills/easydev/references/debug.md': 2_800,

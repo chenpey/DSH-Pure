@@ -22,7 +22,7 @@
 
 ## 账本与交接
 
-用 `scripts/ledger.py` 在 [任务目录](workspace.md#任务目录与恢复) 维 `ledger.json`（默认单行，`--verbose` 全量）。交接附账本与 `notes.md` 摘要（目标/验收/范围/授权、基线改动、阶段/模型深度/设计版、`d/2`/`r/2`/尝试余量、问题状态与下一步；交接真源 C1 与产物清单见 [workspace.md#任务目录与恢复](workspace.md#任务目录与恢复)）；子代理交接标 `角色` 附 [roles.md](roles.md)（`full` 审附 `review.md`）、验收/范围/授权/契约/基线/证据/未决项，并行片补写集，复审补上轮版、修复 diff 与问题号。
+用 `scripts/ledger.py` 在 [任务目录](workspace.md#任务目录与恢复) 维 `ledger.json`（默认单行，`--verbose` 全量）。交接附账本与 `notes.md` 摘要（目标/验收/范围/授权、基线改动、阶段/模型深度/设计版、`d/2`/`r/2`/尝试余量/规模、问题状态与下一步；交接真源 C1 与产物清单见 [workspace.md#任务目录与恢复](workspace.md#任务目录与恢复)）；子代理交接标 `角色` 附 [roles.md](roles.md)（`full` 审附 `review.md`）、验收/范围/授权/契约/基线/证据/未决项，并行片补写集，复审补上轮版、修复 diff 与问题号。
 
 - **精简重复输入（C3）**：设计稿、CHANGELOG、审查报告与交付报告互不复制大段；审查结果只留 verdict/findings/证据锚点，主代理不整段回灌。
 - **等待期并行只读准备（A5）**：`wait_agent` 等待期主代理仅做只读准备（校验文档锚点/字节预算/版本断言、备终验命令、起草交付骨架与 `notes.md`），不碰 `dev` 的 `writeSet`。

@@ -5468,7 +5468,7 @@ function makeDshRecoveryHarness(models = [{ provider: 'p', model: 'm' }]) {
   return { resolvers, subagents }
 }
 
-test('DSH provider_transient recovery: 521/523 settlements persist failureKind/retryAfterMs, deliver one notice, annotate list_agents and consume the shared 1/1 budget', async () => {
+test('DSH provider_transient recovery: 521/523 settlements persist failureKind/retryAfterMs, deliver one notice, annotate list_agents and consume the shared recovery counter', async () => {
   const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const { resolvers, subagents } = makeDshRecoveryHarness()
   const auditLog = createAuditLog({ now: () => 1_000_000 })
@@ -5575,7 +5575,7 @@ test('DSH provider_transient recovery: 521/523 settlements persist failureKind/r
   assert.equal(Object.hasOwn(rowOf('unrelated'), 'description'), false)
   assert.ok(await drainNotice(false), 'the empty_reply notice is still delivered')
 
-  // 5. Host-accepted recovery send_message consumes the shared 1/1 budget, audits trigger=recovery and clears the unread notice.
+  // 5. Host-accepted recovery send_message increments the shared recovery counter, audits trigger=recovery and clears the unread notice.
   const sendTarget = await settle('scout', { prompt: 'Send', name: 'scout-pt-send' }, { stopReason: 'error', errorCode: 'SERVER' })
   const sendRes = await middleware(
     { name: 'send_message', arguments: { agent: 'scout-pt-send', message: '继续' }, agent: parent },
@@ -5590,7 +5590,7 @@ test('DSH provider_transient recovery: 521/523 settlements persist failureKind/r
   assert.equal(await drainNotice(false), null, 'accepted recovery send_message clears the unread notice')
 })
 
-test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() only for provider_transient, refused/rejected sends keep the budget, exhaustion and shared budget cap at 1/1', async () => {
+test('DSH provider_transient recovery: bounded 5-30s backoff runs before next() only for provider_transient, refused/rejected sends keep the budget, exhaustion respects per-kind caps', async () => {
   const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
   const { resolvers, subagents } = makeDshRecoveryHarness()
   const auditLog = createAuditLog({ now: () => 1_000_000 })
@@ -8917,7 +8917,7 @@ test('C1 E2E: unlinked in_progress items project unlinkedInProgress, bucket befo
   await waitForSubagent(store, activeDsh.value.childId)
 })
 
-test('Step 2 G-Git: DSH dev cold-resume via onSubagentStart re-attaches dev pre-execute guard and denies git commit', async () => {
+test('Step 2 G-Git: DSH dev cold-resume via agent/created re-attaches dev pre-execute guard and denies git commit', async () => {
   const wsDir = mkdtempSync(join(tmpdir(), 'easydev-dsh-git-resume-'))
   try {
     const resolvers = new Map()
