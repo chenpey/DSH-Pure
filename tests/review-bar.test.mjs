@@ -98,9 +98,17 @@ test('review convergence bar enforces high-confidence (>=80) blocking, silent no
 })
 
 test('design-stage anti-bloat findings survive reporting, output mapping, and verdict selection', () => {
-  for (const file of ['review-bar.md', 'agy.md', 'engineering.md', 'full.md', 'design.md']) {
+  const bar = extractReviewBar(readFileSync(REVIEW_BAR_SOURCE, 'utf8'))
+  assert.ok(
+    bar.includes('设计阶段反膨胀例外') && bar.includes('category: "simplification"') && bar.includes('仅首轮'),
+    'review-bar.md must carry the authoritative design-stage anti-bloat definition',
+  )
+  for (const file of ['agy.md', 'engineering.md', 'full.md', 'design.md']) {
     const text = readFileSync(join(REFS, file), 'utf8')
-    assert.ok(text.includes('设计阶段反膨胀例外'), `${file} must carry the design-stage anti-bloat exception`)
+    assert.ok(
+      text.includes('设计阶段反膨胀例外') && /review-bar\.md#(?:2-阻断门槛|5-明确不报)/u.test(text),
+      `${file} must reference the design-stage anti-bloat exception with a valid link to review-bar.md`,
+    )
   }
   const prompt = readFileSync(join(PROMPTS_DIR, 'review-prompt.md'), 'utf8')
   assert.ok(prompt.includes('non-blocking `P3` findings permitted by the standard'))
