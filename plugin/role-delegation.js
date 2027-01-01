@@ -1631,9 +1631,10 @@ export function createRoleDelegation(ctx, internals = {}) {
     const slot = await reserveShardSlot(parentSessionId, maxActiveShards, incomingDevScope)
     if (slot.slotError) return slot
     // Recovery accounting only applies to a settled recoverable failure
-    // (`empty_reply` / `provider_transient` / `host_error`, sharing the 1/1
-    // `send_message` budget); the count is persisted by
-    // `recordDshEmptyReplyRecovery` once the host accepts.
+    // (`empty_reply` / `provider_transient` / `host_error`, sharing the
+    // persisted `emptyReplyRecoveries` counter with per-kind cap: 2 for
+    // `provider_transient`, 1 for `empty_reply`/`host_error`); the count is
+    // persisted by `recordDshEmptyReplyRecovery` once the host accepts.
     const recoveryTarget = target.status === 'failed'
       && RECOVERABLE_DSH_FAILURE_KINDS.includes(target.failureKind)
       ? {
@@ -1654,9 +1655,10 @@ export function createRoleDelegation(ctx, internals = {}) {
   /**
    * Persist one consumed recovery round after the host accepted `send_message`:
    * drop the unread `[easydev_recovery]` notice for that child, atomically bump
-   * `emptyReplyRecoveries` (the shared 1/1 budget of `empty_reply`,
-   * `provider_transient` and `host_error`), and audit the recovery dispatch. Never called when a
-   * reservation was refused or the host rejected the call.
+   * `emptyReplyRecoveries` (shared counter across `empty_reply`,
+   * `provider_transient` and `host_error` with per-kind caps 1/2/1), and audit
+   * the recovery dispatch. Never called when a reservation was refused or the
+   * host rejected the call.
    */
   const recordDshEmptyReplyRecovery = async ({ childId, parentSessionId, role, provider, model, nextCount }) => {
     dsh.clearPendingEmptyReplyNotice(childId)

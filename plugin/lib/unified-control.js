@@ -24,7 +24,7 @@
  * instead, installed by `createUnifiedControlContentMiddleware`.
  */
 import { makeToolError } from './delegation-boundary.js'
-import { MAX_DSH_EMPTY_REPLY_RECOVERIES } from './dsh-subagent-provider.js'
+import { maxRecoveriesForFailureKind } from './dsh-subagent-provider.js'
 import { loadRulePack, sanitizeJson } from '../guard/rules.js'
 import { isRecord } from './shared.js'
 
@@ -338,7 +338,8 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
       const meta = byName.get(row.name)
       if (!meta) return row
       annotated = true
-      const recovery = `recovery=${meta.recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}${meta.exhausted ? ', exhausted' : ''}`
+      const cap = typeof meta.recoveryCap === 'number' ? meta.recoveryCap : maxRecoveriesForFailureKind(meta.failureKind)
+      const recovery = `recovery=${meta.recoveryAttempts}/${cap}${meta.exhausted ? ', exhausted' : ''}`
       const suffix = meta.failureKind === 'host_error'
         ? `hostError=HOST_ERROR, ${recovery}`
         : (meta.failureKind === 'provider_transient'

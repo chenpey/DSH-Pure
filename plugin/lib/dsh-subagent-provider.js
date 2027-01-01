@@ -44,12 +44,18 @@ const WRITE_TOOLS = new Set(['write', 'edit'])
 
 // Empty reply / PI_AI_ERROR, model-service/gateway `provider_transient` and the
 // diagnostic-less `host_error` failures are the recoverable classes the control
-// plane offers a bounded recovery for: `MAX_DSH_EMPTY_REPLY_RECOVERIES` is the
-// number of follow-up `send_message` rounds a single `subagent-*` record may
-// consume, SHARED by all of them. The frozen list is the single membership set
-// used by the notice gate, the `list_agents` row filter and the recovery
-// reservation in `plugin/role-delegation.js`.
+// plane offers a bounded recovery for. All three share the single persisted
+// `emptyReplyRecoveries` counter on each `subagent-*` record, while the cap
+// depends on the current `failureKind`: `provider_transient` allows 2 rounds
+// (`MAX_DSH_PROVIDER_TRANSIENT_RECOVERIES`), whereas `empty_reply` and
+// `host_error` stay capped at 1 (`MAX_DSH_EMPTY_REPLY_RECOVERIES`).
 export const MAX_DSH_EMPTY_REPLY_RECOVERIES = 1
+export const MAX_DSH_PROVIDER_TRANSIENT_RECOVERIES = 2
+export function maxRecoveriesForFailureKind(failureKind) {
+  return failureKind === 'provider_transient'
+    ? MAX_DSH_PROVIDER_TRANSIENT_RECOVERIES
+    : MAX_DSH_EMPTY_REPLY_RECOVERIES
+}
 export const RECOVERABLE_DSH_FAILURE_KINDS = Object.freeze(['empty_reply', 'provider_transient', 'host_error'])
 const EMPTY_REPLY_ERROR_CODES = new Set(['PI_AI_ERROR', 'EMPTY_REPLY'])
 // Shared by the message -> errorCode derivation and the `failureKind`
@@ -234,8 +240,9 @@ function formatRecoveryNotice({ name, role, errorCode, recoveryAttempts, failure
     : (transient
       ? `DSH 子代理 ${name}（role=${role}）因模型服务/网关暂时故障（${label}，如 52x/超时）失败`
       : `DSH 子代理 ${name}（role=${role}）因模型空回复（${label}）失败`)
-  const budget = `${recoveryAttempts}/${MAX_DSH_EMPTY_REPLY_RECOVERIES}`
-  if (recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES) {
+  const cap = maxRecoveriesForFailureKind(failureKind)
+  const budget = `${recoveryAttempts}/${cap}`
+  if (recoveryAttempts >= cap) {
     // All failure kinds share the same stop guidance; only the target wording differs.
     const exhaustTarget = hostError
       ? `DSH 子代理 ${name}（role=${role}）以宿主无诊断错误结束（${label}）失败`
@@ -257,7 +264,10 @@ function formatRecoveryNotice({ name, role, errorCode, recoveryAttempts, failure
     return `[easydev_recovery] ${target}；恢复预算 ${budget}。先对同一子代理试 1 次 send_message(agent:"${name}", message:"上一轮因宿主报告出错但未提供可解析诊断中断，请基于已有上下文收敛输出并给出结论，勿重复已完成的检索。") 续做原任务；宿主拒绝续聊或续轮再失败则立即停续并按耗尽口径降级。`
   }
   if (transient) {
-    return `[easydev_recovery] ${target}，恢复预算 ${budget}。不要立即重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"上一轮因模型服务/网关暂时故障中断，请基于已有上下文继续完成原任务并输出结论，勿重复已完成的步骤。") 续做原任务（插件会在恢复 send_message 前自动短退避）；若宿主拒绝续聊或续轮再次失败，立即停止续轮并按耗尽口径降级。`
+    const transientTail = recoveryAttempts + 1 >= cap
+      ? '这是最后 1 次恢复机会，若宿主拒绝续聊或续轮再失败，立即停止续轮并按耗尽口径降级。'
+      : '若续轮仍因瞬时故障失败，还可再试 1 次；若宿主拒绝续聊或预算耗尽则按耗尽口径降级。'
+    return `[easydev_recovery] ${target}，恢复预算 ${budget}。不要立即重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"上一轮因模型服务/网关暂时故障中断，请基于已有上下文继续完成原任务并输出结论，勿重复已完成的步骤。") 续做原任务（插件会在恢复 send_message 前自动短退避）；${transientTail}`
   }
   return role === 'dev'
     ? `[easydev_recovery] ${target}；恢复预算 ${budget}。禁止重派新分片：对同一子代理执行 1 次 send_message(agent:"${name}", message:"仅汇总已完成改动、验证结果与未竟事项，禁止再修改文件或重跑全套命令。") 催收汇总；若宿主拒绝续聊或续轮再次空回复，立即停续并转主代理核对工作区与测试结果，后续 delegate_review(stage:"dev") 照常执行。`
@@ -1777,6 +1787,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       if (!RECOVERABLE_DSH_FAILURE_KINDS.includes(best.failureKind)) continue
       if (handlesMap.has(best.childId)) continue
       const recoveryAttempts = best.emptyReplyRecoveries ?? 0
+      const recoveryCap = maxRecoveriesForFailureKind(best.failureKind)
       rows.push({
         childId: best.childId,
         name: best.name,
@@ -1784,7 +1795,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         errorCode: best.errorCode ?? null,
         failureKind: best.failureKind,
         recoveryAttempts,
-        exhausted: recoveryAttempts >= MAX_DSH_EMPTY_REPLY_RECOVERIES,
+        recoveryCap,
+        exhausted: recoveryAttempts >= recoveryCap,
       })
     }
     return rows

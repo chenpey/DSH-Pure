@@ -43,7 +43,7 @@
 | 故障类型 | 触发与 `list_agents` 标注 | 恢复提示与退避 |
 | --- | --- | --- |
 | 空回复 / `PI_AI_ERROR`（`empty_reply`） | 末轮空回复或 `PI_AI_ERROR`；`emptyReply=<code>, recovery=<n>/1` | `dev` 催收「仅汇总已完成改动、验证与未竟事项，禁再改文件或重跑全套命令」；只读角色催收「基于已有上下文继续完成原任务并输出结论，勿重复只读检索」 |
-| 瞬时故障（`provider_transient`） | 52x/5xx/网关超时/`SERVER`/连接拒/伪装 HTTP 400 `[code=upstream_error]`；`providerError=<code>, recovery=<n>/1` | 均续做原任务（`dev` 不套用「仅汇总禁改文件」）；插件自动短退避 5–30s（默认 15s）。429/`QUOTA`/`RATE_LIMIT` 不在子代理侧自动重试，由熔断冷却（60s 或 `Retry-After` 1–300s）让 `provider: 'auto'` 避开 |
+| 瞬时故障（`provider_transient`） | 52x/5xx/网关超时/`SERVER`/连接拒/伪装 HTTP 400 `[code=upstream_error]`；`providerError=<code>, recovery=<n>/2` | 均续做原任务（`dev` 不套用「仅汇总禁改文件」）；插件自动短退避 5–30s（默认 15s）。429/`QUOTA`/`RATE_LIMIT` 不在子代理侧自动重试，由熔断冷却（60s 或 `Retry-After` 1–300s）让 `provider: 'auto'` 避开 |
 | 宿主无诊断错误（`host_error`） | 宿主报错且无可解析诊断；`hostError=HOST_ERROR, recovery=<n>/1` | 均续做原任务 |
 
   **预算耗尽或宿主拒绝续聊后严格按角色分档降级**（不压成「只读同口径」）：① `dev` **严禁重派新分片**，转主代理核对 `git diff` 与测试结果，后续独立审查照常；② `scout` 可主代理只读核对或至多新起 1 次分片；③ `design`/`review`/`designReview`/`standaloneReview` **至多再新起 1 次同角色独立分片**，仍失败按 `AGENTS.md` §1 暂停交用户（获授权自查标「自查（非独立）」）；④ `research` **至多再新起 1 次 `delegate_research`**，仍失败/无外网暂停报用户。
