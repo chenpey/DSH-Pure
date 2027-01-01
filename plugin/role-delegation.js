@@ -27,6 +27,7 @@ import {
   hashSpecFile,
   makeJsonToolResult,
   makeToolError,
+  normalizeTodoId,
   resolveDelegationScope,
   resolveRoleForArgs,
   resolveSpecRefTarget,
@@ -39,7 +40,7 @@ import { registerTodoFeed } from './lib/todo-feeds.js'
 import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider, RECOVERABLE_DSH_FAILURE_KINDS } from './lib/dsh-subagent-provider.js'
 import { parseDshDesignVerdict } from './lib/role-prompt.js'
-import { createTodoManager } from './lib/todo-manager.js'
+import { createTodoManager, TODO_ID_REQUIRED_ROLES } from './lib/todo-manager.js'
 import {
   auditWriteSetChanges,
   capturePreDevSnapshot,
@@ -1302,31 +1303,41 @@ export function createRoleDelegation(ctx, internals = {}) {
       return makeToolError('delegate_review 的 baseRef 必须是合法且安全的 git ref（不能以 "-" 开头或含非法字符）', 'INVALID_ARGS')
     }
 
-    // G1/G2/G3 dispatch gate and dev writeSet inheritance share ONE todo read:
-    // only an explicit non-empty `todoId` triggers it (quick/normal paths with no
-    // todoId do zero extra reads and checks); storage failures fail closed.
+    // Pure todoId shape validation stays ahead of any todo storage read.
+    const todoIdResolution = normalizeTodoId(args?.todoId)
+    if (!todoIdResolution.ok) {
+      recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: 'INVALID_ARGS', reasonClass: 'invalid_todo_id', runner: directRunner })
+      return makeToolError(todoIdResolution.reason, 'INVALID_ARGS')
+    }
+    const explicitTodoId = todoIdResolution.todoId
+    // B2/G1/G2/G3 dispatch gates and dev writeSet inheritance share ONE todo
+    // read: only an explicit todoId or a todoId-required role triggers it
+    // (other roles without todoId do zero reads); storage failures fail closed.
+    const needsTodoRead = explicitTodoId !== null || TODO_ID_REQUIRED_ROLES.has(effectiveRole)
     let effectiveArgs = args
-    const explicitTodoId = typeof args?.todoId === 'string' && args.todoId.trim().length > 0 ? args.todoId.trim() : null
     let todoRecord = null
-    if (explicitTodoId !== null) {
+    if (needsTodoRead) {
       try {
         todoRecord = (await getStore().getTodoList(parentSessionId)) ?? null
       } catch (error) {
+        recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: 'STORAGE_ERROR', runner: directRunner })
         return makeToolError(
           `读取任务清单失败：${error instanceof Error ? error.message : String(error)}`,
           'STORAGE_ERROR',
         )
       }
-      const todoItem = Array.isArray(todoRecord?.items)
-        ? todoRecord.items.find(item => item.id === explicitTodoId)
-        : null
-      if (
-        effectiveRole === 'dev'
-        && (args?.writeSet === undefined || args?.writeSet === null)
-        && Array.isArray(todoItem?.writeSet)
-        && todoItem.writeSet.length > 0
-      ) {
-        effectiveArgs = { ...args, writeSet: todoItem.writeSet }
+      if (explicitTodoId !== null) {
+        const todoItem = Array.isArray(todoRecord?.items)
+          ? todoRecord.items.find(item => item.id === explicitTodoId)
+          : null
+        if (
+          effectiveRole === 'dev'
+          && (args?.writeSet === undefined || args?.writeSet === null)
+          && Array.isArray(todoItem?.writeSet)
+          && todoItem.writeSet.length > 0
+        ) {
+          effectiveArgs = { ...args, writeSet: todoItem.writeSet }
+        }
       }
     }
 
@@ -1338,9 +1349,9 @@ export function createRoleDelegation(ctx, internals = {}) {
       }
     }
 
-    // G1/G2/G3 gate: strictly before snapshots, shard-slot reservation and any
-    // provider start. The already-read `todoRecord` is reused (single read).
-    if (explicitTodoId !== null) {
+    // B1/B2/G1/G2/G3 gate: strictly before snapshots, shard-slot reservation and
+    // any provider start. The already-read `todoRecord` is reused (single read).
+    if (needsTodoRead) {
       const gate = await todoManager.checkDispatchGates(parentSessionId, explicitTodoId, effectiveRole, { todoRecord })
       if (!gate.ok) {
         recordDispatchRejected({ sessionId: parentSessionId, role: effectiveRole, stage: reviewStage, code: gate.code || 'TODO_GATE_BLOCKED', runner: directRunner })

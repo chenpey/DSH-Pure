@@ -4714,9 +4714,10 @@ test('createUnifiedControlContentMiddleware injects [easydev_decision] decisionN
   assert.equal(dshOnlyDecision.content.some(part => part.text.includes('[easydev_decision]')), false)
 
   // 4. timedOut:true with no agyResults (mixed wait: active agy run + active DSH shard) never injects decisionNotice.
+  await delegation.handleTodo(parent, { op: 'add', title: '待办混合等待任务', status: 'pending' }) // t2
   const activeAgy = await delegation.dispatchRole(parent, 'design', { prompt: 'Design left active' })
   assert.equal(activeAgy.isError, false, JSON.stringify(activeAgy.error ?? {}))
-  const activeDsh = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev shard', name: 'dev-mix' })
+  const activeDsh = await delegation.dispatchRole(parent, 'dev', { prompt: 'Dev shard', name: 'dev-mix', todoId: 't2' })
   assert.equal(activeDsh.isError, false, JSON.stringify(activeDsh.error ?? {}))
   const timeoutExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
   const timeoutRes = await middleware(timeoutExec, async () => ({ isError: false, value: { timedOut: true } }))
@@ -5054,7 +5055,7 @@ test('DSH empty-reply recovery exhaustion: message-only match, 1/1 stop signal, 
   await delegation.handleTodo(parent, { op: 'init', items: [{ title: '待办提醒不应在 timedOut 时注入', status: 'pending' }] })
 
   // 1. First failure: errorCode is another provider code; only errorMessage reveals the empty reply.
-  const r = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard', name: 'dev-e', writeSet: ['src/e.js'] })
+  const r = await delegation.dispatchRole(parent, 'dev', { prompt: 'Shard', name: 'dev-e', writeSet: ['src/e.js'], todoId: 't1' })
   assert.equal(r.isError, false, JSON.stringify(r.error ?? {}))
   assert.equal(r.value.model, 'opencode-go/cand-primary')
   resolvers.get(r.value.childId)({ stopReason: 'error', errorCode: 'PROVIDER_ERROR', errorMessage: 'gateway returned empty reply' })
@@ -6812,14 +6813,15 @@ test('G3 E2E: real git repo dev bash escapes are audited on DSH first-turn, DSH 
     await harnessA.delegation.handleTodo(parent, {
       op: 'init',
       items: [
-        { title: 'dev shard', status: 'pending' }, // t1
-        { title: 'downstream', status: 'pending', dependsOn: ['t1'] }, // t2
+        { title: 'prereq', status: 'done' }, // t1
+        { title: 'dev shard', status: 'pending', dependsOn: ['t1'] }, // t2
+        { title: 'downstream', status: 'pending', dependsOn: ['t2'] }, // t3
       ],
     })
     const dispatched = await harnessA.delegation.dispatchRole(parent, 'dev', {
       prompt: 'Implement allowed files',
       writeSet: ['src/allowed'],
-      todoId: 't1',
+      todoId: 't2',
     })
     assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
     applyEscapes(repoA, 'first')
@@ -6839,28 +6841,28 @@ test('G3 E2E: real git repo dev bash escapes are audited on DSH first-turn, DSH 
     assert.ok(noticePart.text.includes('src/forbidden.js'))
 
     // Acceptance / review / downstream are all blocked until a decision resolves it.
-    const doneBlocked = await harnessA.delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+    const doneBlocked = await harnessA.delegation.handleTodo(parent, { op: 'update', id: 't2', status: 'done' })
     assert.equal(doneBlocked.isError, true)
     assert.equal(doneBlocked.error.info.code, 'WRITESET_VIOLATION')
-    const reviewBlocked = await harnessA.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't1' })
+    const reviewBlocked = await harnessA.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't2' })
     assert.equal(reviewBlocked.isError, true)
     assert.equal(reviewBlocked.error.info.code, 'WRITESET_VIOLATION')
-    const downstreamBlocked = await harnessA.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream', todoId: 't2' })
+    const downstreamBlocked = await harnessA.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream', todoId: 't3' })
     assert.equal(downstreamBlocked.isError, true)
     assert.equal(downstreamBlocked.error.info.code, 'WRITESET_VIOLATION')
 
     const resolved = await harnessA.delegation.handleTodo(parent, {
       op: 'update',
-      id: 't1',
+      id: 't2',
       status: 'done',
       decision: 'parent: 已回滚',
     })
     assert.equal(resolved.isError, false, JSON.stringify(resolved.error ?? {}))
-    const reviewOk = await harnessA.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review after rollback', todoId: 't1' })
+    const reviewOk = await harnessA.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review after rollback', todoId: 't2' })
     assert.equal(reviewOk.isError, false, JSON.stringify(reviewOk.error ?? {}))
     dshA.resolvers.get(reviewOk.value.childId)({ stopReason: 'completed' })
     await waitForSubagent(harnessA.store, reviewOk.value.childId)
-    const downstreamOk = await harnessA.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream after rollback', todoId: 't2' })
+    const downstreamOk = await harnessA.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream after rollback', todoId: 't3' })
     assert.equal(downstreamOk.isError, false, JSON.stringify(downstreamOk.error ?? {}))
     dshA.resolvers.get(downstreamOk.value.childId)({ stopReason: 'completed' })
     await waitForSubagent(harnessA.store, downstreamOk.value.childId)
@@ -6951,14 +6953,15 @@ test('G3 E2E: real git repo dev bash escapes are audited on DSH first-turn, DSH 
       await harness.delegation.handleTodo(parent, {
         op: 'init',
         items: [
-          { title: 'dev shard', status: 'pending' }, // t1
-          { title: 'downstream', status: 'pending', dependsOn: ['t1'] }, // t2
+          { title: 'prereq', status: 'done' }, // t1
+          { title: 'dev shard', status: 'pending', dependsOn: ['t1'] }, // t2
+          { title: 'downstream', status: 'pending', dependsOn: ['t2'] }, // t3
         ],
       })
       const dispatched = await harness.delegation.dispatchRole(parent, 'dev', {
         prompt: 'Implement allowed files',
         writeSet: ['src/allowed'],
-        todoId: 't1',
+        todoId: 't2',
       })
       assert.equal(dispatched.isError, false, JSON.stringify(dispatched.error ?? {}))
       const childId = dispatched.value.childId
@@ -6980,13 +6983,13 @@ test('G3 E2E: real git repo dev bash escapes are audited on DSH first-turn, DSH 
       const record = await waitForSubagent(harness.store, childId, rec => rec?.status === 'completed')
       assertViolation(record.writeSetViolation, `DSH double settlement (${order})`)
 
-      const doneBlocked = await harness.delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+      const doneBlocked = await harness.delegation.handleTodo(parent, { op: 'update', id: 't2', status: 'done' })
       assert.equal(doneBlocked.isError, true, order)
       assert.equal(doneBlocked.error.info.code, 'WRITESET_VIOLATION', order)
-      const reviewBlocked = await harness.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't1' })
+      const reviewBlocked = await harness.delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review diff', todoId: 't2' })
       assert.equal(reviewBlocked.isError, true, order)
       assert.equal(reviewBlocked.error.info.code, 'WRITESET_VIOLATION', order)
-      const downstreamBlocked = await harness.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream', todoId: 't2' })
+      const downstreamBlocked = await harness.delegation.dispatchRole(parent, 'scout', { prompt: 'downstream', todoId: 't3' })
       assert.equal(downstreamBlocked.isError, true, order)
       assert.equal(downstreamBlocked.error.info.code, 'WRITESET_VIOLATION', order)
     } finally {
@@ -8121,7 +8124,7 @@ test('分片结算落库即自动完成白名单 todo（DSH activation.result / 
       { title: 'DSH activation.result 结算', status: 'pending' }, // t1
       { title: 'DSH subagent/end 结算', status: 'pending' }, // t2
       { title: 'agy design 结算', status: 'pending' }, // t3
-      { title: 'review 保持待验收', status: 'pending' }, // t4
+      { title: 'review 保持待验收', status: 'pending', dependsOn: ['t1', 't2'] }, // t4
     ],
   })
   const itemOf = async id => (await delegation.getTodoSnapshot(parent.id)).items.find(i => i.id === id)
@@ -8548,12 +8551,18 @@ test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、�
 
   // Session A: a completed review run leaves t1 in_progress + awaiting_review.
   const parent = makeDelegationAgent('sess-turn-gate', wsDir)
-  await delegation.handleTodo(parent, { op: 'init', items: [{ title: '待验收项', status: 'pending' }] })
-  const review = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: '审查变更', todoId: 't1' })
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [
+      { title: '前置完成项', status: 'done' }, // t1
+      { title: '待验收项', status: 'pending', dependsOn: ['t1'] }, // t2
+    ],
+  })
+  const review = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: '审查变更', todoId: 't2' })
   assert.equal(review.isError, false, JSON.stringify(review.error ?? {}))
   dsh.resolvers.get(review.value.childId)({ stopReason: 'completed' })
   await waitForSubagent(store, review.value.childId, rec => rec?.status === 'completed')
-  const awaiting = (await delegation.getTodoSnapshot(parent.id)).items.find(item => item.id === 't1')
+  const awaiting = (await delegation.getTodoSnapshot(parent.id)).items.find(item => item.id === 't2')
   assert.equal(awaiting.status, 'in_progress')
   assert.equal(awaiting.displayState, 'awaiting_review')
 
@@ -8561,7 +8570,7 @@ test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、�
   const agent = { session: { id: parent.id }, inject: message => { sent.push(message); return true } }
   const signal = new AbortController().signal
   const first = await turnStopping[0]({ agent, turn: 1, signal })
-  assert.deepEqual(first, { injected: true, reason: 'injected', pendingIds: ['t1'] })
+  assert.deepEqual(first, { injected: true, reason: 'injected', pendingIds: ['t2'] })
   assert.equal(sent.length, 1)
   const message = sent[0]
   assert.equal(typeof message.id, 'string')
@@ -8570,11 +8579,11 @@ test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、�
   assert.equal(message.content.length, 1)
   assert.equal(message.content[0].type, 'text')
   assert.equal(message.source.kind, 'easydev-todo-gate')
-  assert.match(message.content[0].text, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t1）\n/u)
+  assert.match(message.content[0].text, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t2）\n/u)
   assert.ok(message.content[0].text.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
   assert.ok(message.content[0].text.includes('每轮最多 1 次'))
-  // The existing sync reminder line rides along (t1 is still awaiting review).
-  assert.ok(message.content[0].text.includes('[easydev_todo] 尚有 1/1 项未关闭（待验收：t1）'))
+  // The existing sync reminder line rides along (t2 is still awaiting review).
+  assert.ok(message.content[0].text.includes('[easydev_todo] 尚有 1/2 项未关闭（待验收：t2）'))
 
   // Same turn: anti-loop dedup keeps the inject count at 1.
   const second = await turnStopping[0]({ agent, turn: 1, signal })
@@ -8592,7 +8601,7 @@ test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、�
   const gateEvents = auditLog.recent({ sessionId: parent.id, kind: 'todo_gate' })
   assert.deepEqual(gateEvents.map(event => event.reason), ['injected', 'already_nudged', 'injected'])
   assert.equal(gateEvents[0].injected, true)
-  assert.deepEqual(gateEvents[0].pendingIds, ['t1'])
+  assert.deepEqual(gateEvents[0].pendingIds, ['t2'])
   assert.equal(gateEvents[0].turn, 1)
   assert.equal(gateEvents[1].injected, false)
   assert.equal(gateEvents[2].injected, true)
@@ -8647,4 +8656,123 @@ test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、�
   assert.deepEqual(otherResult, { injected: false, reason: 'no_pending' })
   assert.equal(otherSent.length, 0)
   assert.equal(auditLog.recent({ sessionId: other.id, kind: 'todo_gate' }).length, 0, 'regular no-pending turns stay out of the audit ring')
+})
+
+test('C1 E2E: unlinked in_progress items project unlinkedInProgress, bucket before stale, and surface immediately in wait_agent DSH/agy payloads', async t => {
+  const { createUnifiedControlMiddleware, createUnifiedControlContentMiddleware } = await import('../plugin/lib/unified-control.js')
+  const wsDir = mkdtempSync(join(tmpdir(), 'easydev-c1-unlinked-'))
+  t.after(() => rmSync(wsDir, { recursive: true, force: true }))
+  let clock = 1_000_000
+  const dsh = makeDeferredSubagents()
+  const agy = makeAgyCollector()
+  const { delegation, store } = makeHarness({
+    subagents: dsh.subagents,
+    agyClientFactory: agy.agyClientFactory,
+    now: () => clock,
+    config: normalizeEasyDevConfig({
+      roles: {
+        dev: { provider: 'p', model: 'm' },
+        standaloneReview: { provider: 'agy', model: 'des-high', reasoningEffort: 'inherit', totalTimeoutSec: 300 },
+      },
+    }),
+  })
+  t.after(() => delegation.abortAgyRuns())
+  const middleware = createUnifiedControlMiddleware({ delegation })
+  const contentMiddleware = createUnifiedControlContentMiddleware({ delegation })
+  const parent = makeDelegationAgent('sess-c1-unlinked', wsDir)
+
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [
+      { title: 'unlinked, no run (stale too)', status: 'in_progress' }, // t1
+      { title: 'only aborted run', status: 'in_progress' }, // t2
+      { title: 'active shard', status: 'in_progress' }, // t3
+      { title: 'completed review run', status: 'in_progress' }, // t4
+      { title: 'only canceled run (stale)', status: 'in_progress' }, // t5
+      { title: 'pending item', status: 'pending' }, // t6
+      { title: 'done item', status: 'done' }, // t7
+    ],
+  })
+
+  // t2: only an aborted run (filtered by buildRunsByTodoId -> runs.length 0).
+  await store.reserveAgyRun({ runId: 'agy-c1-aborted', parentSessionId: parent.id, role: 'design', model: 'm', todoId: 't2', createdAt: clock })
+  await store.updateAgyRun('agy-c1-aborted', { status: 'aborted', endedAt: clock })
+  // t5: only a canceled run (runs.length 1 -> not unlinked, stale once clock advances).
+  await store.reserveAgyRun({ runId: 'agy-c1-canceled', parentSessionId: parent.id, role: 'dev', model: 'm', todoId: 't5', createdAt: clock })
+  await store.updateAgyRun('agy-c1-canceled', { status: 'canceled', endedAt: clock })
+
+  // Advance clock past the stale threshold. t1 and t5 keep their old updatedAt;
+  // t2/t3/t4/t6 stay fresh so only t1/t5 are stale.
+  clock += 11 * 60 * 1000
+  const refreshed = await delegation.handleTodo(parent, {
+    op: 'update',
+    updates: [
+      { id: 't2', note: 'fresh' },
+      { id: 't3', note: 'fresh' },
+      { id: 't4', note: 'fresh' },
+      { id: 't6', note: 'fresh' },
+    ],
+  })
+  assert.equal(refreshed.isError, false, JSON.stringify(refreshed.error ?? {}))
+
+  // t3: a real active DSH shard bound to the item.
+  const activeDsh = await delegation.dispatchRole(parent, 'dev', { prompt: 'active shard', todoId: 't3' })
+  assert.equal(activeDsh.isError, false, JSON.stringify(activeDsh.error ?? {}))
+  // t4: a real completed agy standalone review run -> awaiting_review.
+  const agyReview = await delegation.dispatchRole(parent, 'review', { stage: 'standalone', prompt: 'review t4', todoId: 't4' })
+  assert.equal(agyReview.isError, false, JSON.stringify(agyReview.error ?? {}))
+  agy.clients[0].finish('review completed')
+  await waitUntil(async () => (await store.getAgyRun(agyReview.value.runId))?.status === 'completed', 'agy review run settled')
+  // keep t4 fresh after dispatch (item updatedAt is only touched by explicit updates)
+  await delegation.handleTodo(parent, { op: 'update', id: 't4', note: 'fresh-after-dispatch' })
+
+  // Snapshot projection matrix.
+  const snap = await delegation.getTodoSnapshot(parent.id)
+  const itemOf = id => snap.items.find(i => i.id === id)
+  assert.equal(itemOf('t1').status, 'in_progress')
+  assert.equal(itemOf('t1').unlinkedInProgress, true, 'no run at all must project unlinkedInProgress')
+  assert.equal(itemOf('t1').stale, true, 't1 is stale too, but the reminder bucket priority must not duplicate it')
+  assert.equal(itemOf('t2').unlinkedInProgress, true, 'only-aborted runs count as unlinked')
+  assert.equal(itemOf('t2').stale, false)
+  assert.equal(itemOf('t3').unlinkedInProgress, false, 'active shard must not project unlinkedInProgress')
+  assert.equal(itemOf('t3').activeRunCount, 1)
+  assert.equal(itemOf('t4').unlinkedInProgress, false, 'completed run must not project unlinkedInProgress')
+  assert.equal(itemOf('t4').displayState, 'awaiting_review')
+  assert.equal(itemOf('t5').unlinkedInProgress, false, 'canceled run is still a bound run')
+  assert.equal(itemOf('t5').stale, true)
+  assert.equal(itemOf('t6').unlinkedInProgress, false)
+  assert.equal(itemOf('t7').unlinkedInProgress, false)
+
+  // Reminder buckets: awaiting_review -> unlinkedInProgress -> stale -> otherOpen, no duplication.
+  const expected = '[easydev_todo] 尚有 6/7 项未关闭（待验收：t4；进行中无分片：t1, t2；可能未同步：t5；未完成：t3, t6）。验收通过或状态变化后请及时调用 easydev_todo(op:"update") 同步，交付前清零已完成项。'
+  assert.equal(await delegation.getTodoSyncReminder(parent.id), expected)
+
+  // DSH wait_agent post-execute payload surfaces the new bucket immediately.
+  const dshExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const dshDoneResult = { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'shard completed' }] }
+  const dshDecision = await contentMiddleware(dshExec, dshDoneResult, async () => ({ kind: 'accept' }))
+  assert.equal(dshDecision.kind, 'accept')
+  const reminderPart = dshDecision.content.find(part => typeof part.text === 'string' && part.text.includes('[easydev_todo]'))
+  assert.ok(reminderPart, 'DSH wait_agent must deliver the todo reminder')
+  assert.ok(reminderPart.text.includes('进行中无分片：t1, t2'))
+  assert.ok(reminderPart.text.includes('待验收：t4；进行中无分片：t1, t2；可能未同步：t5；未完成：t3, t6'))
+  assert.equal(reminderPart.text.includes('进行中无分片：t3'), false, 'active shard must never be reported as unlinked')
+  assert.equal(reminderPart.text.includes('进行中无分片：t7'), false, 'done item must never be reported as unlinked')
+
+  // agy wait_agent payload carries the same todoReminder.
+  const agyExec = { name: 'wait_agent', arguments: { timeout_ms: 10_000 }, agent: parent }
+  const agyRes = await middleware(agyExec, async () => ({ isError: false, value: { timedOut: true } }))
+  assert.equal(agyRes.isError, false, JSON.stringify(agyRes.error ?? {}))
+  assertHostControlValue('wait_agent', agyRes.value)
+  const agyDecision = await contentMiddleware(agyExec, agyRes, async () => ({ kind: 'accept' }))
+  assert.equal(agyDecision.kind, 'accept')
+  const agyPayload = JSON.parse(agyDecision.content[0].text)
+  assert.equal(typeof agyPayload.todoReminder, 'string')
+  assert.ok(agyPayload.todoReminder.includes('进行中无分片：t1, t2'))
+  assert.ok(agyPayload.todoReminder.includes('可能未同步：t5'))
+  assert.equal(agyPayload.todoReminder.includes('进行中无分片：t3'), false)
+
+  // Settle the active shard so no pending activation lingers past the test.
+  dsh.resolvers.get(activeDsh.value.childId)({ stopReason: 'completed' })
+  await waitForSubagent(store, activeDsh.value.childId)
 })

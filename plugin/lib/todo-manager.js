@@ -36,6 +36,8 @@ export const MAX_DECISION_SUMMARY_CHARS = 500
 export const DEFAULT_STALE_THRESHOLD_MS = 10 * 60 * 1000
 /** Roles whose normal settlement may auto-complete the bound todo item; `review` is never auto-done. */
 export const AUTO_DONE_RUN_ROLES = Object.freeze(['scout', 'research', 'design', 'dev'])
+/** Roles that must bind an existing todoId whenever the session list has open items. */
+export const TODO_ID_REQUIRED_ROLES = Object.freeze(new Set(['dev', 'review']))
 
 const FAILED_RUN_STATUSES = new Set(['failed', 'timed_out', 'interrupted'])
 const ACTIVE_RUN_STATUSES = new Set(['running', 'starting'])
@@ -1072,6 +1074,9 @@ export function createTodoManager({
       const stale = item.status === 'in_progress'
         && activeRunCount === 0
         && (nowMs - refTime) >= staleThresholdMs
+      const unlinkedInProgress = item.status === 'in_progress'
+        && activeRunCount === 0
+        && runs.length === 0
       const hasWriteSetViolation = getUnresolvedWriteSetViolationRuns(item, runs).length > 0
       return {
         id: item.id,
@@ -1090,6 +1095,7 @@ export function createTodoManager({
         latestRunStatus,
         unresolvedDecisionCount,
         stale,
+        unlinkedInProgress,
         runs,
       }
     })
@@ -1215,6 +1221,7 @@ export function createTodoManager({
     const awaitingReview = []
     const writeSetViolations = []
     const shardFailed = []
+    const unlinkedInProgress = []
     const staleItems = []
     const otherOpen = []
     for (const item of open) {
@@ -1222,6 +1229,7 @@ export function createTodoManager({
       else if (item.hasWriteSetViolation) writeSetViolations.push(item.id)
       else if (item.displayState === 'awaiting_review') awaitingReview.push(item.id)
       else if (item.displayState === 'shard_failed') shardFailed.push(item.id)
+      else if (item.unlinkedInProgress) unlinkedInProgress.push(item.id)
       else if (item.stale) staleItems.push(item.id)
       else otherOpen.push(item.id)
     }
@@ -1230,23 +1238,26 @@ export function createTodoManager({
     if (awaitingReview.length > 0) parts.push(`待验收：${awaitingReview.join(', ')}`)
     if (writeSetViolations.length > 0) parts.push(`写集越界：${writeSetViolations.join(', ')}`)
     if (shardFailed.length > 0) parts.push(`分片失败：${shardFailed.join(', ')}`)
+    if (unlinkedInProgress.length > 0) parts.push(`进行中无分片：${unlinkedInProgress.join(', ')}`)
     if (staleItems.length > 0) parts.push(`可能未同步：${staleItems.join(', ')}`)
     if (otherOpen.length > 0) parts.push(`未完成：${otherOpen.join(', ')}`)
     return `[easydev_todo] 尚有 ${open.length}/${snap.items.length} 项未关闭（${parts.join('；')}）。验收通过或状态变化后请及时调用 easydev_todo(op:"update") 同步，交付前清零已完成项。`
   }
 
   /**
-   * Dispatch-time gate (G1/G2/G3) for any `delegate_*` call with an explicit
-   * `todoId`. Reads the session todo list at most once (a pre-read record can
-   * be reused via `options.todoRecord` to merge with dev writeSet inheritance)
-   * and validates `dependsOn` plus the item's own unresolved decisions /
-   * unverified writeSet violations.
+   * Dispatch-time gate (B1/B2/G1/G2/G3) for any `delegate_*` call. Requires an
+   * existing todoId for `dev`/`review` while open items remain, rejects unknown
+   * ids for those roles, requires non-empty `dependsOn` for review(stage:"dev"),
+   * and validates upstream/own unresolved decisions and writeSet violations.
+   * Reads the session todo list at most once (a pre-read record can be reused
+   * via `options.todoRecord` to merge with dev writeSet inheritance).
    * Returns `{ ok: true }` or `{ ok: false, code, reason }`.
    */
   const checkDispatchGates = async (sessionId, todoId, role, options = {}) => {
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return { ok: true }
-    if (typeof todoId !== 'string' || todoId.trim() === '') return { ok: true }
-    const targetId = todoId.trim()
+    const targetId = typeof todoId === 'string' && todoId !== '' ? todoId : null
+    const requiresTodoId = TODO_ID_REQUIRED_ROLES.has(role)
+    if (targetId === null && !requiresTodoId) return { ok: true }
     const store = getStore()
     let todoRecord = options?.todoRecord
     if (todoRecord === undefined) {
@@ -1262,9 +1273,36 @@ export function createTodoManager({
     }
     const items = Array.isArray(todoRecord?.items) ? todoRecord.items : []
     if (items.length === 0) return { ok: true }
+    if (targetId === null) {
+      const open = items.filter(item => NON_TERMINAL_TODO_STATUSES.has(item.status))
+      if (open.length === 0) return { ok: true }
+      const roleLabel = role === 'review' ? 'delegate_review(stage:"dev")' : 'delegate_dev'
+      const openSample = open.slice(0, 5).map(item => item.id).join(', ')
+      return {
+        ok: false,
+        code: 'TODO_ID_REQUIRED',
+        reason: `当前会话任务清单仍有未完成项，派发 ${roleLabel} 时必须显式传入 todoId；请先调用 easydev_todo(op:"get") 查看未关闭项 ID（如 ${openSample}），或用 easydev_todo(op:"add") 新增对应项后重传 todoId。`,
+      }
+    }
     const itemsById = new Map(items.map(item => [item.id, item]))
     const item = itemsById.get(targetId)
-    if (!item) return { ok: true }
+    if (!item) {
+      if (!requiresTodoId) return { ok: true }
+      const roleLabel = role === 'review' ? 'delegate_review(stage:"dev")' : 'delegate_dev'
+      return {
+        ok: false,
+        code: 'TODO_ITEM_NOT_FOUND',
+        reason: `未找到任务 todoId "${targetId}"：派发 ${roleLabel} 传入的 todoId 必须属于当前会话任务清单；请先调用 easydev_todo(op:"get") 核对有效 ID，或用 easydev_todo(op:"add") 新增对应项后再派发。`,
+      }
+    }
+    const deps = Array.isArray(item.dependsOn) ? item.dependsOn : []
+    if (role === 'review' && deps.length === 0) {
+      return {
+        ok: false,
+        code: 'REVIEW_DEPENDS_ON_REQUIRED',
+        reason: `任务 ${targetId} 未声明前置依赖（dependsOn），不能直接派发 delegate_review(stage:"dev")；请先调用 easydev_todo(op:"update", id:"${targetId}", dependsOn:["<前置开发项ID>"]) 声明其上游开发/收尾项后再派发。`,
+      }
+    }
 
     let runsByTodoId
     try {
@@ -1277,7 +1315,6 @@ export function createTodoManager({
       }
     }
 
-    const deps = Array.isArray(item.dependsOn) ? item.dependsOn : []
     const unsatisfied = []
     for (const depId of deps) {
       const dep = itemsById.get(depId)

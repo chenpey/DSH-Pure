@@ -556,7 +556,11 @@ export function buildDelegationTools(delegation) {
       },
       todoId: {
         type: 'string',
-        description: 'Optional easydev_todo item id (e.g. "t1") to link this run.',
+        description: role === 'dev'
+          ? 'easydev_todo id (e.g. "t1"); required when open todos exist.'
+          : role === 'review'
+            ? 'easydev_todo id; stage:"dev" requires todoId (open) & dependsOn.'
+            : 'Optional easydev_todo item id (e.g. "t1") to link this run.',
       },
     }
     if (role === 'design' || role === 'review') {
@@ -707,7 +711,7 @@ export function buildDelegationTools(delegation) {
 
   definitions.push({
     name: 'easydev_todo',
-    description: 'Session-scoped todo list: init for >=3-step tasks, update incrementally, get after compaction. Pass todoId to delegate_*; separate ids for parallel shards. Mark done only after verification or review passes; ALWAYS batch-update remaining completed items via op:"update" before reporting completion.',
+    description: 'Session todo list (init >=3 steps, update, get). 1 item = 1 settleable unit; stage:"dev" review MUST set dependsOn; dev & stage:"dev" review require todoId when open. Mark done only after verification or review passes; ALWAYS batch-update items via op:"update" before reporting completion.',
     parameters: {
       type: 'object',
       required: ['op'],

@@ -10,6 +10,7 @@ import { OWN_TOOLS } from '../plugin/policy.js'
 import { createRoleDelegation, ROLE_TOOL_ALLOWLISTS } from '../plugin/role-delegation.js'
 import { createSettingsRpcHandler } from '../plugin/settings-rpc.js'
 import { createStateStore, SEVEN_DAYS_MS, TODO_GC_GRACE_MS } from '../plugin/state-store.js'
+import { createAuditLog } from '../plugin/lib/audit-log.js'
 import { registerTodoFeed } from '../plugin/lib/todo-feeds.js'
 import { TODO_DEPENDS_ON_MAX_ITEMS } from '../plugin/lib/delegation-boundary.js'
 import {
@@ -69,6 +70,7 @@ function makeHarness({
   config = DEFAULT_CONFIG,
   agyClientFactory,
   maxActiveShards,
+  auditLog,
 } = {}) {
   const services = new Map()
   const ctx = {
@@ -91,6 +93,7 @@ function makeHarness({
     now,
     ...(agyClientFactory ? { agyClientFactory } : {}),
     ...(maxActiveShards !== undefined ? { maxActiveShards } : {}),
+    ...(auditLog ? { auditLog } : {}),
   })
   return { ctx, store, svc, delegation, storage }
 }
@@ -688,6 +691,7 @@ test('P3: easydev_todo writeSet/dependsOn CRUD, validation, and read-only parall
       roles: {
         dev: { provider: 'p', model: 'm' },
         review: { provider: 'p', model: 'm' },
+        standaloneReview: { provider: 'p', model: 'm' },
       },
       workflow: { maxActiveShards: 3 },
     }),
@@ -715,9 +719,9 @@ test('P3: easydev_todo writeSet/dependsOn CRUD, validation, and read-only parall
   assert.equal(hint1.maxActiveShards, 3)
   assert.equal(hint1.remainingSlots, 3)
 
-  // 2. Active review shard (non-dev role) reduces remainingSlots and caps readyBatch.
-  const rev1 = await delegation.dispatchRole(agent, 'review', { stage: 'dev', prompt: 'Review 1' })
-  const rev2 = await delegation.dispatchRole(agent, 'review', { stage: 'dev', prompt: 'Review 2' })
+  // 2. Active standalone review shard (non-dev role) reduces remainingSlots and caps readyBatch.
+  const rev1 = await delegation.dispatchRole(agent, 'review', { stage: 'standalone', prompt: 'Review 1' })
+  const rev2 = await delegation.dispatchRole(agent, 'review', { stage: 'standalone', prompt: 'Review 2' })
   assert.equal(rev1.isError, false)
   assert.equal(rev2.isError, false)
   const getWithReviews = await delegation.handleTodo(agent, { op: 'get' })
@@ -1972,4 +1976,315 @@ test('autoCompleteSettled re-checks candidates under the todo lock so a shard di
   assert.equal(controlSnap.items[0].status, 'done')
   assert.equal(controlSnap.items[0].displayState, 'done')
   assert.equal((await control.store.getTodoList(controlAgent.id)).version, controlBefore + 1)
+})
+
+// --- B1: review(stage:"dev") dependsOn gate & unknown todoId fail-closed ---
+
+test('B1 E2E: review(stage:"dev") requires non-empty dependsOn, dev/review unknown todoId fail closed, and other roles/stages stay exempt', async () => {
+  const resolvers = new Map()
+  const subagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const config = normalizeEasyDevConfig({
+    roles: {
+      dev: { provider: 'p', model: 'm' },
+      review: { provider: 'p', model: 'm' },
+      designReview: { provider: 'p', model: 'm' },
+      standaloneReview: { provider: 'p', model: 'm' },
+    },
+  })
+  const { delegation, store } = makeHarness({ subagents, config })
+  const settle = async res => {
+    resolvers.get(res.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(store, res.value.childId)
+  }
+  const parent = makeAgent('sess-b1-main')
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: [
+      { title: 'dev work', status: 'pending' }, // t1
+      { title: 'review work', status: 'pending' }, // t2
+    ],
+  })
+
+  // 1. review(stage:"dev") on an item without dependsOn -> REVIEW_DEPENDS_ON_REQUIRED with update guidance.
+  const noDeps = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review t2', todoId: 't2' })
+  assert.equal(noDeps.isError, true)
+  assert.equal(noDeps.error.info.code, 'REVIEW_DEPENDS_ON_REQUIRED')
+  assert.match(noDeps.error.message, /任务 t2 未声明前置依赖（dependsOn）/u)
+  assert.match(noDeps.error.message, /easydev_todo\(op:"update", id:"t2", dependsOn:\[/u)
+  assert.equal((await store.listSubagentsByParent(parent.id)).length, 0, 'blocked review must not create a run record')
+  assert.equal((await store.getTodoList(parent.id)).items.find(i => i.id === 't2').status, 'pending', 'blocked review must not mutate todo status')
+
+  // 2. stage:"design"/"standalone" are not subject to the B1 dependsOn gate.
+  const designReview = await delegation.dispatchRole(parent, 'review', { stage: 'design', prompt: 'design review t2', todoId: 't2' })
+  assert.equal(designReview.isError, false, JSON.stringify(designReview.error ?? {}))
+  await settle(designReview)
+  const standaloneReview = await delegation.dispatchRole(parent, 'review', { stage: 'standalone', prompt: 'standalone review t2', todoId: 't2' })
+  assert.equal(standaloneReview.isError, false, JSON.stringify(standaloneReview.error ?? {}))
+  await settle(standaloneReview)
+
+  // 3. dependsOn declared but unsatisfied -> DEPENDENCY_NOT_SATISFIED; t1 done -> passes.
+  await delegation.handleTodo(parent, { op: 'update', id: 't2', dependsOn: ['t1'] })
+  const unsatisfied = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review t2', todoId: 't2' })
+  assert.equal(unsatisfied.isError, true)
+  assert.equal(unsatisfied.error.info.code, 'DEPENDENCY_NOT_SATISFIED')
+  await delegation.handleTodo(parent, { op: 'update', id: 't1', status: 'done' })
+  const reviewOk = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review t2', todoId: 't2' })
+  assert.equal(reviewOk.isError, false, JSON.stringify(reviewOk.error ?? {}))
+  await settle(reviewOk)
+
+  // 4. No todo list: review(stage:"dev") passes with or without todoId.
+  const noListParent = makeAgent('sess-b1-nolist')
+  const noListNoId = await delegation.dispatchRole(noListParent, 'review', { stage: 'dev', prompt: 'no list review' })
+  assert.equal(noListNoId.isError, false, JSON.stringify(noListNoId.error ?? {}))
+  await settle(noListNoId)
+  const noListWithId = await delegation.dispatchRole(noListParent, 'review', { stage: 'dev', prompt: 'no list unknown id', todoId: 't99' })
+  assert.equal(noListWithId.isError, false, JSON.stringify(noListWithId.error ?? {}))
+  await settle(noListWithId)
+
+  // 5. Existing list: dev/review(stage:"dev") unknown todoId fail closed; the other roles/stages stay allowed.
+  const devUnknown = await delegation.dispatchRole(parent, 'dev', { prompt: 'dev unknown', todoId: 't99' })
+  assert.equal(devUnknown.isError, true)
+  assert.equal(devUnknown.error.info.code, 'TODO_ITEM_NOT_FOUND')
+  assert.match(devUnknown.error.message, /未找到任务 todoId "t99"/u)
+  const reviewUnknown = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review unknown', todoId: 't99' })
+  assert.equal(reviewUnknown.isError, true)
+  assert.equal(reviewUnknown.error.info.code, 'TODO_ITEM_NOT_FOUND')
+  for (const [role, args] of [
+    ['scout', { prompt: 'scout unknown', todoId: 't99' }],
+    ['design', { prompt: 'design unknown', todoId: 't99' }],
+    ['research', { prompt: 'research unknown', todoId: 't99' }],
+    ['review', { stage: 'design', prompt: 'design review unknown', todoId: 't99' }],
+    ['review', { stage: 'standalone', prompt: 'standalone review unknown', todoId: 't99' }],
+  ]) {
+    const res = await delegation.dispatchRole(parent, role, args)
+    assert.equal(res.isError, false, `${role} unknown todoId must stay allowed: ${JSON.stringify(res.error ?? {})}`)
+    await settle(res)
+  }
+
+  // 6. maxActiveShards=1 full slot: B1 and unknown-todoId gates win over CONCURRENCY_LIMIT_REACHED with zero side effects.
+  const fullResolvers = new Map()
+  const fullSubagents = {
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { fullResolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  }
+  const full = makeHarness({ subagents: fullSubagents, maxActiveShards: 1, config })
+  const fullParent = makeAgent('sess-b1-full')
+  await full.delegation.handleTodo(fullParent, { op: 'init', items: [{ title: 'open item', status: 'pending' }] })
+  const hold = await full.delegation.dispatchRole(fullParent, 'scout', { prompt: 'hold slot' })
+  assert.equal(hold.isError, false, JSON.stringify(hold.error ?? {}))
+  const todoBefore = await full.store.getTodoList(fullParent.id)
+  const b1AtCap = await full.delegation.dispatchRole(fullParent, 'review', { stage: 'dev', prompt: 'review at cap', todoId: 't1' })
+  assert.equal(b1AtCap.isError, true)
+  assert.equal(b1AtCap.error.info.code, 'REVIEW_DEPENDS_ON_REQUIRED', 'B1 must win over CONCURRENCY_LIMIT_REACHED')
+  const unknownAtCap = await full.delegation.dispatchRole(fullParent, 'dev', { prompt: 'dev unknown at cap', todoId: 't99' })
+  assert.equal(unknownAtCap.isError, true)
+  assert.equal(unknownAtCap.error.info.code, 'TODO_ITEM_NOT_FOUND', 'unknown todoId must win over CONCURRENCY_LIMIT_REACHED')
+  assert.equal((await full.store.listSubagentsByParent(fullParent.id)).length, 1, 'blocked dispatches must not create run records')
+  assert.equal(full.store.activeHandles.size, 1, 'blocked dispatches must not take a slot')
+  assert.deepEqual((await full.store.getTodoList(fullParent.id)).items, todoBefore.items, 'blocked dispatches must not mutate todos')
+})
+
+// --- B2: required todoId for dev/review(stage:"dev") + single todo read reuse ---
+
+test('B2 E2E: dev & review(stage:"dev") require an existing todoId when open todos exist, fail closed on invalid/storage errors, and reuse one getTodoList read', async () => {
+  const resolvers = new Map()
+  const makeSubagents = () => ({
+    listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+    startActivation: async opts => ({
+      childId: opts.childId,
+      result: new Promise(resolve => { resolvers.set(opts.childId, resolve) }),
+      dispose: async () => {},
+    }),
+  })
+  const rolesConfig = {
+    dev: { provider: 'p', model: 'm' },
+    review: { provider: 'p', model: 'm' },
+    designReview: { provider: 'p', model: 'm' },
+    standaloneReview: { provider: 'p', model: 'm' },
+  }
+  const auditLog = createAuditLog()
+  const { delegation, store } = makeHarness({
+    subagents: makeSubagents(),
+    config: normalizeEasyDevConfig({ roles: rolesConfig }),
+    auditLog,
+  })
+  const settle = async res => {
+    resolvers.get(res.value.childId)({ stopReason: 'completed' })
+    await waitForSubagent(store, res.value.childId)
+  }
+  const originalGetTodoList = store.getTodoList.bind(store)
+  let todoReads = 0
+  store.getTodoList = async sid => {
+    todoReads++
+    return originalGetTodoList(sid)
+  }
+
+  // 1. Open list with 6 pending items: missing todoId is rejected with roleLabel + first 5 open ids.
+  const parent = makeAgent('sess-b2-open')
+  await delegation.handleTodo(parent, {
+    op: 'init',
+    items: Array.from({ length: 6 }, (_, i) => ({ title: `open ${i + 1}`, status: 'pending' })),
+  })
+  const devMissing = await delegation.dispatchRole(parent, 'dev', { prompt: 'dev without todoId' })
+  assert.equal(devMissing.isError, true)
+  assert.equal(devMissing.error.info.code, 'TODO_ID_REQUIRED')
+  assert.match(devMissing.error.message, /派发 delegate_dev 时必须显式传入 todoId/u)
+  assert.ok(devMissing.error.message.includes('t1, t2, t3, t4, t5'), 'open sample must list up to 5 open ids')
+  assert.equal(devMissing.error.message.includes('t6'), false, 'open sample must be capped at 5 ids')
+  const devNull = await delegation.dispatchRole(parent, 'dev', { prompt: 'dev null todoId', todoId: null })
+  assert.equal(devNull.isError, true)
+  assert.equal(devNull.error.info.code, 'TODO_ID_REQUIRED')
+  const reviewMissing = await delegation.dispatchRole(parent, 'review', { stage: 'dev', prompt: 'review without todoId' })
+  assert.equal(reviewMissing.isError, true)
+  assert.equal(reviewMissing.error.info.code, 'TODO_ID_REQUIRED')
+  assert.match(reviewMissing.error.message, /派发 delegate_review\(stage:"dev"\) 时必须显式传入 todoId/u)
+  assert.equal((await store.listSubagentsByParent(parent.id)).length, 0, 'missing todoId must not create run records')
+  const rejections = auditLog.recent({ sessionId: parent.id, kind: 'dispatch_rejected' })
+  assert.ok(rejections.some(ev => ev.code === 'TODO_ID_REQUIRED'), 'missing todoId must be audited as dispatch_rejected')
+
+  // 2. Non-terminal status matrix (pending / in_progress / blocked) all require todoId.
+  for (const status of ['pending', 'in_progress', 'blocked']) {
+    const agent = makeAgent(`sess-b2-${status}`)
+    await delegation.handleTodo(agent, { op: 'init', items: [{ title: `open ${status}`, status }] })
+    for (const [role, args] of [['dev', { prompt: 'dev' }], ['review', { stage: 'dev', prompt: 'review' }]]) {
+      const res = await delegation.dispatchRole(agent, role, args)
+      assert.equal(res.isError, true, `${role} must require todoId when a ${status} item is open`)
+      assert.equal(res.error.info.code, 'TODO_ID_REQUIRED')
+    }
+  }
+
+  // 3. provider:"auto" routed dev path also fails closed before any routing/run.
+  const autoHarness = makeHarness({
+    subagents: makeSubagents(),
+    config: normalizeEasyDevConfig({
+      models: { logical: { entries: [{ provider: 'p', model: 'm' }] } },
+      roles: { dev: { provider: 'auto', model: 'logical', reasoningEffort: 'high' } },
+    }),
+  })
+  const autoParent = makeAgent('sess-b2-auto')
+  await autoHarness.delegation.handleTodo(autoParent, { op: 'init', items: [{ title: 'auto open', status: 'pending' }] })
+  const autoRes = await autoHarness.delegation.dispatchRole(autoParent, 'dev', { prompt: 'auto dev without todoId' })
+  assert.equal(autoRes.isError, true)
+  assert.equal(autoRes.error.info.code, 'TODO_ID_REQUIRED')
+  assert.equal((await autoHarness.store.listSubagentsByParent(autoParent.id)).length, 0)
+
+  // 4. maxActiveShards=1 full slot: TODO_ID_REQUIRED wins over CONCURRENCY_LIMIT_REACHED.
+  const capResolvers = new Map()
+  const capHarness = makeHarness({
+    subagents: {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({
+        childId: opts.childId,
+        result: new Promise(resolve => { capResolvers.set(opts.childId, resolve) }),
+        dispose: async () => {},
+      }),
+    },
+    maxActiveShards: 1,
+    config: normalizeEasyDevConfig({ roles: rolesConfig }),
+  })
+  const capParent = makeAgent('sess-b2-cap')
+  await capHarness.delegation.handleTodo(capParent, { op: 'init', items: [{ title: 'cap open', status: 'pending' }] })
+  const hold = await capHarness.delegation.dispatchRole(capParent, 'scout', { prompt: 'hold slot' })
+  assert.equal(hold.isError, false, JSON.stringify(hold.error ?? {}))
+  const devAtCap = await capHarness.delegation.dispatchRole(capParent, 'dev', { prompt: 'dev at cap' })
+  assert.equal(devAtCap.isError, true)
+  assert.equal(devAtCap.error.info.code, 'TODO_ID_REQUIRED')
+  const reviewAtCap = await capHarness.delegation.dispatchRole(capParent, 'review', { stage: 'dev', prompt: 'review at cap' })
+  assert.equal(reviewAtCap.isError, true)
+  assert.equal(reviewAtCap.error.info.code, 'TODO_ID_REQUIRED')
+  assert.equal((await capHarness.store.listSubagentsByParent(capParent.id)).length, 1, 'only the slot holder has a run record')
+  assert.equal(capHarness.store.activeHandles.size, 1, 'blocked dispatches must not take a slot')
+
+  // 5. Invalid todoId shapes return INVALID_ARGS with zero todo storage reads.
+  todoReads = 0
+  for (const bad of ['', '   ', 123, 'bad id']) {
+    const res = await delegation.dispatchRole(parent, 'dev', { prompt: 'invalid todoId', todoId: bad })
+    assert.equal(res.isError, true, `todoId ${JSON.stringify(bad)} must be invalid`)
+    assert.equal(res.error.info.code, 'INVALID_ARGS')
+  }
+  assert.equal(todoReads, 0, 'invalid todoId must fail before any todo storage read')
+  const invalidRejections = auditLog.recent({ sessionId: parent.id, kind: 'dispatch_rejected' })
+  assert.ok(invalidRejections.some(ev => ev.code === 'INVALID_ARGS' && ev.reasonClass === 'invalid_todo_id'))
+
+  // 6. Storage failure fails closed with STORAGE_ERROR for dev/review(stage:"dev").
+  const failing = makeHarness({
+    subagents: makeSubagents(),
+    config: normalizeEasyDevConfig({ roles: rolesConfig }),
+    auditLog,
+  })
+  const failingParent = makeAgent('sess-b2-storage')
+  await failing.delegation.handleTodo(failingParent, { op: 'init', items: [{ title: 'storage open', status: 'pending' }] })
+  failing.store.getTodoList = async () => { throw new Error('storage IO failure') }
+  const devStorage = await failing.delegation.dispatchRole(failingParent, 'dev', { prompt: 'dev storage' })
+  assert.equal(devStorage.isError, true)
+  assert.equal(devStorage.error.info.code, 'STORAGE_ERROR')
+  const reviewStorage = await failing.delegation.dispatchRole(failingParent, 'review', { stage: 'dev', prompt: 'review storage', todoId: 't1' })
+  assert.equal(reviewStorage.isError, true)
+  assert.equal(reviewStorage.error.info.code, 'STORAGE_ERROR')
+  assert.ok(auditLog.recent({ sessionId: failingParent.id, kind: 'dispatch_rejected' }).some(ev => ev.code === 'STORAGE_ERROR'))
+
+  // 7. No list, or all items terminal (done/skipped): missing todoId is allowed for dev/review(stage:"dev").
+  const emptyParent = makeAgent('sess-b2-nolist')
+  todoReads = 0
+  const noListDev = await delegation.dispatchRole(emptyParent, 'dev', { prompt: 'no list dev' })
+  assert.equal(noListDev.isError, false, JSON.stringify(noListDev.error ?? {}))
+  assert.equal(todoReads, 1, 'dev without todoId reads the empty list exactly once per dispatch')
+  await settle(noListDev)
+  todoReads = 0
+  const noListReview = await delegation.dispatchRole(emptyParent, 'review', { stage: 'dev', prompt: 'no list review' })
+  assert.equal(noListReview.isError, false, JSON.stringify(noListReview.error ?? {}))
+  assert.equal(todoReads, 1, 'review(stage:"dev") without todoId reads the empty list exactly once per dispatch')
+  await settle(noListReview)
+
+  const terminalParent = makeAgent('sess-b2-terminal')
+  await delegation.handleTodo(terminalParent, {
+    op: 'init',
+    items: [{ title: 'done item', status: 'done' }, { title: 'skipped item', status: 'skipped' }],
+  })
+  const terminalDev = await delegation.dispatchRole(terminalParent, 'dev', { prompt: 'terminal dev' })
+  assert.equal(terminalDev.isError, false, JSON.stringify(terminalDev.error ?? {}))
+  await settle(terminalDev)
+  const terminalReview = await delegation.dispatchRole(terminalParent, 'review', { stage: 'dev', prompt: 'terminal review' })
+  assert.equal(terminalReview.isError, false, JSON.stringify(terminalReview.error ?? {}))
+  await settle(terminalReview)
+
+  // 8. Non-dev/review roles omitting todoId on an open list pass with ZERO getTodoList reads during dispatch.
+  for (const [role, args] of [
+    ['scout', { prompt: 'scout no todoId' }],
+    ['design', { prompt: 'design no todoId' }],
+    ['research', { prompt: 'research no todoId' }],
+    ['review', { stage: 'design', prompt: 'design review no todoId' }],
+    ['review', { stage: 'standalone', prompt: 'standalone review no todoId' }],
+  ]) {
+    todoReads = 0
+    const res = await delegation.dispatchRole(parent, role, args)
+    assert.equal(res.isError, false, `${role} without todoId must stay allowed: ${JSON.stringify(res.error ?? {})}`)
+    assert.equal(todoReads, 0, `${role} without todoId must not read the todo list during dispatch`)
+    await settle(res)
+  }
+
+  // 9. Explicit todoId shares exactly ONE getTodoList read between writeSet inheritance and checkDispatchGates.
+  const singleParent = makeAgent('sess-b2-single-read')
+  await delegation.handleTodo(singleParent, {
+    op: 'init',
+    items: [{ title: 'reuse item', status: 'pending', writeSet: ['src/reuse.js'] }],
+  })
+  todoReads = 0
+  const inherited = await delegation.dispatchRole(singleParent, 'dev', { prompt: 'dev reuse', todoId: 't1' })
+  assert.equal(inherited.isError, false, JSON.stringify(inherited.error ?? {}))
+  assert.equal(todoReads, 1, 'explicit todoId dispatch must read getTodoList exactly once')
+  const rec = await store.getSubagent(inherited.value.childId)
+  assert.deepEqual(rec.writeSet, ['src/reuse.js'], 'writeSet inheritance must reuse the same todo record')
+  await settle(inherited)
 })

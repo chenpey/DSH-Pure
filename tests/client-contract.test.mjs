@@ -707,6 +707,57 @@ test('always-on persona and delegation tool schema byte budgets and single-sourc
   assert.match(todo.description, /batch-update .* via op:"update" before reporting completion/u)
 })
 
+test('todo hard constraints: tool schema todoId/dependsOn anchors, untouched persona budget, and todo-manager exports', async () => {
+  const bytes = text => Buffer.byteLength(text, 'utf8')
+  const yaml = readFileSync(join(ROOT, 'cordis.patch.yml'), 'utf8')
+  const lines = yaml.split('\n')
+  const prefixStart = lines.findIndex(line => line.trimEnd() === '              prefix: |-')
+  const prefixEnd = lines.findIndex((line, index) => index > prefixStart && line.trim() === 'complete: true')
+  assert.ok(prefixStart >= 0 && prefixEnd > prefixStart, 'persona prefix block must stay closed by complete: true')
+  const persona = lines
+    .slice(prefixStart + 1, prefixEnd)
+    .map(line => (line.trim() === '' ? '' : line.slice(16)))
+    .join('\n')
+  assert.equal(bytes(persona), 2993, 'persona must stay untouched at its measured 2993 B (no todo bullet appended)')
+  assert.equal(persona.includes('1 item = 1 settleable unit'), false, 'persona must not absorb the todo bullet')
+
+  const { buildDelegationTools } = await import('../plugin/lib/delegation-boundary.js')
+  const tools = buildDelegationTools({
+    dispatchRole: async () => ({}),
+    handleGetConfig: () => ({}),
+    handleGitRead: async () => ({}),
+    handleTodo: async () => ({}),
+  })
+  const byName = name => tools.find(tool => tool.name === name)
+  const originalDescription = 'Optional easydev_todo item id (e.g. "t1") to link this run.'
+  for (const name of ['delegate_scout', 'delegate_design', 'delegate_research']) {
+    assert.equal(byName(name).parameters.properties.todoId.description, originalDescription, `${name}.todoId.description must stay unchanged`)
+  }
+  const devTodoId = byName('delegate_dev').parameters.properties.todoId.description
+  const reviewTodoId = byName('delegate_review').parameters.properties.todoId.description
+  assert.equal(devTodoId, 'easydev_todo id (e.g. "t1"); required when open todos exist.')
+  assert.equal(reviewTodoId, 'easydev_todo id; stage:"dev" requires todoId (open) & dependsOn.')
+  assert.ok(bytes(devTodoId) <= 60, `delegate_dev.todoId.description must stay <= 60 B, got ${bytes(devTodoId)}`)
+  assert.ok(bytes(reviewTodoId) <= 64, `delegate_review.todoId.description must stay <= 64 B, got ${bytes(reviewTodoId)}`)
+
+  const todoDescription = byName('easydev_todo').description
+  assert.ok(todoDescription.includes('1 item = 1 settleable unit'), 'easydev_todo.description must pin the 1 item = 1 settleable unit rule')
+  assert.match(todoDescription, /stage:"dev" review MUST set dependsOn/u)
+  assert.match(todoDescription, /dev & stage:"dev" review require todoId when open/u)
+  assert.match(todoDescription, /done only after verification or review passes/u)
+  assert.match(todoDescription, /batch-update .* via op:"update" before reporting completion/u)
+  assert.ok(bytes(todoDescription) <= 289, `easydev_todo.description must stay <= 289 B (net reduction), got ${bytes(todoDescription)}`)
+
+  const todoManagerSource = readFileSync(join(ROOT, 'plugin', 'lib', 'todo-manager.js'), 'utf8')
+  for (const token of ['unlinkedInProgress', 'TODO_ID_REQUIRED', 'REVIEW_DEPENDS_ON_REQUIRED', 'TODO_ITEM_NOT_FOUND']) {
+    assert.ok(todoManagerSource.includes(token), `todo-manager.js must contain ${token}`)
+  }
+  const { TODO_ID_REQUIRED_ROLES } = await import('../plugin/lib/todo-manager.js')
+  assert.ok(TODO_ID_REQUIRED_ROLES instanceof Set, 'TODO_ID_REQUIRED_ROLES must be exported as a Set')
+  assert.equal(Object.isFrozen(TODO_ID_REQUIRED_ROLES), true, 'TODO_ID_REQUIRED_ROLES must be frozen')
+  assert.deepEqual([...TODO_ID_REQUIRED_ROLES].sort(), ['dev', 'review'])
+})
+
 test('pending-decision closure across persona, skill, roles and dock', () => {
   const skill = readFileSync(join(ROOT, 'skills', 'easydev', 'SKILL.md'), 'utf8')
   assert.ok(skill.includes('终态带 `blockedQuestions`'), 'SKILL.md must mark blockedQuestions terminal results as unconverged')
