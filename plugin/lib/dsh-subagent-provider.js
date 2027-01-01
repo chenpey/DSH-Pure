@@ -1552,13 +1552,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         writeSet: devWriteSet,
         cwd: devCwd,
       })
-      if (typeof payload?.agent?.ctx?.on === 'function') {
-        try {
-          attachDevPreExecuteGuard(payload.agent, childId, record, devWriteSet)
-        } catch (error) {
-          ctx.logger?.warn?.(`easydev role-delegation: cold-resume dev pre-execute guard failed for ${childId}: ${error instanceof Error ? error.message : String(error)}`)
-        }
-      }
+      // Note: real Host `subagent/start` emits `SubagentRunInfo` without an `agent`
+      // handle; cold-resumed children are announced through `agent/created`, where
+      // `onAgentCreated` attaches `attachDevPreExecuteGuard` for every non-aborted `dev`.
     }
     if (record.status !== 'active') {
       try { await getStore().updateSubagentStatus(childId, 'active') } catch { /* best-effort */ }

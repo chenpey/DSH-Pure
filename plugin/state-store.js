@@ -431,9 +431,10 @@ export function createStateStore(ctx, options = {}) {
           if (!Object.hasOwn(extra, 'retryAfterMs')) delete record.retryAfterMs
           if (!Object.hasOwn(extra, 'writeSetViolation')) delete record.writeSetViolation
         }
-        // The recovery budget (`empty_reply` and `provider_transient` share the
-        // 1/1 `send_message` cap) survives error and cold-resume states and
-        // resets only on a completed turn.
+        // The recovery budget (`empty_reply`, `provider_transient`, and
+        // `host_error` share the `emptyReplyRecoveries` counter with per-kind
+        // caps: 2 for `provider_transient`, 1 for `empty_reply`/`host_error`)
+        // survives error and cold-resume states and resets only on a completed turn.
         if (status === 'completed' && !Object.hasOwn(extra, 'emptyReplyRecoveries')) {
           delete record.emptyReplyRecoveries
         }

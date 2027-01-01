@@ -65,7 +65,7 @@ Map the review standard §3 outcome to these labels:
   follow-up re-review to refresh G4 — prefix `summary` with `[条件放行]`);
   non-blocking `P3`-only findings do not trigger `revise`. Only after the patch
   lands and follow-up shows zero deviation return plain `approve` (no `[条件放行]`
-  prefix). Keep `revise` when §3 allows the main agent to record a `P2` as
+  prefix). Keep the finding and use `revise` when §3 allows the main agent to record a `P2` as
   residual risk.
 - `block` — a `P0`-level problem or unacceptable proposal/change.
 - `insufficient_evidence` — insufficient inspection to judge.

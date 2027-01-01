@@ -47,9 +47,13 @@ function extractAnchors(markdown) {
 }
 
 function stripCode(markdown) {
-  return markdown
-    .replace(/```[\s\S]*?```/gu, '')
-    .replace(/`[^`\n]+`/gu, '')
+  // Remove fenced code blocks first, then strip inline code spans outside
+  // markdown links so `[`text`](target)` links are still checked.
+  const withoutFences = markdown.replace(/```[\s\S]*?```/gu, '')
+  return withoutFences.replace(/(?<!!)\[([^\]]+)\]\(([^)\s]+(?:\s+"[^"]*")?)\)|`[^`\n]+`/gu, (_m, text, target) => {
+    if (target !== undefined) return `[${text.replace(/`/gu, '')}](${target})`
+    return ''
+  })
 }
 
 test('all relative markdown links and #anchors in rules/ and skills/ resolve cleanly', () => {
@@ -90,24 +94,24 @@ test('all relative markdown links and #anchors in rules/ and skills/ resolve cle
   assert.deepEqual(broken, [], `Broken markdown links/anchors:\n${broken.join('\n')}`)
 })
 
-// Non-blocking size-budget warning (post-slimdown size + 10% headroom).
+// Non-blocking size-budget warning aligned to the slimdown plan upper bounds.
 const DOC_WARN_THRESHOLDS_BYTES = {
-  'skills/easydev/references/design.md': 18_400,
-  'skills/easydev/references/review-bar.md': 15_200,
-  'skills/easydev/references/agy.md': 10_600,
-  'skills/easydev/references/roles.md': 10_700,
-  'skills/easydev/references/full.md': 11_300,
-  'skills/easydev/references/engineering.md': 10_600,
-  'rules/base.md': 8_600,
+  'skills/easydev/references/design.md': 20_200,
+  'skills/easydev/references/review-bar.md': 15_300,
+  'skills/easydev/references/agy.md': 14_500,
+  'skills/easydev/references/roles.md': 13_000,
+  'skills/easydev/references/full.md': 11_800,
+  'skills/easydev/references/engineering.md': 12_700,
+  'rules/base.md': 8_700,
   'rules/profile-fullstack.md': 2_300,
-  'skills/easydev/SKILL.md': 6_200,
-  'skills/easydev/references/triage.md': 7_700,
-  'skills/easydev/references/review.md': 6_500,
-  'skills/easydev/references/parallel.md': 4_600,
-  'skills/easydev/references/workspace.md': 3_500,
-  'skills/easydev/references/debug.md': 2_600,
-  'plugin/lib/prompts/common-prompt.md': 1_800,
-  'plugin/lib/prompts/review-prompt.md': 4_200,
+  'skills/easydev/SKILL.md': 6_500,
+  'skills/easydev/references/triage.md': 8_200,
+  'skills/easydev/references/review.md': 7_200,
+  'skills/easydev/references/parallel.md': 4_800,
+  'skills/easydev/references/workspace.md': 3_600,
+  'skills/easydev/references/debug.md': 2_800,
+  'plugin/lib/prompts/common-prompt.md': 2_200,
+  'plugin/lib/prompts/review-prompt.md': 5_400,
 }
 
 test('doc byte-size budget warning (non-blocking, writes CI step summary on overrun)', () => {

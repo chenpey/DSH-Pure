@@ -25,7 +25,7 @@
 
 ## 待决策闭环
 
-`agy` 终态 `blockedQuestions`、`wait_agent` `[easydev_decision]` 与 DSH 回报的「需决策/停写待裁决」同一口径：**未裁决即未收敛**，不得推进、续聊或标 `done`。Host 硬门禁（G1/G2/G3）：未裁决 `blockedQuestions` 标 `done` 返 `UNRESOLVED_DECISIONS`；依赖未满返 `DEPENDENCY_NOT_SATISFIED`；上游未核销 `writeSetViolation` 返 `WRITESET_VIOLATION`（阻断同 `todoId` 标 `done`、`delegate_review(stage:"dev")` 与下游派发）。自动完成仅覆盖 `scout`/`research`/`design`/`dev` 正常结算项（结算即写 `done`，`wait_agent` 幂等兜底）；`review`、待决策、失败与写集越界项一律不自动完成。
+`agy` 终态 `blockedQuestions`、`wait_agent` `[easydev_decision]` 与 DSH 回报的「需决策/停写待裁决」同一口径：**未裁决即未收敛**，不得推进、续聊或标 `done`。Host 硬门禁（G1/G2/G3）：未裁决 `blockedQuestions` 标 `done` 及跨角色推进/下游 `dependsOn` 派发均返 `UNRESOLVED_DECISIONS`（优先于 `WRITESET_VIOLATION`）；依赖未满返 `DEPENDENCY_NOT_SATISFIED`；上游未核销 `writeSetViolation` 返 `WRITESET_VIOLATION`（阻断同 `todoId` 标 `done`、`delegate_review(stage:"dev")` 与下游派发）。自动完成仅覆盖 `scout`/`research`/`design`/`dev` 正常结算项（结算即写 `done`，`wait_agent` 幂等兜底）；`review`、待决策、失败与写集越界项一律不自动完成。
 
 **任务清单粒度与强制 `todoId`（B1/B2/C1）**：`1 item = 1 settleable unit`（同分片多子问题合并一项；并行 `dev` 可共享 `todoId`，并行非 `dev` 独立跟踪用独立 `todoId`）。会话存在未终态项时，`delegate_dev` 与 `delegate_review(stage:"dev")` 必传清单内既有 `todoId`（缺失 `TODO_ID_REQUIRED`、未知 `TODO_ITEM_NOT_FOUND`、非法格式 `INVALID_ARGS`、读取异常 `STORAGE_ERROR`）；`delegate_review(stage:"dev")` 对应项须已声明非空 `dependsOn`（否则 `REVIEW_DEPENDS_ON_REQUIRED`，覆盖上游开发与文档同步/冻结前检查项）；清单全终态或非前述角色不拦。`wait_agent` 收尾按「待决策 → 待验收 → 写集越界 → 分片失败 → 进行中无分片 → 可能未同步 → 未完成」互斥分桶提示，收到「进行中无分片：<ids>」（`unlinkedInProgress`）即补派、绑定或关闭；`agent/turn-stopping` 回合末提醒仅覆盖 `awaiting_review` 与未核销 `writeSetViolation`（不覆盖 `unlinkedInProgress`）。
 

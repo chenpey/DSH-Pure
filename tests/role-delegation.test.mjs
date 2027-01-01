@@ -8942,14 +8942,23 @@ test('Step 2 G-Git: DSH dev cold-resume via onSubagentStart re-attaches dev pre-
     const hooks = []
     const resumedAgent = {
       id: res.value.childId,
-      session: { id: res.value.childId, header: { cwd: wsDir }, events: [] },
+      session: {
+        id: res.value.childId,
+        header: { cwd: wsDir },
+        events: [{ type: 'subagent/descriptor', childId: res.value.childId, parentSessionId: parent.id }],
+      },
       ctx: {
         tools: { restrict() {}, getAll: () => [] },
         on(ev, fn) { if (ev === 'tools/pre-execute') hooks.push(fn); return () => {} },
       },
     }
-    await delegation.onSubagentStart({ childId: res.value.childId, parentSessionId: parent.id, agent: resumedAgent })
-    assert.equal(hooks.length, 1, 'cold-resume onSubagentStart must re-attach dev pre-execute guard')
+    // Realistic Host cold-resume sequence: `agent/created` re-instantiates the
+    // child agent (re-attaching the dev G-Git hook) and `subagent/start` carries
+    // only `SubagentRunInfo` (no `agent` field).
+    const created = await delegation.onAgentCreated({ agent: resumedAgent })
+    assert.equal(created.action, 'restricted')
+    await delegation.onSubagentStart({ childId: res.value.childId, parentSessionId: parent.id })
+    assert.equal(hooks.length, 1, 'cold-resume agent/created must re-attach dev pre-execute guard')
     const pass = async () => ({ kind: 'allow' })
     assert.deepEqual(await hooks[0]({ name: 'bash', arguments: { command: 'git status' }, agent: resumedAgent }, pass), { kind: 'allow' })
     assert.equal((await hooks[0]({ name: 'bash', arguments: { command: 'git commit -m x' }, agent: resumedAgent }, pass)).kind, 'deny')
