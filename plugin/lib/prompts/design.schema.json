@@ -6,30 +6,30 @@
   "required": [
     "title",
     "summary",
-    "recommendation",
     "non_goals",
-    "validation_boundary",
     "change_manifest",
     "design",
     "acceptance",
-    "alternatives",
-    "decisions",
-    "risks",
-    "open_questions",
-    "references"
+    "open_questions"
   ],
   "properties": {
     "title": { "type": "string" },
-    "summary": { "type": "string" },
-    "recommendation": { "type": "string" },
+    "summary": {
+      "type": "string",
+      "description": "Problem, constraints, and outcome in <= 3 sentences and <= 180 chars."
+    },
+    "recommendation": {
+      "type": "string",
+      "description": "Optional chosen approach summary (omittable or empty string when already clear in summary)."
+    },
     "non_goals": {
       "type": "array",
-      "description": "Explicit exclusions, out-of-spec input forms NOT to implement, and forbidden scope/abstractions.",
+      "description": "Explicit exclusions, out-of-spec input forms NOT to implement, and forbidden scope/abstractions. Quota: <= 5 items, <= 50 chars each.",
       "items": { "type": "string" }
     },
     "validation_boundary": {
       "type": "string",
-      "description": "Single external/trust-boundary entrypoint(s) where untrusted inputs are validated once (parse, don't validate), and invariants downstream internal code must trust without redundant checks."
+      "description": "Optional single external/trust-boundary entrypoint(s) where untrusted inputs are validated once (parse, don't validate) and downstream invariants. Quota: <= 2 sentences and <= 150 chars when present."
     },
     "change_manifest": {
       "type": "array",
@@ -45,24 +45,27 @@
             "enum": ["modify", "create", "delete", "verify_only"]
           },
           "symbols": { "type": "string" },
-          "responsibility": { "type": "string" }
+          "responsibility": {
+            "type": "string",
+            "description": "One-sentence responsibility. Quota: <= 50 chars."
+          }
         }
       }
     },
     "design": {
       "type": "string",
-      "description": "Concise Markdown contract body: complex interfaces/signatures, data structures, error-code literals and semantics, data/state invariants, reachable failure recovery, and migration/compatibility when public contracts change. Do not repeat change_manifest rows, summary/recommendation, or renderer top-level headings. No line-by-line pseudocode or unrequested boilerplate."
+      "description": "Concise Markdown contract body (quota: 1,000-2,500 chars; rendered doc target: 2-6 KB lightweight / 6-12 KB full). Lock contract layer only: external/cross-module signatures and schema, persistence, error-code literals and semantics, concurrency/state invariants, compatibility and rollback boundaries. Do not write function-level branching prose, local type-guard expressions, regex literals, long non-protocol error strings, or ordinary test file lists. Do not repeat change_manifest rows, summary/recommendation, or renderer top-level headings."
     },
     "acceptance": {
       "type": "array",
-      "description": "1-5 observable external behaviors or boundary invariants that define done (no test case tables or test file paths).",
+      "description": "1-5 observable external behaviors or boundary invariants that define done (no test case tables or ordinary test file paths). Quota: 1-5 items, <= 100 chars each.",
       "minItems": 1,
       "maxItems": 5,
       "items": { "type": "string", "minLength": 1 }
     },
     "alternatives": {
       "type": "array",
-      "description": "Excluded alternatives with trade-offs; required for multi-option selection tasks, otherwise return [] when there is no substantive alternative.",
+      "description": "Optional excluded alternatives with trade-offs; omit or return [] when there is no substantive alternative (populate for multi-option selection tasks).",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -77,7 +80,7 @@
     },
     "decisions": {
       "type": "array",
-      "description": "Key non-obvious architectural decisions, trade-offs, or deviations from plan with rationale (never hide them in alternatives); return [] when none.",
+      "description": "Optional key non-obvious architectural decisions, trade-offs, or deviations from plan with rationale (never hide them in alternatives). Quota: <= 3 items, <= 100 chars per decision.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -90,7 +93,7 @@
     },
     "risks": {
       "type": "array",
-      "description": "Reachable end-to-end risks only; return [] when none.",
+      "description": "Optional reachable end-to-end risks only. Quota: <= 3 items; omit or return [] when none.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -125,7 +128,7 @@
     },
     "references": {
       "type": "array",
-      "description": "External URLs or cross-document files (e.g. .md) actually read; put repo code anchors in change_manifest or design instead.",
+      "description": "Optional external URLs or cross-document files (e.g. .md) actually read; put repo code anchors in change_manifest or design instead.",
       "items": {
         "type": "object",
         "additionalProperties": false,

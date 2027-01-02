@@ -24,7 +24,7 @@ import { classifySession } from './session-classifier.js'
 import { dshRoleRulesHeader, reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { captureWriteSetBaseline, resolveGitRepoRoot } from './git-snapshot.js'
-import { inspectDesignMarkdown, writeDesignFileAtomically } from './design-output.js'
+import { DESIGN_HARD_CAP_BYTES, inspectDesignMarkdown, renderOversizedDesignDraft, writeDesignFileAtomically } from './design-output.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -296,6 +296,11 @@ function formatWriteSetViolationNotice({ name, role, violation }) {
 }
 
 function formatDesignOutputNotice({ name, result }) {
+  if (result?.ok && (result.oversized === true || result.code === 'DESIGN_OUTPUT_OVERSIZED')) {
+    const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w.trim() !== '') : []
+    const warnSuffix = warnings.length > 0 ? ` 告警：${warnings.join('；')}。` : ''
+    return `[easydev_design_output] DSH 子代理 ${name}（role=design）产出超过硬上限，已保存为未冻结超限回收稿 ${result.outputPath}（${result.bytes} bytes，原始 ${result.rawBytes ?? result.bytes} bytes；DESIGN_OUTPUT_OVERSIZED）。不得直接进设计审，请拆主题或压缩后重跑（须保留首行版本头）。${warnSuffix}`
+  }
   if (result?.ok) {
     const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w.trim() !== '') : []
     const warnSuffix = warnings.length > 0 ? ` 告警：${warnings.join('；')}。` : ''
@@ -725,6 +730,39 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
               reason: '续聊回复首行缺少「版本: vN｜冻结时间: …」，已拒绝覆盖既有设计稿；请要求设计者输出完整新版后再落盘。',
             },
           })
+        } else if (inspection.oversized) {
+          const draft = renderOversizedDesignDraft(assistantText, {
+            bytes: inspection.bytes,
+            hardCapBytes: DESIGN_HARD_CAP_BYTES,
+            sectionBytes: inspection.sectionBytes,
+          })
+          const writeRes = writeDesignFileAtomically({
+            workspaceReal: turn.outputTarget.workspaceReal,
+            targetReal: turn.outputTarget.targetReal,
+            outputPath: turn.outputTarget.outputPath,
+            content: draft,
+            allowOverwrite: isContinuationOverwrite,
+          })
+          if (writeRes.ok) {
+            ownsOutputPath = true
+            designOutputOutcome = 'oversized_draft'
+            enqueueDesignOutputNotice(parentSessionId, {
+              name: handleNames.get(childId) ?? childId,
+              result: {
+                ...writeRes,
+                oversized: true,
+                code: 'DESIGN_OUTPUT_OVERSIZED',
+                rawBytes: inspection.bytes,
+                warnings: inspection.warnings,
+              },
+            })
+          } else {
+            designOutputOutcome = 'write_failed'
+            enqueueDesignOutputNotice(parentSessionId, {
+              name: handleNames.get(childId) ?? childId,
+              result: { ok: false, outputPath: turn.outputTarget.outputPath, code: writeRes.code, reason: writeRes.reason },
+            })
+          }
         } else {
           const writeRes = writeDesignFileAtomically({
             workspaceReal: turn.outputTarget.workspaceReal,

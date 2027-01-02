@@ -221,6 +221,10 @@ test('composeAgyPrompt assembles design template with schema raw text, readonly 
   assert.equal(templatePart.includes('acceptance'), true, 'composeAgyPrompt(design) must include acceptance')
   assert.equal(templatePart.includes('explaining why'), false, 'design prompt must remove the soft-cap excuse loophole')
   assert.match(templatePart, /design-stageN\.md/u, 'design prompt must include multi-stage splitting guidance')
+  assert.match(templatePart, /2-6 KB/u, 'design prompt must state lightweight target tier')
+  assert.match(templatePart, /6-12 KB/u, 'design prompt must state full target tier')
+  assert.match(templatePart, /Must lock \(contract layer\)/u, 'design prompt must lock contract layer')
+  assert.match(templatePart, /Explicitly forbidden \(implementation layer\)/u, 'design prompt must forbid implementation prose')
 
   const fenceMatch = composed.match(/<!-- agy:brief:begin nonce=([0-9a-f]{32}) -->\n([\s\S]*)<!-- agy:brief:end nonce=\1 -->\n$/u)
   assert.ok(fenceMatch, 'brief fence must carry matching nonces on begin and end')
@@ -316,7 +320,6 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
       'summary',
       'recommendation',
       'non_goals',
-      'validation_boundary',
       'change_manifest',
       'design',
       'acceptance',
@@ -328,30 +331,44 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
     missing: [
       'title',
       'non_goals',
-      'validation_boundary',
       'change_manifest',
       'design',
       'acceptance',
       'open_questions',
     ],
   })
-  const baseDesign = {
+  const minimalDesign = {
     title: 't',
     summary: 's',
-    recommendation: 'r',
     non_goals: [],
-    validation_boundary: 'vb',
     change_manifest: [],
     design: 'd',
     acceptance: ['observable behavior 1'],
     open_questions: [],
     extra: 1,
   }
+  const baseDesign = {
+    ...minimalDesign,
+    recommendation: 'r',
+    validation_boundary: 'vb',
+    decisions: [],
+    risks: [],
+    alternatives: [],
+    references: [],
+  }
+  assert.deepEqual(validateAgyStructuredShape('design', minimalDesign), { ok: true, missing: [] })
   assert.deepEqual(validateAgyStructuredShape('design', baseDesign), { ok: true, missing: [] })
+  assert.deepEqual(validateAgyStructuredShape('design', { ...minimalDesign, recommendation: '', validation_boundary: '   ' }), { ok: true, missing: [] })
   assert.deepEqual(validateAgyStructuredShape('design', { ...baseDesign, acceptance: ['a', 'b', 'c', 'd', 'e'] }), { ok: true, missing: [] })
 
-  // Table-driven invalid acceptance / forbidden test_plan checks.
+  // Table-driven invalid optional types / acceptance / forbidden test_plan checks.
   const invalidDesignCases = [
+    ['non-string recommendation', { ...minimalDesign, recommendation: 123 }, ['recommendation']],
+    ['non-string validation_boundary', { ...minimalDesign, validation_boundary: 42 }, ['validation_boundary']],
+    ['non-array decisions', { ...minimalDesign, decisions: 'x' }, ['decisions']],
+    ['non-array risks', { ...minimalDesign, risks: {} }, ['risks']],
+    ['non-array alternatives', { ...minimalDesign, alternatives: true }, ['alternatives']],
+    ['non-array references', { ...minimalDesign, references: 'ref' }, ['references']],
     ['empty acceptance', { ...baseDesign, acceptance: [] }, ['acceptance']],
     ['too many acceptance items (>5)', { ...baseDesign, acceptance: ['1', '2', '3', '4', '5', '6'] }, ['acceptance']],
     ['whitespace-only acceptance item', { ...baseDesign, acceptance: ['ok', '   '] }, ['acceptance']],
@@ -420,7 +437,7 @@ test('dshRoleRulesHeader covers all 7 DSH roles within 1.5 KB, ends with a blank
     assert.ok(dev.includes(term), `dev header must keep ${term}`)
   }
   const design = dshRoleRulesHeader('design')
-  for (const term of ['冻结施工规格', 'file:line', '版本: vN', '校验边界', '变更清单', '验收标准（1–5条可观测行为，禁写用例表与测试文件）', '未决问题', '8 KB', '16 KB', '按 Stage 拆稿', 'references/*.md', 'web_search', 'web_fetch']) {
+  for (const term of ['冻结施工规格', 'file:line', '版本: vN', '校验边界', '变更清单', '验收标准（1–5条可观测行为，禁写用例表与测试文件）', '未决问题', '2–6 KB', '6–12 KB', '按 Stage 拆稿', 'references/*.md', 'web_search', 'web_fetch']) {
     assert.ok(design.includes(term), `design header must keep ${term}`)
   }
   assert.equal(design.includes('超限说明原因'), false, 'design header must remove 超限说明原因')

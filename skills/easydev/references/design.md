@@ -18,6 +18,10 @@
 - **多阶段施工 / 多方案**：≥2 独立验收阶段，或 ≥2 实质不同方案/要求候选对比。
 - **高风险边界**：触 [高风险边界](triage.md#高风险边界) 且改行为/决策/数据流（注释/文案不触发）。
 
+**设计产物双档位**：
+- **轻量契约稿（One-Pager / Contract Delta，目标 2–6 KB）**：适用根因明确的高风险缺陷修复、安全加固、单模块增量增强；用 7 必填字段 + 按需 `validation_boundary`，默认不填 `decisions`/`risks`/`alternatives`。
+- **完整架构稿（Full Design，目标 6–12 KB）**：仅适用新子系统、跨服务公共契约/持久化迁移、多方案选型。
+
 ## 设计前外部调研（先查再设计）
 
 按 `AGENTS.md` §1 触发外部调研；涉新能力、外部协议/第三方集成或技术选型且仓内无现成方案时（非涉密/禁外发仓），主代理在派发 `delegate_design` 前先派 1 轨轻量 `delegate_research`（3–5 次检索；宽主题走 `easyresearch` 多轨）核验成熟开源方案、标准库能力、维护状态与已知坑。
@@ -34,10 +38,12 @@
 
 ## 设计产物
 
-送审前按 [分节落盘](workspace.md#任务目录与恢复) 写 `design.md`，首行 `版本: vN｜冻结时间: <时间>`（未完不填）；派 `delegate_design` 可传工作区内 `outputPath`（如 `scratch/<task-id>/design.md`），由宿主结算前原子落盘（`agy` 顶置 `outputPath` 并返精简摘要 `{ outputPath, bytes, sections, openQuestions, blockedQuestions, truncatedFields }`，DSH 经 `[easydev_design_output]` 送达）。**禁写逐行内部实现伪代码**，但面向轻量开发模型（Flash）必须锁死**声明式施工锚点**并分层隔离决策噪音：
+送审前按 [分节落盘](workspace.md#任务目录与恢复) 写 `design.md`，首行 `版本: vN｜冻结时间: <时间>`（未完不填）；派 `delegate_design` 可传工作区内 `outputPath`（如 `scratch/<task-id>/design.md`），由宿主结算前原子落盘（`agy` 顶置 `outputPath` 并返精简摘要 `{ outputPath, bytes, sections, openQuestions, blockedQuestions, truncatedFields }`，DSH 经 `[easydev_design_output]` 送达）。执行者具仓内读写与红绿单测闭环：**禁写逐行内部实现伪代码、局部守卫表达式、正则字面量或变相测试清单**，只锁死契约层锚点并分层隔离决策噪音：
 
-- **顶部《冻结施工规格》（开发必读）**：① 摘要与唯一推荐方案（合计 ≤ 5 句，不在契约正文重复）；② 复用/排除与**显式非目标（`non_goals`：含不扩写的 `out-of-spec` 形态及禁加的未要求配置/包装层/埋点）**；③ **单一校验边界（`validation_boundary`，Parse, don't validate：指明唯一外部输入解析校验入口与内部信任区不变量，内部禁叠加重复守卫与吞错 `try/catch`）**；④ **变更锚点清单（`change_manifest`：每文件一行，精确路径、`modify|create|delete|verify_only` 动作、精确符号名与一句话职责；仅列生产/配置/文档及共享测试 harness，多模块设计稿在此或方案段标明并行写片分组；`verify_only` 显式列受影响但不改的使用方）**；⑤ **详细契约（`design`）**：唯一放复杂签名、数据结构、错误码字面量与语义、数据归属/不变量、可达失败恢复与兼容/迁移/回滚（不与 `change_manifest` 双写）；⑥ **验收标准（`acceptance`：1–5 条可观测外部行为/边界不变量，禁写用例表与测试文件名，禁另设测试计划章节）**；⑦ **未决问题（`open_questions`）**固定保留（无则显式写“无”）；`decisions`/`risks`/`alternatives` 有实质内容才填（JSON 无则 `[]`，DSH 可省；`risks` 仅真实可达入口、禁凑理论风险；关键权衡或偏离原计划决定放 `decisions`，禁藏进 `alternatives` 附录；多方案选型必写 `alternatives`）；`references` 仅列外部 URL 或 `.md` 等跨文档依据，代码锚点放 `change_manifest`/`design`。施工期核销非核心 P2 由 `construction-notes.md` 承接。
-- **产物体量与实测来源（A4/D2）**：不设下限，软上限**局部 ≤ 8 KB、`full` ≤ 16 KB**（宿主自动告警按 16 KB 兜底并附 Top-3 分节字节，局部 8 KB 由提示词与 A3 预检把关；跨 ≥3 独立 PR 或 >15 生产文件按 Stage 独立冻结 `design-stageN.md`）；唯一顶层 `## 冻结施工规格` 块，每事实只写一次，禁在 `design` 内重复渲染器生成的顶层标题，禁复述 `references/*.md` 散文；必填「**实测数据（命令/来源）**」——所有数字（字节/行数/数量/耗时）附实测命令或 `file:line`，**禁估算**。
+- **顶部《冻结施工规格》（开发必读，7 必填 + 6 按需，空可选节不渲染空壳节）**：
+  - **7 必填**：`title`、`summary`（≤3 句 / 180 字，含方案定调，不在正文重复）、`non_goals`（≤5 条×50 字：含不扩写的 `out-of-spec` 形态及禁加的未要求配置/包装层/埋点）、`change_manifest`（每文件一行：精确路径、`modify|create|delete|verify_only`、精确符号名与 ≤50 字职责；仅列生产/配置/文档及共享测试 harness，多模块标明写片分组；`verify_only` 列受影响但不改的使用方）、`design`（1,000–2,500 字：唯一放复杂签名、数据结构、错误码字面量与语义、数据归属/不变量、可达失败恢复与兼容/迁移/回滚，不与 `change_manifest` 双写）、`acceptance`（1–5 条×≤100 字可观测外部行为/边界不变量，禁写用例表与测试文件名，禁另设测试计划章节）、`open_questions`（固定保留，无则显式写“无”）。
+  - **6 按需**（空不渲染空壳节）：`recommendation`（单方案可并入 `summary` 省略）、`validation_boundary`（≤2 句 / 150 字，仅外部不可信输入或跨信任边界时填：指明唯一解析校验入口与内部信任区不变量，禁叠加重复守卫与吞错 `try/catch`）、`decisions`（≤3 条、单条 ≤100 字，仅非显而易见权衡或偏离原计划决定，禁藏进 `alternatives`）、`risks`（≤3 条，仅未消除的真实可达高影响风险，禁凑理论风险）、`alternatives`（仅多方案选型必填）、`references`（仅外部 URL 或 `.md` 等跨文档依据，代码锚点放 `change_manifest`/`design`）。施工期核销非核心 P2 由 `construction-notes.md` 承接。
+- **产物体量、拆稿与实测来源（A4/D2）**：常规目标 **2–6 KB（轻量）/ 6–12 KB（完整）**；宿主分级（仅作用于 `delegate_design` 自动落盘，附 Top-3 分节字节）：`>12 KB` 提醒 `DESIGN_OUTPUT_SIZE_REMIND`、`>16 KB` 软上限 `DESIGN_OUTPUT_SOFT_CAP`、`>24 KB` `DESIGN_OUTPUT_OVERSIZED` 落未冻结超限回收稿（`oversized_draft`，不可直接送设计审，送审被拒 `DESIGN_DRAFT_NOT_FROZEN`）。跨 **≥3 个无共享状态的独立子系统/独立缺陷主题**（不论总文件数）在设计派发前由主代理分流：根因唯一确定且不改公共契约/并发状态机的局部修补免重设计直入写片；需过闸子项按独立变更边界拆 3–5 KB 轻量契约稿并发派发；确需多阶段冻结仍用 `design-stageN.md`。唯一顶层 `## 冻结施工规格` 块，每事实只写一次，禁重复渲染器生成的顶层标题或复述 `references/*.md` 散文；数字（字节/行数/数量/耗时）须附实测命令或 `file:line`，**禁估算**。
 - **底部附录（开发忽略）**：`alternatives` 统一沉入文末 `## 附录：已排除备选方案（施工忽略，严禁实现）`（或独立 `design.decisions.md`），防污染开发上下文。
 - `v1` 送审前自检 `verify_only`、单一校验边界、最坏可达失败恢复、边界/并发与验收标准可观测性，并按 [full.md#full-编排](full.md#full-编排) A3 做**设计前零成本机械预检**，不一致先退修再送审。
 
@@ -48,7 +54,7 @@
 独立实例（`delegate_review` 传 `stage: "design"`，用 `roles.designReview`；传 `specRef` 时 `stage` 必填，切勿对 `standaloneReview` `send_message` 企图取过审指纹）按 [review-bar.md](review-bar.md) 定级与 [review.md](review.md) 流程只读审；`specRef` 须为工作区内路径（见 [收敛与施工闸](#收敛与施工闸)）。
 
 - **范围与收口**：导航重点为 ① 验收覆盖；② 公共契约与持久数据兼容；③ 可达失败恢复；④ `verify_only` 遗漏；⑤ 反膨胀删减——**导航重点而非范围上限**，同时核安全/护栏脱敏、`non_goals`、`validation_boundary`、`acceptance` 与 `open_questions` 清零。审查者收口条件（证据位置或**未覆盖处**因、疑似 P0/P1 追至确认或排除、不得以未排除潜在 P0/P1 或未裁决 `open_questions`/`blockedQuestions` 通过、软检查点停扩新面、审查者不自 `interrupt_agent`）见 [review.md#1-范围与覆盖账](review.md#1-范围与覆盖账)。主代理随 brief 附**纯事实锚点包**（文件路径/符号/行号、调研来源与客观事实），**禁附作者自评**或上轮评分，并声明锚点包**不构成**范围上限。DSH 设计审 `host_error` 等故障恢复见 [engineering.md#处理审查反馈](engineering.md#处理审查反馈)。
-- **硬约束与反膨胀把关**：遵 [review-bar.md#2-阻断门槛](review-bar.md#2-阻断门槛)；内部信任区重复校验、未要求开关/兼容层/埋点、不可达风险缓解或私写测试计划/白盒碎片单测，首轮设计审须按 [设计阶段反膨胀例外](review-bar.md#5-明确不报) 以 P3 `category: "simplification"` 列删减建议（非阻断；构成 E2E 缺陷/验收缺口按 §4 正常定级）。
+- **硬约束与反膨胀把关（双向松绑）**：遵 [review-bar.md#2-阻断门槛](review-bar.md#2-阻断门槛)；内部信任区重复校验、未要求开关/兼容层/埋点、不可达风险缓解或私写测试计划/白盒碎片单测，以及正面把逐行步骤/正则/变相测试清单写入正文，首轮设计审须按 [设计阶段反膨胀例外](review-bar.md#5-明确不报) 以 P3 `category: "simplification"` 点名删减（非阻断；构成 E2E 缺陷/验收缺口按 §4 正常定级）。反向地，只要契约、边界、不变量与验收闭合，审查者不得以未写内部 helper 写法、字段遍历顺序、正则表达式或内部变量名为由阻断（见 [review-bar.md#5-明确不报](review-bar.md#5-明确不报)）。
 - **首轮 P3 在 `design.md` 的落地（R1）**：P3 通道、上限与例外见 [review-bar.md#2-阻断门槛](review-bar.md#2-阻断门槛)，主代理一次裁决（采纳 / 不采纳 / 留待以后）见 [engineering.md#处理审查反馈](engineering.md#处理审查反馈)。无必修项时采纳的 P3 默认记遗留、不触发新审——**`design.md` 任何字节改动都会令 G4 `sha256` 失效，不适用直接改**（改冻结条款走条件放行补丁 + 快速续审或升版重审；不改条款的施工提示走 `construction-notes.md`）。
 - **增量复审（`d≥2`）**：**两路径默认续原审**（`agy` 与 DSH 均对上轮设计审调 `send_message`，仍 `bump d`；仅宿主不可续/会话失效、方案转向或触发「重审前置」时新起 `delegate_review(stage: "design")`）；同会话续审免重列完整四列覆盖账矩阵（仍须列本轮核验范围、沿用依据与未覆盖处），新起不免。审查角色仅 `web_search` 无 `web_fetch`，默认不联网（修订引入新外部协议/依赖除外）。附 `v(N-1)→vN` 修订摘要与上轮必关项，只核旧必关项及修订回归，未改章节仅报漏网 P0/P1，不新增 P2/P3（仅新暴露且未裁决 `out-of-spec` 例外，见 [review-bar.md#2-阻断门槛](review-bar.md#2-阻断门槛)）；禁以下沉施工清单名义回写已审 `design.md`。
 - **条件放行补丁（计 1 轮 `d`）**：零 P0/P1 但 `design.md` 须按锚点补写确定无歧义补丁（含采纳的反膨胀删减）时，无需升版但**本轮必输出阻断态**（`agy` `revise` + `[条件放行]`、`DSH` 首行 `[条件放行]` + 末行 `reject`，动作见 [review-bar.md#3-定级](review-bar.md#3-定级)）；主代理补写并核零偏离后，须 1 次快速续审（优先 `send_message`，`bump d`；DSH 续审 brief 重申末行 `EASYDEV_DESIGN_VERDICT: approve|reject`）刷新 G4 `sha256` 指纹后方可派 `delegate_dev(specRef)`（默认 `d/2` 含初审 d=1 + 续审 d=2；预算不足走 `d/2` 触顶裁决；方案转向/契约重设/实质分歧仍升版重审；**无主代理自签豁免**）。G4 fail-closed 状态机见下方 [收敛与施工闸](#收敛与施工闸)。

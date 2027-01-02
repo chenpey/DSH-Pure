@@ -49,12 +49,22 @@ function readDiskText(filePath, cwd) {
   return null
 }
 
-function buildKnownRuleNames(pack) {
+export function buildKnownRuleNames(pack) {
   return new Set(
     [...(pack?.fixed ?? []), ...(pack?.contextual ?? []), pack?.contextualSecret]
       .filter(Boolean)
       .map(r => r.name),
   )
+}
+
+export function findKnownRedactedMarker(text, pack) {
+  if (typeof text !== 'string' || text === '') return null
+  const knownNames = buildKnownRuleNames(pack)
+  if (knownNames.size === 0) return null
+  for (const m of text.matchAll(/\[REDACTED:([^\]\n]+)\]/gu)) {
+    if (knownNames.has(m[1])) return m[1]
+  }
+  return null
 }
 
 function countKnownInText(text, knownNames, counts = new Map()) {

@@ -21,15 +21,22 @@ import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } 
 import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { isSensitivePath } from '../guard/path-guard.js'
 import { loadRulePack } from '../guard/rules.js'
-import { checkWritePayload } from '../guard/write-guard.js'
+import { checkWritePayload, findKnownRedactedMarker } from '../guard/write-guard.js'
 import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 
 export const DESIGN_RENDER_TEMPLATE_VERSION = 'v1'
 export const DESIGN_OUTPUT_PATH_MAX_CHARS = 256
-// Host-side automatic soft-cap warnings uniformly check 16 KB (the `full` cap);
-// the 8 KB local-change cap stays prompt- and A3-precheck-enforced so
-// `delegate_design` does not need an extra scope parameter.
+// Three-tier host-side size gates: remind (12 KiB), soft cap (16 KiB), hard cap (24 KiB).
+export const DESIGN_REMIND_CAP_BYTES = 12 * 1024
 export const DESIGN_SOFT_CAP_FULL_BYTES = 16 * 1024
+export const DESIGN_HARD_CAP_BYTES = 24 * 1024
+export const TRUNCATED_DESIGN_DRAFT_HEADING = '## 设计输出（截断稿 · 仅供回收）'
+export const OVERSIZED_DESIGN_DRAFT_HEADING = '## 设计输出（未冻结超限回收稿 · 不可直接进设计审）'
+export const DESIGN_ACCEPTANCE_MAX_CHARS = 140
+export const DESIGN_IMPL_DETAIL_MIN_HITS = 3
+export const DESIGN_SLOT_BLOAT_MIN_BYTES = 10 * 1024
+export const DESIGN_SLOT_BLOAT_MAX_PCT = 45
+export const DESIGN_BODY_SECTION_RE = /^(?:\d+[.、]\s*)?(?:详细契约与设计|详细契约|契约与设计|契约|详细设计|设计正文|design)(?:\s*[（(][^）)]*[）)])?$/iu
 export const DESIGN_VERSION_LINE_RE = /^版本[:：]\s*[vV]\d+/u
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/u
 const ATX_HEADING_RE = /^ {0,3}(#{1,6})[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$/u
@@ -52,11 +59,18 @@ const RENDERER_SECTION_TITLES = new Set([
 const FORBIDDEN_DESIGN_SECTION_RE = /(?:测试计划|闭合\s*e2e|\btest[\s_-]*plan\b)/iu
 const DESIGN_MISSING_ACCEPTANCE_WARNING = 'DESIGN_MISSING_ACCEPTANCE: 缺少「### 验收标准」节（请补充 1–5 条可观测外部行为/边界不变量）'
 // shortcut: heuristic lint thresholds for 16 KB design docs; tune with observed false-positive rates.
-const DESIGN_MANIFEST_RESP_MAX_CHARS = 80
+const DESIGN_MANIFEST_RESP_MAX_CHARS = 50
 const DESIGN_MANIFEST_BULK_DELETE_MIN = 3
 const DESIGN_DUP_SENTENCE_MIN_CHARS = 30
 const DESIGN_DUP_PARAM_MIN_CHARS = 30
 const DESIGN_LINT_MAX_PER_RULE = 3
+const PATH_TOKEN_RE = /[A-Za-z0-9_.@/*-]+/gu
+const TEST_FILE_MATCH_RE = /(?:^|\/)(?:__tests__\/[A-Za-z0-9_.*-]+|test_[A-Za-z0-9_-]+\.py|[A-Za-z0-9_.-]+\.(?:test|spec)\.[A-Za-z0-9]+)$/u
+const TEST_FILE_EXEMPT_RE = /(?:harness|fixture|helper|mock|test-util|共享夹具|测试夹具)/iu
+const REGEX_LITERAL_RE = /(?:^|[^A-Za-z0-9_.:/-])(\/(?!\*)(?:\\.|[^/\\\n])+\/[dgimsuvy]*)(?=$|[^A-Za-z0-9_./-])/gu
+const REGEX_META_RE = /[\^$.*+?()[\]{}|\\]/u
+const CHAINED_CALL_RE = /\.[A-Za-z_$][A-Za-z0-9_$]*\([^()\n]*\)\.[A-Za-z_$][A-Za-z0-9_$]*\(/gu
+const TYPEOF_GUARD_RE = /\btypeof\s+(?:[A-Za-z_$][A-Za-z0-9_$.]*|\([A-Za-z_$][A-Za-z0-9_$.]*\))\s*(?:===|!==)\s*['"][A-Za-z]+['"]\s*(?:&&|\|\|)/gu
 const MANIFEST_LINE_REF_RE = /(?::L?\d+(?:-\d+)?|#L\d+(?:-L?\d+)?|\bL\d+(?:[-–]\d+)?\b)/u
 const LONG_PARAM_RE = /(?:\([^()\n]{28,}\)|\{[^{}\n]{28,}\})/gu
 const MANIFEST_HEADING_RE = /change_manifest|变更(?:锚点)?清单/iu
@@ -76,7 +90,6 @@ function formatForbiddenSectionWarning(rawTitle) {
   return `DESIGN_FORBIDDEN_SECTION: 检测到禁止章节标题「${rawTitle}」（请改用「验收标准（acceptance）」1–5 条可观测行为，不要在设计稿中写测试计划/用例表）`
 }
 const UNSAFE_PATH_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u
-const REDACTED_MARKER_RE = /\[REDACTED:[^\]\n]+\]/u
 const HEX_4_RE = /^[0-9a-fA-F]{4}$/u
 const VALID_JSON_SINGLE_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't'])
 
@@ -331,18 +344,49 @@ export function computeDesignSectionBytes(markdown) {
   return { totalBytes, sections }
 }
 
+function formatTop3Sections(sectionBytes) {
+  const top3 = Array.isArray(sectionBytes?.sections) ? sectionBytes.sections.slice(0, 3) : []
+  if (top3.length === 0) return ''
+  return top3.map(s => `「${s.title}」${s.bytes}B(${s.pct}%)`).join('、')
+}
+
 /**
  * Format the `DESIGN_OUTPUT_SOFT_CAP` warning with Top-3 section byte shares.
  */
 export function formatSoftCapWarning(bytes, softCapBytes, sectionBytes) {
-  const top3 = Array.isArray(sectionBytes?.sections) ? sectionBytes.sections.slice(0, 3) : []
-  if (top3.length === 0) {
+  const top3Text = formatTop3Sections(sectionBytes)
+  if (top3Text === '') {
     return `DESIGN_OUTPUT_SOFT_CAP: 体积 ${bytes} bytes 超过软上限 ${softCapBytes} bytes（请精简重复内容或按 Stage 拆稿）`
   }
-  const top3Text = top3
-    .map(s => `「${s.title}」${s.bytes}B(${s.pct}%)`)
-    .join('、')
   return `DESIGN_OUTPUT_SOFT_CAP: 体积 ${bytes} bytes 超过软上限 ${softCapBytes} bytes（Top-3 分节：${top3Text}；请精简重复内容或按 Stage 拆稿）`
+}
+
+/**
+ * Single-source mutually exclusive size-tier warning shared by
+ * `inspectDesignMarkdown` (DSH) and `onAgyBeforeSettle` (agy).
+ */
+export function designSizeTierWarning(
+  bytes,
+  sectionBytes,
+  {
+    remindCapBytes = DESIGN_REMIND_CAP_BYTES,
+    softCapBytes = DESIGN_SOFT_CAP_FULL_BYTES,
+    hardCapBytes = DESIGN_HARD_CAP_BYTES,
+  } = {},
+) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return null
+  const top3Text = formatTop3Sections(sectionBytes)
+  const top3Prefix = top3Text === '' ? '' : `Top-3 分节：${top3Text}；`
+  if (Number.isFinite(hardCapBytes) && hardCapBytes > 0 && bytes > hardCapBytes) {
+    return `DESIGN_OUTPUT_OVERSIZED: 体积 ${bytes} bytes 超过硬上限 ${hardCapBytes} bytes（${top3Prefix}未冻结超限回收稿，不得直接进设计审，请拆主题或压缩后重跑）`
+  }
+  if (Number.isFinite(softCapBytes) && softCapBytes > 0 && bytes > softCapBytes) {
+    return formatSoftCapWarning(bytes, softCapBytes, sectionBytes)
+  }
+  if (Number.isFinite(remindCapBytes) && remindCapBytes > 0 && bytes > remindCapBytes) {
+    return `DESIGN_OUTPUT_SIZE_REMIND: 体积 ${bytes} bytes 超过提醒线 ${remindCapBytes} bytes（${top3Prefix}建议收敛至目标区间或按主题拆分）`
+  }
+  return null
 }
 
 function splitMarkdownTableRow(line) {
@@ -456,11 +500,77 @@ function previewSnippet(text) {
   return chars.length > 48 ? `${chars.slice(0, 48).join('')}…` : text
 }
 
+function isAcceptanceHeading(rawTitle) {
+  return normalizeSectionCollisionKey(rawTitle) === '验收标准' || /\bacceptance\b/iu.test(rawTitle)
+}
+
+function stripFencedCodeLines(rawText) {
+  if (typeof rawText !== 'string' || rawText === '') return []
+  const lines = rawText.replace(/\r\n/gu, '\n').split('\n')
+  const out = []
+  let fence = null
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence)
+    if (fence || nextFence) {
+      fence = nextFence
+      continue
+    }
+    out.push(line)
+  }
+  return out
+}
+
+function extractAcceptanceItemsFromSections(sections) {
+  const items = []
+  for (const sec of sections) {
+    if (!isAcceptanceHeading(sec.title)) continue
+    let current = null
+    for (const rawLine of sec.lines) {
+      if (ATX_HEADING_RE.test(rawLine)) continue
+      const itemMatch = REF_LIST_ITEM_RE.exec(rawLine)
+      if (itemMatch) {
+        if (current !== null) items.push(current)
+        current = itemMatch[1].trim()
+        continue
+      }
+      if (rawLine.trim() === '') {
+        if (current !== null) {
+          items.push(current)
+          current = null
+        }
+        continue
+      }
+      if (current !== null && /^\s+/u.test(rawLine)) {
+        current = `${current} ${rawLine.trim()}`
+      }
+    }
+    if (current !== null) items.push(current)
+  }
+  return items
+}
+
+function selectDesignBodyLines(sections, structured) {
+  if (typeof structured?.design === 'string') {
+    return stripFencedCodeLines(structured.design)
+  }
+  const matched = sections.filter(sec => DESIGN_BODY_SECTION_RE.test(sec.title))
+  const chosen = matched.length > 0
+    ? matched
+    : sections.filter(sec => (
+      !MANIFEST_HEADING_RE.test(sec.title)
+      && !isAcceptanceHeading(sec.title)
+      && !REFERENCES_HEADING_RE.test(sec.title)
+      && !ALTERNATIVES_HEADING_RE.test(sec.title)
+      && normalizeSectionCollisionKey(sec.title) !== '冻结施工规格'
+    ))
+  return chosen.flatMap(sec => sec.lines)
+}
+
 /**
  * Lightweight redundancy and manifest lint for rendered or raw Markdown design
  * outputs. Never scans `design` body prose for `file:line` references.
  */
-export function lintDesignRedundancy({ markdown, structured = null } = {}) {
+export function lintDesignRedundancy({ markdown, structured = null, sectionBytes = null } = {}) {
   const text = typeof markdown === 'string' ? markdown.replace(/\r\n/gu, '\n') : ''
   const lines = text === '' ? [] : text.split('\n')
   const warnings = []
@@ -617,6 +727,96 @@ export function lintDesignRedundancy({ markdown, structured = null } = {}) {
     }
   }
 
+  // Rule 6: DESIGN_ACCEPTANCE_VERBOSE (> 140 chars per acceptance item).
+  let acceptanceVerboseCount = 0
+  const acceptanceItems = Array.isArray(structured?.acceptance)
+    ? structured.acceptance.map(item => String(item ?? '').trim())
+    : extractAcceptanceItemsFromSections(sections)
+  for (const item of acceptanceItems) {
+    if (acceptanceVerboseCount >= DESIGN_LINT_MAX_PER_RULE) break
+    if (item === '' || REF_EMPTY_PLACEHOLDER_RE.test(item)) continue
+    const len = Array.from(item).length
+    if (len > DESIGN_ACCEPTANCE_MAX_CHARS) {
+      warnings.push(`DESIGN_ACCEPTANCE_VERBOSE: 验收标准条「${previewSnippet(item)}」超 ${DESIGN_ACCEPTANCE_MAX_CHARS} 字（${len}）（请精简为可观测外部行为或边界不变量）`)
+      acceptanceVerboseCount += 1
+    }
+  }
+
+  // Rule 7: DESIGN_TEST_FILE_LEAK across manifestRows[].path and non-fence design body.
+  const bodyLines = selectDesignBodyLines(sections, structured)
+  const seenTestFiles = new Set()
+  let testLeakCount = 0
+  const pushTestLeak = token => {
+    if (testLeakCount >= DESIGN_LINT_MAX_PER_RULE || seenTestFiles.has(token)) return
+    seenTestFiles.add(token)
+    warnings.push(`DESIGN_TEST_FILE_LEAK: 检测到测试文件路径「${token}」（设计稿仅锁外部行为验收标准，请勿列出具体测试文件；共享夹具/harness/mock 可豁免）`)
+    testLeakCount += 1
+  }
+  for (const row of manifestRows) {
+    if (testLeakCount >= DESIGN_LINT_MAX_PER_RULE) break
+    if (row.path === '' || TEST_FILE_EXEMPT_RE.test(row.path) || TEST_FILE_EXEMPT_RE.test(row.resp) || URL_RE.test(row.path) || URL_RE.test(row.resp)) continue
+    for (const m of row.path.matchAll(PATH_TOKEN_RE)) {
+      if (testLeakCount >= DESIGN_LINT_MAX_PER_RULE) break
+      const token = m[0].replace(/\.+$/u, '')
+      if (TEST_FILE_MATCH_RE.test(token)) pushTestLeak(token)
+    }
+  }
+  for (const rawLine of bodyLines) {
+    if (testLeakCount >= DESIGN_LINT_MAX_PER_RULE) break
+    if (ATX_HEADING_RE.test(rawLine) || TEST_FILE_EXEMPT_RE.test(rawLine) || URL_RE.test(rawLine)) continue
+    for (const m of rawLine.matchAll(PATH_TOKEN_RE)) {
+      if (testLeakCount >= DESIGN_LINT_MAX_PER_RULE) break
+      const token = m[0].replace(/\.+$/u, '')
+      if (TEST_FILE_EXEMPT_RE.test(token)) continue
+      if (TEST_FILE_MATCH_RE.test(token)) pushTestLeak(token)
+    }
+  }
+
+  // Rule 8: DESIGN_IMPL_DETAIL_SMELL (>= 3 hits in non-fence design body; keeps inline backticks).
+  const implHits = []
+  for (const rawLine of bodyLines) {
+    if (ATX_HEADING_RE.test(rawLine)) continue
+    const scanLine = rawLine.replace(/https?:\/\/\S+/giu, ' ')
+    for (const m of scanLine.matchAll(REGEX_LITERAL_RE)) {
+      const lit = m[1]
+      const body = lit.slice(1, lit.lastIndexOf('/'))
+      if (body !== '' && REGEX_META_RE.test(body)) implHits.push(lit)
+    }
+    for (const m of scanLine.matchAll(CHAINED_CALL_RE)) {
+      implHits.push(m[0])
+    }
+    for (const m of scanLine.matchAll(TYPEOF_GUARD_RE)) {
+      implHits.push(m[0].trim())
+    }
+  }
+  if (implHits.length >= DESIGN_IMPL_DETAIL_MIN_HITS) {
+    const samples = implHits.slice(0, 3).map(previewSnippet).join('、')
+    warnings.push(`DESIGN_IMPL_DETAIL_SMELL: design 正文检测到 ${implHits.length} 处疑似实现层细节（样例：${samples}；请上收至契约/签名/不变量层）`)
+  }
+
+  // Rule 9: DESIGN_SLOT_BLOAT (only when totalBytes > 10 KiB and a body section exists).
+  const effectiveSectionBytes = sectionBytes && typeof sectionBytes === 'object'
+    ? sectionBytes
+    : computeDesignSectionBytes(text)
+  const totalBytes = effectiveSectionBytes.totalBytes ?? 0
+  const allByteSections = Array.isArray(effectiveSectionBytes.sections) ? effectiveSectionBytes.sections : []
+  const hasBodySection = allByteSections.some(sec => DESIGN_BODY_SECTION_RE.test(sec.title))
+  if (totalBytes > DESIGN_SLOT_BLOAT_MIN_BYTES && hasBodySection) {
+    const nonBodySections = allByteSections.filter(sec => (
+      !DESIGN_BODY_SECTION_RE.test(sec.title)
+      && normalizeSectionCollisionKey(sec.title) !== '冻结施工规格'
+    ))
+    const nonBodyBytes = nonBodySections.reduce((sum, sec) => sum + (sec.bytes ?? 0), 0)
+    const pct = totalBytes > 0 ? Math.round((nonBodyBytes / totalBytes) * 1000) / 10 : 0
+    if (nonBodyBytes / totalBytes > DESIGN_SLOT_BLOAT_MAX_PCT / 100) {
+      const top2 = nonBodySections
+        .slice(0, 2)
+        .map(s => `「${s.title}」${s.bytes}B(${s.pct}%)`)
+        .join('、')
+      warnings.push(`DESIGN_SLOT_BLOAT: 非正文槽位占比 ${pct}%（${nonBodyBytes}B/${totalBytes}B > ${DESIGN_SLOT_BLOAT_MAX_PCT}%；Top-2：${top2}；请压缩非核心槽位）`)
+    }
+  }
+
   return warnings
 }
 
@@ -624,7 +824,14 @@ export function lintDesignRedundancy({ markdown, structured = null } = {}) {
  * Read-only, fence-aware static inspector for raw Markdown design outputs
  * (used on the DSH path before/after atomic write). Never mutates content.
  */
-export function inspectDesignMarkdown(markdown, { softCapBytes = DESIGN_SOFT_CAP_FULL_BYTES } = {}) {
+export function inspectDesignMarkdown(
+  markdown,
+  {
+    remindCapBytes = DESIGN_REMIND_CAP_BYTES,
+    softCapBytes = DESIGN_SOFT_CAP_FULL_BYTES,
+    hardCapBytes = DESIGN_HARD_CAP_BYTES,
+  } = {},
+) {
   const text = typeof markdown === 'string' ? markdown : ''
   const bytes = Buffer.byteLength(text, 'utf8')
   const lines = text.replace(/\r\n/gu, '\n').split('\n')
@@ -699,14 +906,16 @@ export function inspectDesignMarkdown(markdown, { softCapBytes = DESIGN_SOFT_CAP
     addWarning(DESIGN_MISSING_ACCEPTANCE_WARNING)
   }
   const sectionBytes = computeDesignSectionBytes(text)
-  if (Number.isFinite(softCapBytes) && softCapBytes > 0 && bytes > softCapBytes) {
-    addWarning(formatSoftCapWarning(bytes, softCapBytes, sectionBytes))
+  const oversized = Number.isFinite(hardCapBytes) && hardCapBytes > 0 && bytes > hardCapBytes
+  const tierWarning = designSizeTierWarning(bytes, sectionBytes, { remindCapBytes, softCapBytes, hardCapBytes })
+  if (tierWarning) {
+    addWarning(tierWarning)
   }
-  for (const w of lintDesignRedundancy({ markdown: text })) {
+  for (const w of lintDesignRedundancy({ markdown: text, sectionBytes })) {
     addWarning(w)
   }
 
-  return { hasVersionHeader, bytes, warnings, sectionBytes }
+  return { hasVersionHeader, bytes, warnings, sectionBytes, oversized }
 }
 
 /**
@@ -742,8 +951,10 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
     lines.push('')
   }
 
-  lines.push('### 单一校验边界（validation_boundary）', '', String(value?.validation_boundary ?? '').trim() || '（无）', '')
-  sections.push('单一校验边界（validation_boundary）')
+  if (typeof value?.validation_boundary === 'string' && value.validation_boundary.trim() !== '') {
+    lines.push('### 单一校验边界（validation_boundary）', '', value.validation_boundary.trim(), '')
+    sections.push('单一校验边界（validation_boundary）')
+  }
 
   lines.push('### 变更锚点清单（change_manifest）', '')
   sections.push('变更锚点清单（change_manifest）')
@@ -841,7 +1052,7 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
   const markdown = `${lines.join('\n').trimEnd()}\n`
   const sectionBytes = computeDesignSectionBytes(markdown)
   const seenWarnings = new Set(renderWarnings)
-  for (const w of lintDesignRedundancy({ markdown, structured: value })) {
+  for (const w of lintDesignRedundancy({ markdown, structured: value, sectionBytes })) {
     if (!seenWarnings.has(w)) {
       seenWarnings.add(w)
       renderWarnings.push(w)
@@ -886,7 +1097,7 @@ export function renderTruncatedDesignDraft(rawText, { sourceBytes, source } = {}
   const sourceLabel = typeof source === 'string' && source !== '' ? source : 'text'
   const sourceSuffix = Number.isFinite(sourceBytes) ? `（${Math.max(0, Math.floor(sourceBytes))} 字节）` : ''
   const header = [
-    '## 设计输出（截断稿 · 仅供回收）',
+    TRUNCATED_DESIGN_DRAFT_HEADING,
     '',
     '> DESIGN_OUTPUT_TRUNCATED：结构化输出解析或形状校验失败；本文件是原始输出的回收稿，**不能作为冻结设计**，不得进入设计审或施工。请重跑 `delegate_design(outputPath=…)` 获取完整稿后再送审。',
     `> 来源：${sourceLabel}${sourceSuffix}`,
@@ -899,17 +1110,49 @@ export function renderTruncatedDesignDraft(rawText, { sourceBytes, source } = {}
 }
 
 /**
+ * Wrap an oversized (> 24 KiB) design draft with the non-frozen salvage banner
+ * so it can be recovered without entering design review directly.
+ */
+export function renderOversizedDesignDraft(content, { bytes, hardCapBytes = DESIGN_HARD_CAP_BYTES, sectionBytes = null } = {}) {
+  if (typeof content !== 'string' || content.trim() === '') return null
+  const { text, truncated } = truncateUtf8ByBytes(content, MAX_TRUNCATED_DESIGN_DRAFT_BYTES)
+  const resolvedBytes = Number.isFinite(bytes) ? Math.max(0, Math.floor(bytes)) : Buffer.byteLength(content, 'utf8')
+  const top3Text = formatTop3Sections(sectionBytes)
+  const header = [
+    OVERSIZED_DESIGN_DRAFT_HEADING,
+    '',
+    `> DESIGN_OUTPUT_OVERSIZED：体积 ${resolvedBytes} bytes 超过硬上限 ${hardCapBytes} bytes；本文件是**未冻结超限回收稿**，**不可直接进设计审**或施工。请拆主题或压缩精简后，携带首行版本头重新运行 \`delegate_design(outputPath=…)\`。`,
+    ...(top3Text !== '' ? [`> Top-3 分节：${top3Text}`] : []),
+    '',
+    '---',
+    '',
+    '',
+  ].join('\n')
+  return `${header}${text}${truncated ? '\n…[已截断]\n' : '\n'}`
+}
+
+/**
+ * Identify whether a Markdown file on disk is a non-frozen salvage draft
+ * (truncated or oversized) by matching its first non-empty line (after BOM).
+ */
+export function isSalvageDesignDraft(text) {
+  if (typeof text !== 'string' || text === '') return false
+  const withoutBom = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text
+  const firstNonEmpty = withoutBom.replace(/\r\n/gu, '\n').split('\n').find(l => l.trim() !== '')
+  if (firstNonEmpty === undefined) return false
+  const heading = firstNonEmpty.trim()
+  return heading === TRUNCATED_DESIGN_DRAFT_HEADING || heading === OVERSIZED_DESIGN_DRAFT_HEADING
+}
+
+/**
  * Guard and atomically write a rendered `design.md` file on behalf of the Host.
- * Enforces `write-guard.js`, forbids `[REDACTED:<Rule>]` markers, re-verifies
+ * Enforces `write-guard.js`, forbids known `[REDACTED:<Rule>]` markers, re-verifies
  * symlink containment, enforces `EEXIST` on round 1 when content differs, and
  * uses temp-file + atomic rename.
  */
 export function writeDesignFileAtomically({ targetReal, workspaceReal, outputPath, content, allowOverwrite = false }) {
   if (typeof content !== 'string' || content.trim() === '') {
     return { ok: false, code: 'DESIGN_OUTPUT_EMPTY', reason: '设计产出内容为空，拒绝落盘' }
-  }
-  if (REDACTED_MARKER_RE.test(content)) {
-    return { ok: false, code: 'DESIGN_WRITE_GUARD_BLOCKED', reason: '设计产出包含 [REDACTED:<Rule>] 脱敏标记，禁止写入磁盘' }
   }
   let pack
   try {
@@ -919,6 +1162,14 @@ export function writeDesignFileAtomically({ targetReal, workspaceReal, outputPat
       ok: false,
       code: 'DESIGN_WRITE_GUARD_BLOCKED',
       reason: `无法加载写守卫脱敏规则，按 fail-closed 拒绝落盘：${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+  const redactedRule = findKnownRedactedMarker(content, pack)
+  if (redactedRule) {
+    return {
+      ok: false,
+      code: 'DESIGN_WRITE_GUARD_BLOCKED',
+      reason: `设计产出包含 [REDACTED:${redactedRule}] 脱敏标记，禁止写入磁盘`,
     }
   }
   const guardReason = checkWritePayload(

@@ -23,12 +23,15 @@ import { resolveRoleForArgs } from '../plugin/lib/delegation-boundary.js'
 import { createDshSubagentProvider } from '../plugin/lib/dsh-subagent-provider.js'
 import {
   computeDesignSectionBytes,
+  DESIGN_HARD_CAP_BYTES,
+  DESIGN_REMIND_CAP_BYTES,
   DESIGN_RENDER_TEMPLATE_VERSION,
   DESIGN_SOFT_CAP_FULL_BYTES,
   formatSoftCapWarning,
   inspectDesignMarkdown,
   lintDesignRedundancy,
   normalizeDesignBodyMarkdown,
+  OVERSIZED_DESIGN_DRAFT_HEADING,
   renderDesignMarkdown,
   renderTruncatedDesignDraft,
   repairIsolatedBackslashesInJson,
@@ -241,12 +244,21 @@ test('P0-2: validateDesignOutputPath, renderDesignMarkdown header line, and writ
     assert.equal(rendered.markdown.includes('### 闭合 E2E 测试计划'), false)
     assert.match(rendered.markdown, /## 附录：已排除备选方案/u)
 
+    const knownMarker = '[REDACTED:' + 'Stripe Key]'
     const blockedRedacted = writeDesignFileAtomically({
       ...valid.target,
-      content: `${rendered.markdown}\n[REDACTED:AWS]\n`,
+      content: `${rendered.markdown}\n${knownMarker}\n`,
     })
     assert.equal(blockedRedacted.ok, false)
     assert.equal(blockedRedacted.code, 'DESIGN_WRITE_GUARD_BLOCKED')
+
+    const placeholderPath = validateDesignOutputPath(dir, 'scratch/t1/placeholder.md')
+    assert.equal(placeholderPath.ok, true)
+    const allowedPlaceholder = writeDesignFileAtomically({
+      ...placeholderPath.target,
+      content: `${rendered.markdown}\n[REDACTED:<Rule>]\n`,
+    })
+    assert.equal(allowedPlaceholder.ok, true)
 
     const first = writeDesignFileAtomically({ ...valid.target, content: rendered.markdown, allowOverwrite: false })
     assert.equal(first.ok, true)
@@ -3246,4 +3258,164 @@ test('PR#2/#4: lintDesignRedundancy returns empty array when duplicate sentence 
     '```',
   ].join('\n')
   assert.deepEqual(lintDesignRedundancy({ markdown }), [])
+})
+
+test('Phase 3 wiring: agy >24KB oversized draft, DESIGN_DRAFT_NOT_FROZEN review rejection, agy 12-16KB remind tier, and DSH >24KB salvage notice', async t => {
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-opt3-wiring-'))
+  try {
+    // 1. agy >24 KB: writes oversized salvage draft, sets terminal flags, suppresses nextRequiredStep
+    const agyConfig = {
+      ...DEFAULT_CONFIG,
+      roles: {
+        ...DEFAULT_CONFIG.roles,
+        design: { ...DEFAULT_CONFIG.roles.design, provider: 'agy', model: 'des-high' },
+        designReview: { ...DEFAULT_CONFIG.roles.designReview, provider: 'agy', model: 'rev-high' },
+      },
+    }
+    const { agyClientFactory, clients } = makeAgyClientFactory()
+    const agyAudit = createAuditLog()
+    const { delegation: agyDelegation } = makeDelegationHarness({ config: agyConfig, agyClientFactory, auditLog: agyAudit })
+    t.after(() => agyDelegation.abortAgyRuns())
+    const agyParent = { id: 'p-agy-opt3', session: { id: 'p-agy-opt3', header: { cwd: ws } } }
+
+    const overPath = 'scratch/opt3/oversized.md'
+    const dOver = await agyDelegation.dispatchRole(agyParent, 'design', { prompt: 'Oversized design', outputPath: overPath })
+    assert.equal(dOver.isError, false)
+    clients[0].finish(JSON.stringify({
+      title: 'Oversized Opt3 Design',
+      summary: 'Short summary.',
+      non_goals: [],
+      change_manifest: [],
+      design: 'x'.repeat(DESIGN_HARD_CAP_BYTES + 256),
+      acceptance: ['Rejects oversized draft from entering design review'],
+      open_questions: [],
+    }))
+    const wOver = await agyDelegation.handleAgyWait(agyParent, { runId: dOver.value.runId })
+    assert.equal(wOver.value.terminal, true)
+    assert.equal(wOver.value.outputPath, overPath)
+    assert.equal(wOver.value.designOutputOutcome, 'oversized_draft')
+    assert.equal(wOver.value.designOutputOversized, true)
+    assert.equal(wOver.value.structured.ok, false)
+    assert.equal(wOver.value.structured.error, 'DESIGN_OUTPUT_OVERSIZED')
+    assert.equal(wOver.value.nextRequiredStep, undefined)
+    assert.ok(wOver.value.warnings.some(w => w.includes('DESIGN_OUTPUT_OVERSIZED')))
+    const agyOverSettlement = agyAudit.recent({ sessionId: 'p-agy-opt3', kind: 'settlement' }).at(-1)
+    assert.equal(agyOverSettlement.designOutputOutcome, 'oversized_draft')
+
+    const overDisk = readFileSync(join(ws, overPath), 'utf8')
+    const overFirstLine = overDisk.split('\n')[0]
+    assert.equal(overFirstLine, OVERSIZED_DESIGN_DRAFT_HEADING)
+    assert.equal(overDisk.includes('DESIGN_OUTPUT_OVERSIZED'), true)
+
+    // 2. Submitting the oversized salvage draft to delegate_review(stage:"design") is rejected without spawning a run
+    const clientsBeforeReject = clients.length
+    const rejReview = await agyDelegation.dispatchRole(agyParent, 'review', {
+      stage: 'design',
+      prompt: 'Review oversized draft',
+      specRef: overPath,
+    })
+    assert.equal(rejReview.isError, true)
+    assert.equal(rejReview.error?.info?.code, 'DESIGN_DRAFT_NOT_FROZEN')
+    assert.equal(clients.length, clientsBeforeReject)
+    const rejEvent = agyAudit.recent({ sessionId: 'p-agy-opt3', kind: 'dispatch_rejected' }).at(-1)
+    assert.equal(rejEvent.code, 'DESIGN_DRAFT_NOT_FROZEN')
+
+    // Control: a normal frozen draft is not blocked by DESIGN_DRAFT_NOT_FROZEN
+    const frozenPath = 'scratch/opt3/frozen.md'
+    mkdirSync(join(ws, 'scratch/opt3'), { recursive: true })
+    writeFileSync(
+      join(ws, frozenPath),
+      '版本: v1｜冻结时间: 2027-01-02T00:00:00Z\n\n# Frozen Design\n\n### 验收标准\n- Behaves as specified\n',
+      'utf8',
+    )
+    const okReview = await agyDelegation.dispatchRole(agyParent, 'review', {
+      stage: 'design',
+      prompt: 'Review frozen draft',
+      specRef: frozenPath,
+    })
+    assert.equal(okReview.isError, false)
+    clients.at(-1).finish(JSON.stringify({ verdict: 'approve', findings: [], summary: 'Looks good.' }))
+    await agyDelegation.handleAgyWait(agyParent, { runId: okReview.value.runId })
+
+    // 3. agy 12-16 KB remind tier: DESIGN_OUTPUT_SIZE_REMIND emitted and designOutputOutcome === 'written'
+    const remindPath = 'scratch/opt3/remind.md'
+    const dRemind = await agyDelegation.dispatchRole(agyParent, 'design', { prompt: 'Mid-size design', outputPath: remindPath })
+    assert.equal(dRemind.isError, false)
+    clients.at(-1).finish(JSON.stringify({
+      title: 'Remind Tier Design',
+      summary: 'Short summary.',
+      non_goals: [],
+      change_manifest: [],
+      design: 'r'.repeat(DESIGN_REMIND_CAP_BYTES + 512),
+      acceptance: ['Emits remind warning inside 12-16 KiB window'],
+      open_questions: [],
+    }))
+    const wRemind = await agyDelegation.handleAgyWait(agyParent, { runId: dRemind.value.runId })
+    const remindBytes = Buffer.byteLength(readFileSync(join(ws, remindPath), 'utf8'), 'utf8')
+    assert.ok(remindBytes > DESIGN_REMIND_CAP_BYTES && remindBytes <= DESIGN_SOFT_CAP_FULL_BYTES, `expected 12289..16384 bytes, got ${remindBytes}`)
+    assert.equal(wRemind.value.terminal, true)
+    assert.equal(wRemind.value.outputPath, remindPath)
+    assert.equal(wRemind.value.designOutputOutcome, 'written')
+    assert.ok(wRemind.value.warnings.some(w => w.includes('DESIGN_OUTPUT_SIZE_REMIND')))
+    assert.equal(wRemind.value.warnings.some(w => w.includes('DESIGN_OUTPUT_SOFT_CAP')), false)
+    assert.equal(wRemind.value.warnings.some(w => w.includes('DESIGN_OUTPUT_OVERSIZED')), false)
+    const agyRemindSettlement = agyAudit.recent({ sessionId: 'p-agy-opt3', kind: 'settlement' }).at(-1)
+    assert.equal(agyRemindSettlement.designOutputOutcome, 'written')
+
+    // 4. DSH >24 KB: writes oversized salvage draft, sets oversized_draft outcome, emits dedicated notice without "已自动写入"
+    const dshAudit = createAuditLog()
+    const subagents = {
+      async startActivation(opts) {
+        const id = opts.id ?? opts.childId
+        return {
+          id,
+          childId: id,
+          name: opts.name,
+          result: new Promise(() => {}),
+        }
+      },
+    }
+    const { delegation: dshDelegation } = makeDelegationHarness({ subagents, auditLog: dshAudit })
+    const dshParent = { session: { id: 'sess-dsh-opt3', header: { cwd: ws } } }
+    const dshOverPath = 'scratch/opt3/dsh-oversized.md'
+    const dshRes = await dshDelegation.dispatchRole(dshParent, 'design', {
+      prompt: 'DSH oversized design',
+      name: 'designer-opt3',
+      outputPath: dshOverPath,
+    })
+    assert.equal(dshRes.isError, false)
+    const dshBody = [
+      '版本: v1｜冻结时间: 2027-01-02T00:00:00Z',
+      '',
+      '## 冻结施工规格',
+      '### 详细契约与设计',
+      'd'.repeat(DESIGN_HARD_CAP_BYTES + 256),
+      '### 验收标准',
+      '- Writes oversized draft with non-frozen banner',
+    ].join('\n')
+    await dshDelegation.onSubagentEnd({
+      id: dshRes.value.childId,
+      stopReason: 'completed',
+      lastAssistantMessage: [{ type: 'text', text: dshBody }],
+    })
+    const dshDisk = readFileSync(join(ws, dshOverPath), 'utf8')
+    assert.equal(dshDisk.split('\n')[0], OVERSIZED_DESIGN_DRAFT_HEADING)
+    assert.equal(dshDisk.includes('DESIGN_OUTPUT_OVERSIZED'), true)
+    const dshSettlement = dshAudit.recent({ sessionId: 'sess-dsh-opt3', kind: 'settlement' }).at(-1)
+    assert.equal(dshSettlement.designOutputOutcome, 'oversized_draft')
+
+    const contentMw = createUnifiedControlContentMiddleware({ delegation: dshDelegation })
+    const waitDecision = await contentMw(
+      { name: 'wait_agent', agent: dshParent },
+      { isError: false, value: { timedOut: false } },
+      async () => ({ kind: 'accept', content: [{ type: 'text', text: 'settled' }] }),
+    )
+    const notice = waitDecision.content.find(c => c.text.includes('[easydev_design_output]'))
+    assert.ok(notice, 'expected [easydev_design_output] notice')
+    assert.equal(notice.text.includes('未冻结超限回收稿'), true)
+    assert.equal(notice.text.includes('不得直接进设计审'), true)
+    assert.equal(notice.text.includes('已自动写入'), false)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
 })

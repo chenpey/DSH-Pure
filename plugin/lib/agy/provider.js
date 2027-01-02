@@ -693,6 +693,21 @@ export function createAgyProvider(options = {}) {
                 shape: pending.structured?.shape ?? { ok: true, missing: [] },
               }
             }
+            // Oversized-design salvage: keep `structured.ok === false` (non-frozen)
+            // and clear `text` so `compactTerminalForWait` does not spill a duplicate overflowPath.
+            if (hookPatch.oversizedDesignOutput && typeof hookPatch.oversizedDesignOutput === 'object'
+              && typeof hookPatch.oversizedDesignOutput.outputPath === 'string'
+              && hookPatch.oversizedDesignOutput.outputPath !== '') {
+              pending.outputPath = hookPatch.oversizedDesignOutput.outputPath
+              pending.designOutputOversized = true
+              pending.text = ''
+              pending.structured = {
+                ok: false,
+                error: 'DESIGN_OUTPUT_OVERSIZED',
+                value: hookPatch.oversizedDesignOutput,
+                shape: pending.structured?.shape ?? { ok: true, missing: [] },
+              }
+            }
             // Truncated-design salvage: expose the salvaged draft path without
             // touching `structured` (stays `ok: false`) or `text`, so the
             // settlement still reads as truncated and never as a frozen design.

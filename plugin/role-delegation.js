@@ -17,6 +17,7 @@
  * registers the tools on the Cordis context, and publishes the preset-realm
  * agy runs to the root-realm `/easydev` RPC via `plugin/lib/agy/index.js`.
  */
+import { readFileSync } from 'node:fs'
 import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS } from './config.js'
 import { getService } from './ctx-service.js'
 import {
@@ -50,7 +51,15 @@ import {
   resolveGitRepoRoot,
 } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
-import { DESIGN_SOFT_CAP_FULL_BYTES, formatSoftCapWarning, renderDesignMarkdown, renderTruncatedDesignDraft, writeDesignFileAtomically } from './lib/design-output.js'
+import {
+  DESIGN_HARD_CAP_BYTES,
+  designSizeTierWarning,
+  isSalvageDesignDraft,
+  renderDesignMarkdown,
+  renderOversizedDesignDraft,
+  renderTruncatedDesignDraft,
+  writeDesignFileAtomically,
+} from './lib/design-output.js'
 import { createCompactionTelemetry } from './lib/compaction-telemetry.js'
 import { createTodoTurnGate } from './lib/todo-turn-gate.js'
 
@@ -552,34 +561,67 @@ export function createRoleDelegation(ctx, internals = {}) {
           version: handle.round ?? 1,
           frozenAt: new Date(now()).toISOString(),
         })
-        const writeRes = writeDesignFileAtomically({
-          workspaceReal: target.workspaceReal,
-          targetReal: target.targetReal,
-          outputPath: target.outputPath,
-          content: rendered.markdown,
-          allowOverwrite,
-        })
-        if (writeRes.ok) {
-          outcome.ownsOutputPath = true
-          outcome.designOutputOutcome = 'written'
-          outcome.designOutputSummary = {
-            outputPath: writeRes.outputPath,
-            bytes: writeRes.bytes,
-            sections: rendered.sections,
-            openQuestions: Array.isArray(structured.value.open_questions) ? structured.value.open_questions : [],
-            blockedQuestions: Array.isArray(pendingResult?.blockedQuestions) ? pendingResult.blockedQuestions : [],
-            truncatedFields: rendered.truncatedFields,
-          }
-          const designWarnings = Array.isArray(rendered.warnings) ? [...rendered.warnings] : []
-          if (writeRes.bytes > DESIGN_SOFT_CAP_FULL_BYTES) {
-            designWarnings.push(formatSoftCapWarning(writeRes.bytes, DESIGN_SOFT_CAP_FULL_BYTES, rendered.sectionBytes))
-          }
-          if (designWarnings.length > 0) {
+        const renderedBytes = rendered.sectionBytes?.totalBytes ?? Buffer.byteLength(rendered.markdown, 'utf8')
+        const designWarnings = Array.isArray(rendered.warnings) ? [...rendered.warnings] : []
+        const tierWarning = designSizeTierWarning(renderedBytes, rendered.sectionBytes)
+        if (tierWarning && !designWarnings.includes(tierWarning)) {
+          designWarnings.push(tierWarning)
+        }
+        if (renderedBytes > DESIGN_HARD_CAP_BYTES) {
+          const draft = renderOversizedDesignDraft(rendered.markdown, {
+            bytes: renderedBytes,
+            hardCapBytes: DESIGN_HARD_CAP_BYTES,
+            sectionBytes: rendered.sectionBytes,
+          })
+          const writeRes = writeDesignFileAtomically({
+            workspaceReal: target.workspaceReal,
+            targetReal: target.targetReal,
+            outputPath: target.outputPath,
+            content: draft,
+            allowOverwrite,
+          })
+          outcome.suppressNextRequiredStep = true
+          if (writeRes.ok) {
+            outcome.ownsOutputPath = true
+            outcome.designOutputOutcome = 'oversized_draft'
+            outcome.oversizedDesignOutput = {
+              outputPath: writeRes.outputPath,
+              bytes: renderedBytes,
+              draftBytes: writeRes.bytes,
+              hardCapBytes: DESIGN_HARD_CAP_BYTES,
+              topSections: Array.isArray(rendered.sectionBytes?.sections) ? rendered.sectionBytes.sections.slice(0, 3) : [],
+            }
             outcome.warnings = designWarnings
+          } else {
+            outcome.designOutputOutcome = 'write_failed'
+            outcome.warnings = [...designWarnings, `DESIGN_OUTPUT_WRITE_FAILED (${writeRes.code}): ${writeRes.reason}`]
           }
         } else {
-          outcome.designOutputOutcome = 'write_failed'
-          outcome.warnings = [`DESIGN_OUTPUT_WRITE_FAILED (${writeRes.code}): ${writeRes.reason}`]
+          const writeRes = writeDesignFileAtomically({
+            workspaceReal: target.workspaceReal,
+            targetReal: target.targetReal,
+            outputPath: target.outputPath,
+            content: rendered.markdown,
+            allowOverwrite,
+          })
+          if (writeRes.ok) {
+            outcome.ownsOutputPath = true
+            outcome.designOutputOutcome = 'written'
+            outcome.designOutputSummary = {
+              outputPath: writeRes.outputPath,
+              bytes: writeRes.bytes,
+              sections: rendered.sections,
+              openQuestions: Array.isArray(structured.value.open_questions) ? structured.value.open_questions : [],
+              blockedQuestions: Array.isArray(pendingResult?.blockedQuestions) ? pendingResult.blockedQuestions : [],
+              truncatedFields: rendered.truncatedFields,
+            }
+            if (designWarnings.length > 0) {
+              outcome.warnings = designWarnings
+            }
+          } else {
+            outcome.designOutputOutcome = 'write_failed'
+            outcome.warnings = [`DESIGN_OUTPUT_WRITE_FAILED (${writeRes.code}): ${writeRes.reason}`]
+          }
         }
       } else {
         // Salvage the full raw model output (`pendingResult.text` already holds
@@ -931,6 +973,20 @@ export function createRoleDelegation(ctx, internals = {}) {
     const target = resolveSpecRefTarget(scope.cwd, scope.specRef)
     if (!target.ok) return { specContext: null, error: makeToolError(target.reason, target.code) }
     const hashed = hashSpecFile(target.targetReal)
+    if (hashed.ok) {
+      let salvageDraft = false
+      try {
+        salvageDraft = isSalvageDesignDraft(readFileSync(target.targetReal, 'utf8'))
+      } catch {
+        salvageDraft = false
+      }
+      if (salvageDraft) {
+        return {
+          specContext: null,
+          error: makeToolError(`设计稿 ${target.displayPath} 为未冻结回收稿，不得直接送审；请拆主题或压缩重跑冻结后再审。`, 'DESIGN_DRAFT_NOT_FROZEN'),
+        }
+      }
+    }
     return {
       specContext: {
         specRef: target.displayPath,

@@ -92,10 +92,11 @@ const DSH_ROLE_RULES = Object.freeze({
   design: Object.freeze([
     '## EasyDev design 规则（DSH）',
     '- 按 brief 锚点定向 read/grep，禁全仓扫描；数字附命令或 file:line，禁估算。',
-    '- 最终回复只含设计稿正文（无寒暄/围栏），首行 `版本: vN｜冻结时间: <时间>`；修订时输出完整新版。',
-    '- 唯一 `## 冻结施工规格` 块，依次：摘要与方案（≤5句）/非目标/校验边界/变更清单（路径、动作、符号、职责）/契约（签名、错误码、不变量、失败恢复）/验收标准（1–5条可观测行为，禁写用例表与测试文件）/未决问题（无写“无”）。',
-    '- 决策/风险/备选有实质内容才写（关键权衡/偏离原计划必放「关键决策」，禁藏进 `alternatives` 附录）；多方案必写备选（置于文末「## 附录：已排除备选方案（施工忽略，严禁实现）」）。',
-    '- `references` 仅列外部 URL 或 `.md` 等跨文档依据（代码锚点放变更清单/契约）；每事实只写一次，禁复述 references/*.md。软上限：局部 8 KB，full 16 KB（跨 ≥3 PR 或 >15 生产文件按 Stage 拆稿）。',
+    '- 仅输出正文（无寒暄/围栏），首行 `版本: vN｜冻结时间: <时间>`；修订输出完整新版。',
+    '- 唯一 `## 冻结施工规格`：7必填（标题、摘要≤3句/180字、非目标≤5×50字、变更清单职责≤50字、契约1k–2.5k字、验收标准（1–5条可观测行为，禁写用例表与测试文件）≤100字、未决问题无写“无”）。',
+    '- 6可选按需写：方案、校验边界≤2句/150字、关键决策≤3×100字（禁藏进备选）、风险≤3、备选放文末附录（多方案必写）、`references/*.md` 仅外部依据。',
+    '- 锁契约（签名/Schema/持久化/错误码/不变量/兼容回滚）；禁写逐步分支、守卫、正则字面量与测试清单；每事实写一次。',
+    '- 整稿目标 2–6 KB（轻量）/ 6–12 KB（完整），>24 KB 拦截；≥3 独立无共享状态子系统按 Stage 拆稿。',
     `- 联网检索（web_search / web_fetch）：${PUBLIC_WEB_RULE}`,
   ]),
   scout: Object.freeze([
@@ -441,9 +442,9 @@ export function validateAgyStructuredShape(role, value) {
   } else if (role === 'design') {
     if (typeof value.title !== 'string' || value.title.trim() === '') missing.push('title')
     if (typeof value.summary !== 'string' || value.summary.trim() === '') missing.push('summary')
-    if (typeof value.recommendation !== 'string' || value.recommendation.trim() === '') missing.push('recommendation')
+    if (value.recommendation !== undefined && typeof value.recommendation !== 'string') missing.push('recommendation')
     if (!Array.isArray(value.non_goals)) missing.push('non_goals')
-    if (typeof value.validation_boundary !== 'string' || value.validation_boundary.trim() === '') missing.push('validation_boundary')
+    if (value.validation_boundary !== undefined && typeof value.validation_boundary !== 'string') missing.push('validation_boundary')
     if (!Array.isArray(value.change_manifest)) missing.push('change_manifest')
     if (typeof value.design !== 'string' || value.design.trim() === '') missing.push('design')
     if (
@@ -456,6 +457,10 @@ export function validateAgyStructuredShape(role, value) {
     }
     if (Object.hasOwn(value, 'test_plan')) missing.push('test_plan(forbidden)')
     if (!Array.isArray(value.open_questions)) missing.push('open_questions')
+    if (value.decisions !== undefined && !Array.isArray(value.decisions)) missing.push('decisions')
+    if (value.risks !== undefined && !Array.isArray(value.risks)) missing.push('risks')
+    if (value.alternatives !== undefined && !Array.isArray(value.alternatives)) missing.push('alternatives')
+    if (value.references !== undefined && !Array.isArray(value.references)) missing.push('references')
   }
   return { ok: missing.length === 0, missing }
 }
