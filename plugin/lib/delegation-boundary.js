@@ -653,11 +653,11 @@ export function buildDelegationTools(delegation) {
       }
       properties.specRef = {
         type: 'string',
-        description: 'Optional frozen-spec path (agy reports outOfSpecCount).',
+        description: 'Optional frozen-spec path (prepended as a hard anti-drift header for dev; agy reports outOfSpecCount).',
       }
       properties.baseRef = {
         type: 'string',
-        description: 'Optional git base ref for diff snapshot.',
+        description: 'Optional git base ref for diff snapshot (default: preDevSnapshot for stage dev, else HEAD).',
       }
     }
     definitions.push({

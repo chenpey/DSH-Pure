@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.57.0`
+- **版本**：`v0.57.1`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -196,7 +196,7 @@ EasyDev/
 
 - **进程隔离**：只读角色在 macOS 下由外层 `/usr/bin/sandbox-exec` Seatbelt 规则锁死 `cwd` 与 `$HOME` 写权限（放行 `~/.gemini`、`~/Library/Caches` 与临时目录）；非 macOS 与可写角色使用 `agy acp --sandbox --process-per-session`。环境变量按白名单透传，剥离 `API_KEY` / `TOKEN` / `SECRET` / `PASSWORD` / `CREDENTIAL` / `AUTH` 类变量。
 - **模式锁定与漂移即中止**：`session/new`（`mcpServers: []`）后立即将 `mode` 锁定为 `'default'`（`session/set_config_option`，失败回退 `session/set_mode`），并武装 `pinnedModeId = 'default'`。运行期任何 `current_mode_update` 或 `config_option_update` 偏离 `'default'` 时，立即以 `AGY_MODE_DRIFT` 触发 `failProtocol` 并 SIGKILL 子进程，同时阻断待决权限回调。
-- **模型下发**：角色配置形态为 `{ provider: 'agy', model, reasoningEffort: 'inherit', totalTimeoutSec, stallTimeoutSec? }`（`totalTimeoutSec` 范围 `30..7200`，默认 `1200`；可选 `stallTimeoutSec` 为 `0` 关闭或 `30..7200`，默认 90s 无进展看门狗，在途工具执行期不触发常规停滞熔断）。通过 `session/set_config_option(model, slug)` 下发模型并回读实际生效的 `effectModel` 与 `effectThoughtLevel`；与请求不一致时记入 `warnings`。
+- **模型下发**：角色配置形态为 `{ provider: 'agy', model, reasoningEffort: 'inherit', totalTimeoutSec, stallTimeoutSec? }`（`totalTimeoutSec` 范围 `30..7200`，默认 `1200`；可选 `stallTimeoutSec` 为 `0` 关闭或 `30..7200`，默认 90s 无进展看门狗，在途工具执行期不触发常规停滞熔断；`0` 只关常规无进展熔断 `AGY_STALLED`，不屏蔽连续 ≥2 次拒权后 30s 的 `AGY_STALLED_AFTER_DENY`，`totalTimeoutSec` 总超时始终生效）。通过 `session/set_config_option(model, slug)` 下发模型并回读实际生效的 `effectModel` 与 `effectThoughtLevel`；与请求不一致时记入 `warnings`。
 
 ### 4.2 唯一权限边界 `session/request_permission` 与只读 Shell 白名单
 
