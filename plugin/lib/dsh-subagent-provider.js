@@ -523,7 +523,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       timer = setTimeout(() => {
         finish({ settled: false, timedOut: true, aborted: false })
       }, timeoutMs)
-      timer.unref?.()
+      // Keep this timer ref'd: it is awaited via Promise.race in the mixed
+      // wait_agent path, so unref'ing it lets an otherwise idle event loop drain
+      // before the timeout fires (same regression class as probeBindingViaLlm).
 
       if (signal && typeof signal.addEventListener === 'function') {
         signal.addEventListener('abort', onAbort, { once: true })

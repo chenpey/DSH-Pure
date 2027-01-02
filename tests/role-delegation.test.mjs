@@ -6293,6 +6293,55 @@ test('probeBindingViaLlm timeout resolves in a process whose event loop has no o
   assert.ok(parsed.elapsedMs >= 10 && parsed.elapsedMs < 5_000, `bounded timeout expected, got ${parsed.elapsedMs}ms`)
 })
 
+test('wait_agent foreground timers stay ref\'d so waitDshSettlementSignal and agy waitAny time out in an idle process', () => {
+  // Regression (v0.53.0 CI): both mixed-wait timeouts are awaited via
+  // Promise.race; unref'ing them lets an idle event loop drain first, so Node 22
+  // cancelled the remaining tests with "Promise resolution is still pending"
+  // (cancelledByParent).
+  const dshUrl = new URL('../plugin/lib/dsh-subagent-provider.js', import.meta.url).href
+  const agyUrl = new URL('../plugin/lib/agy/provider.js', import.meta.url).href
+  const script = [
+    `import { createDshSubagentProvider } from ${JSON.stringify(dshUrl)}`,
+    `import { createAgyProvider } from ${JSON.stringify(agyUrl)}`,
+    `const dsh = createDshSubagentProvider({ ctx: { logger: { warn() {}, debug() {} } }, getStore: () => null, getHandles: () => new Map(), getEasyDevService: () => null, presetId: 'test' })`,
+    `const client = {`,
+    `  state: { sessionId: 's', text: '', toolCallCount: 0, deniedPermissionCount: 0, currentModeId: null, warnings: [], lastActivityAt: Date.now(), toolCalls: [] },`,
+    `  async start() { return { sessionId: 's' } },`,
+    `  async setMode() { return {} },`,
+    `  async setModel(slug) { return { model: slug, thoughtLevel: 'inherit', requested: slug, matched: true } },`,
+    `  async prompt() { return new Promise(() => {}) },`,
+    `  cancel() {}, forceKill() {}, dispose() {},`,
+    `}`,
+    `const store = { async reserveAgyRun() {}, async updateAgyRun() {}, async getAgyRun() { return null }, async listAgyRunsByParent() { return [] } }`,
+    `const agy = createAgyProvider({`,
+    `  getStore: () => store, agyBin: 'agy-test', clientFactory: () => client,`,
+    `  permissionPolicyFor: () => () => ({ action: 'allow', reason: 'test' }),`,
+    `  makeToolError: (message, code = 'X') => ({ isError: true, error: { message, info: { code } } }),`,
+    `  makeJsonToolResult: payload => ({ isError: false, value: payload }),`,
+    `  resolveWorkspaceCwd: (_agent, cwd) => ({ ok: true, cwd: cwd || process.cwd() }),`,
+    `  roleModelOf: cfg => cfg?.model ?? 'm',`,
+    `})`,
+    `const startedAt = Date.now()`,
+    `const dshResult = await dsh.waitDshSettlementSignal({ parentSessionId: 's', timeoutMs: 20 })`,
+    `const agent = { session: { id: 'p', header: { cwd: process.cwd() } } }`,
+    `const started = await agy.dispatchAgy({ agent, role: 'design', roleCfg: {}, args: {}, promptText: 'hi', mode: 'default' })`,
+    `const waited = await agy.waitAny({ parentSessionId: 'p', timeoutMs: 20 })`,
+    `console.log(JSON.stringify({ dsh: dshResult, agyStarted: started?.isError !== true, agyTimedOut: waited?.timedOut === true, elapsedMs: Date.now() - startedAt }))`,
+    `agy.disposeAll()`,
+  ].join('\n')
+  const proc = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    timeout: 10_000,
+  })
+  assert.equal(proc.status, 0, `wait timers must resolve without other handles: ${proc.stderr}`)
+  const line = proc.stdout.trim().split('\n').filter(Boolean).pop() ?? ''
+  const parsed = JSON.parse(line)
+  assert.deepEqual(parsed.dsh, { settled: false, timedOut: true, aborted: false })
+  assert.equal(parsed.agyStarted, true)
+  assert.equal(parsed.agyTimedOut, true)
+  assert.ok(parsed.elapsedMs >= 10 && parsed.elapsedMs < 5_000, `bounded timeout expected, got ${parsed.elapsedMs}ms`)
+})
+
 test('DSH in-flight isolation: a probe-driven switch back to the preferred candidate never interrupts, rebinds or re-dispatches an already-active session', async () => {
   let clock = 1_000_000
   const { llm, calls: probeCalls } = makeFakeLlm()

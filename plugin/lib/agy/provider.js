@@ -113,13 +113,20 @@ function unrefTimer(timer) {
   return timer
 }
 
-function cancellableSleep(ms) {
+function cancellableSleep(ms, { ref = false } = {}) {
   let timer = null
   const promise = new Promise(resolve => {
-    timer = unrefTimer(setTimeout(() => {
+    timer = setTimeout(() => {
       timer = null
       resolve()
-    }, ms))
+    }, ms)
+    if (ref) {
+      // Keep this timer ref'd when it backs a foreground wait: it is awaited via
+      // Promise.race, so unref'ing it lets an idle event loop drain before the
+      // timeout fires.
+    } else {
+      unrefTimer(timer)
+    }
   })
   return {
     promise,
@@ -1772,7 +1779,7 @@ export function createAgyProvider(options = {}) {
     if (signal?.aborted) {
       return { aborted: true, timedOut: false, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
     }
-    const timer = cancellableSleep(clampedMs)
+    const timer = cancellableSleep(clampedMs, { ref: true })
     let onAbort = null
     const racers = [Promise.race(active.map(h => h.settled)), timer.promise]
     if (signal && typeof signal.addEventListener === 'function') {

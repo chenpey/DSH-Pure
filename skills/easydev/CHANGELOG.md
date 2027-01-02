@@ -2,6 +2,17 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.53.1 更新说明（2027-01-02）
+
+按小版本（修订）升级：`@local/easydev` 0.53.0→0.53.1。修复 0.53.0 在 CI `test` job（Node 22）`Run Node tests` 失败：746 条测试 695 pass / 50 cancelled / 1 skipped、退出码 1（无断言失败，`tests/optimization-phase012.test.mjs` 1 条与 `tests/role-delegation.test.mjs` 49 条报 `cancelledByParent`：`Promise resolution is still pending but the event loop has already resolved`；`browser-test` job 通过）。根因是 `wait_agent` 混合等待新增的两个**前景超时定时器**被 `unref()`，经 `Promise.race` 被 `await` 时空闲事件循环提前排空，超时未触发即结束（与 0.47.2 `probeBindingViaLlm` 同类回归）。不改工具/配置/存储 schema、RPC 契约、前端产物与内置规则，不新增依赖。
+
+- **修复（`plugin/lib/dsh-subagent-provider.js`）**：`waitDshSettlementSignal` 的超时定时器不再 `unref()`，保持 ref 使混合 `wait_agent` 的 DSH 结算信号超时在无其它句柄时也能触发（`finish`/`cleanup` 仍清理定时器与 abort 监听器）。
+- **修复（`plugin/lib/agy/provider.js`）**：`cancellableSleep(ms, { ref = false })` 新增 `ref` 选项；前景 `waitAny` 使用 `{ ref: true }`，`handleAgyWait`/取消宽限等其余既有调用保持默认 `unref()` 不变。
+- **回归测试（`tests/role-delegation.test.mjs`）**：新增「wait_agent foreground timers stay ref'd so waitDshSettlementSignal and agy waitAny time out in an idle process」隔离子进程用例（两个超时各以 `timeoutMs: 20` 在无其它句柄进程内等待），断言退出码 0 且按时返回 `timedOut`，锁死前景定时器保持 ref。
+- **版本同步**：`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号 0.53.0→0.53.1。
+- **验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`npm test` 退出码 0、**747/747**（原 746 条 + 1 条新回归，0 cancelled）；`npm run check:client` 退出码 0；`node scripts/compose-rules.mjs --check` 退出码 0；本次变更文件 `git diff --check` 通过；修复前定向复现为 `optimization-phase012.test.mjs` P1-3 与 `role-delegation.test.mjs` decisionNotice 用例失败，修复后均通过。
+- **未验证项与残余风险**：`npm run test:py` 与浏览器回归仍由 CI 远端执行；其它后台定时器（`agy` deadline/forceKill、`cancellableSleep` 默认调用）保持 `unref()` 设计不变；本机安装副本需 `easydev-sync` 或更新插件并重启 DSH 生效。
+
 ## 0.53.0 更新说明（2027-01-02）
 
 按中版本升级：`@local/easydev` 0.52.2→0.53.0。落地 `OPTIMIZATION-PLAN.md` Stage 1–4：修复 P1/P2/P3 确定性缺陷并新增工程硬约束（E1–E6）；将 `agy` 模块从 `plugin/lib/agy-*.js` 5 个散落文件收拢为 `plugin/lib/agy/` 门面目录并抽离 `models.js`；补齐 DSH 结算信号/混合 `wait_agent` 竞速、瞬态熔断隔离与 `Retry-After` HTTP-date 解析；同步校准 `SpecDesign.md` 旧路径引用。行为与模块路径变更需重启 DSH 后生效；不改配置/存储 schema、RPC 载荷、内置规则、`client/` 前端产物与依赖，不新增依赖。Stage 4.5（只读角色 `rate_limit` 静默回退）按计划列为 non-goal，未实施。
