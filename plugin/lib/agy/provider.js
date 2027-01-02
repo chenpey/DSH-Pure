@@ -18,6 +18,11 @@ export const AGY_RUN_DEFAULTS = Object.freeze({
   waitMaxSec: 300,
   waitDedupMs: 15000,
   resultMaxBytes: 16384,
+  plainTextMaxBytes: 6144,
+  stallTimeoutMs: 90_000,
+  postDenyStallMs: 30_000,
+  stallPollMs: 15_000,
+  waitCoalesceMs: 1500,
 })
 
 // shortcut: 32 条/10 分钟上限, 若单会话长时间驻留并频繁调度再调参
@@ -41,6 +46,9 @@ const EMPTY_OUTPUT_WARNINGS = Object.freeze({
   AGY_EMPTY_OUTPUT: 'agy 本轮未产出任何文本，请收窄 brief 或重跑。',
 })
 const STRUCTURED_SHAPE_ROLES = new Set(['design', 'review', 'designReview', 'standaloneReview'])
+const TERMINAL_TOOL_CALL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'denied'])
+const INCOMPLETE_DEV_VERIFICATION_RE = /(?:正在运行|正在执行|正在测试|running\s+\d*\s*(?:target\s+)?(?:test|verification)s?|in\s+progress|运行中)[^\n。！？!?]{0,80}[…\.\s]*$/iu
+const COMPLETED_DEV_VERIFICATION_RE = /(?:已通过|全部通过|测试通过|验证通过|已完成|已结束|通过\s*\d+|passed|succeeded|all\s+pass|completed|finished|0\s+fail)/iu
 const ROLE_SLUGS = Object.freeze({
   designReview: 'design-review',
   standaloneReview: 'standalone-review',
@@ -161,12 +169,13 @@ function pruneOverflowDir(dir, nowMs) {
   } catch { /* best-effort */ }
 }
 
-function spillOverflowOutput(payload, { overflowDir, nowMs }) {
+function spillOverflowOutput(payload, { overflowDir, nowMs, sanitize = null }) {
   try {
     const isJson = payload.structured?.ok === true
-    const content = isJson
+    const rawContent = isJson
       ? JSON.stringify(payload.structured.value, null, 2)
       : (typeof payload.text === 'string' ? payload.text : '')
+    const content = typeof sanitize === 'function' ? sanitize(rawContent) : rawContent
     const ext = isJson ? 'json' : 'txt'
     const safeId = String(payload.runId ?? 'agy-run').replace(/[^a-zA-Z0-9._-]/g, '_')
     mkdirSync(overflowDir, { recursive: true, mode: 0o700 })
@@ -354,6 +363,10 @@ export function createAgyProvider(options = {}) {
   const waitDedup = new Map()
   const inFlightWaits = new Set()
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS
+  const stallTimeoutMs = options.stallTimeoutMs ?? AGY_RUN_DEFAULTS.stallTimeoutMs
+  const postDenyStallMs = options.postDenyStallMs ?? AGY_RUN_DEFAULTS.postDenyStallMs
+  const stallPollMs = options.stallPollMs ?? AGY_RUN_DEFAULTS.stallPollMs
+  const waitCoalesceMs = options.waitCoalesceMs ?? AGY_RUN_DEFAULTS.waitCoalesceMs
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
   const NON_RESUMABLE_FAILURE_CODES = new Set(['AGY_TOOL_DENIED', 'AGY_EMPTY_OUTPUT', 'AGY_MODE_DRIFT', 'AGY_FORBIDDEN_TOOL'])
@@ -408,13 +421,18 @@ export function createAgyProvider(options = {}) {
       + 'Do NOT retry the denied command or request sandbox bypass. Continue and finish the original task using built-in read/search tools or allowed read-only commands.'
   }
 
+  const maxBytesForHandle = (handle) => (
+    handle?.result?.structured?.ok === true || STRUCTURED_SHAPE_ROLES.has(handle?.role)
+      ? AGY_RUN_DEFAULTS.resultMaxBytes
+      : AGY_RUN_DEFAULTS.plainTextMaxBytes
+  )
   const compactForHandle = (handle) => compactTerminalForWait(
     handle.result,
-    AGY_RUN_DEFAULTS.resultMaxBytes,
+    maxBytesForHandle(handle),
     {
       spill: () => {
         if (!handle.overflowSpill) {
-          handle.overflowSpill = spillOverflowOutput(handle.result, { overflowDir, nowMs: now() })
+          handle.overflowSpill = spillOverflowOutput(handle.result, { overflowDir, nowMs: now(), sanitize: safeText })
         }
         return handle.overflowSpill
       },
@@ -558,6 +576,10 @@ export function createAgyProvider(options = {}) {
     handle.settling = true
     clearTimeout(handle.deadlineTimer)
     handle.deadlineTimer = null
+    if (handle.stallTimer !== null && handle.stallTimer !== undefined) {
+      clearInterval(handle.stallTimer)
+      handle.stallTimer = null
+    }
     if (!deferDispose && handle.forceKillTimer !== null) {
       clearTimeout(handle.forceKillTimer)
       handle.forceKillTimer = null
@@ -596,6 +618,24 @@ export function createAgyProvider(options = {}) {
     if (handle.mode === 'design' && handle.status === 'completed') pending.nextRequiredStep = 'delegate_review(stage:"design")'
     else if (handle.mode === 'dev') pending.nextRequiredStep = 'delegate_review(stage:"dev")'
 
+    // Unverified dev settlement guard: if a dev shard edited/deleted files
+    // without running any command (`execute === 0`), or ended mid-sentence
+    // claiming tests are still running, flag `verificationMissing` so todo
+    // auto-complete will not silently mark the item `done`.
+    if (handle.role === 'dev' && handle.status === 'completed') {
+      const counts = pending.toolKindCounts ?? {}
+      const wroteFiles = (counts.edit ?? 0) + (counts.delete ?? 0) + (counts.move ?? 0) > 0
+      const ranCommand = (counts.execute ?? 0) > 0
+      const tailText = typeof pending.text === 'string' ? pending.text.slice(-300).trim() : ''
+      const incompleteMatch = tailText !== '' ? INCOMPLETE_DEV_VERIFICATION_RE.exec(tailText) : null
+      const incompleteClaim = incompleteMatch !== null && !COMPLETED_DEV_VERIFICATION_RE.test(incompleteMatch[0])
+      if ((wroteFiles && !ranCommand) || incompleteClaim) {
+        pending.verificationMissing = true
+        const warn = 'AGY_VERIFICATION_MISSING: dev 分片完成改动但未检测到命令验证（或收尾呈未完成测试状态），已阻断自动标 done，请由主代理补跑验证后再关闭任务。'
+        if (!pending.warnings.includes(warn)) pending.warnings.push(warn)
+      }
+    }
+
     // Release the child process once all payload fields are computed, unless
     // deferred to allow a graceful `session/cancel` window before forceKill.
     if (!deferDispose) disposeClient(handle.client)
@@ -617,6 +657,7 @@ export function createAgyProvider(options = {}) {
       ...(lastDenied?.reason ? { lastDeniedReason: lastDenied.reason } : {}),
       ...(lastDenied?.target ? { lastDeniedTarget: lastDenied.target } : {}),
       ...(handle.autoRecovered ? { autoRecovered: true } : {}),
+      ...(pending.verificationMissing === true ? { verificationMissing: true } : {}),
       ...(pending.writeSetViolation ? { writeSetViolation: pending.writeSetViolation } : {}),
     })
 
@@ -954,11 +995,125 @@ export function createAgyProvider(options = {}) {
       ])
       handle.starting = false
       handle.rejectStartupDeadline = null
+      // Arm the stall watchdog once the prompt phase begins: trips if the child
+      // makes zero observable ACP progress (with no in-flight tool call) for
+      // `effectiveStallTimeoutMs` (default 90s; configurable/disableable via
+      // `roleCfg.stallTimeoutMs` / `roleCfg.stallTimeoutSec`), or stalls for
+      // `postDenyStallMs` (default 30s) after >= 2 consecutive permission denials.
+      // `roleCfg.stallTimeoutSec` is the validated user config field (`0` disables,
+      // `30..7200` overrides); `roleCfg.stallTimeoutMs` is an internal/test-only override.
+      const effectiveStallTimeoutMs = (() => {
+        if (typeof roleCfg?.stallTimeoutMs === 'number' && Number.isFinite(roleCfg.stallTimeoutMs)) {
+          return roleCfg.stallTimeoutMs
+        }
+        if (typeof roleCfg?.stallTimeoutSec === 'number' && Number.isFinite(roleCfg.stallTimeoutSec)) {
+          return roleCfg.stallTimeoutSec * 1000
+        }
+        return stallTimeoutMs
+      })()
+      const hasGeneralStall = Number.isFinite(effectiveStallTimeoutMs) && effectiveStallTimeoutMs > 0
+      const hasPostDenyStall = Number.isFinite(postDenyStallMs) && postDenyStallMs > 0
+      const hasInFlightToolCall = (client) => {
+        const calls = client?.state?.toolCalls
+        if (!Array.isArray(calls) || calls.length === 0) return false
+        for (const call of calls) {
+          const status = typeof call?.status === 'string' ? call.status.trim().toLowerCase() : ''
+          if (status === '' || !TERMINAL_TOOL_CALL_STATUSES.has(status)) return true
+        }
+        return false
+      }
+      if ((hasGeneralStall || hasPostDenyStall) && Number.isFinite(stallPollMs) && stallPollMs > 0) {
+        let lastProgressAt = now()
+        let lastObservedActivity = handle.client?.state?.lastActivityAt ?? null
+        let lastObservedTools = toolCallCountOf(handle)
+        let lastObservedTextLen = roundTextOf(handle).length
+        let lastObservedDenies = deniedPermissionCountOf(handle)
+        let consecutiveDenies = 0
+        let lastDenyAt = null
+        handle.stallTimer = unrefTimer(setInterval(() => {
+          if (isSettled(handle) || handle.starting) {
+            if (handle.stallTimer !== null) {
+              clearInterval(handle.stallTimer)
+              handle.stallTimer = null
+            }
+            return
+          }
+          const currentNow = now()
+          const curActivity = handle.client?.state?.lastActivityAt ?? null
+          const curTools = toolCallCountOf(handle)
+          const curTextLen = roundTextOf(handle).length
+          const curDenies = deniedPermissionCountOf(handle)
+          const denyDelta = Math.max(0, curDenies - lastObservedDenies)
+          const toolDelta = Math.max(0, curTools - lastObservedTools)
+          const textDelta = Math.max(0, curTextLen - lastObservedTextLen)
+          const activityChanged = curActivity !== null && curActivity !== lastObservedActivity
+
+          lastObservedActivity = curActivity
+          lastObservedTools = curTools
+          lastObservedTextLen = curTextLen
+          lastObservedDenies = curDenies
+
+          // Only non-deny tool growth or text output counts as genuine work
+          // that clears a consecutive-denial streak. A denied tool_call frame
+          // increments both `curTools` and `curDenies` by 1 (`toolDelta <= denyDelta`).
+          const grewWork = toolDelta > denyDelta || textDelta > 0
+          if (grewWork) {
+            lastProgressAt = currentNow
+            if (denyDelta > 0) {
+              consecutiveDenies = denyDelta
+              lastDenyAt = currentNow
+            } else {
+              consecutiveDenies = 0
+              lastDenyAt = null
+            }
+            return
+          }
+          if (denyDelta > 0) {
+            consecutiveDenies += denyDelta
+            lastDenyAt = currentNow
+            return
+          }
+          if (activityChanged) {
+            lastProgressAt = currentNow
+            return
+          }
+
+          const idleMs = Math.max(0, currentNow - lastProgressAt)
+          const postDenyHit = hasPostDenyStall
+            && consecutiveDenies >= 2
+            && lastDenyAt !== null
+            && Math.max(0, currentNow - lastDenyAt) >= postDenyStallMs
+            && idleMs >= postDenyStallMs
+          const generalHit = hasGeneralStall
+            && !hasInFlightToolCall(handle.client)
+            && idleMs >= effectiveStallTimeoutMs
+          if (!postDenyHit && !generalHit) return
+          clearInterval(handle.stallTimer)
+          handle.stallTimer = null
+          handle.overrideStatus = 'timed_out'
+          handle.failureCode = postDenyHit ? 'AGY_STALLED_AFTER_DENY' : 'AGY_STALLED'
+          try { handle.client.cancel() } catch { /* best-effort */ }
+          handle.forceKillTimer = unrefTimer(setTimeout(() => {
+            handle.forceKillTimer = null
+            try { handle.client.forceKill() } catch { /* best-effort */ }
+            disposeClient(handle.client)
+          }, cancelGraceMs))
+          const lastTool = lastToolLabelOf(handle.client)
+          const reason = postDenyHit
+            ? `agy 连续 ${consecutiveDenies} 次权限被拒后停滞超过 ${Math.round(postDenyStallMs / 1000)}s（lastTool=${lastTool ?? 'none'}），已自动熔断并释放槽位。`
+            : `agy 无任何工具或输出活动超过 ${Math.round(effectiveStallTimeoutMs / 1000)}s（lastTool=${lastTool ?? 'none'}），已自动判停滞并释放槽位。`
+          settle(handle, 'timed_out', reason, { deferDispose: true })
+        }, stallPollMs))
+      }
     } catch (error) {
       handle.starting = false
       handle.rejectStartupDeadline = null
       clearTimeout(handle.deadlineTimer)
       handle.deadlineTimer = null
+      if (handle.stallTimer !== null && handle.stallTimer !== undefined) {
+        clearInterval(handle.stallTimer)
+        handle.stallTimer = null
+      }
       if (handle.forceKillTimer !== null) {
         clearTimeout(handle.forceKillTimer)
         handle.forceKillTimer = null
@@ -1798,6 +1953,7 @@ export function createAgyProvider(options = {}) {
     if (signal?.aborted) {
       return { aborted: true, timedOut: false, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
     }
+    const waitStartMs = now()
     const timer = cancellableSleep(clampedMs, { ref: true })
     let onAbort = null
     const racers = [Promise.race(active.map(h => h.settled)), timer.promise]
@@ -1818,6 +1974,37 @@ export function createAgyProvider(options = {}) {
     if (signal?.aborted) {
       return { aborted: true, timedOut: false, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
     }
+    // Short coalesce window: when one shard settles while sibling agy shards are
+    // still finishing in the same wave, pause briefly to batch near-simultaneous
+    // completions into one `wait_agent` turn.
+    if (Number.isFinite(waitCoalesceMs) && waitCoalesceMs > 0) {
+      const stillActive = active.filter(h => !isSettled(h))
+      const settledAny = stillActive.length < active.length
+      const remainingWaitMs = Math.max(0, clampedMs - Math.max(0, now() - waitStartMs))
+      const windowMs = Math.min(waitCoalesceMs, remainingWaitMs)
+      if (settledAny && stillActive.length > 0 && windowMs >= 50) {
+        const coalesceTimer = cancellableSleep(windowMs, { ref: true })
+        let onCoalesceAbort = null
+        const coalesceRacers = [Promise.all(stillActive.map(h => h.settled)), coalesceTimer.promise]
+        if (signal && typeof signal.addEventListener === 'function') {
+          coalesceRacers.push(new Promise(resolve => {
+            onCoalesceAbort = () => resolve()
+            signal.addEventListener('abort', onCoalesceAbort, { once: true })
+          }))
+        }
+        try {
+          await Promise.race(coalesceRacers)
+        } finally {
+          coalesceTimer.cancel()
+          if (onCoalesceAbort && signal && typeof signal.removeEventListener === 'function') {
+            signal.removeEventListener('abort', onCoalesceAbort)
+          }
+        }
+        if (signal?.aborted) {
+          return { aborted: true, timedOut: false, results: [], remaining: 0, running: activeSummaries(parentSessionId) }
+        }
+      }
+    }
     const after = collectSettledRuns(parentSessionId)
     if (after.results.length > 0) {
       return {
@@ -1832,6 +2019,10 @@ export function createAgyProvider(options = {}) {
 
   const disposeAll = () => {
     for (const handle of handles.values()) {
+      if (handle.stallTimer !== null && handle.stallTimer !== undefined) {
+        clearInterval(handle.stallTimer)
+        handle.stallTimer = null
+      }
       if (handle.forceKillTimer !== null) {
         clearTimeout(handle.forceKillTimer)
         handle.forceKillTimer = null

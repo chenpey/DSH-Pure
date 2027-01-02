@@ -18,7 +18,7 @@
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path'
+import { basename, dirname, extname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { isSensitivePath } from '../guard/path-guard.js'
 import { loadRulePack } from '../guard/rules.js'
 import { checkWritePayload, findKnownRedactedMarker } from '../guard/write-guard.js'
@@ -442,6 +442,7 @@ function extractManifestRowsFromMarkdown(lines) {
     rows.push({
       path: first,
       action: stripCellCodeTicks(cells[1]).toLowerCase(),
+      symbols: cells[2].trim(),
       resp: cells[3].trim(),
     })
   }
@@ -1144,13 +1145,165 @@ export function isSalvageDesignDraft(text) {
   return heading === TRUNCATED_DESIGN_DRAFT_HEADING || heading === OVERSIZED_DESIGN_DRAFT_HEADING
 }
 
+const MANIFEST_GLOB_OR_PATTERN_RE = /[*?[\]{}<>\s]/u
+const BACKTICK_SYMBOL_RE = /`([A-Za-z_$][A-Za-z0-9_$]{2,80})`/gu
+const NEW_SYMBOL_HINT_RE = /(?:新增|新建|\bnew\b|\badd(?:ed)?\b|\bcreate(?:d)?\b)/iu
+const MANIFEST_CHECK_MAX_BYTES = 2 * 1024 * 1024
+const MANIFEST_NON_SYMBOL_WORDS = new Set([
+  'modify', 'create', 'delete', 'verify_only', 'true', 'false', 'null', 'undefined',
+  'string', 'number', 'boolean', 'object', 'array', 'async', 'await', 'return', 'export', 'import',
+])
+
+function extractCheckableSymbols(symbolsCell) {
+  if (typeof symbolsCell !== 'string' || symbolsCell.trim() === '') return []
+  const out = []
+  const seen = new Set()
+  for (const match of symbolsCell.matchAll(BACKTICK_SYMBOL_RE)) {
+    const sym = match[1]
+    if (MANIFEST_NON_SYMBOL_WORDS.has(sym.toLowerCase()) || seen.has(sym)) continue
+    // Skip symbols explicitly annotated right next to them as newly introduced.
+    const around = symbolsCell.slice(Math.max(0, match.index - 16), Math.min(symbolsCell.length, match.index + match[0].length + 18))
+    if (NEW_SYMBOL_HINT_RE.test(around)) continue
+    seen.add(sym)
+    out.push(sym)
+  }
+  return out
+}
+
+/**
+ * Deterministic host-side precheck (A3) against `change_manifest`:
+ *  - `modify` / `delete` / `verify_only` concrete file paths MUST exist on disk
+ *    (`DESIGN_MANIFEST_PATH_MISSING`, blocking).
+ *  - Backticked symbols declared on `delete` / `verify_only` files MUST exist
+ *    in the file (`DESIGN_MANIFEST_SYMBOL_MISSING`, blocking).
+ *  - Backticked symbols on `modify` files (excluding newly-annotated ones) are
+ *    emitted as non-blocking `DESIGN_MANIFEST_SYMBOL_UNVERIFIED` warnings so
+ *    newly added helpers on existing files never false-block design review.
+ *  - `create` paths that already exist emit a non-blocking warning.
+ */
+export function verifyDesignManifestAnchors(workspaceReal, { markdown = '', structured = null } = {}) {
+  if (typeof workspaceReal !== 'string' || workspaceReal.trim() === '') {
+    return { ok: true, blocking: [], warnings: [] }
+  }
+  let wsReal
+  try {
+    wsReal = resolveRealWithTail(workspaceReal)
+  } catch {
+    return { ok: true, blocking: [], warnings: [] }
+  }
+  const text = typeof markdown === 'string' ? markdown.replace(/\r\n/gu, '\n') : ''
+  const lines = text === '' ? [] : text.split('\n')
+  const manifestRows = Array.isArray(structured?.change_manifest)
+    ? structured.change_manifest.map(item => ({
+        path: stripCellCodeTicks(item?.path),
+        action: stripCellCodeTicks(item?.action).toLowerCase(),
+        symbols: String(item?.symbols ?? '').trim(),
+      }))
+    : extractManifestRowsFromMarkdown(lines)
+
+  const blocking = []
+  const warnings = []
+  if (manifestRows.length === 0) return { ok: true, blocking, warnings }
+
+  let pack = null
+  try {
+    pack = loadRulePack()
+  } catch {
+    // Fail-closed: if sensitivity rules cannot be loaded, never stat/read workspace files.
+    return { ok: true, blocking, warnings }
+  }
+
+  const fileTextCache = new Map()
+  for (const row of manifestRows) {
+    const rawPath = row.path.replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
+    if (rawPath === '' || MANIFEST_GLOB_OR_PATTERN_RE.test(rawPath) || isAbsolute(rawPath)) continue
+    if (!['modify', 'delete', 'verify_only', 'create'].includes(row.action)) continue
+    let targetReal
+    try {
+      targetReal = resolveRealWithTail(rawPath, { baseDir: wsReal })
+    } catch {
+      continue
+    }
+    if (!targetReal || !isStrictlyInside(wsReal, targetReal, { allowSame: false })) continue
+    const relSegments = relative(wsReal, targetReal).split(sep)
+    if (relSegments.includes('.git')) continue
+    let sensitive = true
+    try {
+      sensitive = isSensitivePath(rawPath, wsReal, pack, { allowSafeCredentialPaths: false })
+        || isSensitivePath(targetReal, wsReal, pack, { allowSafeCredentialPaths: false })
+    } catch {
+      sensitive = true
+    }
+    if (sensitive) continue
+    let st = null
+    try {
+      st = statSync(targetReal)
+    } catch (error) {
+      if (error?.code !== 'ENOENT') continue
+    }
+    if (row.action === 'create') {
+      if (st !== null) {
+        warnings.push(`DESIGN_MANIFEST_CREATE_EXISTS: change_manifest 声明 create 的路径「${rawPath}」已存在于磁盘`)
+      }
+      continue
+    }
+    if (st === null) {
+      blocking.push(`DESIGN_MANIFEST_PATH_MISSING: change_manifest 声明 ${row.action} 的路径「${rawPath}」在工作区中不存在`)
+      continue
+    }
+    if (!st.isFile() || st.size > MANIFEST_CHECK_MAX_BYTES) continue
+    const symbols = extractCheckableSymbols(row.symbols)
+    if (symbols.length === 0) continue
+    let content = fileTextCache.get(targetReal)
+    if (content === undefined) {
+      try {
+        content = readFileSync(targetReal, 'utf8')
+      } catch {
+        content = null
+      }
+      fileTextCache.set(targetReal, content)
+    }
+    if (typeof content !== 'string') continue
+    for (const sym of symbols) {
+      if (!content.includes(sym)) {
+        if (row.action === 'verify_only' || row.action === 'delete') {
+          blocking.push(`DESIGN_MANIFEST_SYMBOL_MISSING: ${row.action} 目标「${rawPath}」中未找到声明符号 \`${sym}\``)
+        } else {
+          warnings.push(`DESIGN_MANIFEST_SYMBOL_UNVERIFIED: modify 目标「${rawPath}」中未找到既有符号 \`${sym}\`（若为新增符号请标注“新增”）`)
+        }
+      }
+    }
+  }
+  return { ok: blocking.length === 0, blocking, warnings }
+}
+
 /**
  * Guard and atomically write a rendered `design.md` file on behalf of the Host.
  * Enforces `write-guard.js`, forbids known `[REDACTED:<Rule>]` markers, re-verifies
- * symlink containment, enforces `EEXIST` on round 1 when content differs, and
+ * symlink containment, enforces `EEXIST` on round 1 when content differs (unless
+ * `archiveExisting: true` rotates the prior version to `<stem>.vN<ext>`), and
  * uses temp-file + atomic rename.
  */
-export function writeDesignFileAtomically({ targetReal, workspaceReal, outputPath, content, allowOverwrite = false }) {
+function pickArchivePath(targetReal, existingContent) {
+  const dir = dirname(targetReal)
+  const ext = extname(targetReal)
+  const stem = basename(targetReal, ext)
+  const firstNonEmpty = String(existingContent ?? '').replace(/\r\n/gu, '\n').split('\n').find(l => l.trim() !== '') ?? ''
+  const vMatch = /^版本[:：]\s*[vV](\d+)/u.exec(firstNonEmpty.trim())
+  const startVersion = vMatch ? Math.max(1, Number(vMatch[1])) : 1
+  for (let n = startVersion; n < startVersion + 99; n++) {
+    const candidate = join(dir, `${stem}.v${n}${ext}`)
+    try {
+      statSync(candidate)
+    } catch (error) {
+      if (error?.code === 'ENOENT') return candidate
+      return null
+    }
+  }
+  return null
+}
+
+export function writeDesignFileAtomically({ targetReal, workspaceReal, outputPath, content, allowOverwrite = false, archiveExisting = false, renameFile = renameSync }) {
   if (typeof content !== 'string' || content.trim() === '') {
     return { ok: false, code: 'DESIGN_OUTPUT_EMPTY', reason: '设计产出内容为空，拒绝落盘' }
   }
@@ -1209,17 +1362,31 @@ export function writeDesignFileAtomically({ targetReal, workspaceReal, outputPat
     }
   }
 
+  let archiveReal = null
+  let archivedTo = null
   if (exists && !allowOverwrite) {
+    let existing = null
     try {
-      const existing = readFileSync(targetReal, 'utf8')
+      existing = readFileSync(targetReal, 'utf8')
       if (existing === content) {
         return { ok: true, outputPath, bytes, unchanged: true }
       }
     } catch { /* fall through to EEXIST */ }
-    return {
-      ok: false,
-      code: 'EEXIST',
-      reason: `outputPath (${outputPath}) 已存在不同内容，首轮设计拒绝静默覆盖（EEXIST）；请更换路径或清理后重试`,
+    if (archiveExisting === true && existing !== null) {
+      archiveReal = pickArchivePath(targetReal, existing)
+      if (!archiveReal) {
+        return {
+          ok: false,
+          code: 'WRITE_FAILED',
+          reason: `无法为既有设计稿 ${outputPath} 分配归档路径`,
+        }
+      }
+    } else {
+      return {
+        ok: false,
+        code: 'EEXIST',
+        reason: `outputPath (${outputPath}) 已存在不同内容，首轮设计拒绝静默覆盖（EEXIST）；请传 archiveExisting: true 自动归档旧版，或更换路径后重试`,
+      }
     }
   }
 
@@ -1228,14 +1395,46 @@ export function writeDesignFileAtomically({ targetReal, workspaceReal, outputPat
   try {
     mkdirSync(parentDir, { recursive: true })
     writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
-    renameSync(tmpPath, targetReal)
-    return { ok: true, outputPath, bytes }
   } catch (error) {
     try { rmSync(tmpPath, { force: true }) } catch { /* best-effort */ }
     return {
       ok: false,
       code: 'WRITE_FAILED',
-      reason: `设计稿原子落盘失败：${error instanceof Error ? error.message : String(error)}`,
+      reason: `设计稿临时文件写入失败：${error instanceof Error ? error.message : String(error)}`,
+    }
+  }
+
+  if (archiveReal !== null) {
+    try {
+      renameFile(targetReal, archiveReal)
+      archivedTo = relative(workspaceReal, archiveReal).split(sep).join('/')
+    } catch (error) {
+      try { rmSync(tmpPath, { force: true }) } catch { /* best-effort */ }
+      return {
+        ok: false,
+        code: 'WRITE_FAILED',
+        reason: `归档既有设计稿失败：${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+  }
+
+  try {
+    renameFile(tmpPath, targetReal)
+    return { ok: true, outputPath, bytes, ...(archivedTo ? { archivedTo } : {}) }
+  } catch (error) {
+    try { rmSync(tmpPath, { force: true }) } catch { /* best-effort */ }
+    let rollbackNote = ''
+    if (archiveReal !== null && archivedTo !== null) {
+      try {
+        renameFile(archiveReal, targetReal)
+      } catch (rbErr) {
+        rollbackNote = `（旧版已移至 ${archivedTo}，自动回滚失败：${rbErr instanceof Error ? rbErr.message : String(rbErr)}）`
+      }
+    }
+    return {
+      ok: false,
+      code: 'WRITE_FAILED',
+      reason: `设计稿原子落盘失败：${error instanceof Error ? error.message : String(error)}${rollbackNote}`,
     }
   }
 }

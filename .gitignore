@@ -160,6 +160,7 @@ vite.config.ts.timestamp-*
 
 # Development-only artifacts (the tools themselves never consult this file).
 .test/
+scratch/
 
 # Python caches
 __pycache__/

@@ -36,14 +36,14 @@ const AGY_DEFAULT_TIMEOUT_SEC = 1200
 // provider; the concrete provider is resolved per delegation call.
 const AUTO_PROVIDER = 'auto'
 const PROVIDER_ID_RE = /^[a-z][a-z0-9._-]*$/iu
-const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec'])
+const ROLE_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'stallTimeoutSec'])
 const WORKFLOW_FIELDS = Object.freeze(['defaultReviewRounds', 'defaultDesignRounds', 'maxActiveShards'])
 // Routing windows are always evaluated in Beijing time (`ROUTING_TIME_ZONE` in
 // `lib/model-router.js`). Optional `ruleText` preserves `#` comments in the UI
 // without affecting runtime routing (which reads `entries` only).
 const MODEL_FIELDS = Object.freeze(['entries', 'ruleText'])
 const MAX_RULE_TEXT_CHARS = 65536
-const ENTRY_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'days', 'windows'])
+const ENTRY_FIELDS = Object.freeze(['provider', 'model', 'reasoningEffort', 'totalTimeoutSec', 'stallTimeoutSec', 'days', 'windows'])
 const TOP_FIELDS = Object.freeze(['roles', 'workflow', 'models', 'compaction'])
 // `compaction.modelPolicies` is materialized into the host
 // `@deepseek-ai/dsh-compaction-basic` plugin, which matches routes by exact
@@ -139,6 +139,9 @@ function validateProviderBinding(provider, merged, label, { allowOmittedEffort =
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
       throw new TypeError(`easydev config ${label} with provider "${provider}" must not specify totalTimeoutSec`)
     }
+    if (Object.hasOwn(merged, 'stallTimeoutSec') && merged.stallTimeoutSec !== undefined) {
+      throw new TypeError(`easydev config ${label} with provider "${provider}" must not specify stallTimeoutSec`)
+    }
     const model = validateSafeString(merged.model ?? 'inherit', `${label}.model`)
     if (allowOmittedEffort) {
       // Only an absent field means "inherit the role's effort"; an explicit
@@ -170,6 +173,14 @@ function validateProviderBinding(provider, merged, label, { allowOmittedEffort =
   if (!Number.isInteger(totalTimeoutSec) || totalTimeoutSec < 30 || totalTimeoutSec > 7200) {
     throw new TypeError(`easydev config ${label}.totalTimeoutSec must be an integer in 30..7200`)
   }
+  const hasStallTimeout = Object.hasOwn(merged, 'stallTimeoutSec') && merged.stallTimeoutSec !== undefined
+  if (hasStallTimeout) {
+    const stallTimeoutSec = merged.stallTimeoutSec
+    if (!Number.isInteger(stallTimeoutSec) || (stallTimeoutSec !== 0 && (stallTimeoutSec < 30 || stallTimeoutSec > 7200))) {
+      throw new TypeError(`easydev config ${label}.stallTimeoutSec must be 0 or an integer in 30..7200`)
+    }
+    return Object.freeze({ provider, model, reasoningEffort: 'inherit', totalTimeoutSec, stallTimeoutSec })
+  }
   return Object.freeze({ provider, model, reasoningEffort: 'inherit', totalTimeoutSec })
 }
 
@@ -193,6 +204,9 @@ export function validateRoleConfig(role, raw) {
     // schema transform without `models`.
     if (Object.hasOwn(merged, 'totalTimeoutSec') && merged.totalTimeoutSec !== undefined) {
       throw new TypeError(`easydev config roles.${role} with provider "${provider}" must not specify totalTimeoutSec`)
+    }
+    if (Object.hasOwn(merged, 'stallTimeoutSec') && merged.stallTimeoutSec !== undefined) {
+      throw new TypeError(`easydev config roles.${role} with provider "${provider}" must not specify stallTimeoutSec`)
     }
     const model = validateSafeString(merged.model ?? '', `roles.${role}.model`)
     if (model === 'inherit') {
@@ -493,12 +507,14 @@ export function buildCordisConfigSchema(Schema) {
           model: Schema.string(),
           reasoningEffort: Schema.union(EFFORTS),
           totalTimeoutSec: Schema.natural().min(30).max(7200),
+          stallTimeoutSec: Schema.natural().max(7200),
         })
       : Schema.object({
           provider: def(Schema.string(), DEFAULT_CONFIG.roles[role].provider),
           model: def(Schema.string(), DEFAULT_CONFIG.roles[role].model),
           reasoningEffort: def(Schema.union(EFFORTS), DEFAULT_CONFIG.roles[role].reasoningEffort),
           totalTimeoutSec: Schema.natural().min(30).max(7200),
+          stallTimeoutSec: Schema.natural().max(7200),
         })
     const validated = hasTransform
       ? Schema.transform(base, value => validateRoleConfig(role, value), true)

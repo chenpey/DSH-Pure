@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.56.0`
+- **版本**：`v0.57.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -139,11 +139,11 @@ EasyDev/
 
 ### 3.2 `delegate_review` 三场景路由与只读 Diff
 
-`delegate_review` 按工作流阶段而非对象类型路由到 3 个独立审查档位：
+`delegate_review` 按工作流阶段而非对象类型路由到 3 个审查档位（设计审查 / 开发审查 / 专项审查）：
 
 - `stage: "design"` → `roles.designReview`（设计审查，DSH `childId` 前缀 `easydev-design-review-`）
 - `stage: "dev"` → `roles.review`（本会话代码改动的交付前审，含初审、阶段增量与终审，前缀 `easydev-review-`）
-- `stage: "standalone"` → `roles.standaloneReview`（独立审查已有 diff / PR / 存量代码，前缀 `easydev-standalone-review-`）；未传 `specRef` 时 `stage` 可省略并默认 `"standalone"`，传入 `specRef` 时 `stage` 必填（否则直接返回 `INVALID_ARGS`）。
+- `stage: "standalone"` → `roles.standaloneReview`（专项审查已有 diff / PR / 存量代码，或用户显式指定走专项审查档位时即使审本会话变更也覆盖默认 `dev` 阶段，前缀 `easydev-standalone-review-`）；未传 `specRef` 时 `stage` 可省略并默认 `"standalone"`，传入 `specRef` 时 `stage` 必填（否则直接返回 `INVALID_ARGS`）。
 
 审查角色在不拥有 `bash` 的前提下，通过两条只读通道获取 Git 变更：
 
@@ -196,7 +196,7 @@ EasyDev/
 
 - **进程隔离**：只读角色在 macOS 下由外层 `/usr/bin/sandbox-exec` Seatbelt 规则锁死 `cwd` 与 `$HOME` 写权限（放行 `~/.gemini`、`~/Library/Caches` 与临时目录）；非 macOS 与可写角色使用 `agy acp --sandbox --process-per-session`。环境变量按白名单透传，剥离 `API_KEY` / `TOKEN` / `SECRET` / `PASSWORD` / `CREDENTIAL` / `AUTH` 类变量。
 - **模式锁定与漂移即中止**：`session/new`（`mcpServers: []`）后立即将 `mode` 锁定为 `'default'`（`session/set_config_option`，失败回退 `session/set_mode`），并武装 `pinnedModeId = 'default'`。运行期任何 `current_mode_update` 或 `config_option_update` 偏离 `'default'` 时，立即以 `AGY_MODE_DRIFT` 触发 `failProtocol` 并 SIGKILL 子进程，同时阻断待决权限回调。
-- **模型下发**：角色配置形态为 `{ provider: 'agy', model, reasoningEffort: 'inherit', totalTimeoutSec }`（`totalTimeoutSec` 范围 `30..7200`，默认 `1200`）。通过 `session/set_config_option(model, slug)` 下发模型并回读实际生效的 `effectModel` 与 `effectThoughtLevel`；与请求不一致时记入 `warnings`。
+- **模型下发**：角色配置形态为 `{ provider: 'agy', model, reasoningEffort: 'inherit', totalTimeoutSec, stallTimeoutSec? }`（`totalTimeoutSec` 范围 `30..7200`，默认 `1200`；可选 `stallTimeoutSec` 为 `0` 关闭或 `30..7200`，默认 90s 无进展看门狗，在途工具执行期不触发常规停滞熔断）。通过 `session/set_config_option(model, slug)` 下发模型并回读实际生效的 `effectModel` 与 `effectThoughtLevel`；与请求不一致时记入 `warnings`。
 
 ### 4.2 唯一权限边界 `session/request_permission` 与只读 Shell 白名单
 
@@ -268,7 +268,7 @@ EasyDev/
 - **内置更新与重启推导（`update-check.js` + `update-run.js` + `scripts/easydev-update.mjs`）**：
   - `update/check`（1 分钟缓存，实时拼接 `updating` 进程内状态）比较运行版本 `current`（启动时读取缓存）、profile 磁盘版本 `installed` 与远端版本 `latest`，实时推导 `hasUpdate` 与 `restartRequired`（`installed > current`），驱动设置页顶部三态横幅（`restart-required` / `up-to-date` / `update-available`）。
   - `update/run` 合并并发调用（共享 `globalThis[Symbol.for('easydev.updateState')]`），在 `package.json.lock` 与 `.plugin-manager/run.json` 护栏下（最长等待 30s 指数退避）串行调用 `scripts/easydev-update.mjs`（超时 300s；单次 pnpm 90s，仅对瞬时网络/git 错误按 2s、5s 重试至多 2 次，若磁盘版本已变化即判成功并执行 `easydev-sync --apply`）。更新结果 best-effort 写入 `$DSH_HOME/cache/easydev/update-last.json` 供排障。前端在客户端热重载重建卡片时若检测到 `updating: true`，自动恢复忙碌态并以 700ms 轮询至结束。
-- **设置卡布局（`client/RoleModelSettings.tsx`）**：自上而下为「更新横幅 → 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 独立审查三场景 → 辅助角色及其压缩阈值表（含核心共用折叠块）→ 核心场景自动压缩阈值表」，底部附 `position: sticky` 操作条与告警摘要镜像；角色卡片底部只读显示当前生效压缩阈值。
+- **设置卡布局（`client/RoleModelSettings.tsx`）**：自上而下为「更新横幅 → 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 专项审查三场景 → 辅助角色及其压缩阈值表（含核心共用折叠块）→ 核心场景自动压缩阈值表」，底部附 `position: sticky` 操作条与告警摘要镜像；角色卡片底部只读显示当前生效压缩阈值。
 
 ### 6.3 会话命令、Agy 侧栏面板与前端构建
 
@@ -324,7 +324,7 @@ EasyDev/
 | 隔离方式 | DSH 子会话 + `tools.restrict` 白名单 | 独立 `agy acp` 进程 + `session/request_permission` + macOS 只读 Seatbelt |
 | `writeSet` 与 `git` 拦截 | `write`/`edit` 硬拦截、`bash` 启用 G-Git 只读 `git` 白名单，其余写操作由 G3 事后核对 | `edit`/`delete`/`move` 硬拦截、`execute` 启用 G-Git 只读 `git` 白名单，其余写操作由 G3 事后核对 |
 | 同会话多轮追问 | `send_message` 直接向活跃子会话追加 | 已终态句柄经 `session/resume` / `session/load` 恢复 |
-| 取消与超时 | `interrupt_agent`（宿主会话控制） | `interrupt_agent`（`session/cancel` + 5s 宽限强杀）+ `totalTimeoutSec` 硬 deadline |
+| 取消与超时 | `interrupt_agent`（宿主会话控制） | `interrupt_agent`（`session/cancel` + 5s 宽限强杀）+ `totalTimeoutSec` 硬 deadline + 可选 `stallTimeoutSec` 停滞看门狗 |
 | 开发前快照 | 派发前捕获非破坏性 `preDevSnapshot`（`HEAD` + `dirty`） | 同左，随记录、回执与审计持久化 |
 | 联网工具面 | 按 `ROLE_TOOL_ALLOWLISTS` 的 `tools.restrict` | `search` 无 Path 放行、有 Path 走 containment；`fetch` 按 `canFetch`；无 `read_image` 与网页正文抓取 |
 | 角色规则注入 | Host 注入 `dshRoleRulesHeader(role)`（≤1.5 KB/角色） | `composeAgyPrompt` 注入模板与 `review-bar.md` 原文 |

@@ -29,7 +29,62 @@ def read_ledger(directory: str) -> dict:
     return json.loads((Path(directory) / "ledger.json").read_text(encoding="utf-8"))
 
 
+def test_design_scope_isolation_and_extend() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        assert init_ledger(td, "--task", "scoped", "--d-max", "2").returncode == 0
+
+        # Exhaust audit-report scope (2/2 -> 3rd bumps exit 3)
+        r1 = run_ledger("bump", "d", "--dir", td, "--scope", "audit-report", "--note", "r1")
+        r2 = run_ledger("bump", "d", "--dir", td, "--scope", "audit-report", "--note", "r2")
+        r3 = run_ledger("bump", "d", "--dir", td, "--scope", "audit-report", "--note", "r3")
+        assert r1.returncode == 0 and r2.returncode == 0
+        assert r3.returncode == 3
+        capped = json.loads(r3.stdout)
+        assert capped["scope"] == "audit-report"
+        assert capped["state"] == "capped"
+
+        # impl-spec scope still has its own full 0/2 budget, and default counters.d stays 0
+        s_impl = run_ledger("status", "--dir", td, "--scope", "impl-spec")
+        assert s_impl.returncode == 0
+        assert json.loads(s_impl.stdout)["remaining"] == 2
+        assert read_ledger(td)["counters"]["d"] == 0
+
+        b_impl = run_ledger("bump", "d", "--dir", td, "--scope", "impl-spec", "--note", "v1")
+        assert b_impl.returncode == 0
+        summary = json.loads(b_impl.stdout)
+        assert summary["d_scopes"]["audit-report"]["remaining"] == 0
+        assert summary["d_scopes"]["impl-spec"]["remaining"] == 1
+
+        # extend --scope only raises that scope
+        ext = run_ledger("extend", "--dir", td, "--scope", "audit-report", "--d-max", "4")
+        assert ext.returncode == 0
+        assert json.loads(ext.stdout)["d_scopes"]["audit-report"]["cap"] == 4
+        assert json.loads(ext.stdout)["d_scopes"]["impl-spec"]["cap"] == 2
+
+        # --scope is case-insensitive and DEFAULT maps to the default counter
+        assert run_ledger("bump", "d", "--dir", td, "--scope", "Audit-Report", "--note", "r3-mixed").returncode == 0
+        assert read_ledger(td)["d_scopes"]["audit-report"]["used"] == 3
+        assert run_ledger("bump", "d", "--dir", td, "--scope", "DEFAULT", "--note", "def-1").returncode == 0
+        assert read_ledger(td)["counters"]["d"] == 1
+
+        # --scope rejected for bump r / bump attempt
+        bad_r = run_ledger("bump", "r", "--dir", td, "--scope", "impl-spec")
+        assert bad_r.returncode != 0
+
+        # On-disk ledger with non-normalized (uppercase or DEFAULT) d_scopes keys fails closed on load()
+        for bad_scope in ("Audit-Report", "DEFAULT"):
+            with tempfile.TemporaryDirectory() as td_bad:
+                assert init_ledger(td_bad).returncode == 0
+                raw = read_ledger(td_bad)
+                raw["d_scopes"] = {bad_scope: {"used": 1, "cap": 2}}
+                (Path(td_bad) / "ledger.json").write_text(json.dumps(raw), encoding="utf-8")
+                bad_load = run_ledger("status", "--dir", td_bad)
+                assert bad_load.returncode != 0, f"expected fail-closed load for d_scopes key {bad_scope!r}"
+                assert "d_scopes" in bad_load.stderr
+
+
 def test_init_default_caps_are_two_rounds() -> None:
+
     with tempfile.TemporaryDirectory() as td:
         res = init_ledger(td, "--task", "demo")
         assert res.returncode == 0, res.stderr

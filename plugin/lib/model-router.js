@@ -134,7 +134,7 @@ export function availableEntries(entries, zoned) {
 
 /** Identity of one entry's resolved target: same key = same dispatch attempt. */
 function bindingKeyOf(entry) {
-  return [entry.provider, entry.model ?? '', entry.reasoningEffort ?? '', entry.totalTimeoutSec ?? ''].join('\u0000')
+  return [entry.provider, entry.model ?? '', entry.reasoningEffort ?? '', entry.totalTimeoutSec ?? '', entry.stallTimeoutSec ?? ''].join('\u0000')
 }
 
 /** Provider-ready binding for one entry: never `'auto'`, effort falls back to the role's. */
@@ -146,6 +146,7 @@ function bindingOf(entry, roleConfig) {
   }
   if (entry.provider === 'agy') {
     binding.totalTimeoutSec = entry.totalTimeoutSec ?? AGY_DEFAULT_TIMEOUT_SEC
+    if (entry.stallTimeoutSec !== undefined) binding.stallTimeoutSec = entry.stallTimeoutSec
   }
   return Object.freeze(binding)
 }

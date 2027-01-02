@@ -19,7 +19,7 @@ export const ROLE_META: readonly RoleMeta[] = [
   { key: 'designReview', label: '设计审查', desc: '评审设计文档与契约', core: true },
   { key: 'dev', label: '开发', desc: '编码实现与测试', core: true },
   { key: 'review', label: '开发审查', desc: '审查实现与代码终审', core: true },
-  { key: 'standaloneReview', label: '独立审查', desc: '用户单独发起的审查（审已有 diff / PR / 存量代码，不绑定本会话开发闭环）', core: true },
+  { key: 'standaloneReview', label: '专项审查', desc: '单独发起或显式指定的专项审查（审已有 diff / PR / 存量代码，或不使用开发审查模型时；不绑定本会话开发闭环）', core: true },
   { key: 'scout', label: '侦察', desc: '本地只读快速侦察', core: false },
   { key: 'research', label: '调研', desc: '只读联网深度调研', core: false },
 ]

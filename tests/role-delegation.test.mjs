@@ -213,7 +213,7 @@ test('agent/created single truth table: main allowed, verified fork root allowed
   }
   const rValid = await delegation.onAgentCreated({ agent: validChild })
   assert.equal(rValid.action, 'restricted')
-  assert.deepEqual(appliedRestrict.allow, ['read', 'glob', 'grep'])
+  assert.deepEqual(appliedRestrict.allow, [...ROLE_TOOL_ALLOWLISTS.scout])
 
   // 5. Aborted subagent on cold recovery -> fail-closed
   await store.updateSubagentStatus('child-scout-1', 'aborted')
@@ -388,7 +388,7 @@ test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-sub
   managed.ctx.tools.restrict = spec => { applied = spec }
   const result = await delegation.onAgentCreated({ agent: managed })
   assert.equal(result.action, 'restricted')
-  assert.deepEqual(applied.allow, ['read', 'glob', 'grep'])
+  assert.deepEqual(applied.allow, [...ROLE_TOOL_ALLOWLISTS.scout])
 
   // A DSH ordinary user fork of a subagent: seeded, no subagent origin,
   // inherited descriptor event in the seed prefix -> independent root allowed.
@@ -569,7 +569,7 @@ test('DSH rc.5 SessionEvent descriptors drive the truth table and seeded non-sub
   }
   const multiDescRes = await delegation.onAgentCreated({ agent: multiDescriptorValid })
   assert.equal(multiDescRes.action, 'restricted')
-  assert.deepEqual(multiDescAllow, ['read', 'glob', 'grep'])
+  assert.deepEqual(multiDescAllow, [...ROLE_TOOL_ALLOWLISTS.scout])
 
   // Non-integer / NaN seq must be treated as absent (null) and remain fail-closed without explicit verified fork meta.
   const nanSeqAgent = {
@@ -836,9 +836,10 @@ test('registered delegate tools declare DSH output contracts, expose cwd only fo
   services.set('easydevService', createEasyDevService(ctx))
   applyRoleDelegation(ctx)
 
-  assert.equal(registered.size, 8)
+  assert.equal(registered.size, 9)
   assert.ok(registered.has('easydev_get_config'), 'easydev_get_config must be registered alongside delegation tools')
   assert.ok(registered.has('easydev_git_read'), 'easydev_git_read must be registered alongside delegation tools')
+  assert.ok(registered.has('easydev_measure'), 'easydev_measure must be registered alongside delegation tools')
   assert.ok(registered.has('easydev_todo'), 'easydev_todo must be registered alongside delegation tools')
   for (const removed of ['agy_wait', 'agy_cancel', 'agy_continue']) {
     assert.equal(registered.has(removed), false, `${removed} must not be registered; unified onto DSH subagent-control`)

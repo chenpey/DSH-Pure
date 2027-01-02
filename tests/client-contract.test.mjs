@@ -313,7 +313,7 @@ test('client source keeps Plugins settings registration and validated numeric dr
     ['designReview', '设计审查'],
     ['dev', '开发'],
     ['review', '开发审查'],
-    ['standaloneReview', '独立审查'],
+    ['standaloneReview', '专项审查'],
     ['scout', '侦察'],
     ['research', '调研'],
   ]) {
@@ -342,11 +342,11 @@ test('client source keeps Plugins settings registration and validated numeric dr
   assert.match(bundle, /dshCatalog/u)
   assert.match(bundle, /与父 Agent 相同（inherit，继承主代理）/u)
 
-  // Three core scenarios grouped as 设计 / 开发 / 独立审查; the circuit-breaker
+  // Three core scenarios grouped as 设计 / 开发 / 专项审查; the circuit-breaker
   // budget section is gone and agy effort is pinned to inherit.
   assert.match(settings, /title: '设计', hint: '设计模型 \+ 对应的设计审查模型'/u)
   assert.match(settings, /title: '开发', hint: '开发模型 \+ 对应的开发审查模型'/u)
-  assert.match(settings, /title: '独立审查'/u)
+  assert.match(settings, /title: '专项审查'/u)
   assert.ok(!settings.includes('熔断预算'), 'budget section must be removed')
   assert.ok(!/config\?\.budgets|saved\.budgets|budgets\./u.test(settings), 'client must not read or write config.budgets')
   assert.ok(!settings.includes('modelTierConflict'), 'the tier conflict gate is gone with coupled agy model/effort')
@@ -360,7 +360,7 @@ test('client source keeps Plugins settings registration and validated numeric dr
   assert.match(modelHelpers, /reasoningEffort: 'inherit'/u, 'agy switch helper must pin reasoningEffort to inherit')
   assert.ok(!/last[A-Za-z0-9_]*Ref/u.test(settings), 'dual runner memory refs must be removed')
   assert.ok(!bundle.includes('熔断预算'), 'generated bundle must not contain the budget section')
-  assert.ok(bundle.includes('独立审查'), 'generated bundle must carry the standalone review profile')
+  assert.ok(bundle.includes('专项审查'), 'generated bundle must carry the standalone review profile')
 
   const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
   for (const [name, text] of [['styles.ts', stylesSource], ['bundle.js', bundle]]) {
@@ -368,7 +368,7 @@ test('client source keeps Plugins settings registration and validated numeric dr
     assert.ok(text.includes('.easydev-table {'), `${name} must keep .easydev-table for ModelRoutingSettings`)
   }
   assert.match(roleMetaSource, /export function roleLabel\(role: string\): string/u)
-  assert.match(roleMetaSource, /key: 'standaloneReview', label: '独立审查'/u)
+  assert.match(roleMetaSource, /key: 'standaloneReview', label: '专项审查'/u)
   assert.equal(numericRuleFor('budgets.design.maxToolCalls'), null)
   assert.equal(numericRuleFor('budgets.review.maxModelSteps'), null)
 })
@@ -595,10 +595,10 @@ test('persona, base rules and easydev skill require an independent review before
   }
   const triageBullet = lines.find(line => line.startsWith('                - Follow easydev triage'))
   assert.ok(triageBullet && triageBullet.includes('`delegate_review`'), 'the triage bullet must sit at top-level indent')
-  assert.match(yaml, /pass stage: "standalone" \(or omit without specRef; stage is required with specRef\) to route to `standaloneReview`/u)
+  assert.match(yaml, /for standalone reviews or 专项审查 requests pass stage: "standalone" \(or omit without specRef; stage is required with specRef\) to route to `standaloneReview`/u)
   const boundarySource = readFileSync(join(ROOT, 'plugin', 'lib', 'delegation-boundary.js'), 'utf8')
-  assert.match(boundarySource, /"dev" ONLY for pre-delivery code review of changes implemented in THIS session/u)
-  assert.match(boundarySource, /"standalone" \(or omit without specRef\) for user-initiated standalone reviews\. Required when specRef is set\./u)
+  assert.match(boundarySource, /"dev" \(开发审查, roles\.review\) ONLY for default pre-delivery code review of changes implemented in THIS session/u)
+  assert.match(boundarySource, /"standalone" \(专项审查, roles\.standaloneReview; or omit without specRef\) for user-initiated standalone reviews OR whenever the user explicitly asks for 专项审查\/单独审查\/standaloneReview \(even for THIS session\\'s changes\)\. Required when specRef is set\./u)
 
   // The tool-agnostic floor rule lives in rules/base.md and reaches AGENTS.md
   // through `npm run compose-rules`.
@@ -673,15 +673,18 @@ test('always-on persona and delegation tool schema byte budgets and single-sourc
     dispatchRole: async () => ({}),
     handleGetConfig: () => ({}),
     handleGitRead: async () => ({}),
+    handleMeasure: async () => ({}),
     handleTodo: async () => ({}),
   }
   const tools = buildDelegationTools(delegation)
   const sizeOf = tool => bytes(JSON.stringify({ name: tool.name, description: tool.description, parameters: tool.parameters }))
   const sizes = new Map(tools.map(tool => [tool.name, sizeOf(tool)]))
-  const sevenToolBytes = [...sizes].filter(([name]) => name !== 'easydev_git_read').reduce((sum, [, size]) => sum + size, 0)
-  const eightToolBytes = [...sizes.values()].reduce((sum, size) => sum + size, 0)
+  const subagentOnlyTools = new Set(['easydev_git_read', 'easydev_measure'])
+  const sevenToolBytes = [...sizes].filter(([name]) => !subagentOnlyTools.has(name)).reduce((sum, [, size]) => sum + size, 0)
+  const allToolBytes = [...sizes.values()].reduce((sum, size) => sum + size, 0)
   assert.ok(sevenToolBytes <= 7400, `main-session 7 tool schemas must stay <= 7400 B, got ${sevenToolBytes}`)
-  assert.ok(eightToolBytes <= 9200, `all 8 tool schemas must stay <= 9200 B, got ${eightToolBytes}`)
+  assert.ok(allToolBytes <= 10200, `all 9 tool schemas must stay <= 10200 B, got ${allToolBytes}`)
+  assert.ok(sizes.get('easydev_measure') <= 900, `easydev_measure schema must stay <= 900 B, got ${sizes.get('easydev_measure')}`)
   assert.ok(sizes.get('easydev_todo') <= 2500, `easydev_todo schema must stay <= 2500 B, got ${sizes.get('easydev_todo')}`)
   for (const tool of tools.filter(item => item.name.startsWith('delegate_'))) {
     const todoIdBytes = bytes(tool.parameters.properties.todoId.description)

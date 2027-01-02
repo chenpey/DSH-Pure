@@ -58,8 +58,10 @@ import {
   renderDesignMarkdown,
   renderOversizedDesignDraft,
   renderTruncatedDesignDraft,
+  verifyDesignManifestAnchors,
   writeDesignFileAtomically,
 } from './lib/design-output.js'
+import { executeMeasure } from './lib/measure.js'
 import { createCompactionTelemetry } from './lib/compaction-telemetry.js'
 import { createTodoTurnGate } from './lib/todo-turn-gate.js'
 
@@ -563,6 +565,10 @@ export function createRoleDelegation(ctx, internals = {}) {
         })
         const renderedBytes = rendered.sectionBytes?.totalBytes ?? Buffer.byteLength(rendered.markdown, 'utf8')
         const designWarnings = Array.isArray(rendered.warnings) ? [...rendered.warnings] : []
+        const anchorCheck = verifyDesignManifestAnchors(target.workspaceReal, { markdown: rendered.markdown, structured: structured.value })
+        for (const msg of [...anchorCheck.blocking, ...anchorCheck.warnings]) {
+          if (!designWarnings.includes(msg)) designWarnings.push(msg)
+        }
         const tierWarning = designSizeTierWarning(renderedBytes, rendered.sectionBytes)
         if (tierWarning && !designWarnings.includes(tierWarning)) {
           designWarnings.push(tierWarning)
@@ -579,6 +585,7 @@ export function createRoleDelegation(ctx, internals = {}) {
             outputPath: target.outputPath,
             content: draft,
             allowOverwrite,
+            archiveExisting: target.archiveExisting === true,
           })
           outcome.suppressNextRequiredStep = true
           if (writeRes.ok) {
@@ -586,6 +593,7 @@ export function createRoleDelegation(ctx, internals = {}) {
             outcome.designOutputOutcome = 'oversized_draft'
             outcome.oversizedDesignOutput = {
               outputPath: writeRes.outputPath,
+              ...(writeRes.archivedTo ? { archivedTo: writeRes.archivedTo } : {}),
               bytes: renderedBytes,
               draftBytes: writeRes.bytes,
               hardCapBytes: DESIGN_HARD_CAP_BYTES,
@@ -603,12 +611,14 @@ export function createRoleDelegation(ctx, internals = {}) {
             outputPath: target.outputPath,
             content: rendered.markdown,
             allowOverwrite,
+            archiveExisting: target.archiveExisting === true,
           })
           if (writeRes.ok) {
             outcome.ownsOutputPath = true
             outcome.designOutputOutcome = 'written'
             outcome.designOutputSummary = {
               outputPath: writeRes.outputPath,
+              ...(writeRes.archivedTo ? { archivedTo: writeRes.archivedTo } : {}),
               bytes: writeRes.bytes,
               sections: rendered.sections,
               openQuestions: Array.isArray(structured.value.open_questions) ? structured.value.open_questions : [],
@@ -638,12 +648,18 @@ export function createRoleDelegation(ctx, internals = {}) {
             outputPath: target.outputPath,
             content: draft,
             allowOverwrite,
+            archiveExisting: target.archiveExisting === true,
           })
           if (writeRes.ok) {
             outcome.ownsOutputPath = true
-            outcome.truncatedDesignOutput = { outputPath: writeRes.outputPath, bytes: writeRes.bytes }
+            outcome.truncatedDesignOutput = {
+              outputPath: writeRes.outputPath,
+              ...(writeRes.archivedTo ? { archivedTo: writeRes.archivedTo } : {}),
+              bytes: writeRes.bytes,
+            }
             outcome.designOutputOutcome = 'truncated_salvaged'
-            outcome.warnings = [`DESIGN_OUTPUT_TRUNCATED: 结构化输出解析或形状校验失败；已把原始输出作为截断稿落盘（${writeRes.outputPath}），仅供回收、不得作为冻结设计，请重跑 delegate_design(outputPath=…) 获取完整稿。`]
+            const archiveNote = writeRes.archivedTo ? `（旧版已归档至 ${writeRes.archivedTo}）` : ''
+            outcome.warnings = [`DESIGN_OUTPUT_TRUNCATED: 结构化输出解析或形状校验失败；已把原始输出作为截断稿落盘（${writeRes.outputPath}）${archiveNote}，仅供回收、不得作为冻结设计，请重跑 delegate_design(outputPath=…) 获取完整稿。`]
           } else {
             outcome.designOutputOutcome = 'truncated'
             outcome.warnings = [
@@ -688,6 +704,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     getStore,
     getActiveDshIds: () => new Set(getHandles().keys()),
     getStartingDshIds: () => dsh.getStartingChildIds(),
+    getSettlingDshIds: () => dsh.getSettlingChildIds(),
     getActiveAgyHandles: sessionId => new Map(
       agy.listActiveHandles(sessionId).map(entry => [entry.runId, entry]),
     ),
@@ -974,9 +991,11 @@ export function createRoleDelegation(ctx, internals = {}) {
     if (!target.ok) return { specContext: null, error: makeToolError(target.reason, target.code) }
     const hashed = hashSpecFile(target.targetReal)
     if (hashed.ok) {
+      let specText = ''
       let salvageDraft = false
       try {
-        salvageDraft = isSalvageDesignDraft(readFileSync(target.targetReal, 'utf8'))
+        specText = readFileSync(target.targetReal, 'utf8')
+        salvageDraft = isSalvageDesignDraft(specText)
       } catch {
         salvageDraft = false
       }
@@ -984,6 +1003,18 @@ export function createRoleDelegation(ctx, internals = {}) {
         return {
           specContext: null,
           error: makeToolError(`设计稿 ${target.displayPath} 为未冻结回收稿，不得直接送审；请拆主题或压缩重跑冻结后再审。`, 'DESIGN_DRAFT_NOT_FROZEN'),
+        }
+      }
+      // Deterministic A3 precheck before consuming a design-review round:
+      // block concrete missing manifest paths or missing delete/verify_only symbols.
+      const precheck = verifyDesignManifestAnchors(scope.cwd, { markdown: specText })
+      if (!precheck.ok) {
+        return {
+          specContext: null,
+          error: makeToolError(
+            `设计稿 ${target.displayPath} 未通过送审前机械预检（不消耗 d 轮），请先修正以下锚点后重派：\n- ${precheck.blocking.join('\n- ')}`,
+            'DESIGN_PRECHECK_FAILED',
+          ),
         }
       }
     }
@@ -1655,6 +1686,14 @@ export function createRoleDelegation(ctx, internals = {}) {
     return makeJsonToolResult(res)
   }
 
+  const handleMeasure = async (agent, args) => {
+    const scope = resolveDelegationScope(agent, 'scout', { cwd: args?.cwd })
+    if (!scope.ok) return makeToolError(scope.reason, scope.code)
+    const res = executeMeasure(scope.cwd, args)
+    if (!res?.ok) return makeToolError(res?.reason ?? 'measure failed', res?.code ?? 'MEASURE_FAILED')
+    return makeJsonToolResult(res)
+  }
+
   /**
    * Pre-reserve a shard slot and check dev writeSet conflicts before DSH's
    * native `send_message` cold-resumes a settled subagent. Already-active
@@ -1769,11 +1808,14 @@ export function createRoleDelegation(ctx, internals = {}) {
     dispatchRole,
     handleGetConfig,
     handleGitRead,
+    handleMeasure,
     handleTodo: todoManager.handleTodo,
     getTodoSnapshot: sessionId => todoManager.getSnapshot(sessionId),
     getTodoSyncReminder: sessionId => todoManager.getSyncReminder(sessionId),
     autoCompleteSettledTodos: sessionId => todoManager.autoCompleteSettled(sessionId),
     getStartingDshIds: () => dsh.getStartingChildIds(),
+    getSettlingDshIds: () => dsh.getSettlingChildIds(),
+    waitSettlingDsh: (parentSessionId, options) => dsh.waitSettlingForParent(parentSessionId, options),
     handleAgyWait: agy.wait,
     handleAgyCancel: agy.cancel,
     handleAgyContinue,

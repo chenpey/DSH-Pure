@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="980" height="756" viewBox="0 0 980 756" role="img" aria-labelledby="rmTitle rmDesc">
   <title id="rmTitle">EasyDev 角色模型路由</title>
-  <desc id="rmDesc">主代理把任务派发给 7 个角色档位：默认全部 inherit 跟随主代理当前会话模型（开发、侦察、调研、设计、设计审查、开发审查、独立审查）；每个角色都可在插件设置页改配为 inherit、auto 分时路由、agy 或任意已授权的 DSH 供应商模型；审查类推荐改配成与主代理不同的模型获得独立评审。</desc>
+  <desc id="rmDesc">主代理把任务派发给 7 个角色档位：默认全部 inherit 跟随主代理当前会话模型（开发、侦察、调研、设计、设计审查、开发审查、专项审查）；每个角色都可在插件设置页改配为 inherit、auto 分时路由、agy 或任意已授权的 DSH 供应商模型；审查类推荐改配成与主代理不同的模型获得独立评审。</desc>
   <defs>
     <linearGradient id="rmBg" x1="0" y1="0" x2="0" y2="756" gradientUnits="userSpaceOnUse">
       <stop offset="0" stop-color="#F8FAFE"/>
@@ -77,9 +77,9 @@
   <text x="669" y="488" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1D4ED8" text-anchor="middle">inherit</text>
   <rect x="725" y="400" width="199" height="104" rx="12" fill="#FFFFFF" stroke="#DCE6F2" stroke-width="1.1"/>
   <rect x="737" y="413" width="4" height="20" rx="2" fill="#93C5FD"/>
-  <text x="749" y="427" text-anchor="start"><tspan font-size="13" fill="#0F172A" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">独立审查</tspan><tspan font-size="10" fill="#64748B" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">  standaloneReview</tspan></text>
+  <text x="749" y="427" text-anchor="start"><tspan font-size="13" fill="#0F172A" font-weight="700" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">专项审查</tspan><tspan font-size="10" fill="#64748B" font-weight="500" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">  standaloneReview</tspan></text>
   <text x="741" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="10.5" font-weight="500" fill="#64748B" text-anchor="start">delegate_review</text>
-  <text x="741" y="466" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">审已有 diff/PR（standalone）</text>
+  <text x="741" y="466" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="11" font-weight="400" fill="#475569" text-anchor="start">专项/已有 diff（standalone）</text>
   <rect x="844" y="472" width="68" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1"/>
   <text x="878" y="488" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600" fill="#1D4ED8" text-anchor="middle">inherit</text>
   <rect x="40" y="548" width="900" height="156" rx="16" fill="#FFFFFF" fill-opacity="0.82" stroke="#D6E3F3" stroke-width="1.2"/>

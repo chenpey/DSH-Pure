@@ -17,12 +17,12 @@ import { isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { normalizeSpecRef } from './role-prompt.js'
 import { validateDesignOutputPath } from './design-output.js'
 
-const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_git_read', 'web_search'])
+const REVIEW_ALLOWLIST = Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_git_read', 'easydev_measure', 'web_search'])
 export const REVIEW_ROLES = new Set(['review', 'designReview', 'standaloneReview'])
 
 export const ROLE_TOOL_ALLOWLISTS = Object.freeze({
-  scout: Object.freeze(['read', 'glob', 'grep']),
-  design: Object.freeze(['read', 'read_image', 'glob', 'grep', 'skill', 'web_search', 'web_fetch']),
+  scout: Object.freeze(['read', 'glob', 'grep', 'easydev_measure']),
+  design: Object.freeze(['read', 'read_image', 'glob', 'grep', 'easydev_measure', 'skill', 'web_search', 'web_fetch']),
   dev: Object.freeze(['read', 'read_image', 'write', 'edit', 'glob', 'grep', 'bash', 'skill', 'web_search']),
   review: REVIEW_ALLOWLIST,
   // designReview / standaloneReview are review model profiles selected by
@@ -87,7 +87,7 @@ export function resolveRoleForArgs(role, args) {
           ok: false,
           unknown: false,
           reasonClass: 'missing_stage_with_spec_ref',
-          reason: 'delegate_review 传了 specRef 但省略了 stage：设计审请传 stage: "design"（否则无法写入 G4 设计过审指纹），代码审请传 stage: "dev"，独立审请显式传 stage: "standalone"。',
+          reason: 'delegate_review 传了 specRef 但省略了 stage：设计审请传 stage: "design"（否则无法写入 G4 设计过审指纹），开发审查请传 stage: "dev"，专项审查请显式传 stage: "standalone"。',
         }
       }
       return { ok: true, role: REVIEW_STAGE_ROLES.standalone }
@@ -374,6 +374,12 @@ export function resolveDelegationScope(agent, role, args) {
   if (!writeSetResolution.ok) return { ok: false, code: 'INVALID_ARGS', reason: writeSetResolution.reason }
   const outputTargetResolution = role === 'design' ? validateDesignOutputPath(cwdResolution.cwd, args?.outputPath) : { ok: true, target: null }
   if (!outputTargetResolution.ok) return { ok: false, code: outputTargetResolution.code || 'INVALID_ARGS', reason: outputTargetResolution.reason }
+  if (role === 'design' && args?.archiveExisting !== undefined && typeof args.archiveExisting !== 'boolean') {
+    return { ok: false, code: 'INVALID_ARGS', reason: 'archiveExisting must be a boolean' }
+  }
+  const outputTarget = outputTargetResolution.target
+    ? { ...outputTargetResolution.target, archiveExisting: args?.archiveExisting === true }
+    : null
   const todoIdResolution = normalizeTodoId(args?.todoId)
   if (!todoIdResolution.ok) return { ok: false, code: 'INVALID_ARGS', reason: todoIdResolution.reason }
   const specRef = (REVIEW_ROLES.has(role) || role === 'dev') ? normalizeSpecRef(args?.specRef) : ''
@@ -381,7 +387,7 @@ export function resolveDelegationScope(agent, role, args) {
     ok: true,
     cwd: cwdResolution.cwd,
     writeSet: writeSetResolution.paths,
-    outputTarget: outputTargetResolution.target ?? null,
+    outputTarget,
     specRef,
     todoId: todoIdResolution.todoId,
   }
@@ -523,6 +529,51 @@ export const EASYDEV_TOOL_OUTPUT_SCHEMA = Object.freeze({ type: 'object' })
 export function renderEasyDevToolOutput(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value) }]
 }
+export function renderTodoToolOutput(args, value) {
+  if (!value || typeof value !== 'object') return renderEasyDevToolOutput(args, value)
+  const op = args?.op
+  if (op === 'update' && Array.isArray(value.updated)) {
+    return [{
+      type: 'text',
+      text: JSON.stringify({
+        version: value.version,
+        summary: value.summary,
+        updated: value.updated,
+        parallelHint: value.parallelHint,
+      }),
+    }]
+  }
+  if (op === 'add' && Array.isArray(value.added)) {
+    return [{
+      type: 'text',
+      text: JSON.stringify({
+        version: value.version,
+        summary: value.summary,
+        ...(value.idMap ? { idMap: value.idMap } : {}),
+        added: value.added,
+        parallelHint: value.parallelHint,
+      }),
+    }]
+  }
+  if (op === 'init' && Array.isArray(value.items)) {
+    return [{
+      type: 'text',
+      text: JSON.stringify({
+        version: value.version,
+        summary: value.summary,
+        ...(value.idMap ? { idMap: value.idMap } : {}),
+        items: value.items.map(it => ({
+          id: it.id,
+          title: it.title,
+          status: it.status,
+          ...(Array.isArray(it.dependsOn) && it.dependsOn.length > 0 ? { dependsOn: it.dependsOn } : {}),
+        })),
+        parallelHint: value.parallelHint,
+      }),
+    }]
+  }
+  return renderEasyDevToolOutput(args, value)
+}
 export function canonicalToolValue(result) {
   if (result?.isError) {
     const info = result.error?.info
@@ -574,48 +625,52 @@ export function buildDelegationTools(delegation) {
     if (role === 'design') {
       properties.outputPath = {
         type: 'string',
-        description: 'Optional workspace-relative path (e.g. "scratch/<task>/design.md") to persist design directly.',
+        description: 'Relative path to write design (e.g. "scratch/<task>/design.md").',
+      }
+      properties.archiveExisting = {
+        type: 'boolean',
+        description: 'Rotate existing outputPath to *.vN.md.',
       }
     }
     if (role === 'dev') {
       properties.specRef = {
         type: 'string',
-        description: 'Optional frozen-spec path: prepended as a hard anti-drift implementation header.',
+        description: 'Optional frozen-spec path.',
       }
       properties.writeSet = {
         type: 'array',
         minItems: 1,
         maxItems: WRITE_SET_MAX_ITEMS,
         items: { type: 'string', maxLength: WRITE_SET_PATH_MAX_CHARS },
-        description: 'Optional 1..64 workspace-relative file or directory paths; a directory entry covers its whole subtree (including new files). Hard-blocks write/edit outside it on DSH and agy and is injected into the prompt header; bash writes are git post-checked on settle (G3). Contract: skills/easydev/references/roles.md.',
+        description: 'Optional 1..64 relative file/dir paths (dir covers subtree); hard-blocks write/edit outside it, bash writes git post-checked (G3). See skills/easydev/references/roles.md.',
       }
     }
     if (role === 'review') {
       properties.stage = {
         type: 'string',
         enum: ['design', 'dev', 'standalone'],
-        description: 'Review routing by workflow stage: "design" for design/architecture review; "dev" ONLY for pre-delivery code review of changes implemented in THIS session; "standalone" (or omit without specRef) for user-initiated standalone reviews. Required when specRef is set.',
+        description: 'Stage: "design" (设计审查); "dev" (开发审查, roles.review) ONLY for default pre-delivery code review of changes implemented in THIS session; "standalone" (专项审查, roles.standaloneReview; or omit without specRef) for user-initiated standalone reviews OR whenever the user explicitly asks for 专项审查/单独审查/standaloneReview (even for THIS session\'s changes). Required when specRef is set.',
       }
       properties.specRef = {
         type: 'string',
-        description: 'Optional frozen-spec path; agy reviews also report outOfSpecCount.',
+        description: 'Optional frozen-spec path (agy reports outOfSpecCount).',
       }
       properties.baseRef = {
         type: 'string',
-        description: 'Optional safe git ref baseline for the read-only diff snapshot; defaults to preDevSnapshot for stage:"dev" else HEAD.',
+        description: 'Optional git base ref for diff snapshot.',
       }
     }
     definitions.push({
       name: toolName,
       description: role === 'review'
-        ? `Delegate a read-only review to the EasyDev "review" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Route via stage ("design" | "dev" | "standalone"); optional specRef/baseRef/cwd.`
+        ? `Read-only review (${ROLE_TOOL_ALLOWLISTS[role].join(', ')}). Route via stage ("design"|"dev"|"standalone"); optional specRef/baseRef/cwd.`
         : role === 'dev'
-          ? `Delegate write-capable implementation and testing to the EasyDev "dev" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
+          ? `Write-capable dev (${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
           : role === 'design'
-            ? `Delegate a read-only architecture/design proposal to the EasyDev "design" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
+            ? `Read-only design (${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
             : role === 'research'
-              ? `Delegate read-only web research to the EasyDev "research" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
-              : `Delegate read-only local reconnaissance to the EasyDev "${role}" role (tools: ${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
+              ? `Read-only web research (${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`
+              : `Read-only scout (${ROLE_TOOL_ALLOWLISTS[role].join(', ')}).`,
       parameters: {
         type: 'object',
         required: ['prompt'],
@@ -710,6 +765,36 @@ export function buildDelegationTools(delegation) {
   })
 
   definitions.push({
+    name: 'easydev_measure',
+    description: 'Read-only, shell-free workspace metrics: exact line_count, match_count, and verify_symbols inside cwd.',
+    parameters: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: { type: 'string', enum: ['line_count', 'match_count', 'verify_symbols'] },
+        paths: { type: 'array', items: { type: 'string' }, description: 'Relative paths (1..64).' },
+        pattern: { type: 'string', description: 'match_count pattern.' },
+        literal: { type: 'boolean', description: 'Default true (literal substring).' },
+        ignoreCase: { type: 'boolean' },
+        checks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            required: ['path', 'symbol'],
+            properties: { path: { type: 'string' }, symbol: { type: 'string' } },
+          },
+          description: 'verify_symbols pairs (1..64).',
+        },
+        cwd: { type: 'string', description: 'Optional relative subdir.' },
+      },
+    },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
+    execute: async (args, execCtx) => canonicalToolValue(
+      await delegation.handleMeasure(execCtx?.agent, args),
+    ),
+  })
+
+  definitions.push({
     name: 'easydev_todo',
     description: 'Session todo list (init >=3 steps, update, get). 1 item = 1 settleable unit; stage:"dev" review MUST set dependsOn; dev & stage:"dev" review require todoId when open. Mark done only after verification or review passes; ALWAYS batch-update items via op:"update" before reporting completion.',
     parameters: {
@@ -731,6 +816,7 @@ export function buildDelegationTools(delegation) {
             type: 'object',
             required: ['title'],
             properties: {
+              id: { type: 'string', description: 'Local alias -> tN.' },
               title: { type: 'string', description: 'Task title (1..240).' },
               status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'done', 'skipped'] },
               note: { type: 'string', description: 'Note (<=500).' },
@@ -749,7 +835,7 @@ export function buildDelegationTools(delegation) {
               },
             },
           },
-          description: 'init/add items (todos accepted).',
+          description: 'init/add items.',
         },
         updates: {
           type: 'array',
@@ -774,7 +860,7 @@ export function buildDelegationTools(delegation) {
               },
               decision: {
                 type: 'string',
-                description: 'Decision (user|parent|default: summary) clearing blockedQuestions/violation.',
+                description: 'Decision (user|parent|default: summary).',
               },
             },
           },
@@ -801,11 +887,11 @@ export function buildDelegationTools(delegation) {
         },
         decision: {
           type: 'string',
-          description: 'Item decision (user|parent|default: summary) clearing blockedQuestions/violation.',
+          description: 'Decision (user|parent|default: summary).',
         },
       },
     },
-    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderEasyDevToolOutput },
+    output: { schema: EASYDEV_TOOL_OUTPUT_SCHEMA, render: renderTodoToolOutput },
     execute: async (args, execCtx) => canonicalToolValue(
       await delegation.handleTodo(execCtx?.agent, args),
     ),

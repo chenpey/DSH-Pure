@@ -30,6 +30,7 @@ else:
 
 CAPS: Dict[str, int] = {"d": 2, "r": 2, "attempt": 3}
 MAX_EXTEND_CAP = 100
+SCOPE_RE = re.compile(r"^[a-z0-9._-]{1,48}$")
 LEDGER = "ledger.json"
 LOCK_TIMEOUT_SEC = 30.0
 LOCK_POLL_SEC = 0.05
@@ -49,6 +50,17 @@ def _clean_issue(raw: str) -> str:
 
 def _canon_issue(raw: str) -> str:
     return _clean_issue(raw).casefold()
+
+
+def _normalize_scope(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().casefold()
+    if not cleaned or cleaned == "default":
+        return None
+    if not SCOPE_RE.fullmatch(cleaned):
+        sys.exit(f"Error: --scope 仅允许 1..48 位字母/数字/._-（收到 {raw!r}）")
+    return cleaned
 
 
 def _reject_duplicate_keys(pairs: list) -> dict:
@@ -184,6 +196,23 @@ def load(directory: str) -> dict:
         canon.add(key)
     if any(used > caps["attempt"] for used in attempts.values()):
         sys.exit(f"Error: {path} 结构损坏：attempts 超过 caps.attempt")
+    d_scopes = data.get("d_scopes")
+    if d_scopes is not None:
+        if not isinstance(d_scopes, dict):
+            sys.exit(f"Error: {path} 结构损坏：d_scopes 须为对象")
+        for s_name, s_val in d_scopes.items():
+            if not isinstance(s_name, str) or not SCOPE_RE.fullmatch(s_name) or s_name == "default":
+                sys.exit(f"Error: {path} 结构损坏：d_scopes 键名非法（{s_name!r}）")
+            if (
+                not isinstance(s_val, dict)
+                or set(s_val) != {"used", "cap"}
+                or not _is_nonneg_int(s_val.get("used"))
+                or not _is_nonneg_int(s_val.get("cap"))
+                or s_val["cap"] < 1
+                or s_val["cap"] > MAX_EXTEND_CAP
+                or s_val["used"] > s_val["cap"]
+            ):
+                sys.exit(f"Error: {path} 结构损坏：d_scopes[{s_name!r}] 须为合法 {{used, cap}}")
     events = data.get("events")
     if not isinstance(events, list):
         sys.exit(f"Error: {path} 结构损坏：events 须为数组")
@@ -223,7 +252,7 @@ def save(directory: str, data: dict) -> None:
 def summary(data: dict) -> dict:
     """单行摘要：只有计数、上限、余量与事件条数。"""
     caps, counters = data["caps"], data["counters"]
-    return {
+    out = {
         "task": data.get("task", ""), "counters": counters, "caps": caps,
         "remaining": {
             "d": caps["d"] - counters["d"], "r": caps["r"] - counters["r"],
@@ -231,6 +260,13 @@ def summary(data: dict) -> dict:
         },
         "events": len(data["events"]),
     }
+    d_scopes = data.get("d_scopes")
+    if isinstance(d_scopes, dict) and d_scopes:
+        out["d_scopes"] = {
+            name: {"used": val["used"], "cap": val["cap"], "remaining": val["cap"] - val["used"]}
+            for name, val in d_scopes.items()
+        }
+    return out
 
 
 def emit(data: dict, verbose: bool) -> None:
@@ -239,12 +275,30 @@ def emit(data: dict, verbose: bool) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2 if verbose else None))
 
 
-def bump(directory: str, kind: str, issue: str, note: str, verbose: bool) -> int:
+def bump(directory: str, kind: str, issue: str, note: str, verbose: bool, scope: str | None = None) -> int:
     """读-改-写在文件锁内完成，并发递增不会丢计数。"""
     clean = _clean_issue(issue)
     with _locked(directory):
         data = load(directory)
         key = None
+        if scope is not None:
+            scopes = data.setdefault("d_scopes", {})
+            entry = scopes.get(scope) or {"used": 0, "cap": data["caps"]["d"]}
+            used, cap = entry["used"], entry["cap"]
+            if used >= cap:
+                print(
+                    json.dumps(
+                        {"kind": "d", "scope": scope, "issue": None, "used": used, "cap": cap, "state": "capped"},
+                        ensure_ascii=False,
+                    )
+                )
+                return 3
+            scopes[scope] = {"used": used + 1, "cap": cap}
+            data["updated_at"] = now()
+            data["events"].append({"at": data["updated_at"], "kind": "d", "scope": scope, "issue": None, "note": note})
+            save(directory, data)
+            emit(data, verbose)
+            return 0
         if kind == "attempt":
             canon = _canon_issue(clean)
             key = next((existing for existing in data["attempts"] if _canon_issue(existing) == canon), clean,)
@@ -296,22 +350,25 @@ def main() -> int:
     bump_cmd = sub.add_parser(
         "bump",
         help="递增计数（用法：bump {d,r,attempt} --dir DIR），达上限时以 3 退出",
-        usage="%(prog)s {d,r,attempt} --dir DIR [--issue ISSUE] [--note NOTE] [--verbose]",
+        usage="%(prog)s {d,r,attempt} --dir DIR [--issue ISSUE] [--scope SCOPE] [--note NOTE] [--verbose]",
         parents=[common],
     )
     bump_cmd.add_argument("kind", choices=("d", "r", "attempt"), help="位置参数：计数类别 d / r / attempt（直接跟在 bump 后，无需 --kind）")
     bump_cmd.add_argument("--dir", required=True, help="任务目录")
     bump_cmd.add_argument("--issue", help="尝试计数的问题标识（attempt 必填）")
+    bump_cmd.add_argument("--scope", help="按产物分账的设计审 scope（仅 kind=d 支持，如 audit-report / impl-spec）")
     bump_cmd.add_argument("--note", default="", help="事件备注")
 
     status_cmd = sub.add_parser("status", help="输出账本摘要与剩余额度", parents=[common])
     status_cmd.add_argument("--dir", required=True, help="任务目录")
+    status_cmd.add_argument("--scope", help="查看指定设计审 scope 的计数与余量")
 
     extend_cmd = sub.add_parser("extend", help=f"经用户授权上调上限（最高 {MAX_EXTEND_CAP}，沿用原账本）", parents=[common])
     extend_cmd.add_argument("--dir", required=True, help="任务目录")
     extend_cmd.add_argument("--d-max", type=int)
     extend_cmd.add_argument("--r-max", type=int)
     extend_cmd.add_argument("--attempt-max", type=int)
+    extend_cmd.add_argument("--scope", help="仅上调指定设计审 scope 的 d 上限（须配合 --d-max）")
 
     args = parser.parse_args()
     if not os.path.isdir(args.dir):
@@ -366,41 +423,78 @@ def main() -> int:
         return 0
 
     if args.cmd == "bump":
+        scope = _normalize_scope(args.scope)
+        if scope is not None and args.kind != "d":
+            sys.exit("Error: --scope 仅支持 bump d")
         if args.kind == "attempt" and not (args.issue or "").strip():
             sys.exit("Error: bump attempt 需要 --issue <问题号>")
-        return bump(args.dir, args.kind, args.issue or "", args.note, args.verbose)
+        return bump(args.dir, args.kind, args.issue or "", args.note, args.verbose, scope=scope)
 
     if args.cmd == "extend":
+        scope = _normalize_scope(args.scope)
         updates = {"d": args.d_max, "r": args.r_max, "attempt": args.attempt_max}
         updates = {kind: value for kind, value in updates.items() if value is not None}
         if not updates:
             sys.exit("Error: extend 至少指定 --d-max/--r-max/--attempt-max 之一")
+        if scope is not None and set(updates) != {"d"}:
+            sys.exit("Error: extend --scope 仅支持单独与 --d-max 组合")
         with _locked(args.dir):
             data = load(args.dir)
-            used = {
-                "d": data["counters"]["d"], "r": data["counters"]["r"],
-                "attempt": max(data["attempts"].values(), default=0),
-            }
-            for kind, value in updates.items():
-                if value < used[kind]:
-                    sys.exit(f"Error: {kind} 新上限 {value} 小于已用 {used[kind]}")
-                if value <= data["caps"][kind]:
-                    sys.exit(f"Error: {kind} 新上限 {value} 未高于当前上限 {data['caps'][kind]}；extend 仅用于严格上调")
-                if value > MAX_EXTEND_CAP:
-                    sys.exit(f"Error: {kind} 新上限 {value} 超过允许上限 {MAX_EXTEND_CAP}")
-                data["caps"][kind] = value
-            data["updated_at"] = now()
-            data["events"].append(
-                {
-                    "at": data["updated_at"], "kind": "extend", "issue": None,
-                    "note": json.dumps(updates, ensure_ascii=False, sort_keys=True),
+            if scope is not None:
+                scopes = data.setdefault("d_scopes", {})
+                cur = scopes.get(scope) or {"used": 0, "cap": data["caps"]["d"]}
+                new_cap = updates["d"]
+                if new_cap < cur["used"]:
+                    sys.exit(f"Error: d[{scope}] 新上限 {new_cap} 小于已用 {cur['used']}")
+                if new_cap <= cur["cap"]:
+                    sys.exit(f"Error: d[{scope}] 新上限 {new_cap} 未高于当前上限 {cur['cap']}；extend 仅用于严格上调")
+                if new_cap > MAX_EXTEND_CAP:
+                    sys.exit(f"Error: d[{scope}] 新上限 {new_cap} 超过允许上限 {MAX_EXTEND_CAP}")
+                scopes[scope] = {"used": cur["used"], "cap": new_cap}
+                data["updated_at"] = now()
+                data["events"].append(
+                    {
+                        "at": data["updated_at"], "kind": "extend", "scope": scope, "issue": None,
+                        "note": json.dumps({"scope": scope, "d": new_cap}, ensure_ascii=False, sort_keys=True),
+                    }
+                )
+                save(args.dir, data)
+            else:
+                used = {
+                    "d": data["counters"]["d"], "r": data["counters"]["r"],
+                    "attempt": max(data["attempts"].values(), default=0),
                 }
-            )
-            save(args.dir, data)
+                for kind, value in updates.items():
+                    if value < used[kind]:
+                        sys.exit(f"Error: {kind} 新上限 {value} 小于已用 {used[kind]}")
+                    if value <= data["caps"][kind]:
+                        sys.exit(f"Error: {kind} 新上限 {value} 未高于当前上限 {data['caps'][kind]}；extend 仅用于严格上调")
+                    if value > MAX_EXTEND_CAP:
+                        sys.exit(f"Error: {kind} 新上限 {value} 超过允许上限 {MAX_EXTEND_CAP}")
+                    data["caps"][kind] = value
+                data["updated_at"] = now()
+                data["events"].append(
+                    {
+                        "at": data["updated_at"], "kind": "extend", "issue": None,
+                        "note": json.dumps(updates, ensure_ascii=False, sort_keys=True),
+                    }
+                )
+                save(args.dir, data)
         emit(data, args.verbose)
         return 0
 
     data = load(args.dir)
+    scope = _normalize_scope(getattr(args, "scope", None))
+    if scope is not None:
+        entry = (data.get("d_scopes") or {}).get(scope) or {"used": 0, "cap": data["caps"]["d"]}
+        print(json.dumps({
+            "task": data.get("task", ""),
+            "scope": scope,
+            "used": entry["used"],
+            "cap": entry["cap"],
+            "remaining": entry["cap"] - entry["used"],
+        }, ensure_ascii=False))
+        return 0
     emit(data, args.verbose)
     return 0
 

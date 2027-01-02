@@ -24,7 +24,7 @@ import { classifySession } from './session-classifier.js'
 import { dshRoleRulesHeader, reviewDiffBriefHeader, specRefBriefHeader } from './role-prompt.js'
 import { isRecord, isStrictlyInside, resolveRealWithTail } from './shared.js'
 import { captureWriteSetBaseline, resolveGitRepoRoot } from './git-snapshot.js'
-import { DESIGN_HARD_CAP_BYTES, inspectDesignMarkdown, renderOversizedDesignDraft, writeDesignFileAtomically } from './design-output.js'
+import { DESIGN_HARD_CAP_BYTES, inspectDesignMarkdown, renderOversizedDesignDraft, verifyDesignManifestAnchors, writeDesignFileAtomically } from './design-output.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -296,15 +296,16 @@ function formatWriteSetViolationNotice({ name, role, violation }) {
 }
 
 function formatDesignOutputNotice({ name, result }) {
+  const archiveSuffix = typeof result?.archivedTo === 'string' && result.archivedTo !== '' ? `（旧版已归档至 ${result.archivedTo}）` : ''
   if (result?.ok && (result.oversized === true || result.code === 'DESIGN_OUTPUT_OVERSIZED')) {
     const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w.trim() !== '') : []
     const warnSuffix = warnings.length > 0 ? ` 告警：${warnings.join('；')}。` : ''
-    return `[easydev_design_output] DSH 子代理 ${name}（role=design）产出超过硬上限，已保存为未冻结超限回收稿 ${result.outputPath}（${result.bytes} bytes，原始 ${result.rawBytes ?? result.bytes} bytes；DESIGN_OUTPUT_OVERSIZED）。不得直接进设计审，请拆主题或压缩后重跑（须保留首行版本头）。${warnSuffix}`
+    return `[easydev_design_output] DSH 子代理 ${name}（role=design）产出超过硬上限，已保存为未冻结超限回收稿 ${result.outputPath}（${result.bytes} bytes，原始 ${result.rawBytes ?? result.bytes} bytes；DESIGN_OUTPUT_OVERSIZED）${archiveSuffix}。不得直接进设计审，请拆主题或压缩后重跑（须保留首行版本头）。${warnSuffix}`
   }
   if (result?.ok) {
     const warnings = Array.isArray(result.warnings) ? result.warnings.filter(w => typeof w === 'string' && w.trim() !== '') : []
     const warnSuffix = warnings.length > 0 ? ` 告警：${warnings.join('；')}。` : ''
-    return `[easydev_design_output] DSH 子代理 ${name}（role=design）已自动写入 ${result.outputPath}（${result.bytes} bytes）。${warnSuffix}`
+    return `[easydev_design_output] DSH 子代理 ${name}（role=design）已自动写入 ${result.outputPath}（${result.bytes} bytes）${archiveSuffix}。${warnSuffix}`
   }
   return `[easydev_design_output] DSH 子代理 ${name}（role=design）未能写入 ${result?.outputPath ?? 'outputPath'}（${result?.code ?? 'WRITE_FAILED'}）：${result?.reason ?? '写入失败'}`
 }
@@ -418,6 +419,60 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // Child session ids currently between `reserveSubagent` and `handlesMap.set`.
   // Always cleared in `finally` so early returns (e.g. CHILD_ID_MISMATCH) never leak.
   const startingChildIds = new Set()
+  // Child session ids whose live handles were released at terminal settlement
+  // while their async G3/G4 audit and `store.updateSubagentStatus` persistence
+  // are still in flight. Kept symmetric with `startingChildIds` so read-time
+  // todo snapshots never project `interrupted` during the persistence window
+  // and `wait_agent` can await persistence before building reminders/notices.
+  const settlingByChild = new Map()
+  const trackSettling = (childId, parentSessionId, runWork) => {
+    let entry = settlingByChild.get(childId)
+    if (!entry) {
+      entry = { parentSessionId: parentSessionId ?? null, promises: new Set() }
+      settlingByChild.set(childId, entry)
+    } else if (!entry.parentSessionId && parentSessionId) {
+      entry.parentSessionId = parentSessionId
+    }
+    let pending
+    pending = Promise.resolve()
+      .then(runWork)
+      .finally(() => {
+        entry.promises.delete(pending)
+        if (entry.promises.size === 0 && settlingByChild.get(childId) === entry) {
+          settlingByChild.delete(childId)
+        }
+      })
+    entry.promises.add(pending)
+    return pending
+  }
+  const getSettlingChildIds = () => new Set(settlingByChild.keys())
+  const waitSettlingForParent = async (parentSessionId, { timeoutMs = 2500 } = {}) => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
+    const pending = []
+    for (const entry of settlingByChild.values()) {
+      if (entry.parentSessionId === null || entry.parentSessionId === parentSessionId) {
+        for (const p of entry.promises) pending.push(p)
+      }
+    }
+    if (pending.length === 0) return
+    const all = Promise.allSettled(pending)
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+      await all
+      return
+    }
+    let timer = null
+    try {
+      await Promise.race([
+        all,
+        new Promise(resolve => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== null) clearTimeout(timer)
+    }
+  }
   // Parent session id -> FIFO of unread `[easydev_recovery]` notices, queued
   // once per recoverable (`empty_reply` / `provider_transient` / `host_error`)
   // settlement and drained by `wait_agent`. Bounded: a parent may stop waiting altogether.
@@ -719,6 +774,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       if (typeof assistantText === 'string' && assistantText.trim() !== '') {
         const isContinuationOverwrite = turn.turnSeq > 1 && turn.ownsOutputPath === true
         const inspection = inspectDesignMarkdown(assistantText)
+        const anchorCheck = verifyDesignManifestAnchors(turn.outputTarget.workspaceReal, { markdown: assistantText })
+        for (const msg of [...anchorCheck.blocking, ...anchorCheck.warnings]) {
+          if (!inspection.warnings.includes(msg)) inspection.warnings.push(msg)
+        }
         if (isContinuationOverwrite && !inspection.hasVersionHeader) {
           designOutputOutcome = 'write_failed'
           enqueueDesignOutputNotice(parentSessionId, {
@@ -742,6 +801,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             outputPath: turn.outputTarget.outputPath,
             content: draft,
             allowOverwrite: isContinuationOverwrite,
+            archiveExisting: turn.outputTarget.archiveExisting === true,
           })
           if (writeRes.ok) {
             ownsOutputPath = true
@@ -770,6 +830,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             outputPath: turn.outputTarget.outputPath,
             content: assistantText,
             allowOverwrite: isContinuationOverwrite,
+            archiveExisting: turn.outputTarget.archiveExisting === true,
           })
           if (writeRes.ok) {
             ownsOutputPath = true
@@ -1416,10 +1477,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         effectiveReasoningEffort: effort?.effectiveReasoningEffort ?? null,
       })
       activation.result.then(
-        async childResult => {
-          // Release the shard slot immediately at terminal settlement; the
-          // G3/G4 audit and status write below still finish before `wait_agent`
-          // observes the record.
+        childResult => trackSettling(effectiveChildId, parentSessionId, async () => {
+          // Release the shard slot immediately at terminal settlement; `settlingByChild`
+          // bridges the gap until `store.updateSubagentStatus` persists so snapshots
+          // never flicker to `interrupted` and `wait_agent` can await persistence.
           getHandles().delete(effectiveChildId)
           const detail = extractDshFailureDetail(childResult)
           const stopReason = detail.stopReason
@@ -1456,8 +1517,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             handleBindings.delete(effectiveChildId)
             turnEffortByChild.delete(effectiveChildId)
           }
-        },
-        async rejectedError => {
+        }),
+        rejectedError => trackSettling(effectiveChildId, parentSessionId, async () => {
           getHandles().delete(effectiveChildId)
           const detail = extractDshFailureDetail(null, rejectedError)
           const outcome = await consumeTurnForSettlement(
@@ -1486,7 +1547,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             handleBindings.delete(effectiveChildId)
             turnEffortByChild.delete(effectiveChildId)
           }
-        },
+        }),
       )
     } else {
       // Without a settlement promise a handle would occupy a shard slot forever.
@@ -1757,53 +1818,56 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   const onSubagentEnd = async payload => {
     const childId = childIdFromEvent(payload)
     if (!childId) return
-    // Release the shard slot immediately at terminal settlement.
-    getHandles().delete(childId)
-    const detail = extractDshFailureDetail(payload)
-    const stopReason = detail.stopReason
-    const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
-    const outcome = await consumeTurnForSettlement(
-      childId,
-      'subagent/end',
-      { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
-      payload,
-    )
-    getHandles().delete(childId)
-    handleParents.delete(childId)
-    handleDevShards.delete(childId)
-    handleNames.delete(childId)
-    handleBindings.delete(childId)
-    turnEffortByChild.delete(childId)
-    // The first signal owns the terminal status write; the late signal must
-    // neither overwrite it nor drop the audit verdict computed here.
-    if (outcome === null) return
-    try {
-      const record = await getStore().getSubagent(childId)
-      if (!record) return
-      const parentSessionId = typeof record.parentSessionId === 'string' && record.parentSessionId.length > 0
-        ? record.parentSessionId
-        : null
-      const violation = outcome.writeSetViolation ?? null
-      if (record.status === 'active') {
-        await getStore().updateSubagentStatus(childId, finalStatus, {
-          ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
-          ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
-          ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
-          ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
-          ...(violation ? { writeSetViolation: violation } : {}),
-          ...(outcome.ownsOutputPath ? { ownsOutputPath: true } : {}),
-          ...(outcome.turnSeq ? { turnSeq: outcome.turnSeq } : {}),
-        })
-      } else if (violation) {
-        // The other settlement signal already persisted the terminal status:
-        // attach this turn's violation without rewriting that status.
-        await getStore().updateSubagentStatus(childId, record.status, { writeSetViolation: violation })
-      }
-      // Terminal status + audit verdict are persisted now, so a read-time
-      // snapshot can project `completed` / `writeSetViolation`; a failed
-      // persistence never triggers the callback.
-      notifyTerminalPersisted({ parentSessionId, childId, status: finalStatus })
-    } catch { /* best-effort */ }
+    const knownParentId = handleParents.get(childId) ?? null
+    return trackSettling(childId, knownParentId, async () => {
+      // Release the shard slot immediately at terminal settlement.
+      getHandles().delete(childId)
+      const detail = extractDshFailureDetail(payload)
+      const stopReason = detail.stopReason
+      const finalStatus = stopReason === undefined || stopReason === 'completed' ? 'completed' : 'failed'
+      const outcome = await consumeTurnForSettlement(
+        childId,
+        'subagent/end',
+        { status: finalStatus, stopReason, errorCode: detail.errorCode, errorMessage: detail.errorMessage, failureKind: detail.failureKind, retryAfterMs: detail.retryAfterMs },
+        payload,
+      )
+      getHandles().delete(childId)
+      handleParents.delete(childId)
+      handleDevShards.delete(childId)
+      handleNames.delete(childId)
+      handleBindings.delete(childId)
+      turnEffortByChild.delete(childId)
+      // The first signal owns the terminal status write; the late signal must
+      // neither overwrite it nor drop the audit verdict computed here.
+      if (outcome === null) return
+      try {
+        const record = await getStore().getSubagent(childId)
+        if (!record) return
+        const parentSessionId = typeof record.parentSessionId === 'string' && record.parentSessionId.length > 0
+          ? record.parentSessionId
+          : null
+        const violation = outcome.writeSetViolation ?? null
+        if (record.status === 'active') {
+          await getStore().updateSubagentStatus(childId, finalStatus, {
+            ...(stopReason && stopReason !== 'completed' ? { stopReason } : {}),
+            ...(finalStatus === 'failed' && detail.errorCode ? { errorCode: detail.errorCode } : {}),
+            ...(finalStatus === 'failed' && detail.failureKind ? { failureKind: detail.failureKind } : {}),
+            ...(finalStatus === 'failed' ? transientRetryAfterField(detail) : {}),
+            ...(violation ? { writeSetViolation: violation } : {}),
+            ...(outcome.ownsOutputPath ? { ownsOutputPath: true } : {}),
+            ...(outcome.turnSeq ? { turnSeq: outcome.turnSeq } : {}),
+          })
+        } else if (violation) {
+          // The other settlement signal already persisted the terminal status:
+          // attach this turn's violation without rewriting that status.
+          await getStore().updateSubagentStatus(childId, record.status, { writeSetViolation: violation })
+        }
+        // Terminal status + audit verdict are persisted now, so a read-time
+        // snapshot can project `completed` / `writeSetViolation`; a failed
+        // persistence never triggers the callback.
+        notifyTerminalPersisted({ parentSessionId, childId, status: finalStatus })
+      } catch { /* best-effort */ }
+    })
   }
 
   /**
@@ -1990,6 +2054,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
 
   const dispose = () => {
     turnEffortByChild.clear()
+    settlingByChild.clear()
     const allWaiters = []
     for (const waiters of dshSettleWaiters.values()) {
       for (const wake of waiters) allWaiters.push(wake)
@@ -2024,6 +2089,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     waitDshSettlementSignal,
     recordDshSettlementDelivery,
     getStartingChildIds: () => new Set(startingChildIds),
+    getSettlingChildIds,
+    waitSettlingForParent,
     dispose,
   }
 }

@@ -56,7 +56,7 @@ window.__ModuleLoader__.load({
       { key: "designReview", label: "设计审查", desc: "评审设计文档与契约", core: true },
       { key: "dev", label: "开发", desc: "编码实现与测试", core: true },
       { key: "review", label: "开发审查", desc: "审查实现与代码终审", core: true },
-      { key: "standaloneReview", label: "独立审查", desc: "用户单独发起的审查（审已有 diff / PR / 存量代码，不绑定本会话开发闭环）", core: true },
+      { key: "standaloneReview", label: "专项审查", desc: "单独发起或显式指定的专项审查（审已有 diff / PR / 存量代码，或不使用开发审查模型时；不绑定本会话开发闭环）", core: true },
       { key: "scout", label: "侦察", desc: "本地只读快速侦察", core: false },
       { key: "research", label: "调研", desc: "只读联网深度调研", core: false }
     ];
@@ -1711,7 +1711,7 @@ window.__ModuleLoader__.load({
     var SCENARIOS = [
       { key: "design", title: "设计", hint: "设计模型 + 对应的设计审查模型", roles: [roleMeta("design"), roleMeta("designReview")] },
       { key: "dev", title: "开发", hint: "开发模型 + 对应的开发审查模型", roles: [roleMeta("dev"), roleMeta("review")] },
-      { key: "standaloneReview", title: "独立审查", hint: '单独发起的审查（已有 diff / PR / 存量代码；delegate_review 传 stage="standalone"，无 specRef 时可省略）', roles: [roleMeta("standaloneReview")] }
+      { key: "standaloneReview", title: "专项审查", hint: '单独发起或显式指定的专项审查（已有 diff / PR / 存量代码，或不使用开发审查模型时；delegate_review 传 stage="standalone"，无 specRef 时可省略）', roles: [roleMeta("standaloneReview")] }
     ];
     function clearAppliedPicks(picks, applied) {
       let changed = false;
@@ -2221,7 +2221,7 @@ window.__ModuleLoader__.load({
           onUpdateNumericDraft: updateNumericDraft
         }
       );
-      return /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react5.default.createElement(UpdateBanner, { update, upToDate, updating, error: updateError, onUpdate: handleUpdate }), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react5.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react5.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、独立审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即应用到当前 Host，不撤除正在运行的子代理限制。"))), /* @__PURE__ */ import_react5.default.createElement(
+      return /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-page" }, /* @__PURE__ */ import_react5.default.createElement(UpdateBanner, { update, upToDate, updating, error: updateError, onUpdate: handleUpdate }), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-hero" }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-hero-main" }, /* @__PURE__ */ import_react5.default.createElement("h4", { className: "easydev-title" }, "模型与运行配置"), /* @__PURE__ */ import_react5.default.createElement("p", { className: "easydev-subtitle" }, "按设计、开发、专项审查三个场景指定 Provider 与模型：设计/开发各自带一个对应的审查模型。保存后立即应用到当前 Host，不撤除正在运行的子代理限制。"))), /* @__PURE__ */ import_react5.default.createElement(
         SettingsStatusBanners,
         {
           error,
@@ -2285,7 +2285,7 @@ window.__ModuleLoader__.load({
           onRenameRoute: renameRoute,
           onChange: updateModels
         }
-      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 独立审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react5.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react5.default.createElement(
+      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 专项审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react5.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react5.default.createElement(
         CompactionSection,
         {
           scope: "aux",
@@ -2310,7 +2310,7 @@ window.__ModuleLoader__.load({
           onDraftChange: updateCompactionDraft,
           onResetRecommended: resetCompactionOverride
         }
-      ), /* @__PURE__ */ import_react5.default.createElement("p", { className: "easydev-footnote" }, 'Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，stage="standalone"（无 specRef 时可省略）走独立审查模型；传 specRef 时 stage 必填。')), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-toolbar", role: "group", "aria-label": "保存与重新加载" }, toolbarStatus && /* @__PURE__ */ import_react5.default.createElement(
+      ), /* @__PURE__ */ import_react5.default.createElement("p", { className: "easydev-footnote" }, 'Provider 说明：全部 7 个角色均可选继承父会话（inherit）、按模型路由（auto）、Antigravity (agy) 或 DSH provider。默认全部 inherit（跟随主会话）；审查类推荐改配成与主代理不同的模型以获得独立评审。选「按模型路由」时，模型填写的是 models 中的路由名，解析与 failover 规则见上方「模型路由」。agy 调用后返回 runId，与 DSH 子代理共用统一控制面（wait_agent / send_message / interrupt_agent / list_agents）；agy 模型名后缀即推理深度（如 gemini-…-high），因此推理深度显示「随模型档位」（配置固定 inherit），仅 agy 角色设置超时。非 agy 角色走 DSH 子代理，可选推理档位且不携带 totalTimeoutSec。Agent 发起审查时用 delegate_review(stage="design") 走设计审查模型、stage="dev" 走开发审查模型，stage="standalone"（无 specRef 时可省略）走专项审查模型（用户显式要求走专项审查时，即使审本会话变更也传 stage="standalone"）；传 specRef 时 stage 必填。')), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-toolbar", role: "group", "aria-label": "保存与重新加载" }, toolbarStatus && /* @__PURE__ */ import_react5.default.createElement(
         "span",
         {
           className: `easydev-toolbar-status easydev-toolbar-status--${toolbarStatus.kind}`,

@@ -143,6 +143,14 @@ function normalizeTodoWriteSet(raw, cwd) {
 
 function validateNewItem(raw, index, cwd) {
   if (!isPlainObject(raw)) return { ok: false, reason: `items[${index}] 必须是对象` }
+  let clientId = null
+  if (raw.id !== undefined && raw.id !== null) {
+    const idRes = normalizeTodoId(raw.id)
+    if (!idRes.ok || !idRes.todoId) {
+      return { ok: false, reason: `items[${index}]: id 无效（仅允许 1..64 位字母、数字、_ 或 -）` }
+    }
+    clientId = idRes.todoId
+  }
   const title = normalizeTitle(raw.title)
   if (!title.ok) return { ok: false, reason: `items[${index}]: ${title.reason}` }
   const status = normalizeStatus(raw.status, 'pending')
@@ -156,6 +164,7 @@ function validateNewItem(raw, index, cwd) {
   return {
     ok: true,
     item: {
+      ...(clientId ? { clientId } : {}),
       title: title.value,
       status: status.value,
       note: note.value,
@@ -165,7 +174,62 @@ function validateNewItem(raw, index, cwd) {
   }
 }
 
-function validateDependsOnRefs(allItems, itemsToCheck = allItems) {
+function formatTodoIdLabel(id, aliasById) {
+  const alias = aliasById?.get(id)
+  return alias && alias !== id ? `${id} (提交 id: ${alias})` : id
+}
+
+function allocateBatchItems(validated, startSeq, ts) {
+  const seenClientIds = new Set()
+  const clientToCanonical = new Map()
+  const canonicalToAlias = new Map()
+  let nextSeq = startSeq
+  const allocated = []
+  for (let i = 0; i < validated.length; i++) {
+    const entry = validated[i]
+    if (entry.clientId) {
+      if (seenClientIds.has(entry.clientId)) {
+        return { ok: false, reason: `items 中存在重复本地别名 id: ${entry.clientId}` }
+      }
+      seenClientIds.add(entry.clientId)
+    }
+    const id = `t${nextSeq++}`
+    if (entry.clientId) {
+      clientToCanonical.set(entry.clientId, id)
+      canonicalToAlias.set(id, entry.clientId)
+    }
+    allocated.push({ entry, id })
+  }
+  const items = allocated.map(({ entry, id }) => {
+    let dependsOn = entry.dependsOn
+    if (Array.isArray(dependsOn) && dependsOn.length > 0 && clientToCanonical.size > 0) {
+      const seenDeps = new Set()
+      const mapped = []
+      for (const dep of dependsOn) {
+        const resolved = clientToCanonical.get(dep) ?? dep
+        if (!seenDeps.has(resolved)) {
+          seenDeps.add(resolved)
+          mapped.push(resolved)
+        }
+      }
+      dependsOn = mapped
+    }
+    return {
+      id,
+      title: entry.title,
+      status: entry.status,
+      ...(entry.note ? { note: entry.note } : {}),
+      ...(entry.writeSet ? { writeSet: entry.writeSet } : {}),
+      ...(dependsOn ? { dependsOn } : {}),
+      createdAt: ts,
+      updatedAt: ts,
+    }
+  })
+  const idMap = clientToCanonical.size > 0 ? Object.fromEntries(clientToCanonical) : null
+  return { ok: true, items, nextSeq, idMap, canonicalToAlias }
+}
+
+function validateDependsOnRefs(allItems, itemsToCheck = allItems, aliasById = null) {
   const depsById = new Map()
   for (const item of allItems) {
     depsById.set(item.id, Array.isArray(item.dependsOn) ? item.dependsOn : [])
@@ -174,10 +238,10 @@ function validateDependsOnRefs(allItems, itemsToCheck = allItems) {
     const deps = depsById.get(item.id) ?? []
     for (const depId of deps) {
       if (depId === item.id) {
-        return { ok: false, reason: `任务 ${item.id} 的 dependsOn 不能包含自身` }
+        return { ok: false, reason: `任务 ${formatTodoIdLabel(item.id, aliasById)} 的 dependsOn 不能包含自身` }
       }
       if (!depsById.has(depId)) {
-        return { ok: false, reason: `任务 ${item.id} 的 dependsOn 引用了不存在的任务 ID: ${depId}` }
+        return { ok: false, reason: `任务 ${formatTodoIdLabel(item.id, aliasById)} 的 dependsOn 引用了不存在的任务 ID: ${depId}` }
       }
     }
   }
@@ -208,7 +272,7 @@ function validateDependsOnRefs(allItems, itemsToCheck = allItems) {
         const anchor = cycle.find(id => checkedIds.has(id)) ?? cycle[0]
         const offset = cycle.indexOf(anchor)
         const path = [...cycle.slice(offset), ...cycle.slice(0, offset), anchor]
-        return { ok: false, reason: `任务 ${anchor} 的 dependsOn 存在循环依赖：${path.join(' → ')}` }
+        return { ok: false, reason: `任务 ${formatTodoIdLabel(anchor, aliasById)} 的 dependsOn 存在循环依赖：${path.join(' → ')}` }
       }
     }
   }
@@ -595,6 +659,7 @@ export function createTodoManager({
   getStore,
   getActiveDshIds = () => new Set(),
   getStartingDshIds = () => new Set(),
+  getSettlingDshIds = () => new Set(),
   getActiveAgyHandles = () => new Map(),
   getSlotBudget = null,
   now = () => Date.now(),
@@ -629,6 +694,7 @@ export function createTodoManager({
   const buildRunsByTodoId = (sessionId, subagents, agyRuns) => {
     const activeDshIds = getActiveDshIds() ?? new Set()
     const startingDshIds = getStartingDshIds() ?? new Set()
+    const settlingDshIds = getSettlingDshIds() ?? new Set()
     const activeAgyMap = getActiveAgyHandles(sessionId) ?? new Map()
     const runsByTodoId = new Map()
     const pushRun = (todoId, run) => {
@@ -646,7 +712,7 @@ export function createTodoManager({
       const todoId = rec.todoId.trim()
       let status = rec.status
       if (status === 'active') {
-        if (activeDshIds.has(rec.childId)) status = 'running'
+        if (activeDshIds.has(rec.childId) || settlingDshIds.has(rec.childId)) status = 'running'
         else if (startingDshIds.has(rec.childId)) status = 'starting'
         else status = 'interrupted'
       }
@@ -699,6 +765,7 @@ export function createTodoManager({
         ...(live ? { elapsedSec: live.elapsedSec, toolCallCount: live.toolCallCount } : {}),
         ...(errorCode ? { errorCode } : {}),
         ...(blockedQuestionCount > 0 ? { blockedQuestionCount } : {}),
+        ...(rec.verificationMissing === true ? { verificationMissing: true } : {}),
         ...(rec.writeSetViolation ? { writeSetViolation: rec.writeSetViolation } : {}),
       })
     }
@@ -722,21 +789,72 @@ export function createTodoManager({
     return buildRunsByTodoId(sessionId, subagents, agyRuns)
   }
 
-  const formatToolResponse = async (sessionId, record, cwd) => {
+  const compactItemView = (item, { includeNote = false } = {}) => ({
+    id: item.id,
+    title: item.title,
+    status: item.status,
+    ...(includeNote && item.note ? { note: item.note } : {}),
+    ...(Array.isArray(item.dependsOn) && item.dependsOn.length > 0 ? { dependsOn: item.dependsOn } : {}),
+    ...(item.decision ? { decision: item.decision } : {}),
+  })
+
+  const formatToolResponse = async (sessionId, record, cwd, { op = 'get', idMap = null, changedIds = null } = {}) => {
     const items = Array.isArray(record?.items) ? record.items : []
     let slotBudget = null
     if (typeof getSlotBudget === 'function') {
       try { slotBudget = await getSlotBudget(sessionId) } catch { slotBudget = null }
     }
-    return makeJsonToolResult({
+    const summary = summarizeItems(items)
+    const parallelHint = computeParallelHint(items, cwd, slotBudget)
+    const version = Number.isInteger(record?.version) ? record.version : 0
+    const nextSeq = Number.isInteger(record?.nextSeq) ? record.nextSeq : 1
+    const updatedAt = record?.updatedAt ?? null
+    const changedItems = changedIds instanceof Set
+      ? items.filter(item => changedIds.has(item.id))
+      : null
+    const payload = {
       sessionId,
-      version: Number.isInteger(record?.version) ? record.version : 0,
-      nextSeq: Number.isInteger(record?.nextSeq) ? record.nextSeq : 1,
-      updatedAt: record?.updatedAt ?? null,
+      version,
+      nextSeq,
+      updatedAt,
       items,
-      summary: summarizeItems(items),
-      parallelHint: computeParallelHint(items, cwd, slotBudget),
-    })
+      ...(idMap ? { idMap } : {}),
+      ...(op === 'update' && changedItems ? { updated: changedItems.map(it => compactItemView(it, { includeNote: true })) } : {}),
+      ...(op === 'add' && changedItems ? { added: changedItems.map(it => compactItemView(it)) } : {}),
+      summary,
+      parallelHint,
+    }
+    // Keep model-facing text compact on mutating ops so repeated updates never
+    // echo the entire list + notes into context (op:"get" returns full items).
+    const modelView = op === 'update' && changedItems
+      ? {
+          version,
+          summary,
+          updated: changedItems.map(it => compactItemView(it, { includeNote: true })),
+          parallelHint,
+        }
+      : (op === 'add' && changedItems
+          ? {
+              version,
+              summary,
+              ...(idMap ? { idMap } : {}),
+              added: changedItems.map(it => compactItemView(it)),
+              parallelHint,
+            }
+          : (op === 'init'
+              ? {
+                  version,
+                  summary,
+                  ...(idMap ? { idMap } : {}),
+                  items: items.map(it => compactItemView(it)),
+                  parallelHint,
+                }
+              : payload))
+    return {
+      isError: false,
+      value: payload,
+      content: [{ type: 'text', text: JSON.stringify(modelView) }],
+    }
   }
 
   const handleTodo = async (agent, args) => {
@@ -807,18 +925,12 @@ export function createTodoManager({
           }
           const ts = now()
           // Never reset nextSeq on replace: historical runs keep unique todoId linkage.
-          let nextSeq = Number.isInteger(existing?.nextSeq) && existing.nextSeq >= 1 ? existing.nextSeq : 1
-          const items = validated.map(entry => ({
-            id: `t${nextSeq++}`,
-            title: entry.title,
-            status: entry.status,
-            ...(entry.note ? { note: entry.note } : {}),
-            ...(entry.writeSet ? { writeSet: entry.writeSet } : {}),
-            ...(entry.dependsOn ? { dependsOn: entry.dependsOn } : {}),
-            createdAt: ts,
-            updatedAt: ts,
-          }))
-          const refCheck = validateDependsOnRefs(items)
+          const startSeq = Number.isInteger(existing?.nextSeq) && existing.nextSeq >= 1 ? existing.nextSeq : 1
+          const batch = allocateBatchItems(validated, startSeq, ts)
+          if (!batch.ok) {
+            return { write: false, result: makeToolError(batch.reason, 'INVALID_ARGS') }
+          }
+          const refCheck = validateDependsOnRefs(batch.items, batch.items, batch.canonicalToAlias)
           if (!refCheck.ok) {
             return { write: false, result: makeToolError(refCheck.reason, 'INVALID_ARGS') }
           }
@@ -826,15 +938,15 @@ export function createTodoManager({
           const record = {
             sessionId,
             version,
-            nextSeq,
+            nextSeq: batch.nextSeq,
             createdAt: existing?.createdAt ?? ts,
             updatedAt: ts,
-            items,
+            items: batch.items,
           }
-          return { write: true, record, result: { ok: true, record } }
+          return { write: true, record, result: { ok: true, record, idMap: batch.idMap } }
         })
         if (outcome && outcome.ok === true && outcome.record) {
-          return await formatToolResponse(sessionId, outcome.record, cwd)
+          return await formatToolResponse(sessionId, outcome.record, cwd, { op: 'init', idMap: outcome.idMap })
         }
         return outcome
       } catch (error) {
@@ -874,19 +986,14 @@ export function createTodoManager({
             }
           }
           const ts = now()
-          let nextSeq = Number.isInteger(existing?.nextSeq) && existing.nextSeq >= 1 ? existing.nextSeq : 1
-          const added = validated.map(entry => ({
-            id: `t${nextSeq++}`,
-            title: entry.title,
-            status: entry.status,
-            ...(entry.note ? { note: entry.note } : {}),
-            ...(entry.writeSet ? { writeSet: entry.writeSet } : {}),
-            ...(entry.dependsOn ? { dependsOn: entry.dependsOn } : {}),
-            createdAt: ts,
-            updatedAt: ts,
-          }))
+          const startSeq = Number.isInteger(existing?.nextSeq) && existing.nextSeq >= 1 ? existing.nextSeq : 1
+          const batch = allocateBatchItems(validated, startSeq, ts)
+          if (!batch.ok) {
+            return { write: false, result: makeToolError(batch.reason, 'INVALID_ARGS') }
+          }
+          const added = batch.items
           const nextItems = [...prevItems, ...added]
-          const refCheck = validateDependsOnRefs(nextItems, added)
+          const refCheck = validateDependsOnRefs(nextItems, added, batch.canonicalToAlias)
           if (!refCheck.ok) {
             return { write: false, result: makeToolError(refCheck.reason, 'INVALID_ARGS') }
           }
@@ -894,15 +1001,15 @@ export function createTodoManager({
           const record = {
             sessionId,
             version,
-            nextSeq,
+            nextSeq: batch.nextSeq,
             createdAt: existing?.createdAt ?? ts,
             updatedAt: ts,
             items: nextItems,
           }
-          return { write: true, record, result: { ok: true, record } }
+          return { write: true, record, result: { ok: true, record, idMap: batch.idMap, changedIds: new Set(added.map(it => it.id)) } }
         })
         if (outcome && outcome.ok === true && outcome.record) {
-          return await formatToolResponse(sessionId, outcome.record, cwd)
+          return await formatToolResponse(sessionId, outcome.record, cwd, { op: 'add', idMap: outcome.idMap, changedIds: outcome.changedIds })
         }
         return outcome
       } catch (error) {
@@ -1089,10 +1196,10 @@ export function createTodoManager({
             updatedAt: ts,
             items: nextItems,
           }
-          return { write: true, record, result: { ok: true, record } }
+          return { write: true, record, result: { ok: true, record, changedIds: new Set(normalized.map(p => p.id)) } }
         })
         if (outcome && outcome.ok === true && outcome.record) {
-          return await formatToolResponse(sessionId, outcome.record, cwd)
+          return await formatToolResponse(sessionId, outcome.record, cwd, { op: 'update', changedIds: outcome.changedIds })
         }
         return outcome
       } catch (error) {
@@ -1216,6 +1323,7 @@ export function createTodoManager({
     if (displayState !== 'awaiting_review' || hasFailedRuns) return false
     if (getUnresolvedWriteSetViolationRuns(item, runs).length > 0) return false
     const latestRun = runs.length > 0 ? runs[runs.length - 1] : null
+    if (latestRun?.verificationMissing === true) return false
     return Boolean(latestRun)
       && latestRun.status === 'completed'
       && AUTO_DONE_RUN_ROLES.includes(latestRun.role)

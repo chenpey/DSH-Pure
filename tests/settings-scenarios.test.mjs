@@ -137,7 +137,7 @@ test('settings page groups three scenarios, drops the budget section, and pins a
   assert.ok(!settings.includes('熔断预算'), 'budget section must be gone')
   assert.ok(!/saved\.budgets|config\?\.budgets/u.test(settings), 'client must not read config.budgets')
   assert.match(settings, /import \{ ROLE_META, type RoleMeta \} from '\.\/role-meta\.ts'/u)
-  assert.ok(roleMetaSource.includes("key: 'standaloneReview', label: '独立审查'"), 'standaloneReview profile label')
+  assert.ok(roleMetaSource.includes("key: 'standaloneReview', label: '专项审查'"), 'standaloneReview profile label')
   assert.ok(roleMetaSource.includes("key: 'designReview', label: '设计审查'"), 'designReview profile label')
   assert.ok(roleMetaSource.includes("key: 'review', label: '开发审查'"), 'review profile label')
   // Every scenario profile the settings page groups is declared in ROLE_META.

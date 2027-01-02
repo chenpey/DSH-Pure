@@ -12,6 +12,8 @@ license: LicenseRef-MITNC-1.1
 默认已配套全局 `AGENTS.md`（日常局部低风险改动直接遵之）。`quick` 单写由主代理；`normal`/`full` 写入者见 [triage](references/triage.md#角色与写入者)；角色索引见 [roles](references/roles.md)。
 
 > **渐进式披露（禁开局批量通读）**：禁启动时 `bash cat` 或一次连读全部 `references/*.md`。分流/建账仅读 `triage.md`、`full.md`、`roles.md`；进对应阶段再单读 `design.md`、`engineering.md`、`review.md`、`debug.md`、`agy.md`、`parallel.md` 或 `workspace.md`；主代理查 `review-bar.md` 仅 `grep` 定位 `## 3. 定级` 分段读。
+>
+> **高频硬契约速查（开局够用，无需预读全部 references）**：① 建账 `ledger.py init --dir <dir> --d-max <d> --r-max <r>`，评估报告与施工规格用 `bump d --scope <产物>` 分账；② `easydev_todo` `init`/`add` 支持局部 `id` 自动映射 `tN`、`update` 仅回变更摘要；③ 侦察/设计数字用 `easydev_measure` 实测；④ `delegate_design` 重写传 `archiveExisting: true`，送审前宿主自动拦 `DESIGN_PRECHECK_FAILED`（不耗 `d`）；⑤ 删源码文件交汇合期主代理（禁 `git rm`），沙箱 loopback 报错标 `[env-sandbox]` 停试。
 
 ## 入口与任务分流
 

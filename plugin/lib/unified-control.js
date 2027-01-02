@@ -23,15 +23,24 @@
  * cancel details, per-run agy state) travel in the model-facing `content`
  * instead, installed by `createUnifiedControlContentMiddleware`.
  */
+import { Buffer } from 'node:buffer'
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { makeToolError } from './delegation-boundary.js'
 import { maxRecoveriesForFailureKind } from './dsh-subagent-provider.js'
-import { loadRulePack, sanitizeJson } from '../guard/rules.js'
+import { loadRulePack, redactText, sanitizeJson } from '../guard/rules.js'
 import { isRecord } from './shared.js'
 
 const CONTROL_TOOLS = new Set(['wait_agent', 'send_message', 'interrupt_agent', 'list_agents'])
 const MIN_WAIT_TIMEOUT_MS = 10_000
 const MAX_WAIT_TIMEOUT_MS = 3_600_000
 export const DEFAULT_AGY_WAIT_TIMEOUT_MS = 180_000
+export const DSH_WAIT_SPILL_THRESHOLD_BYTES = 4096
+const DSH_WAIT_SPILL_HEAD_BYTES = 1536
+const DSH_WAIT_SPILL_TAIL_BYTES = 800
+const DSH_OVERFLOW_RETENTION_MS = 24 * 60 * 60_000
 const LIST_AGENT_RUNNING = 'running'
 const LIST_AGENT_INACTIVE = 'inactive'
 // `errorCode` echoed into a `list_agents` row description is whitelisted exactly
@@ -148,17 +157,89 @@ function buildDecisionNotice(payload) {
     : notice
 }
 
+function defaultDshOverflowDir() {
+  const uid = typeof process.getuid === 'function' ? `-${process.getuid()}` : ''
+  return join(tmpdir(), `easydev-dsh-overflow${uid}`)
+}
+
+function sliceUtf8Head(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let used = 0
+  let end = 0
+  for (const ch of text) {
+    const size = Buffer.byteLength(ch, 'utf8')
+    if (used + size > maxBytes) break
+    used += size
+    end += ch.length
+  }
+  return text.slice(0, end)
+}
+
+function sliceUtf8Tail(text, maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  const chars = Array.from(text)
+  let used = 0
+  let startIdx = chars.length
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const size = Buffer.byteLength(chars[i], 'utf8')
+    if (used + size > maxBytes) break
+    used += size
+    startIdx = i
+  }
+  return chars.slice(startIdx).join('')
+}
+
+function spillDshTextBlock(text, { overflowDir, redact, nowMs = Date.now() }) {
+  const rawBytes = Buffer.byteLength(text, 'utf8')
+  const redacted = redact(text)
+  let overflowPath = null
+  try {
+    mkdirSync(overflowDir, { recursive: true, mode: 0o700 })
+    const filePath = join(overflowDir, `dsh-${nowMs}-${randomUUID().slice(0, 8)}.txt`)
+    writeFileSync(filePath, redacted, { encoding: 'utf8', mode: 0o600, flag: 'wx' })
+    overflowPath = filePath
+    const cutoff = nowMs - DSH_OVERFLOW_RETENTION_MS
+    for (const name of readdirSync(overflowDir)) {
+      const full = join(overflowDir, name)
+      try {
+        const st = statSync(full)
+        if (st.isFile() && st.mtimeMs < cutoff) rmSync(full, { force: true })
+      } catch { /* best-effort */ }
+    }
+  } catch { /* best-effort fallback: still trim head+tail */ }
+  const head = sliceUtf8Head(redacted, DSH_WAIT_SPILL_HEAD_BYTES).trimEnd()
+  const tail = sliceUtf8Tail(redacted, DSH_WAIT_SPILL_TAIL_BYTES).trimStart()
+  const marker = overflowPath
+    ? `\n…\n[easydev_spill] 子代理返回正文超限（${rawBytes} bytes > ${DSH_WAIT_SPILL_THRESHOLD_BYTES} bytes），已脱敏落盘至 ${overflowPath}；以下仅保留首尾摘要，仅在确需细节时用 read 分段查阅。\n…\n`
+    : `\n…\n[easydev_spill] 子代理返回正文超限（${rawBytes} bytes），落盘失败，已截断为首尾摘要。\n…\n`
+  return `${head}${marker}${tail}`
+}
+
 /**
  * `tools/post-execute` middleware installing the agy payload recorded by the
  * execute middleware as this call's model-facing content. Runs for the four
  * control tools only (any other call has no recorded payload) and leaves the
  * already validated `value` untouched.
  */
-export function createUnifiedControlContentMiddleware({ delegation = null } = {}) {
+export function createUnifiedControlContentMiddleware({
+  delegation = null,
+  dshSpillThresholdBytes = DSH_WAIT_SPILL_THRESHOLD_BYTES,
+  dshOverflowDir = defaultDshOverflowDir(),
+  now = () => Date.now(),
+} = {}) {
   let cachedPack = null
-  const redactControlPayload = payload => {
+  const getPack = () => {
     if (!cachedPack) cachedPack = loadRulePack()
-    return sanitizeJson(payload, cachedPack.local).value
+    return cachedPack
+  }
+  const redactControlPayload = payload => sanitizeJson(payload, getPack().local).value
+  const redactControlText = text => {
+    try {
+      return redactText(text, getPack().local)
+    } catch {
+      cachedPack = null
+      return '[REDACTED:rules-unavailable]'
+    }
   }
   const maybeTodoReminder = async (exec, result) => {
     if (exec?.name !== 'wait_agent') return null
@@ -272,24 +353,57 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       const baseContent = Array.isArray(decision.content)
         ? decision.content
         : (Array.isArray(result?.content) ? result.content : null)
+      // Wait briefly for any in-flight DSH settlement persistence (`store.updateSubagentStatus`
+      // + G3/G4/notice queueing) before draining notices or reading the todo snapshot so
+      // a settled child never flickers to `shard_failed` or delays its notices by one turn.
+      if (exec?.name === 'wait_agent' && result?.isError !== true && result?.value?.timedOut !== true && typeof delegation?.waitSettlingDsh === 'function') {
+        const parentSessionId = parentSessionIdOf(exec)
+        if (parentSessionId) {
+          try {
+            await Promise.resolve()
+            await delegation.waitSettlingDsh(parentSessionId, { timeoutMs: 2500 })
+          } catch { /* best-effort */ }
+        }
+      }
+      // Re-check pending notices after the settlement barrier so notices queued
+      // during settlement land in this same `wait_agent` turn.
+      const settledRecoverySessionId = recoverySessionId ?? pendingRecoverySession(exec, result)
+      const settledWriteSetSessionId = writeSetSessionId ?? pendingWriteSetSession(exec, result)
+      const settledDesignOutputSessionId = designOutputSessionId ?? pendingDesignOutputSession(exec, result)
       // Never drain the queue without a content carrier to deliver it in, and
       // drain before the todo reminder's storage snapshot read so a notice
       // queued meanwhile lands in the next batch instead of this one.
-      const recoveryNotice = recoverySessionId === null || !baseContent
+      const recoveryNotice = settledRecoverySessionId === null || !baseContent
         ? null
-        : await drainRecoveryNotice(recoverySessionId)
-      const writeSetNotice = writeSetSessionId === null || !baseContent
+        : await drainRecoveryNotice(settledRecoverySessionId)
+      const writeSetNotice = settledWriteSetSessionId === null || !baseContent
         ? null
-        : await drainWriteSetNotice(writeSetSessionId)
-      const designOutputNotice = designOutputSessionId === null || !baseContent
+        : await drainWriteSetNotice(settledWriteSetSessionId)
+      const designOutputNotice = settledDesignOutputSessionId === null || !baseContent
         ? null
-        : await drainDesignOutputNotice(designOutputSessionId)
+        : await drainDesignOutputNotice(settledDesignOutputSessionId)
       const progressNotice = buildDshProgressNotice(exec, result)
       const todoReminder = await maybeTodoReminder(exec, result)
       if (!baseContent) return decision
+      let spilledAny = false
+      const compactedBase = exec?.name === 'wait_agent' && result?.isError !== true && result?.value?.timedOut !== true && dshSpillThresholdBytes > 0
+        ? baseContent.map(block => {
+            if (block?.type !== 'text' || typeof block.text !== 'string') return block
+            if (Buffer.byteLength(block.text, 'utf8') <= dshSpillThresholdBytes) return block
+            spilledAny = true
+            return {
+              ...block,
+              text: spillDshTextBlock(block.text, {
+                overflowDir: dshOverflowDir,
+                redact: redactControlText,
+                nowMs: now(),
+              }),
+            }
+          })
+        : baseContent
       const additions = [recoveryNotice, writeSetNotice, designOutputNotice, progressNotice, parallelNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
-      if (additions.length === 0) return decision
-      const content = [...baseContent, ...additions.map(text => ({ type: 'text', text }))]
+      if (!spilledAny && additions.length === 0) return decision
+      const content = [...compactedBase, ...additions.map(text => ({ type: 'text', text }))]
       return decision.additionalContexts === undefined
         ? { kind: 'accept', content }
         : { kind: 'accept', content, additionalContexts: decision.additionalContexts }
