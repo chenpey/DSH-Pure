@@ -15,8 +15,8 @@
  * Layout: three core scenarios — 设计 (design + designReview), 开发 (dev +
  * review), 专项审查 (standaloneReview) — plus the workflow card (review rounds +
  * per-session active shard cap `workflow.maxActiveShards`), the read-only
- * support roles (scout, research) with their compaction table, and the
- * per-model core compaction table (核心场景自动压缩阈值) below the aux module.
+ * support roles (scout, research), and the single per-model compaction table
+ * (核心场景自动压缩阈值) below the aux module.
  *
  * Provider rules stay enforced here and on the Host:
  *  - All 7 roles accept `provider`: `'inherit'`, `'auto'` (按模型路由), `'agy'`,
@@ -51,7 +51,7 @@ import {
   autoRoleModelErrors,
   renameLogicalModel,
   renameRoutingDraft,
-  resolveCompactionScopeModels,
+  resolveCompactionDirectModels,
   resolveRoleCompactionReadout,
 } from './dsh-model-helpers.ts'
 import { percentToRatio, recommendThresholdRatio } from '../plugin/lib/compaction-policy.js'
@@ -749,42 +749,19 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
           ? { kind: notice.kind === 'success' ? 'ok' : 'warn', text: notice.text }
           : null
 
-  // --- Per-model compaction tables ------------------------------------------
+  // --- Per-model compaction threshold table ---------------------------------
   // One record (`config.compaction.modelPolicies`) and one draft namespace
-  // (`compaction.<provider>/<model>`) shared by both sections, so the core and
-  // aux tables always show/edit the same thresholds.
+  // (`compaction.<provider>/<model>`). Every compactable catalog model joins
+  // the table (the main session and `inherit` roles can run any of them),
+  // plus the core roles' concrete models and explicit out-of-catalog overrides.
   const compactionOverrides: any[] = Array.isArray(config?.compaction?.modelPolicies)
     ? config.compaction.modelPolicies
     : EMPTY_LIST
-  const coreCompactionScope = resolveCompactionScopeModels({ scope: 'core', roles: config?.roles, models: configModels })
-  const auxCompactionScope = resolveCompactionScopeModels({ scope: 'aux', roles: config?.roles, models: configModels })
-  // 核心场景 lists every compactable catalog model (the main session and
-  // `inherit` roles can run any of them) plus the core roles' concrete models
-  // and explicit out-of-catalog overrides.
   const coreCompactionRows = buildCompactionRows({
-    directModels: coreCompactionScope.directModels,
-    catalog: dshCatalog,
-    overrides: compactionOverrides,
-    includeCatalog: true,
-  })
-  // 辅助角色 lists its own direct/route models; models it reaches through
-  // `inherit` are already in the core table, so they fold into one collapsed
-  // <details> that edits the same rows instead of repeating the table.
-  const auxCompactionRows = buildCompactionRows({
-    directModels: auxCompactionScope.directModels,
+    directModels: resolveCompactionDirectModels({ roles: config?.roles, models: configModels }),
     catalog: dshCatalog,
     overrides: compactionOverrides,
   })
-  const auxDirectKeys = new Set(
-    auxCompactionScope.directModels.map(item => compactionDraftKey(item.provider, item.model)),
-  )
-  const sharedCompactionRows = auxCompactionScope.hasInherit
-    ? coreCompactionRows.filter(row => row.editable && !auxDirectKeys.has(compactionDraftKey(row.provider, row.model)))
-    : []
-  const sharedCompactionOverrideCount = sharedCompactionRows.filter(row => row.overrideRatio !== null).length
-  const auxAllAgy = auxCompactionScope.hasAgy
-    && auxCompactionScope.directModels.length === 0
-    && !auxCompactionScope.hasInherit
 
   const renderRoleCard = (meta: RoleMeta) => (
     <RoleCard
@@ -942,25 +919,12 @@ export function RoleModelSettings({ rpc }: { rpc: HostSettingsRpcClient }) {
             <span className="easydev-section-hint">按需启用的只读支持角色</span>
           </div>
           <div className="easydev-grid">{AUX_ROLES.map(renderRoleCard)}</div>
-          <CompactionSection
-            scope="aux"
-            rows={auxCompactionRows.filter(row => row.editable)}
-            readOnlyRows={auxCompactionRows.filter(row => !row.editable)}
-            sharedRows={sharedCompactionRows}
-            sharedOverrideCount={sharedCompactionOverrideCount}
-            allAgy={auxAllAgy}
-            numericDrafts={numericDrafts}
-            numericInvalid={numericInvalid}
-            onDraftChange={updateCompactionDraft}
-            onResetRecommended={resetCompactionOverride}
-          />
 
           <div className="easydev-section-head">
             <span className="easydev-section-title">核心场景自动压缩阈值</span>
             <span className="easydev-section-hint">按模型（provider/model）推荐并可直接修改</span>
           </div>
           <CompactionSection
-            scope="core"
             rows={coreCompactionRows.filter(row => row.editable)}
             readOnlyRows={coreCompactionRows.filter(row => !row.editable)}
             numericDrafts={numericDrafts}

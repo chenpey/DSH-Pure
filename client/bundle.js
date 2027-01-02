@@ -500,17 +500,12 @@ window.__ModuleLoader__.load({
       return issues;
     }
     var COMPACTION_CORE_ROLES = ["design", "designReview", "dev", "review", "standaloneReview"];
-    var COMPACTION_AUX_ROLES = ["scout", "research"];
-    function resolveCompactionScopeModels({
-      scope,
+    function resolveCompactionDirectModels({
       roles,
       models
-    }) {
-      const roleKeys = scope === "aux" ? COMPACTION_AUX_ROLES : COMPACTION_CORE_ROLES;
+    } = {}) {
       const directModels = [];
       const seen = /* @__PURE__ */ new Set();
-      let hasAgy = false;
-      let hasInherit = false;
       const pushDirect = (provider, model, role) => {
         if (!provider || !model) return;
         const key = `${provider}\0${model}`;
@@ -518,46 +513,31 @@ window.__ModuleLoader__.load({
         seen.add(key);
         directModels.push({ provider, model, role, roleLabel: roleLabel(role) });
       };
-      for (const role of roleKeys) {
+      for (const role of COMPACTION_CORE_ROLES) {
         const rc = roles?.[role];
         if (!rc) continue;
         const provider = String(rc.provider ?? "inherit");
-        if (provider === "agy") {
-          hasAgy = true;
-          continue;
-        }
-        if (provider === "inherit") {
-          hasInherit = true;
-          continue;
-        }
+        if (provider === "agy" || provider === "inherit") continue;
         if (provider === "auto") {
           const route = typeof rc.model === "string" && models && typeof models === "object" ? models[rc.model] : void 0;
           for (const entry of Array.isArray(route?.entries) ? route.entries : []) {
             const entryProvider = String(entry?.provider ?? "");
             const entryModel = String(entry?.model ?? "");
-            if (entryProvider === "agy") {
-              hasAgy = true;
-              continue;
-            }
-            if (!entryProvider || !entryModel || entryProvider === "inherit" || entryProvider === "auto" || entryModel === "inherit") continue;
+            if (!entryProvider || !entryModel || entryProvider === "inherit" || entryProvider === "auto" || entryProvider === "agy" || entryModel === "inherit") continue;
             pushDirect(entryProvider, entryModel, role);
           }
           continue;
         }
         const model = String(rc.model ?? "");
-        if (model === "" || model === "inherit") {
-          hasInherit = true;
-          continue;
-        }
+        if (model === "" || model === "inherit") continue;
         pushDirect(provider, model, role);
       }
-      return { scope, directModels, hasAgy, hasInherit };
+      return directModels;
     }
     function buildCompactionRows({
       directModels = [],
       catalog = [],
-      overrides = [],
-      includeCatalog = false
+      overrides = []
     } = {}) {
       const rows = /* @__PURE__ */ new Map();
       const ensure = (provider, model, modelName) => {
@@ -581,13 +561,11 @@ window.__ModuleLoader__.load({
         }
         return row;
       };
-      if (includeCatalog) {
-        for (const entry of Array.isArray(catalog) ? catalog : []) {
-          const provider = String(entry?.provider ?? "");
-          const model = String(entry?.model ?? "");
-          if (!provider || !model || provider === "agy" || provider === "inherit" || provider === "auto" || model === "inherit") continue;
-          ensure(provider, model, entry?.modelName);
-        }
+      for (const entry of Array.isArray(catalog) ? catalog : []) {
+        const provider = String(entry?.provider ?? "");
+        const model = String(entry?.model ?? "");
+        if (!provider || !model || provider === "agy" || provider === "inherit" || provider === "auto" || model === "inherit") continue;
+        ensure(provider, model, entry?.modelName);
       }
       for (const direct of Array.isArray(directModels) ? directModels : []) {
         const provider = String(direct?.provider ?? "");
@@ -604,7 +582,6 @@ window.__ModuleLoader__.load({
         if (!provider || !model || typeof ratio !== "number" || !Number.isFinite(ratio)) continue;
         const key = `${provider}\0${model}`;
         if (!rows.has(key)) {
-          if (!includeCatalog) continue;
           ensure(provider, model);
         }
         ensure(provider, model).overrideRatio = ratio;
@@ -1085,7 +1062,6 @@ window.__ModuleLoader__.load({
     // client/CompactionSection.tsx
     var import_react2 = __toESM(require("react"), 1);
     var SCOPE_NOTE = "按模型（provider/model）全局生效，所有使用该模型的角色与主会话共用同一阈值；保存后对新会话生效，进行中的会话保持旧阈值。";
-    var AGY_ONLY_NOTE = "当前辅助角色均使用 Antigravity (agy)，上下文压缩由 agy 宿主管理。";
     var NO_WINDOW_NOTE = "缺少窗口信息或窗口 ≤ 64K，沿用预设默认 68%";
     var INACTIVE_OVERRIDE_NOTE = "已保存的自定义值未生效";
     var OUT_OF_CATALOG_NOTE = "不在当前模型目录（恢复上线后按此阈值生效）";
@@ -1130,19 +1106,15 @@ window.__ModuleLoader__.load({
       )), /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-compaction-meta" }, row.window !== null && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-window" }, `窗口 ${formatTokenCount(row.window)}`), triggerTokens !== null && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-trigger" }, `触发点 ≈ ${formatTokenCount(triggerTokens)} tokens`), recommendedPercent !== null && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-recommended" }, `推荐 ${recommendedPercent}%`), custom && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-custom" }, "已自定义"), !row.editable && row.overrideRatio !== null && !row.inCatalog && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-out-of-catalog" }, OUT_OF_CATALOG_NOTE), !row.editable && (row.inCatalog || row.overrideRatio === null) && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-no-window" }, NO_WINDOW_NOTE), !row.editable && row.inCatalog && row.overrideRatio !== null && /* @__PURE__ */ import_react2.default.createElement("span", { className: "easydev-compaction-no-window" }, INACTIVE_OVERRIDE_NOTE)));
     }
     function CompactionSection({
-      scope,
       rows,
       readOnlyRows = [],
-      sharedRows = [],
-      sharedOverrideCount = 0,
-      allAgy = false,
       numericDrafts,
       numericInvalid,
       onDraftChange,
       onResetRecommended
     }) {
       const rowProps = { numericDrafts, numericInvalid, onDraftChange, onResetRecommended };
-      return /* @__PURE__ */ import_react2.default.createElement("section", { className: "easydev-compaction", "data-compaction-scope": scope }, /* @__PURE__ */ import_react2.default.createElement("p", { className: "easydev-compaction-note" }, SCOPE_NOTE), allAgy && /* @__PURE__ */ import_react2.default.createElement("p", { className: "easydev-compaction-agy" }, AGY_ONLY_NOTE), rows.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-compaction-rows" }, rows.map((row) => /* @__PURE__ */ import_react2.default.createElement(CompactionRowView, { key: `${row.provider}/${row.model}`, row, ...rowProps }))), readOnlyRows.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-compaction-readonly" }, readOnlyRows.map((row) => /* @__PURE__ */ import_react2.default.createElement(CompactionRowView, { key: `${row.provider}/${row.model}`, row, ...rowProps }))), sharedRows.length > 0 && /* @__PURE__ */ import_react2.default.createElement("details", { className: "easydev-compaction-shared" }, /* @__PURE__ */ import_react2.default.createElement("summary", { className: "easydev-compaction-shared-summary" }, `与核心场景共用同一批模型阈值（共 ${sharedRows.length} 个，已自定义 ${sharedOverrideCount} 个），展开可在此直接修改`), /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-compaction-rows" }, sharedRows.map((row) => /* @__PURE__ */ import_react2.default.createElement(CompactionRowView, { key: `${row.provider}/${row.model}`, row, ...rowProps })))));
+      return /* @__PURE__ */ import_react2.default.createElement("section", { className: "easydev-compaction", "data-compaction-scope": "core" }, /* @__PURE__ */ import_react2.default.createElement("p", { className: "easydev-compaction-note" }, SCOPE_NOTE), rows.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-compaction-rows" }, rows.map((row) => /* @__PURE__ */ import_react2.default.createElement(CompactionRowView, { key: `${row.provider}/${row.model}`, row, ...rowProps }))), readOnlyRows.length > 0 && /* @__PURE__ */ import_react2.default.createElement("div", { className: "easydev-compaction-readonly" }, readOnlyRows.map((row) => /* @__PURE__ */ import_react2.default.createElement(CompactionRowView, { key: `${row.provider}/${row.model}`, row, ...rowProps }))));
     }
 
     // client/ModelRoutingSettings.tsx
@@ -2177,25 +2149,11 @@ window.__ModuleLoader__.load({
       const numericInvalid = (key) => isInvalidNumericDraft(numericDrafts, key, config);
       const toolbarStatus = error ? { kind: "error", text: error } : invalidNumericKeys.length > 0 ? { kind: "error", text: `存在未完成或非法的数字输入（${invalidNumericKeys.join("、")}），请修正后再保存。` } : modelsError ? { kind: "warn", text: `模型目录加载失败：${modelsError}` } : notice ? { kind: notice.kind === "success" ? "ok" : "warn", text: notice.text } : null;
       const compactionOverrides2 = Array.isArray(config?.compaction?.modelPolicies) ? config.compaction.modelPolicies : EMPTY_LIST;
-      const coreCompactionScope = resolveCompactionScopeModels({ scope: "core", roles: config?.roles, models: configModels });
-      const auxCompactionScope = resolveCompactionScopeModels({ scope: "aux", roles: config?.roles, models: configModels });
       const coreCompactionRows = buildCompactionRows({
-        directModels: coreCompactionScope.directModels,
-        catalog: dshCatalog,
-        overrides: compactionOverrides2,
-        includeCatalog: true
-      });
-      const auxCompactionRows = buildCompactionRows({
-        directModels: auxCompactionScope.directModels,
+        directModels: resolveCompactionDirectModels({ roles: config?.roles, models: configModels }),
         catalog: dshCatalog,
         overrides: compactionOverrides2
       });
-      const auxDirectKeys = new Set(
-        auxCompactionScope.directModels.map((item) => compactionDraftKey(item.provider, item.model))
-      );
-      const sharedCompactionRows = auxCompactionScope.hasInherit ? coreCompactionRows.filter((row) => row.editable && !auxDirectKeys.has(compactionDraftKey(row.provider, row.model))) : [];
-      const sharedCompactionOverrideCount = sharedCompactionRows.filter((row) => row.overrideRatio !== null).length;
-      const auxAllAgy = auxCompactionScope.hasAgy && auxCompactionScope.directModels.length === 0 && !auxCompactionScope.hasInherit;
       const renderRoleCard = (meta) => /* @__PURE__ */ import_react5.default.createElement(
         RoleCard,
         {
@@ -2285,24 +2243,9 @@ window.__ModuleLoader__.load({
           onRenameRoute: renameRoute,
           onChange: updateModels
         }
-      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 专项审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react5.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react5.default.createElement(
+      )), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "设计 → 设计审查 / 开发 → 开发审查 / 专项审查")), SCENARIOS.map((scenario) => /* @__PURE__ */ import_react5.default.createElement("section", { key: scenario.key, className: "easydev-scenario", "data-scenario": scenario.key }, /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, scenario.title), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, scenario.hint)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, scenario.roles.map(renderRoleCard)))), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "辅助角色"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按需启用的只读支持角色")), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-grid" }, AUX_ROLES.map(renderRoleCard)), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景自动压缩阈值"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按模型（provider/model）推荐并可直接修改")), /* @__PURE__ */ import_react5.default.createElement(
         CompactionSection,
         {
-          scope: "aux",
-          rows: auxCompactionRows.filter((row) => row.editable),
-          readOnlyRows: auxCompactionRows.filter((row) => !row.editable),
-          sharedRows: sharedCompactionRows,
-          sharedOverrideCount: sharedCompactionOverrideCount,
-          allAgy: auxAllAgy,
-          numericDrafts,
-          numericInvalid,
-          onDraftChange: updateCompactionDraft,
-          onResetRecommended: resetCompactionOverride
-        }
-      ), /* @__PURE__ */ import_react5.default.createElement("div", { className: "easydev-section-head" }, /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-title" }, "核心场景自动压缩阈值"), /* @__PURE__ */ import_react5.default.createElement("span", { className: "easydev-section-hint" }, "按模型（provider/model）推荐并可直接修改")), /* @__PURE__ */ import_react5.default.createElement(
-        CompactionSection,
-        {
-          scope: "core",
           rows: coreCompactionRows.filter((row) => row.editable),
           readOnlyRows: coreCompactionRows.filter((row) => !row.editable),
           numericDrafts,
@@ -3264,7 +3207,7 @@ window.__ModuleLoader__.load({
       color: var(--dsw-alias-label-tertiary, #6b7280);
     }
 
-    /* Per-model contextual compaction thresholds (core + aux tables) */
+    /* Per-model contextual compaction thresholds (core table) */
     .easydev-compaction {
       display: flex;
       flex-direction: column;
@@ -3275,14 +3218,12 @@ window.__ModuleLoader__.load({
       border-radius: var(--dsw-radius-md, 12px);
       background: var(--dsw-alias-card-fill, #fafafa);
     }
-    .easydev-compaction-note,
-    .easydev-compaction-agy {
+    .easydev-compaction-note {
       margin: 0;
       font-size: 11px;
       line-height: 1.5;
       color: var(--dsw-alias-label-tertiary, #6b7280);
     }
-    .easydev-compaction-agy { color: var(--dsw-alias-state-warn-label, #b45309); }
     .easydev-compaction-rows,
     .easydev-compaction-readonly {
       display: flex;
@@ -3358,18 +3299,6 @@ window.__ModuleLoader__.load({
     .easydev-compaction-custom { color: var(--dsw-alias-state-business-primary, #4176e6); }
     .easydev-compaction-no-window { color: var(--dsw-alias-label-caption, #9ca3af); }
     .easydev-compaction-out-of-catalog { color: var(--dsw-alias-state-warn-label, #b45309); }
-    .easydev-compaction-shared {
-      min-width: 0;
-      border: 1px dashed var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-      border-radius: var(--dsw-radius-sm, 8px);
-      padding: 6px 8px;
-    }
-    .easydev-compaction-shared-summary {
-      cursor: pointer;
-      font-size: 11px;
-      color: var(--dsw-alias-label-secondary, #4b5563);
-    }
-    .easydev-compaction-shared[open] > .easydev-compaction-shared-summary { margin-bottom: 6px; }
     /* Read-only compaction readout at the bottom of a role card: pinned to the
        bottom so sibling cards of one row line up, and kept out of the
        easydev-field grid and easydev-inline-note rules. */

@@ -476,7 +476,7 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   color: var(--dsw-alias-label-tertiary, #6b7280);
 }
 
-/* Per-model contextual compaction thresholds (core + aux tables) */
+/* Per-model contextual compaction thresholds (core table) */
 .easydev-compaction {
   display: flex;
   flex-direction: column;
@@ -487,14 +487,12 @@ select.easydev-input { appearance: auto; cursor: pointer; }
   border-radius: var(--dsw-radius-md, 12px);
   background: var(--dsw-alias-card-fill, #fafafa);
 }
-.easydev-compaction-note,
-.easydev-compaction-agy {
+.easydev-compaction-note {
   margin: 0;
   font-size: 11px;
   line-height: 1.5;
   color: var(--dsw-alias-label-tertiary, #6b7280);
 }
-.easydev-compaction-agy { color: var(--dsw-alias-state-warn-label, #b45309); }
 .easydev-compaction-rows,
 .easydev-compaction-readonly {
   display: flex;
@@ -570,18 +568,6 @@ select.easydev-input { appearance: auto; cursor: pointer; }
 .easydev-compaction-custom { color: var(--dsw-alias-state-business-primary, #4176e6); }
 .easydev-compaction-no-window { color: var(--dsw-alias-label-caption, #9ca3af); }
 .easydev-compaction-out-of-catalog { color: var(--dsw-alias-state-warn-label, #b45309); }
-.easydev-compaction-shared {
-  min-width: 0;
-  border: 1px dashed var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.1));
-  border-radius: var(--dsw-radius-sm, 8px);
-  padding: 6px 8px;
-}
-.easydev-compaction-shared-summary {
-  cursor: pointer;
-  font-size: 11px;
-  color: var(--dsw-alias-label-secondary, #4b5563);
-}
-.easydev-compaction-shared[open] > .easydev-compaction-shared-summary { margin-bottom: 6px; }
 /* Read-only compaction readout at the bottom of a role card: pinned to the
    bottom so sibling cards of one row line up, and kept out of the
    easydev-field grid and easydev-inline-note rules. */

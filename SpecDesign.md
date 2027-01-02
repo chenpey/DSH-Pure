@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.57.1`
+- **版本**：`v0.57.2`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -103,7 +103,7 @@ EasyDev/
 │   ├── types.ts                    # RPC 接口类型定义
 │   ├── RoleModelSettings.tsx       # 三场景 7 角色配置、工作流参数、模型路由与按模型自动压缩阈值表单
 │   ├── ModelRoutingSettings.tsx    # 分时模型路由规则编辑器（联动 routing-text.ts 与 provider-discounts.ts）
-│   ├── CompactionSection.tsx       # 按模型（provider/model）压缩阈值表（核心场景与辅助角色共用）
+│   ├── CompactionSection.tsx       # 按模型（provider/model）压缩阈值表（核心场景自动压缩阈值，设置页唯一阈值表）
 │   ├── RoleCard.tsx / SettingsStatusBanners.tsx / dsh-model-helpers.ts
 │   ├── TodoDock.tsx                # conversation.input.dock 紧凑任务卡（内联 5s 轮询与 displayState 统计）
 │   ├── AgyRunsPanel.tsx            # 会话 Agy 运行侧栏面板
@@ -268,7 +268,7 @@ EasyDev/
 - **内置更新与重启推导（`update-check.js` + `update-run.js` + `scripts/easydev-update.mjs`）**：
   - `update/check`（1 分钟缓存，实时拼接 `updating` 进程内状态）比较运行版本 `current`（启动时读取缓存）、profile 磁盘版本 `installed` 与远端版本 `latest`，实时推导 `hasUpdate` 与 `restartRequired`（`installed > current`），驱动设置页顶部三态横幅（`restart-required` / `up-to-date` / `update-available`）。
   - `update/run` 合并并发调用（共享 `globalThis[Symbol.for('easydev.updateState')]`），在 `package.json.lock` 与 `.plugin-manager/run.json` 护栏下（最长等待 30s 指数退避）串行调用 `scripts/easydev-update.mjs`（超时 300s；单次 pnpm 90s，仅对瞬时网络/git 错误按 2s、5s 重试至多 2 次，若磁盘版本已变化即判成功并执行 `easydev-sync --apply`）。更新结果 best-effort 写入 `$DSH_HOME/cache/easydev/update-last.json` 供排障。前端在客户端热重载重建卡片时若检测到 `updating: true`，自动恢复忙碌态并以 700ms 轮询至结束。
-- **设置卡布局（`client/RoleModelSettings.tsx`）**：自上而下为「更新横幅 → 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 专项审查三场景 → 辅助角色及其压缩阈值表（含核心共用折叠块）→ 核心场景自动压缩阈值表」，底部附 `position: sticky` 操作条与告警摘要镜像；角色卡片底部只读显示当前生效压缩阈值。
+- **设置卡布局（`client/RoleModelSettings.tsx`）**：自上而下为「更新横幅 → 工作流软预算与并发上限 → 模型路由 → 设计 / 开发 / 专项审查三场景 → 辅助角色 → 核心场景自动压缩阈值表（设置页唯一一份按模型阈值表，覆盖全部可压缩目录模型、核心角色具体模型与目录外显式覆盖）」，底部附 `position: sticky` 操作条与告警摘要镜像；角色卡片底部只读显示当前生效压缩阈值。
 
 ### 6.3 会话命令、Agy 侧栏面板与前端构建
 

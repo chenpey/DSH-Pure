@@ -537,8 +537,6 @@ export function autoRoleModelErrors(roles: any, models: any): RoutingIssue[] {
 
 /** Role profiles shown in the 核心场景 area. */
 export const COMPACTION_CORE_ROLES = ['design', 'designReview', 'dev', 'review', 'standaloneReview'] as const
-/** Role profiles shown in the 辅助角色 area. */
-export const COMPACTION_AUX_ROLES = ['scout', 'research'] as const
 
 export interface CompactionDirectModel {
   provider: string
@@ -547,39 +545,24 @@ export interface CompactionDirectModel {
   roleLabel: string
 }
 
-export interface CompactionScopeResolution {
-  scope: 'core' | 'aux'
-  /** Concrete DSH models the scope's roles dispatch to (direct or via `auto` routes). */
-  directModels: CompactionDirectModel[]
-  /** At least one role uses `agy` (its compaction is owned by the agy host). */
-  hasAgy: boolean
-  /** At least one role follows the parent session model (`inherit`). */
-  hasInherit: boolean
-}
-
 /**
- * Resolve which concrete DSH models one settings area (`core` = 核心场景,
- * `aux` = 辅助角色) dispatches to, so the compaction tables can show the models
- * those roles actually hit:
- *  - a concrete DSH provider/model joins `directModels`;
- *  - `auto` resolves the logical route's entries (`config.models[role.model]`):
- *    DSH entries join `directModels`, `agy` entries set `hasAgy`;
- *  - `inherit` sets `hasInherit`; `agy` sets `hasAgy`.
+ * Resolve which concrete DSH models the core roles dispatch to (direct or via
+ * `auto` routes), so the compaction table can label the rows those roles hit:
+ *  - a concrete DSH provider/model joins the list;
+ *  - `auto` resolves the logical route's entries (`config.models[role.model]`),
+ *    keeping DSH entries and skipping `agy` entries;
+ *  - `inherit` / `agy` / an unpicked concrete model contribute no concrete
+ *    DSH model here (compaction follows the main session or the agy host).
  */
-export function resolveCompactionScopeModels({
-  scope,
+export function resolveCompactionDirectModels({
   roles,
   models,
 }: {
-  scope: 'core' | 'aux'
-  roles: any
+  roles?: any
   models?: any
-}): CompactionScopeResolution {
-  const roleKeys: readonly string[] = scope === 'aux' ? COMPACTION_AUX_ROLES : COMPACTION_CORE_ROLES
+} = {}): CompactionDirectModel[] {
   const directModels: CompactionDirectModel[] = []
   const seen = new Set<string>()
-  let hasAgy = false
-  let hasInherit = false
   const pushDirect = (provider: string, model: string, role: string) => {
     if (!provider || !model) return
     const key = `${provider}\0${model}`
@@ -587,41 +570,26 @@ export function resolveCompactionScopeModels({
     seen.add(key)
     directModels.push({ provider, model, role, roleLabel: roleLabel(role) })
   }
-  for (const role of roleKeys) {
+  for (const role of COMPACTION_CORE_ROLES) {
     const rc = roles?.[role]
     if (!rc) continue
     const provider = String(rc.provider ?? 'inherit')
-    if (provider === 'agy') {
-      hasAgy = true
-      continue
-    }
-    if (provider === 'inherit') {
-      hasInherit = true
-      continue
-    }
+    if (provider === 'agy' || provider === 'inherit') continue
     if (provider === 'auto') {
       const route = typeof rc.model === 'string' && models && typeof models === 'object' ? models[rc.model] : undefined
       for (const entry of Array.isArray(route?.entries) ? route.entries : []) {
         const entryProvider = String(entry?.provider ?? '')
         const entryModel = String(entry?.model ?? '')
-        if (entryProvider === 'agy') {
-          hasAgy = true
-          continue
-        }
-        if (!entryProvider || !entryModel || entryProvider === 'inherit' || entryProvider === 'auto' || entryModel === 'inherit') continue
+        if (!entryProvider || !entryModel || entryProvider === 'inherit' || entryProvider === 'auto' || entryProvider === 'agy' || entryModel === 'inherit') continue
         pushDirect(entryProvider, entryModel, role)
       }
       continue
     }
     const model = String(rc.model ?? '')
-    if (model === '' || model === 'inherit') {
-      // A concrete provider without a picked model still follows the main session.
-      hasInherit = true
-      continue
-    }
+    if (model === '' || model === 'inherit') continue
     pushDirect(provider, model, role)
   }
-  return { scope, directModels, hasAgy, hasInherit }
+  return directModels
 }
 
 export interface CompactionRow {
@@ -648,14 +616,13 @@ export interface CompactionRow {
 }
 
 /**
- * Build the compaction table rows for one scope.
- *  - `includeCatalog` (核心场景): every catalog model joins the table, because
- *    the main session and `inherit` roles can run any of them;
- *  - `directModels` (both scopes) add the scope's concrete models even when the
- *    catalog does not list them;
- *  - explicit overrides annotate matching rows everywhere, and with
- *    `includeCatalog` also add out-of-catalog models so the core table still
- *    shows/removes an offline provider's override.
+ * Build the compaction table rows (核心场景自动压缩阈值).
+ *  - every catalog model joins the table, because the main session and
+ *    `inherit` roles can run any of them;
+ *  - `directModels` add the core roles' concrete models even when the catalog
+ *    does not list them;
+ *  - explicit overrides annotate matching rows and also add out-of-catalog
+ *    models so the table still shows/removes an offline provider's override.
  * Rows with `window <= 65536` or without a window are not editable
  * (`editable: false`); editable rows sort first, then by provider/model.
  */
@@ -663,12 +630,10 @@ export function buildCompactionRows({
   directModels = [],
   catalog = [],
   overrides = [],
-  includeCatalog = false,
 }: {
   directModels?: CompactionDirectModel[]
   catalog?: any[]
   overrides?: any[]
-  includeCatalog?: boolean
 } = {}): CompactionRow[] {
   const rows = new Map<string, { provider: string; model: string; modelName: string; window: number | null; overrideRatio: number | null; inCatalog: boolean; roles: string[] }>()
   const ensure = (provider: string, model: string, modelName?: string) => {
@@ -692,13 +657,11 @@ export function buildCompactionRows({
     }
     return row
   }
-  if (includeCatalog) {
-    for (const entry of Array.isArray(catalog) ? catalog : []) {
-      const provider = String(entry?.provider ?? '')
-      const model = String(entry?.model ?? '')
-      if (!provider || !model || provider === 'agy' || provider === 'inherit' || provider === 'auto' || model === 'inherit') continue
-      ensure(provider, model, entry?.modelName)
-    }
+  for (const entry of Array.isArray(catalog) ? catalog : []) {
+    const provider = String(entry?.provider ?? '')
+    const model = String(entry?.model ?? '')
+    if (!provider || !model || provider === 'agy' || provider === 'inherit' || provider === 'auto' || model === 'inherit') continue
+    ensure(provider, model, entry?.modelName)
   }
   for (const direct of Array.isArray(directModels) ? directModels : []) {
     const provider = String(direct?.provider ?? '')
@@ -715,9 +678,8 @@ export function buildCompactionRows({
     if (!provider || !model || typeof ratio !== 'number' || !Number.isFinite(ratio)) continue
     const key = `${provider}\0${model}`
     if (!rows.has(key)) {
-      // Out-of-catalog overrides only join the core table (which owns the
-      // 目录外显式覆盖 rows); the aux table shows just its own models.
-      if (!includeCatalog) continue
+      // Out-of-catalog overrides still join the table so an offline provider's
+      // stored policy stays visible and removable.
       ensure(provider, model)
     }
     ensure(provider, model).overrideRatio = ratio

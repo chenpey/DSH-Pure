@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.57.2 更新说明（2027-01-02）
+
+按小版本（修订）升级：`@local/easydev` 0.57.1→0.57.2。删除设置页辅助角色区重复的压缩阈值区块（含「与核心场景共用同一批模型阈值」折叠块），阈值配置收敛为唯一一份「核心场景自动压缩阈值」表；配置 schema、草稿键、保存载荷与 Host 物化逻辑均不变，无新增依赖。
+
+- **删除重复区块（`client/RoleModelSettings.tsx`、`client/CompactionSection.tsx`、`client/styles.ts`、重建 `client/bundle.js`）**：`CompactionSection` 只保留单表渲染（`rows` / `readOnlyRows`），移除 `scope`、`sharedRows`、`sharedOverrideCount`、`allAgy` 属性及共用折叠 `<details class="easydev-compaction-shared">`、辅助角色全 agy 提示与对应样式（`.easydev-compaction-shared*`、`.easydev-compaction-agy`）；`RoleModelSettings` 不再计算/渲染辅助角色阈值表与折叠行。理由：唯一持久化记录仍为 `config.compaction.modelPolicies`，核心表已列出全部可压缩目录模型（主会话与 `inherit` 角色可达的任一模型）、核心角色具体模型与目录外显式覆盖；辅助角色可编辑模型必为目录模型，已全部在核心表内，角色卡片底部仍只读透显生效值，因此辅助区块只是重复入口与重复说明。
+- **客户端辅助函数收口（`client/dsh-model-helpers.ts`）**：`resolveCompactionScopeModels` 收敛为核心场景专用的 `resolveCompactionDirectModels({ roles, models })`（直接返回 `CompactionDirectModel[]`，移除 `COMPACTION_AUX_ROLES`、`scope`/`hasAgy`/`hasInherit`）；`buildCompactionRows` 移除 `includeCatalog` 开关（目录模型始终入表，目录外覆盖仍保留可移除）。
+- **测试同步**：`tests/client-contract.test.mjs`（单一表渲染与顺序断言、直接模型解析断言、行构造断言、源码/样式/bundle 不再含 aux 折叠标记的负向断言）、`tests/browser/ui.test.mjs`（页面仅渲染 1 个压缩阈值表、无 `aux` 作用域与共用折叠块、纵向顺序改为 核心场景卡 < 辅助角色标题 < 辅助角色卡 < 核心场景自动压缩阈值标题 < 阈值表；阈值推荐/覆盖/保存/回显/非法输入/窄视口/目录外覆盖用例保持通过）。
+- **文档 / 版本**：`README.md`、`SpecDesign.md` 去掉「辅助角色阈值表/共用折叠块」描述并同步版本 `0.57.2` / `v0.57.2`；`package.json`、`package-lock.json`（顶层与 `packages[""]`）0.57.1→0.57.2。
+- **验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`npm test` 退出码 0、**792/792**；`npm run check:client` 退出码 0（`client/bundle.js matches client/index.tsx`）；`node scripts/compose-rules.mjs --check` 退出码 0；`python3 skills/easydev/tests/test_ledger.py` 退出码 0、**8/8**；`npm run test:browser` 退出码 0、**28/28**。
+- **独立审查**：`stage:"dev"` 独立审查（`baseRef: HEAD` 全量工作区 diff）approve，零 P0–P2；唯一 P3 为测试注释「both sections」措辞过时，已改为单表表述（纯注释）。审查确认核心表覆盖全部可编辑/可移除入口，保存载荷、草稿键、Host 物化逻辑与卡片只读透显未受影响。
+- **未验证项与残余风险**：仅辅助角色在用、已不在当前模型目录且无显式覆盖的具体模型，旧辅助表曾列一行只读行，现不再入表（本不可编辑、无覆盖可移除，卡片底部仍透显「未知窗口（沿用默认 68%）」；若带覆盖，核心表仍列出并可「移除覆盖」）。本机安装副本（`~/.dsh/profiles/desktop`）需 `easydev-sync` 或重启 DSH 后才生效新 bundle。
+
 ## 0.57.1 更新说明（2027-01-02）
 
 按小版本（修订）升级：`@local/easydev` 0.57.0→0.57.1。收口 0.57.0 交付前定向独立审查（`roles.standaloneReview` 档，`agy` `roles.review` 档当时配额耗尽）遗留的 3 条非阻断 P3，全部为文档与工具描述文案校准，不改任何运行时行为、配置 schema、存储 schema、工具入参形状或 `client/` 产物，不新增依赖。

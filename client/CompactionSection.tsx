@@ -1,19 +1,17 @@
 /**
  * Per-model contextual-compaction threshold table (`CompactionSection.tsx`).
  *
- * Rendered twice by `RoleModelSettings.tsx`:
- *  - `scope="core"` inside the 核心场景 area: every compactable catalog model
- *    (the main session and `inherit` roles can run any of them) plus the core
- *    roles' concrete models and explicit overrides;
- *  - `scope="aux"` inside the 辅助角色 area: the aux roles' own direct/route
- *    models, with the models shared with the core table through `inherit`
- *    folded into a collapsed `<details class="easydev-compaction-shared">` so
- *    they can still be edited right there without duplicating the whole table.
+ * Rendered once by `RoleModelSettings.tsx` under 核心场景自动压缩阈值: every
+ * compactable catalog model (the main session and `inherit` roles can run any
+ * of them) plus the core roles' concrete models and explicit overrides. Every
+ * row edits the same `config.compaction.modelPolicies` records under the
+ * `compaction.<provider>/<model>` draft keys. The recommended value (derived
+ * from the model's context window) is the default effective threshold; only
+ * user overrides are persisted.
  *
- * Both tables edit the same `config.compaction.modelPolicies` records under the
- * same `compaction.<provider>/<model>` draft keys, so values stay in sync.
- * The recommended value (derived from the model's context window) is the
- * default effective threshold; only user overrides are persisted.
+ * Aux roles (`scout` / `research`) get no separate table: every editable aux
+ * model is a catalog model this table already lists, and their role cards
+ * show the effective threshold read-only.
  */
 import React from 'react'
 import {
@@ -27,21 +25,14 @@ import { compactionDraftKey } from './numeric-drafts.js'
 import type { CompactionRow } from './dsh-model-helpers.ts'
 
 const SCOPE_NOTE = '按模型（provider/model）全局生效，所有使用该模型的角色与主会话共用同一阈值；保存后对新会话生效，进行中的会话保持旧阈值。'
-const AGY_ONLY_NOTE = '当前辅助角色均使用 Antigravity (agy)，上下文压缩由 agy 宿主管理。'
 const NO_WINDOW_NOTE = '缺少窗口信息或窗口 ≤ 64K，沿用预设默认 68%'
 const INACTIVE_OVERRIDE_NOTE = '已保存的自定义值未生效'
 const OUT_OF_CATALOG_NOTE = '不在当前模型目录（恢复上线后按此阈值生效）'
 
 export interface CompactionSectionProps {
-  scope: 'core' | 'aux'
   rows: CompactionRow[]
   /** Models without a usable window: shown read-only with an explanation. */
   readOnlyRows?: CompactionRow[]
-  /** Aux only: models shared with the core table through `inherit`. */
-  sharedRows?: CompactionRow[]
-  sharedOverrideCount?: number
-  /** Aux only: every aux role uses agy, so DSH compaction does not apply. */
-  allAgy?: boolean
   numericDrafts: Record<string, string>
   numericInvalid: (key: string) => boolean
   onDraftChange: (provider: string, model: string, raw: string) => void
@@ -145,12 +136,8 @@ function CompactionRowView({ row, numericDrafts, numericInvalid, onDraftChange, 
 }
 
 export function CompactionSection({
-  scope,
   rows,
   readOnlyRows = [],
-  sharedRows = [],
-  sharedOverrideCount = 0,
-  allAgy = false,
   numericDrafts,
   numericInvalid,
   onDraftChange,
@@ -158,9 +145,8 @@ export function CompactionSection({
 }: CompactionSectionProps) {
   const rowProps = { numericDrafts, numericInvalid, onDraftChange, onResetRecommended }
   return (
-    <section className="easydev-compaction" data-compaction-scope={scope}>
+    <section className="easydev-compaction" data-compaction-scope="core">
       <p className="easydev-compaction-note">{SCOPE_NOTE}</p>
-      {allAgy && <p className="easydev-compaction-agy">{AGY_ONLY_NOTE}</p>}
       {rows.length > 0 && (
         <div className="easydev-compaction-rows">
           {rows.map(row => <CompactionRowView key={`${row.provider}/${row.model}`} row={row} {...rowProps} />)}
@@ -170,16 +156,6 @@ export function CompactionSection({
         <div className="easydev-compaction-readonly">
           {readOnlyRows.map(row => <CompactionRowView key={`${row.provider}/${row.model}`} row={row} {...rowProps} />)}
         </div>
-      )}
-      {sharedRows.length > 0 && (
-        <details className="easydev-compaction-shared">
-          <summary className="easydev-compaction-shared-summary">
-            {`与核心场景共用同一批模型阈值（共 ${sharedRows.length} 个，已自定义 ${sharedOverrideCount} 个），展开可在此直接修改`}
-          </summary>
-          <div className="easydev-compaction-rows">
-            {sharedRows.map(row => <CompactionRowView key={`${row.provider}/${row.model}`} row={row} {...rowProps} />)}
-          </div>
-        </details>
       )}
     </section>
   )

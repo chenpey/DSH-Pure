@@ -495,15 +495,14 @@ test('settings page orders workflow budget → model routing → core scenarios 
   assert.ok(routingIdx < coreIdx, 'model routing must come before the core scenarios')
   assert.ok(coreIdx < auxIdx, 'core scenarios must come before the aux roles')
   assert.ok(auxIdx < footnoteIdx, 'the footnote stays last')
-  // The 核心场景自动压缩阈值 table now sits below the 辅助角色 module: aux roles
-  // and their table come first, then the core compaction table.
+  // The single 核心场景自动压缩阈值 table sits below the 辅助角色 module; the
+  // former duplicate aux table was removed.
   const coreCompactionTitleIdx = body.indexOf('核心场景自动压缩阈值')
-  const auxScopeIdx = body.indexOf('scope="aux"')
-  const coreScopeIdx = body.indexOf('scope="core"')
-  assert.ok(coreCompactionTitleIdx > auxIdx, 'the core compaction table heading must come after the aux roles')
-  assert.ok(auxScopeIdx >= 0 && coreScopeIdx >= 0)
-  assert.ok(auxScopeIdx < coreScopeIdx, 'the aux compaction table must come before the core compaction table')
-  assert.ok(coreCompactionTitleIdx < coreScopeIdx, 'the core compaction heading precedes its own table')
+  const compactionSectionIdx = body.indexOf('<CompactionSection')
+  assert.ok(coreCompactionTitleIdx > auxIdx, 'the compaction table heading must come after the aux roles')
+  assert.ok(compactionSectionIdx > coreCompactionTitleIdx, 'the compaction heading precedes its own table')
+  assert.equal(body.indexOf('<CompactionSection', compactionSectionIdx + 1), -1, 'only one compaction table is rendered')
+  assert.ok(!body.includes('scope="aux"'), 'the duplicate aux compaction table must stay removed')
 })
 
 test('hidden non-agy timeout drafts no longer lock Save', () => {
@@ -2040,7 +2039,7 @@ test('RoleCard shows an explicit empty placeholder for a concrete DSH provider w
   assert.ok(bundle.includes('未选择模型（当前为 inherit/空，请选择具体模型）'))
 })
 
-test('client compaction: draft keys, snapshot, equivalent drafts, scope resolution and readouts', async () => {
+test('client compaction: draft keys, snapshot, equivalent drafts, direct-model resolution and readouts', async () => {
   const helpers = await import('../client/dsh-model-helpers.ts')
 
   // Draft keys: `<provider>/<model>` keeps model ids that carry `/` intact.
@@ -2150,7 +2149,7 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
     { 'compaction.magpie/glm-5': '45' },
   )
 
-  // Scope resolution: core vs aux, direct / auto / inherit / agy.
+  // Direct-model resolution for the core scenarios: direct / auto / inherit / agy.
   const roles = {
     design: { provider: 'magpie', model: 'glm-5', reasoningEffort: 'high' },
     designReview: { provider: 'inherit', model: 'inherit', reasoningEffort: 'inherit' },
@@ -2171,28 +2170,14 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
     'route-aux': { entries: [{ provider: 'magpie', model: 'glm-5.1' }] },
     'route-agy': { entries: [{ provider: 'agy', model: 'gemini-helium-high', reasoningEffort: 'inherit', totalTimeoutSec: 1200 }] },
   }
-  const core = helpers.resolveCompactionScopeModels({ scope: 'core', roles, models })
-  assert.equal(core.scope, 'core')
-  assert.equal(core.hasInherit, true)
-  assert.equal(core.hasAgy, true)
-  assert.deepEqual(core.directModels.map(item => `${item.provider}/${item.model}:${item.role}`), [
+  const directModels = helpers.resolveCompactionDirectModels({ roles, models })
+  assert.deepEqual(directModels.map(item => `${item.provider}/${item.model}:${item.role}`), [
     'magpie/glm-5:design',
     'magpie/glm-5.1:dev',
   ])
-  const aux = helpers.resolveCompactionScopeModels({ scope: 'aux', roles, models })
-  assert.equal(aux.hasInherit, false)
-  assert.equal(aux.hasAgy, true)
-  assert.deepEqual(aux.directModels.map(item => `${item.provider}/${item.model}:${item.role}`), [
-    'magpie/glm-5.1:scout',
-  ])
-  const allAgyAux = helpers.resolveCompactionScopeModels({
-    scope: 'aux',
-    roles: { scout: { provider: 'agy', model: '' }, research: { provider: 'agy', model: '' } },
-    models,
-  })
-  assert.deepEqual(allAgyAux.directModels, [])
-  assert.equal(allAgyAux.hasAgy, true)
-  assert.equal(allAgyAux.hasInherit, false)
+  // Aux roles (scout / research) never contribute rows to the single table.
+  assert.deepEqual(helpers.resolveCompactionDirectModels({ roles: { scout: { provider: 'magpie', model: 'ghost-aux' } }, models }), [])
+  assert.deepEqual(helpers.resolveCompactionDirectModels(), [])
 
   // Table rows: catalog models + direct models + out-of-catalog overrides.
   // A stored override on a catalog model without a usable window is NOT
@@ -2205,7 +2190,7 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
     // An editable row's override is materialized, so it wins over the recommendation.
     { provider: 'magpie', model: 'glm-5', thresholdRatio: 0.55 },
   ]
-  const coreRows = helpers.buildCompactionRows({ directModels: core.directModels, catalog, overrides, includeCatalog: true })
+  const coreRows = helpers.buildCompactionRows({ directModels, catalog, overrides })
   const editable = coreRows.filter(row => row.editable)
   assert.deepEqual(editable.map(row => `${row.provider}/${row.model}`), ['magpie/glm-5', 'magpie/glm-5.1'])
   assert.equal(editable[0].recommendedRatio, 0.4)
@@ -2234,9 +2219,6 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
   assert.equal(ghostRow.editable, false)
   assert.equal(ghostRow.effectiveRatio, 0.5, 'an out-of-catalog override is materialized as the effective value')
   assert.equal(ghostRow.overrideRatio, 0.5)
-  // Aux rows never pull in the whole catalog: only its own direct models.
-  const auxRows = helpers.buildCompactionRows({ directModels: aux.directModels, catalog, overrides })
-  assert.deepEqual(auxRows.map(row => `${row.provider}/${row.model}`), ['magpie/glm-5.1'])
 
   // RoleCard readouts.
   const readout = args => helpers.resolveRoleCompactionReadout({ dshCatalog: catalog, models, ...args })
@@ -2281,16 +2263,17 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
   )
   assert.deepEqual(readout({ roleConfig: undefined }), { kind: 'unknown', text: '' })
 
-  // Source + bundle contracts: both sections render CompactionSection and the
-  // role card carries the dedicated read-only row.
+  // Source + bundle contracts: the single settings section renders
+  // CompactionSection and the role card carries the dedicated read-only row.
   const settings = readFileSync(join(ROOT, 'client', 'RoleModelSettings.tsx'), 'utf8')
   const roleCard = readFileSync(join(ROOT, 'client', 'RoleCard.tsx'), 'utf8')
   const section = readFileSync(join(ROOT, 'client', 'CompactionSection.tsx'), 'utf8')
   const stylesSource = readFileSync(join(ROOT, 'client', 'styles.ts'), 'utf8')
   const bundle = readFileSync(join(ROOT, 'client', 'bundle.js'), 'utf8')
   assert.match(settings, /import \{ CompactionSection \} from '\.\/CompactionSection\.tsx'/u)
-  assert.match(settings, /<CompactionSection\s+scope="core"/u)
-  assert.match(settings, /<CompactionSection\s+scope="aux"/u)
+  assert.match(settings, /<CompactionSection\s+rows=\{/u)
+  assert.ok(!settings.includes('scope="aux"'), 'the duplicate aux compaction table must stay removed')
+  assert.ok(!settings.includes('sharedCompactionRows'), 'the shared-model fold rows must stay removed')
   assert.match(settings, /filterEquivalentDrafts\(latestDraftsRef\.current, currentConfig, dshCatalog\)/u)
   assert.match(settings, /compaction: submitted\.compaction \?\? \{ modelPolicies: \[\] \}/u)
   assert.ok(!/saveConfig\(\{[\s\S]{0,200}(routing|compactionSummary|compactionSync)/u.test(settings), 'config/save must never send read-only compaction fields')
@@ -2303,11 +2286,12 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
   assert.ok(clientTypes.includes('CompactionSyncResult'), 'compactionSync result type must stay')
   assert.match(roleCard, /compactionReadout && \(\s*\n\s*<p className="easydev-card-compaction">\{compactionReadout\}<\/p>/u)
   assert.ok(!roleCard.includes("easydev-inline-note easydev-card-compaction"), 'the card readout must not reuse the inline-note class')
-  assert.match(section, /data-compaction-scope=\{scope\}/u)
+  assert.match(section, /data-compaction-scope="core"/u)
   assert.match(section, /data-compaction-row=\{`\$\{row\.provider\}\/\$\{row\.model\}`\}/u)
   assert.match(section, /aria-label=\{`上下文压缩阈值 \$\{row\.provider\}\/\$\{row\.model\}`\}/u)
-  assert.match(section, /与核心场景共用同一批模型阈值（共 \$\{sharedRows\.length\} 个，已自定义 \$\{sharedOverrideCount\} 个），展开可在此直接修改/u)
-  assert.match(section, /当前辅助角色均使用 Antigravity \(agy\)，上下文压缩由 agy 宿主管理。/u)
+  assert.ok(!section.includes('与核心场景共用同一批模型阈值'), 'the shared-model fold block must stay removed')
+  assert.ok(!section.includes('easydev-compaction-shared'), 'the shared-model fold styles must stay removed')
+  assert.ok(!section.includes('Antigravity (agy)'), 'the aux-only agy note must stay removed')
   assert.match(section, /缺少窗口信息或窗口 ≤ 64K，沿用预设默认 68%/u)
   assert.match(section, /按模型（provider\/model）全局生效，所有使用该模型的角色与主会话共用同一阈值；保存后对新会话生效，进行中的会话保持旧阈值。/u)
   assert.match(section, /恢复推荐/u)
@@ -2328,11 +2312,15 @@ test('client compaction: draft keys, snapshot, equivalent drafts, scope resoluti
     'an inactive stored override on a catalog row must be called out',
   )
   for (const [name, text] of [['styles.ts', stylesSource], ['bundle.js', bundle]]) {
-    for (const marker of ['.easydev-compaction {', '.easydev-compaction-row {', '.easydev-compaction-shared {', '.easydev-card > .easydev-card-compaction {']) {
+    for (const marker of ['.easydev-compaction {', '.easydev-compaction-row {', '.easydev-card > .easydev-card-compaction {']) {
       assert.ok(text.includes(marker), `${name} must carry ${marker}`)
     }
+    for (const marker of ['.easydev-compaction-shared', '.easydev-compaction-agy']) {
+      assert.ok(!text.includes(marker), `${name} must no longer carry ${marker}`)
+    }
   }
-  for (const marker of ['上下文压缩阈值', '恢复推荐', '移除覆盖', 'easydev-card-compaction', 'easydev-compaction-shared']) {
+  for (const marker of ['上下文压缩阈值', '恢复推荐', '移除覆盖', 'easydev-card-compaction']) {
     assert.ok(bundle.includes(marker), `generated bundle must carry ${marker}`)
   }
+  assert.ok(!bundle.includes('easydev-compaction-shared'), 'generated bundle must drop the shared-model fold block')
 })

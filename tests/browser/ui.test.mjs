@@ -105,16 +105,13 @@ test('settings page: per-model compaction thresholds recommend from the window, 
       }
       assert.ok(coreText.includes('DeepSeek V4.1 Flash 1214 · magpie/opendesign/deepseek-v4.1-flash-1214'))
 
-      // Aux section folds the core models reached through `inherit` into one
-      // collapsed shared block with the model/override counts.
-      const aux = page.locator('[data-compaction-scope="aux"]')
-      await aux.waitFor()
-      const shared = aux.locator('details.easydev-compaction-shared')
-      await shared.waitFor()
-      assert.equal(await shared.evaluate(el => el.open), false, 'the shared block starts collapsed')
-      assert.ok((await shared.locator('summary').innerText()).includes('共 3 个，已自定义 0 个'))
+      // The former duplicate aux compaction block (with its shared-model fold)
+      // is gone: only the single 核心场景自动压缩阈值 table renders.
+      assert.equal(await page.locator('[data-compaction-scope="aux"]').count(), 0, 'the duplicate aux compaction block must not render')
+      assert.equal(await page.locator('details.easydev-compaction-shared').count(), 0, 'the shared-model fold block must not render')
+      assert.equal(await page.locator('.easydev-compaction').count(), 1, 'exactly one compaction table renders')
 
-      // Vertical order: 核心场景 cards → 辅助角色 (with its table) → 核心场景自动压缩阈值.
+      // Vertical order: 核心场景 cards → 辅助角色 cards → 核心场景自动压缩阈值 table.
       const layout = await page.evaluate(() => {
         const top = selector => {
           const el = document.querySelector(selector)
@@ -127,7 +124,7 @@ test('settings page: per-model compaction thresholds recommend from the window, 
         return {
           design: top('[data-scenario="design"]'),
           auxTitle: titleTop('辅助角色'),
-          auxTable: top('[data-compaction-scope="aux"]'),
+          auxCard: top('.easydev-card[data-role="scout"]'),
           coreTitle: titleTop('核心场景自动压缩阈值'),
           coreTable: top('[data-compaction-scope="core"]'),
         }
@@ -136,8 +133,8 @@ test('settings page: per-model compaction thresholds recommend from the window, 
         assert.ok(typeof value === 'number', `layout probe must find ${key}`)
       }
       assert.ok(layout.design < layout.auxTitle, '辅助角色 must come after the 核心场景 cards')
-      assert.ok(layout.auxTitle < layout.auxTable, 'the aux table sits inside the 辅助角色 module')
-      assert.ok(layout.auxTable < layout.coreTitle, '核心场景自动压缩阈值 must come after the 辅助角色 module')
+      assert.ok(layout.auxTitle < layout.auxCard, 'the aux role cards sit inside the 辅助角色 module')
+      assert.ok(layout.auxCard < layout.coreTitle, '核心场景自动压缩阈值 must come after the 辅助角色 cards')
       assert.ok(layout.coreTitle < layout.coreTable, 'the core table follows its heading')
 
       // RoleCard read-only readout at the card bottom (default roles inherit).
@@ -174,7 +171,7 @@ test('settings page: per-model compaction thresholds recommend from the window, 
       const reloadedText = await core.innerText()
       assert.ok(reloadedText.includes('已自定义'), 'an overridden row is marked 已自定义')
       assert.ok(reloadedText.includes('推荐 40%'))
-      assert.ok((await aux.locator('details.easydev-compaction-shared summary').innerText()).includes('共 3 个，已自定义 1 个'))
+      assert.equal(await page.locator('.easydev-compaction').count(), 1, 'the reloaded page still renders one compaction table')
 
       // 「恢复推荐」 drops the override and the draft: back to 40% and empty policies.
       const row1m = core.locator('[data-compaction-row="magpie/opendesign/deepseek-v4.1-flash-1214"]')
