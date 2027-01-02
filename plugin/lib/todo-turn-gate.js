@@ -96,18 +96,18 @@ export function buildTurnGateText({
     const vListed = violationIds.join(', ')
     const vCount = Number.isInteger(violationTotal) && violationTotal > violationIds.length ? `，共 ${violationTotal} 项` : ''
     const header = `[easydev_todo] 交付前闸门：存在未核销的 writeSet 越界项（${vListed}${vCount}）`
-    const action = '请先核对 git diff 并回滚或确认越界改动，再用 easydev_todo(op:"update", items:[{id:"<id>",decision:"parent: <摘要>"}]) 核销后再结束本轮。'
+    const action = '请先核对 git diff 并回滚或确认越界改动，再用 easydev_todo(op:"update", updates:[{id:"<id>",decision:"parent: <摘要>"}]) 核销后再结束本轮。'
     return [header, action, ...(extra ? [extra] : []), footer].join('\n')
   }
   const listed = ids.join(', ')
   const count = Number.isInteger(total) && total > ids.length ? `，共 ${total} 项` : ''
   const header = `[easydev_todo] 交付前闸门：仍有待验收项未关闭（${listed}${count}）`
-  const action = '请先确认验证/审查已通过，再用 easydev_todo(op:"update", items:[{id:"<id>",status:"done"}]) 关闭这些待验收项；若仍在处理，继续处理后再结束本轮。'
+  const action = '请先确认验证/审查已通过，再用 easydev_todo(op:"update", updates:[{id:"<id>",status:"done"}]) 关闭这些待验收项；若仍在处理，继续处理后再结束本轮。'
   const violationLine = violationIds.length > 0
     ? (() => {
         const vListed = violationIds.join(', ')
         const vCount = Number.isInteger(violationTotal) && violationTotal > violationIds.length ? `，共 ${violationTotal} 项` : ''
-        return `[easydev_todo] 另存在未核销的 writeSet 越界改动（${vListed}${vCount}）：请先核对 git diff 并回滚或确认越界改动，再用 easydev_todo(op:"update", items:[{id:"<id>",decision:"parent: <摘要>"}]) 核销。`
+        return `[easydev_todo] 另存在未核销的 writeSet 越界改动（${vListed}${vCount}）：请先核对 git diff 并回滚或确认越界改动，再用 easydev_todo(op:"update", updates:[{id:"<id>",decision:"parent: <摘要>"}]) 核销。`
       })()
     : null
   return [header, action, ...(violationLine ? [violationLine] : []), ...(extra ? [extra] : []), footer].join('\n')

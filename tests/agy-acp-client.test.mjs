@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import {
   AGY_ACP_PROTOCOL_VERSION,
+  FORBIDDEN_OTHER_TOOL_NAMES,
   MACOS_SANDBOX_EXEC_BIN,
   buildAgyEnv,
   buildMacOsReadOnlySeatbeltProfile,
@@ -13,7 +14,7 @@ import {
   classifyAgyError,
   createAgyAcpClient,
   mapStopReasonToStatus,
-} from '../plugin/lib/agy-acp-client.js'
+} from '../plugin/lib/agy/acp-client.js'
 
 // The client's RPC/deadline timers are intentionally `unref()`'ed so they never
 // keep the DSH host process alive. Under `node --test` on Node 22 that lets the
@@ -207,13 +208,48 @@ function createHarness(clientOptions = {}, serverOverrides = {}, fakeOptions = {
   return { child, server, client, spawnCalls }
 }
 
-test('module only imports node: builtins and never references non-standard _meta or bypass flags', () => {
-  const source = readFileSync(fileURLToPath(new URL('../plugin/lib/agy-acp-client.js', import.meta.url)), 'utf8')
+test('module only imports node: builtins and never references non-standard _meta or bypass flags', async () => {
+  const source = readFileSync(fileURLToPath(new URL('../plugin/lib/agy/acp-client.js', import.meta.url)), 'utf8')
   const imports = source.split('\n').filter(line => line.startsWith('import '))
   assert.ok(imports.length >= 1)
   for (const line of imports) assert.match(line, /^import .* from 'node:[a-z_]+'$/u)
   assert.equal(source.includes('systemPrompt.append'), false)
   assert.equal(source.includes('--dangerously-skip-permissions'), false)
+
+  // E5: static import whitelist across the agy/ kernel modules.
+  const providerSrc = readFileSync(fileURLToPath(new URL('../plugin/lib/agy/provider.js', import.meta.url)), 'utf8')
+  const providerImports = providerSrc.split('\n').filter(line => line.startsWith('import '))
+  assert.ok(providerImports.length >= 1)
+  for (const line of providerImports) {
+    assert.match(line, /^import .* from '(?:node:[a-z_]+|\.\/acp-client\.js)'$/u)
+  }
+  assert.equal(providerSrc.includes('design-output.js'), false)
+
+  const modelsSrc = readFileSync(fileURLToPath(new URL('../plugin/lib/agy/models.js', import.meta.url)), 'utf8')
+  const modelsImports = modelsSrc.split('\n').filter(line => line.startsWith('import '))
+  assert.ok(modelsImports.length >= 1)
+  for (const line of modelsImports) {
+    assert.match(line, /^import .* from '(?:node:[a-z_]+|\.\.\/shared\.js)'$/u)
+  }
+
+  // Facade exports exactly the 10 contracted symbols and no default export.
+  const indexMod = await import('../plugin/lib/agy/index.js')
+  assert.equal('default' in indexMod, false)
+  assert.deepEqual(
+    Object.keys(indexMod).sort(),
+    [
+      'buildAgyPermissionPolicy',
+      'canUseMacOsReadOnlySandbox',
+      'createAgyAcpClient',
+      'createAgyModelsCatalog',
+      'createAgySubagentProvider',
+      'isReadOnlyShellCommand',
+      'listAgyFeeds',
+      'parseAgyModelEntries',
+      'parseAgyModelsOutput',
+      'registerAgyFeed',
+    ],
+  )
 })
 
 test('start performs initialize then session/new with safe spawn args, caps and CRLF chunks', async () => {
@@ -1529,5 +1565,124 @@ test('T4: state.toolKindCounts folds tool calls into the 10 ACP ToolKinds, mappi
     for (const count of Object.values(client.state.toolKindCounts)) assert.ok(count > 0)
   } finally {
     client.dispose()
+  }
+})
+
+test('E3: forbidden orchestration tool calls SIGKILL child with AGY_FORBIDDEN_TOOL (non-retryable), while update_steps and session/load replay pass', async () => {
+  assert.equal(FORBIDDEN_OTHER_TOOL_NAMES.has('invoke_subagent'), true)
+  assert.equal(FORBIDDEN_OTHER_TOOL_NAMES.has('update_steps'), false)
+  assert.deepEqual(classifyAgyError({ code: 'AGY_FORBIDDEN_TOOL', message: 'blocked' }), {
+    code: 'AGY_FORBIDDEN_TOOL',
+    retryable: false,
+    message: 'blocked',
+  })
+
+  // 1. Real-time tool_call invoking a forbidden tool immediately kills child and suppresses event.
+  const events1 = []
+  const h1 = createHarness({ onEvent: e => events1.push(e) }, {
+    handle(message) {
+      if (message.method === 'session/prompt') return 'ignore'
+      return undefined
+    },
+  })
+  try {
+    await h1.client.start()
+    const pendingPrompt = h1.client.prompt('run')
+    await sleep(5)
+    const assertion = assert.rejects(pendingPrompt, error => error.code === 'AGY_FORBIDDEN_TOOL')
+    h1.server.notify({
+      sessionUpdate: 'tool_call',
+      toolCallId: 'tc-bad-1',
+      name: 'invoke_subagent',
+      kind: 'other',
+      status: 'in_progress',
+    })
+    await assertion
+    assert.deepEqual(h1.child.signals, ['SIGKILL'])
+    assert.ok(h1.client.state.warnings.some(w => w.includes('invoke_subagent')))
+    assert.equal(events1.some(e => e.toolCall?.toolCallId === 'tc-bad-1'), false)
+  } finally {
+    h1.client.dispose()
+  }
+
+  // 2. tool_call_update supplying a forbidden name also triggers AGY_FORBIDDEN_TOOL.
+  const events2 = []
+  const h2 = createHarness({ onEvent: e => events2.push(e) }, {
+    handle(message) {
+      if (message.method === 'session/prompt') return 'ignore'
+      return undefined
+    },
+  })
+  try {
+    await h2.client.start()
+    const pendingPrompt = h2.client.prompt('run')
+    await sleep(5)
+    const assertion = assert.rejects(pendingPrompt, error => error.code === 'AGY_FORBIDDEN_TOOL')
+    h2.server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-bad-2', kind: 'other', status: 'pending' })
+    h2.server.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-bad-2', name: 'swarm', status: 'in_progress' })
+    await assertion
+    assert.deepEqual(h2.child.signals, ['SIGKILL'])
+    assert.ok(h2.client.state.warnings.some(w => w.includes('swarm')))
+    assert.equal(events2.some(e => e.type === 'tool_call_update' && e.toolCall?.toolCallId === 'tc-bad-2'), false)
+  } finally {
+    h2.client.dispose()
+  }
+
+  // 3. update_steps is NOT blocked and prompt completes cleanly.
+  const h3 = createHarness({}, {
+    handle(message, api) {
+      if (message.method === 'session/prompt') {
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-test-1',
+            update: { sessionUpdate: 'tool_call', toolCallId: 'tc-ok', name: 'update_steps', kind: 'other', status: 'completed' },
+          },
+        })
+        api.reply(message.id, { stopReason: 'end_turn' })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await h3.client.start()
+    const res = await h3.client.prompt('steps')
+    assert.equal(res.stopReason, 'end_turn')
+    assert.deepEqual(h3.child.signals, [])
+  } finally {
+    h3.client.dispose()
+  }
+
+  // 4. session/load replay containing a forbidden tool_call does not false-positive.
+  const h4 = createHarness({ resumeSessionId: 'sess-replay-forbidden' }, {
+    handle(message, api) {
+      if (message.method === 'initialize') {
+        api.reply(message.id, { protocolVersion: 1, agentCapabilities: { loadSession: true } })
+        return 'handled'
+      }
+      if (message.method === 'session/load') {
+        api.send({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 'sess-replay-forbidden',
+            update: { sessionUpdate: 'tool_call', toolCallId: 'tc-hist', name: 'invoke_subagent', kind: 'other', status: 'completed' },
+          },
+        })
+        api.reply(message.id, { sessionId: 'sess-replay-forbidden', modes: { currentModeId: 'default' } })
+        return 'handled'
+      }
+      return undefined
+    },
+  })
+  try {
+    await h4.client.start()
+    assert.deepEqual(h4.child.signals, [])
+    const res = await h4.client.prompt('continue after replay')
+    assert.equal(res.stopReason, 'end_turn')
+  } finally {
+    h4.client.dispose()
   }
 })

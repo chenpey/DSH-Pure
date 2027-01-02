@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -19,6 +19,7 @@ import { DEV_GIT_SUBCOMMANDS } from '../plugin/guard/command-guard.js'
 import { GATEWAY_PLACEHOLDER_RE, findFixedSecret, sanitizeErrorObject, sanitizeJson } from '../plugin/guard/rules.js'
 import { createAuditLog } from '../plugin/lib/audit-log.js'
 import { isPathGuardIgnored } from '../plugin/guard/waiver.js'
+import { resolveRealWithTail } from '../plugin/lib/shared.js'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -3112,5 +3113,65 @@ test('Step 2 G-Git: checkCommand with gitReadOnly enforces DEV_GIT_SUBCOMMANDS a
     assert.equal(typeof reason, 'string', `should block under gitReadOnly: ${blocked}`)
     assert.match(reason, /dev 子代理/u)
   }
+})
+
+test('P3-1: checkCommand extracts inline shell commands across -c/--/-lc/-x/-o options without false positives', () => {
+  const opts = { cwd: ROOT, pack: loadRulePack() }
+  for (const blocked of [
+    "bash -c -- 'cat .env'",
+    "bash -lc -- 'rm -rf /'",
+    "bash -c -x 'cat .env'",
+    "bash -c -o pipefail -- 'cat .env'",
+  ]) {
+    assert.equal(typeof checkCommand(blocked, opts), 'string', `should block: ${blocked}`)
+  }
+  for (const allowed of [
+    "bash -- -c 'rm -rf /'",
+    'bash -c --',
+    'bash -c "git status"',
+  ]) {
+    assert.equal(checkCommand(allowed, opts), undefined, `should not block or throw: ${allowed}`)
+  }
+  const gitOpts = { ...opts, gitReadOnly: true }
+  assert.equal(checkCommand('bash -c "git status"', gitOpts), undefined)
+  assert.equal(typeof checkCommand('bash -c "git commit -m x"', gitOpts), 'string')
+})
+
+test('P3-4: resolveRealWithTail normalizes on-disk casing on case-insensitive filesystems while preserving tail and symlink-before-.. semantics', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-p34-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const realDir = join(dir, 'RealDir')
+  const realFile = join(realDir, 'RealFile.txt')
+  mkdirSync(realDir, { recursive: true })
+  writeFileSync(realFile, 'ok')
+
+  const nestedDir = join(dir, 'RealSub', 'Nested')
+  mkdirSync(nestedDir, { recursive: true })
+  const linkPath = join(dir, 'LinkToNested')
+  symlinkSync(nestedDir, linkPath)
+
+  const nativeRealpath = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync
+  const expectedRealSub = nativeRealpath(join(dir, 'RealSub'))
+  assert.equal(
+    resolveRealWithTail(`${linkPath}/../Sibling/missing`),
+    join(expectedRealSub, 'Sibling', 'missing'),
+    'symlink must expand before .. while keeping missing tail',
+  )
+
+  const altCaseFile = join(dir, 'realdir', 'realfile.txt')
+  if (!existsSync(altCaseFile)) {
+    t.skip('current filesystem is case-sensitive')
+    return
+  }
+
+  const expectedFile = nativeRealpath(realFile)
+  assert.equal(
+    resolveRealWithTail(join(dir, 'realdir', 'realfile.txt', 'missing', 'tail')),
+    join(expectedFile, 'missing', 'tail'),
+  )
+  assert.equal(
+    resolveRealWithTail(join(dir, 'realdir', 'missing', 'tail')),
+    join(nativeRealpath(realDir), 'missing', 'tail'),
+  )
 })
 

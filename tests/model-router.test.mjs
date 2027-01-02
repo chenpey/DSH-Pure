@@ -992,3 +992,86 @@ test('route-breaker: a success settlement during an in-flight probe keeps the ma
   breaker.recordSuccess(a)
   assert.equal(Object.hasOwn(breaker.snapshot(probeAt), breakerKeyOf(a)), false)
 })
+
+test('P2-2: route-breaker isolates transientFails from auth/rate_limit and resets after transientWindowMs', () => {
+  assert.equal(DEFAULT_BREAKER_OPTIONS.transientWindowMs, 15 * 60_000)
+
+  let clock = 1_000_000
+  const breaker = createRouteBreaker({ now: () => clock })
+  const a = { backend: 'dsh', provider: 'magpie', model: 'p22-a' }
+  const b = { backend: 'dsh', provider: 'magpie', model: 'p22-b' }
+  const c = { backend: 'dsh', provider: 'magpie', model: 'p22-c' }
+
+  // 2x 429 + 1x 502 must NOT eject and must report transientFails === consecutiveFails === 1.
+  const r1 = breaker.recordFailure(a, { message: 'HTTP 429 Too Many Requests' }, clock)
+  assert.equal(r1.transientFails, 0)
+  assert.equal(r1.consecutiveFails, 0)
+  assert.equal(r1.ejected, false)
+  const r2 = breaker.recordFailure(a, { message: 'HTTP 429 Too Many Requests' }, clock + 1_000)
+  assert.equal(r2.transientFails, 0)
+  assert.equal(r2.consecutiveFails, 0)
+  const r3 = breaker.recordFailure(a, { message: 'HTTP 502 Bad Gateway' }, clock + 2_000)
+  assert.equal(r3.ejected, false)
+  assert.equal(r3.transientFails, 1)
+  assert.equal(r3.consecutiveFails, 1)
+  assert.equal(r3.lastTransientFailureAt, clock + 2_000)
+
+  // 2x 503 separated by >15m then 1x 503 resets transientFails to 1 and does not eject.
+  const t1 = breaker.recordFailure(b, { message: 'HTTP 503 Service Unavailable' }, clock)
+  assert.equal(t1.transientFails, 1)
+  const t2 = breaker.recordFailure(b, { message: 'HTTP 503 Service Unavailable' }, clock + 60_000)
+  assert.equal(t2.transientFails, 2)
+  assert.equal(t2.ejected, false)
+  const t3 = breaker.recordFailure(b, { message: 'HTTP 503 Service Unavailable' }, clock + 60_000 + 15 * 60_000 + 1)
+  assert.equal(t3.transientFails, 1)
+  assert.equal(t3.consecutiveFails, 1)
+  assert.equal(t3.ejected, false)
+
+  // auth and rate_limit failures after transient failures do not mutate transientFails or lastTransientFailureAt.
+  const c1 = breaker.recordFailure(c, { message: 'HTTP 503 Service Unavailable' }, clock)
+  assert.equal(c1.transientFails, 1)
+  const c2 = breaker.recordFailure(c, { code: 'MODEL_NOT_AUTHORIZED' }, clock + 5_000)
+  assert.equal(c2.transientFails, 1)
+  assert.equal(c2.consecutiveFails, 1)
+  assert.equal(c2.lastTransientFailureAt, clock)
+  const c3 = breaker.recordFailure(c, { message: 'HTTP 429 Too Many Requests' }, clock + 10_000)
+  assert.equal(c3.transientFails, 1)
+  assert.equal(c3.consecutiveFails, 1)
+  assert.equal(c3.lastTransientFailureAt, clock)
+})
+
+test('P3-3: parseRetryAfterMs and recordFailure parse RFC 9110 HTTP-date relative to injected nowMs', () => {
+  const baseNow = Date.UTC(2027, 0, 2, 1, 0, 0)
+  const plus45s = new Date(baseNow + 45_000).toUTCString()
+  const plus10m = new Date(baseNow + 600_000).toUTCString()
+  const minus10s = new Date(baseNow - 10_000).toUTCString()
+
+  // Header HTTP-date: future in-range, future clamped to max, past -> null, invalid -> null.
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': plus45s } }, { nowMs: baseNow }), 45_000)
+  assert.equal(parseRetryAfterMs({ headers: { 'Retry-After': plus10m } }, { nowMs: baseNow }), 300_000)
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': minus10s } }, { nowMs: baseNow }), null)
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': 'not-a-date' } }, { nowMs: baseNow }), null)
+  // Invalid/past header must NOT fall back to text matching.
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': minus10s }, message: 'Retry-After: 90' }, { nowMs: baseNow }), null)
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': 'bad' }, message: 'Retry-After: 90' }, { nowMs: baseNow }), null)
+
+  // Numeric string header still parses as seconds (with trim); 0 -> null.
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': ' 12 ' } }, { nowMs: baseNow }), 12_000)
+  assert.equal(parseRetryAfterMs({ headers: { 'retry-after': '0' } }, { nowMs: baseNow }), null)
+
+  // Text fallback HTTP-date.
+  assert.equal(parseRetryAfterMs({ message: `HTTP 429 Retry-After: ${plus45s}` }, { nowMs: baseNow }), 45_000)
+  assert.equal(parseRetryAfterMs({ message: `HTTP 429 Retry-After: ${plus10m}` }, { nowMs: baseNow }), 300_000)
+  assert.equal(parseRetryAfterMs({ message: `HTTP 429 Retry-After: ${minus10s}` }, { nowMs: baseNow }), null)
+
+  // recordFailure uses the injected clock `nowMs` when parsing HTTP-date headers.
+  const breaker = createRouteBreaker({ now: () => baseNow })
+  const binding = { backend: 'dsh', provider: 'magpie', model: 'p33-http-date' }
+  const res = breaker.recordFailure(binding, {
+    message: 'HTTP 429 Too Many Requests',
+    headers: { 'retry-after': new Date(baseNow + 90_000).toUTCString() },
+  }, baseNow)
+  assert.equal(res.cooldownMs, 90_000)
+  assert.equal(breaker.isCoolingDown(binding, baseNow + 89_000), true)
+  assert.equal(breaker.isCoolingDown(binding, baseNow + 90_001), false)
+})

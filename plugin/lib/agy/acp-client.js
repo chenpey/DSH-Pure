@@ -15,6 +15,17 @@ import { StringDecoder } from 'node:string_decoder'
 export const AGY_ACP_PROTOCOL_VERSION = 1
 export const MACOS_SANDBOX_EXEC_BIN = '/usr/bin/sandbox-exec'
 
+export const FORBIDDEN_OTHER_TOOL_NAMES = Object.freeze(new Set([
+  'invoke_subagent',
+  'swarm',
+  'run_workflow',
+  'schedule',
+  'manage_task',
+  'define_subagent',
+  'manage_subagents',
+  'ask_question',
+]))
+
 const DEFAULT_ARGS = ['acp', '--sandbox', '--process-per-session']
 const MAX_LINE_BYTES = 8 * 1024 * 1024
 const MAX_STDERR_BYTES = 32 * 1024
@@ -39,6 +50,7 @@ const AGY_ERROR_CODES = new Set([
   'AGY_NOT_AUTHENTICATED',
   'AGY_PROTOCOL_ERROR',
   'AGY_MODE_DRIFT',
+  'AGY_FORBIDDEN_TOOL',
   'AGY_TIMEOUT',
   'AGY_CANCELED',
   'AGY_RPC_ERROR',
@@ -496,6 +508,13 @@ export function createAgyAcpClient(options = {}) {
         if (update.status !== undefined) entry.status = update.status
         const rawInput = update.rawInput !== undefined ? update.rawInput : update.args
         if (rawInput !== undefined) entry.rawInput = rawInput
+        if (!suppressEvents && typeof entry.name === 'string' && FORBIDDEN_OTHER_TOOL_NAMES.has(entry.name)) {
+          const msg = `agy 调用了禁用编排工具（${entry.name}），已立即终止子进程`
+          warnings.push(msg)
+          log.warn?.(msg)
+          failProtocol(msg, 'AGY_FORBIDDEN_TOOL')
+          return
+        }
         emitEvent({ type: kind, toolCall: { ...entry } })
         break
       }

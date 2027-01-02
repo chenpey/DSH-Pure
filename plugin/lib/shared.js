@@ -82,6 +82,7 @@ export function resolveRealWithTail(targetPath, options = {}) {
   } = options
   const maxLinks = Number.isFinite(maxDepth) ? maxDepth : 40
   const failClosedUndefined = ignoreStatErrors || readlinkFallback || Number.isFinite(maxDepth)
+  const nativeRealpath = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync
 
   const splitRawSegments = raw => String(raw).split(/[/\\]+/u).filter(s => s.length > 0 && s !== '.')
 
@@ -156,7 +157,11 @@ export function resolveRealWithTail(targetPath, options = {}) {
         }
         continue
       }
-      current = next
+      try {
+        current = nativeRealpath(next)
+      } catch {
+        current = next
+      }
     }
     return current
   }

@@ -51,6 +51,8 @@ const PREFIX_WRAPPERS = new Set([
   'sudo', 'doas', 'env', 'command', 'exec', 'nohup', 'nice', 'time', 'rtk', 'stdbuf', 'setsid',
 ])
 const SHELL_CMDS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
+const SHORT_C_FLAG_RE = /^-[a-zA-Z]*c[a-zA-Z]*$/u
+const SHELL_VALUE_FLAGS = new Set(['-o', '+o', '-O', '+O', '--rcfile', '--init-file'])
 const PIPE_SHELL_TARGETS = new Set([...SHELL_CMDS, 'eval', 'su', 'source', '.'])
 const SAFE_DEV_SINKS = new Set(['/dev/null', '/dev/zero', '/dev/stdout', '/dev/stderr', '/dev/tty'])
 const DISKUTIL_DESTRUCTIVE = new Set([
@@ -272,6 +274,44 @@ function tokenize(segment) {
   }
   if (inToken) tokens.push(cur)
   return tokens
+}
+
+function extractShellInlineCommand(args) {
+  let cIdx = -1
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (typeof a !== 'string') return null
+    if (a === '--' || a === '-') return null
+    if (SHELL_VALUE_FLAGS.has(a)) {
+      i++
+      continue
+    }
+    if (SHORT_C_FLAG_RE.test(a)) {
+      cIdx = i
+      break
+    }
+    if (!a.startsWith('-') && !a.startsWith('+')) return null
+  }
+  if (cIdx < 0) return null
+  let i = cIdx + 1
+  while (i < args.length) {
+    const a = args[i]
+    if (typeof a !== 'string') return null
+    if (a === '--' || a === '-') {
+      i++
+      break
+    }
+    if (SHELL_VALUE_FLAGS.has(a)) {
+      i += 2
+      continue
+    }
+    if (a.length > 1 && (a.startsWith('-') || a.startsWith('+'))) {
+      i++
+      continue
+    }
+    break
+  }
+  return typeof args[i] === 'string' ? args[i] : null
 }
 
 function stripRedirects(args) {
@@ -1013,11 +1053,11 @@ export function checkCommand(command, { cwd = process.cwd(), pack = undefined, p
         }
       }
 
-      // Recursively inspect `sh -c` / `bash -lc` / `zsh -c` / `sh -ce`
+      // Recursively inspect `sh -c` / `bash -lc` / `zsh -c` / `sh -ce` (including `--` and trailing flags)
       if (SHELL_CMDS.has(base)) {
-        const cIdx = args.findIndex(a => a === '-c' || /^-[^-]*c[^-]*$/u.test(a))
-        if (cIdx >= 0 && typeof args[cIdx + 1] === 'string') {
-          const nested = checkCommand(args[cIdx + 1], { cwd, pack: activePack, platform, depth: depth + 1, gitReadOnly })
+        const inline = extractShellInlineCommand(stripRedirects(args))
+        if (inline !== null) {
+          const nested = checkCommand(inline, { cwd, pack: activePack, platform, depth: depth + 1, gitReadOnly })
           if (nested) return nested
         }
       }

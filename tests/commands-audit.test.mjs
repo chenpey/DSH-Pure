@@ -209,7 +209,7 @@ test('easydev-models returns the full model catalog without truncating and bound
   assert.equal(degraded.dshCatalog.length, 600)
 
   // Direct parser coverage against real `agy models` output format plus header/bullet edge cases.
-  const { parseAgyModelsOutput } = await import('../plugin/lib/model-catalog.js')
+  const { parseAgyModelsOutput } = await import('../plugin/lib/agy/index.js')
   const realAgyOutput = [
     'gemini-4-neon-high            Gemini Neon (High)',
     'gemini-4-neon-xhigh           Gemini Neon (XHigh)',
@@ -257,7 +257,7 @@ test('easydev-models returns the full model catalog without truncating and bound
   assert.deepEqual(parsedEdges, ['gemini-helium-high', 'opendesign/kimi-k3.2-flash', 'gemini-x@1.6.2', 'model-x'])
 
   // parseAgyModelEntries preserves the display label (second column) and falls back cleanly.
-  const { parseAgyModelEntries } = await import('../plugin/lib/model-catalog.js')
+  const { parseAgyModelEntries } = await import('../plugin/lib/agy/index.js')
   assert.deepEqual(
     parseAgyModelEntries('gemini-4-neon-high\tGemini Neon (High)\nmodel-x\nmodel-x\tDuplicate'),
     [

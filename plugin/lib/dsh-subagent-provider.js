@@ -88,6 +88,8 @@ const NON_RECOVERABLE_DSH_STOP_REASONS = new Set(['aborted', 'interrupted', 'can
 // store-backed outbox only if one host process ever hosts more parents.
 const MAX_PENDING_RECOVERY_SESSIONS = 100
 const MAX_PENDING_RECOVERY_PER_SESSION = 20
+const DSH_DELIVERY_CREDIT_TTL_MS = 60_000
+const MAX_DSH_DELIVERY_CREDITS_PER_SESSION = 8
 
 function normalizeStoredWriteSet(raw) {
   if (raw === undefined || raw === null) return { ok: true, paths: null }
@@ -422,6 +424,112 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   const pendingWriteSetNotices = new Map()
   // Parent session id -> FIFO of unread `[easydev_design_output]` notices.
   const pendingDesignOutputNotices = new Map()
+  // Parent session id -> unconsumed persisted DSH terminal settlement count.
+  const pendingDshSettlements = new Map()
+  // Parent session id -> Set of settlement signal waiter callbacks `(aborted?) => void`.
+  const dshSettleWaiters = new Map()
+  // Parent session id -> { count, at } credits recorded when a pure DSH wait_agent
+  // delivers a result before `notifyTerminalPersisted` fires.
+  const dshDeliveryCredits = new Map()
+
+  const consumeDshSettlement = parentSessionId => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return false
+    const count = pendingDshSettlements.get(parentSessionId) ?? 0
+    if (count <= 0) return false
+    if (count <= 1) pendingDshSettlements.delete(parentSessionId)
+    else pendingDshSettlements.set(parentSessionId, count - 1)
+    return true
+  }
+
+  const recordDshSettlementDelivery = parentSessionId => {
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
+    const ts = now()
+    const existing = dshDeliveryCredits.get(parentSessionId)
+    if (existing) dshDeliveryCredits.delete(parentSessionId)
+    if (existing && (ts - existing.at) <= DSH_DELIVERY_CREDIT_TTL_MS) {
+      dshDeliveryCredits.set(parentSessionId, {
+        count: Math.min(MAX_DSH_DELIVERY_CREDITS_PER_SESSION, existing.count + 1),
+        at: ts,
+      })
+      return
+    }
+    if (dshDeliveryCredits.size >= MAX_PENDING_RECOVERY_SESSIONS) {
+      const oldestKey = dshDeliveryCredits.keys().next().value
+      if (oldestKey !== undefined) dshDeliveryCredits.delete(oldestKey)
+    }
+    dshDeliveryCredits.set(parentSessionId, { count: 1, at: ts })
+  }
+
+  const waitDshSettlementSignal = ({ parentSessionId, timeoutMs = 30_000, signal = null } = {}) => {
+    if (consumeDshSettlement(parentSessionId)) {
+      return Promise.resolve({ settled: true, timedOut: false, aborted: false })
+    }
+    if (signal?.aborted) {
+      return Promise.resolve({ settled: false, timedOut: false, aborted: true })
+    }
+    return new Promise(resolve => {
+      let done = false
+      let timer = null
+      let waiters = null
+
+      const cleanup = () => {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort)
+        }
+        if (waiters) {
+          waiters.delete(onNotify)
+          if (waiters.size === 0 && dshSettleWaiters.get(parentSessionId) === waiters) {
+            dshSettleWaiters.delete(parentSessionId)
+          }
+          waiters = null
+        }
+      }
+
+      const finish = outcome => {
+        if (done) return
+        done = true
+        cleanup()
+        resolve(outcome)
+      }
+
+      const onNotify = (aborted = false) => {
+        if (done) return
+        if (aborted === true) {
+          finish({ settled: false, timedOut: false, aborted: true })
+          return
+        }
+        if (consumeDshSettlement(parentSessionId)) {
+          finish({ settled: true, timedOut: false, aborted: false })
+        }
+      }
+
+      const onAbort = () => {
+        finish({ settled: false, timedOut: false, aborted: true })
+      }
+
+      if (typeof parentSessionId === 'string' && parentSessionId.length > 0) {
+        waiters = dshSettleWaiters.get(parentSessionId)
+        if (!waiters) {
+          waiters = new Set()
+          dshSettleWaiters.set(parentSessionId, waiters)
+        }
+        waiters.add(onNotify)
+      }
+
+      timer = setTimeout(() => {
+        finish({ settled: false, timedOut: true, aborted: false })
+      }, timeoutMs)
+      timer.unref?.()
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onAbort, { once: true })
+      }
+    })
+  }
 
   const enqueueEmptyReplyNotice = (parentSessionId, notice) => {
     if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
@@ -475,11 +583,36 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
    * settlement or the caller's return value.
    */
   const notifyTerminalPersisted = ({ parentSessionId = null, childId, status }) => {
-    if (typeof onTerminalPersisted !== 'function') return
-    try {
-      const pending = onTerminalPersisted({ parentSessionId, childId, status })
-      if (pending && typeof pending.catch === 'function') pending.catch(() => {})
-    } catch { /* best-effort */ }
+    if (typeof onTerminalPersisted === 'function') {
+      try {
+        const pending = onTerminalPersisted({ parentSessionId, childId, status })
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {})
+      } catch { /* best-effort */ }
+    }
+    if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return
+    const credit = dshDeliveryCredits.get(parentSessionId)
+    if (credit) {
+      if ((now() - credit.at) <= DSH_DELIVERY_CREDIT_TTL_MS) {
+        if (credit.count <= 1) dshDeliveryCredits.delete(parentSessionId)
+        else dshDeliveryCredits.set(parentSessionId, { count: credit.count - 1, at: credit.at })
+        return
+      }
+      dshDeliveryCredits.delete(parentSessionId)
+    }
+    const prev = pendingDshSettlements.get(parentSessionId) ?? 0
+    if (prev > 0) {
+      pendingDshSettlements.delete(parentSessionId)
+    } else if (pendingDshSettlements.size >= MAX_PENDING_RECOVERY_SESSIONS) {
+      const oldestKey = pendingDshSettlements.keys().next().value
+      if (oldestKey !== undefined) pendingDshSettlements.delete(oldestKey)
+    }
+    pendingDshSettlements.set(parentSessionId, prev + 1)
+    const waiters = dshSettleWaiters.get(parentSessionId)
+    if (waiters && waiters.size > 0) {
+      for (const wake of [...waiters]) {
+        try { wake(false) } catch { /* best-effort */ }
+      }
+    }
   }
 
   const clearPendingEmptyReplyNotice = childId => {
@@ -503,6 +636,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const turn = activeTurns.get(childId)
     if (!turn) return null
     activeTurns.delete(childId)
+    turnEffortByChild.delete(childId)
     const parentSessionId = handleParents.get(childId) ?? null
     if (status === 'failed') {
       const payloadKeys = payload && typeof payload === 'object' ? Object.keys(payload).sort().join(',') : typeof payload
@@ -1117,6 +1251,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         handleNames.delete(childId)
         handleDevShards.delete(childId)
         handleBindings.delete(childId)
+        turnEffortByChild.delete(childId)
         activeTurns.delete(childId)
         if (devTracked && typeof onDevSettled === 'function') {
           try { await onDevSettled({ parentSessionId, id: childId, cwd: devCwd, writeSet: devWriteSet, baseline: null, status: 'failed' }) } catch { /* best-effort window cleanup */ }
@@ -1148,6 +1283,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             ...outputRecordFields,
           })
           await store.updateSubagentStatus(childId, 'aborted')
+          turnEffortByChild.delete(childId)
           activeTurns.delete(childId)
           if (devTracked && typeof onDevDispatch === 'function') {
             try {
@@ -1176,6 +1312,8 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           if (devTracked && typeof onDevSettled === 'function') {
             try { await onDevSettled({ parentSessionId, id: childId, cwd: devCwd, writeSet: devWriteSet, baseline: null, status: 'failed' }) } catch { /* best-effort window cleanup */ }
           }
+          turnEffortByChild.delete(childId)
+          turnEffortByChild.delete(effectiveChildId)
           try { await store.updateSubagentStatus(childId, 'aborted') } catch {}
           return makeToolError(reason, 'CHILD_ID_MISMATCH')
         }
@@ -1267,6 +1405,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             handleDevShards.delete(effectiveChildId)
             handleNames.delete(effectiveChildId)
             handleBindings.delete(effectiveChildId)
+            turnEffortByChild.delete(effectiveChildId)
           }
         },
         async rejectedError => {
@@ -1296,6 +1435,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
             handleDevShards.delete(effectiveChildId)
             handleNames.delete(effectiveChildId)
             handleBindings.delete(effectiveChildId)
+            turnEffortByChild.delete(effectiveChildId)
           }
         },
       )
@@ -1314,6 +1454,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
         handleDevShards.delete(effectiveChildId)
         handleNames.delete(effectiveChildId)
         handleBindings.delete(effectiveChildId)
+        turnEffortByChild.delete(effectiveChildId)
       }
     }
 
@@ -1584,6 +1725,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     handleDevShards.delete(childId)
     handleNames.delete(childId)
     handleBindings.delete(childId)
+    turnEffortByChild.delete(childId)
     // The first signal owns the terminal status write; the late signal must
     // neither overwrite it nor drop the audit verdict computed here.
     if (outcome === null) return
@@ -1798,6 +1940,20 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     return rows
   }
 
+  const dispose = () => {
+    turnEffortByChild.clear()
+    const allWaiters = []
+    for (const waiters of dshSettleWaiters.values()) {
+      for (const wake of waiters) allWaiters.push(wake)
+    }
+    dshSettleWaiters.clear()
+    pendingDshSettlements.clear()
+    dshDeliveryCredits.clear()
+    for (const wake of allWaiters) {
+      try { wake(true) } catch { /* best-effort */ }
+    }
+  }
+
   return {
     onAgentCreated,
     onSubagentStart,
@@ -1816,6 +1972,10 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     activeSummaries,
     listEmptyReplyFailedRows,
     clearPendingEmptyReplyNotice,
+    consumeDshSettlement,
+    waitDshSettlementSignal,
+    recordDshSettlementDelivery,
     getStartingChildIds: () => new Set(startingChildIds),
+    dispose,
   }
 }

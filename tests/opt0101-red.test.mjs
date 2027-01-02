@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { buildAgyPermissionPolicy } from '../plugin/lib/agy-permission.js'
+import { buildAgyPermissionPolicy } from '../plugin/lib/agy/index.js'
 import { ROLE_TOOL_ALLOWLISTS } from '../plugin/lib/delegation-boundary.js'
 
 function makeSandbox(t) {

@@ -4002,7 +4002,7 @@ test('Option B: executeGitRead and handleGitRead support status/diff/show/log/bl
     // Happy paths across all 5 ops with repo-config hardening flags and unconditional sensitive excludes.
     const st = await executeGitRead(wsDir, { op: 'status', path: 'src/a.js' }, { execFile: mockExec })
     assert.equal(st.ok, true)
-    assert.deepEqual(calls[0].args, [...SAFE_GIT_GLOBAL_ARGS, '--no-optional-locks', 'status', '--short', '--branch', '--', 'src/a.js'])
+    assert.deepEqual(calls[0].args, [...SAFE_GIT_GLOBAL_ARGS, '--no-optional-locks', 'status', '--short', '--branch', '--', 'src/a.js', ...SENSITIVE_DIFF_EXCLUDES])
     assert.equal(st.output.includes(fakeSecret), false)
     assert.match(st.output, /\[REDACTED:GitHub Token\]/u)
 
@@ -8477,7 +8477,7 @@ test('todo turn gate pure helpers: pendingAwaitingReviewIds filters open awaitin
 
   const withoutReminder = buildTurnGateText({ ids: ['t10'], total: 1, reminder: null })
   assert.match(withoutReminder, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t10）\n/u)
-  assert.ok(withoutReminder.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
+  assert.ok(withoutReminder.includes('easydev_todo(op:"update", updates:[{id:"<id>",status:"done"}])'))
   assert.ok(withoutReminder.includes('每轮最多 1 次'))
   assert.equal(withoutReminder.includes('[easydev_todo] 尚有'), false)
 
@@ -8630,7 +8630,7 @@ test('createTodoTurnGate degrades safely on every skip/error path: never throws,
   assert.equal(message.content[0].type, 'text')
   assert.match(message.content[0].text, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t10, t11）\n/u)
   assert.ok(message.content[0].text.includes('[easydev_todo] 尚有 2/2 项未关闭（待验收：t10, t11）。'))
-  assert.ok(message.content[0].text.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
+  assert.ok(message.content[0].text.includes('easydev_todo(op:"update", updates:[{id:"<id>",status:"done"}])'))
   assert.ok(message.content[0].text.endsWith('每轮最多 1 次。'))
   assert.deepEqual(successEvents.at(-1), {
     sessionId: 's1', turn: 6, pendingIds: ['t10', 't11'], injected: true, reason: 'injected',
@@ -8720,7 +8720,7 @@ test('agent/turn-stopping 待验收硬门：真实 apply 接线注入一次、�
   assert.equal(message.content[0].type, 'text')
   assert.equal(message.source.kind, 'easydev-todo-gate')
   assert.match(message.content[0].text, /^\[easydev_todo\] 交付前闸门：仍有待验收项未关闭（t2）\n/u)
-  assert.ok(message.content[0].text.includes('easydev_todo(op:"update", items:[{id:"<id>",status:"done"}])'))
+  assert.ok(message.content[0].text.includes('easydev_todo(op:"update", updates:[{id:"<id>",status:"done"}])'))
   assert.ok(message.content[0].text.includes('每轮最多 1 次'))
   // The existing sync reminder line rides along (t2 is still awaiting review).
   assert.ok(message.content[0].text.includes('[easydev_todo] 尚有 1/2 项未关闭（待验收：t2）'))
@@ -9018,4 +9018,96 @@ test('Step 2 G-Turn: pendingWriteSetViolationIds and createTodoTurnGate block st
   assert.equal(r2.injected, false)
   assert.equal(r2.reason, 'no_pending')
   assert.equal(pushed.length, 1)
+})
+
+test('Stage 1 P1-1/E4: buildTurnGateText emits updates:[ across all 3 modes and matches real handleTodo', async () => {
+  const awaitingText = buildTurnGateText({ ids: ['t1'], total: 1 })
+  const violationText = buildTurnGateText({ ids: [], total: 0, violationIds: ['t2'], violationTotal: 1 })
+  const combinedText = buildTurnGateText({ ids: ['t1'], total: 1, violationIds: ['t2'], violationTotal: 1 })
+  for (const text of [awaitingText, violationText, combinedText]) {
+    assert.equal(text.includes('items:['), false, `must not contain items:[: ${text}`)
+    assert.equal(text.includes('updates:['), true, `must contain updates:[: ${text}`)
+  }
+
+  const keyMatch = /easydev_todo\(op:"update",\s*([a-zA-Z]+):\[\{/u.exec(awaitingText)
+  assert.ok(keyMatch, 'must extract parameter key from generated gate text')
+  const paramKey = keyMatch[1]
+
+  const { delegation } = makeHarness()
+  const parent = { id: 'sess-e4-closure', session: { id: 'sess-e4-closure', header: { cwd: process.cwd() } } }
+  const initRes = await delegation.handleTodo(parent, { op: 'init', items: [{ title: 'E4 todo', status: 'pending' }] })
+  assert.equal(initRes.isError, false)
+
+  const okRes = await delegation.handleTodo(parent, { op: 'update', [paramKey]: [{ id: 't1', status: 'done' }] })
+  assert.equal(okRes.isError, false, JSON.stringify(okRes.error ?? {}))
+
+  const badRes = await delegation.handleTodo(parent, { op: 'update', items: [{ id: 't1', status: 'pending' }] })
+  assert.equal(badRes.isError, true)
+  assert.equal(badRes.error?.info?.code, 'INVALID_ARGS')
+})
+
+test('Stage 1 P2-4/E6: executeGitRead status excludes untracked .env in a real git repo', async () => {
+  const { executeGitRead } = await import('../plugin/lib/git-snapshot.js')
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-git-status-excl-'))
+  try {
+    execFileSync('git', ['init'], { cwd: ws, stdio: 'ignore' })
+    mkdirSync(join(ws, 'src'), { recursive: true })
+    writeFileSync(join(ws, 'src', 'a.js'), 'export const a = 1\n', 'utf8')
+    execFileSync('git', ['add', 'src/a.js'], { cwd: ws, stdio: 'ignore' })
+    writeFileSync(join(ws, '.env'), 'SECRET=1\n', 'utf8')
+    const st = await executeGitRead(ws, { op: 'status' })
+    assert.equal(st.ok, true)
+    assert.ok(st.output.includes('src/a.js'), `expected src/a.js in status output: ${st.output}`)
+    assert.equal(st.output.includes('.env'), false, `expected .env excluded from status output: ${st.output}`)
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('Stage 1 P2-3: createDshSubagentProvider exposes idempotent dispose and cold resume preserves turnSeq/status', async () => {
+  const { createDshSubagentProvider } = await import('../plugin/lib/dsh-subagent-provider.js')
+  const services = new Map([['storage', createMemoryStorage()]])
+  const dshCtx = { get: k => services.get(k), logger: { warn() {}, debug() {} } }
+  const dshStore = createStateStore(dshCtx, { activeHandles: new Map() })
+  const handles = new Map()
+  const dsh = createDshSubagentProvider({
+    ctx: dshCtx,
+    getStore: () => dshStore,
+    getHandles: () => handles,
+    getEasyDevService: () => ({}),
+    presetId: 'easydev',
+  })
+  assert.equal(typeof dsh.dispose, 'function')
+  assert.doesNotThrow(() => {
+    dsh.dispose()
+    dsh.dispose()
+  })
+
+  // Full delegation round 1 settlement + cold resume round 2 turnSeq/status
+  let resolveFirst
+  const firstResult = new Promise(resolve => { resolveFirst = resolve })
+  let startedChildId = null
+  const subagents = {
+    async startActivation(opts) {
+      startedChildId = opts.childId
+      return { childId: opts.childId, result: firstResult }
+    },
+  }
+  const { delegation, store } = makeHarness({ subagents })
+  const parent = { id: 'sess-p23-cold', session: { id: 'sess-p23-cold', header: { cwd: process.cwd() } } }
+  const d1 = await delegation.dispatchRole(parent, 'scout', { prompt: 'Round 1 scout' })
+  assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
+  const childId = d1.value.childId ?? startedChildId
+  assert.ok(childId)
+  resolveFirst({ stopReason: 'completed', output: [{ type: 'text', text: 'r1 done' }] })
+  const rec1 = await waitForSubagent(store, childId, rec => rec?.status === 'completed')
+  assert.equal(rec1.status, 'completed')
+  assert.equal(rec1.turnSeq, 1)
+
+  // Cold resume round 2 via lifecycle hooks
+  await delegation.onSubagentStart({ childId, parentSessionId: parent.id })
+  await delegation.onSubagentEnd({ childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'r2 done' }] })
+  const rec2 = await waitForSubagent(store, childId, rec => rec?.status === 'completed' && rec?.turnSeq === 2)
+  assert.equal(rec2.status, 'completed')
+  assert.equal(rec2.turnSeq, 2)
 })

@@ -1,27 +1,29 @@
 /**
- * agy provider facade for role delegation (`plugin/lib/agy-subagent-provider.js`).
+ * agy provider facade for role delegation (`plugin/lib/agy/subagent-provider.js`).
  *
  * Symmetric to `dsh-subagent-provider.js`: it owns everything agy-specific
- * business wiring while `agy-provider.js` stays business-free (only Node
- * built-ins + its ACP client):
+ * business wiring while `agy/provider.js` stays business-free (only Node
+ * built-ins + `./acp-client.js`):
  *  - injects the EasyDev permission policy (role allowlist → `canWrite`/
- *    `canShell` + workspace `writeSet`) and the shared command guard;
+ *    `canShell` + workspace `writeSet`), the shared command guard, and the
+ *    design JSON backslash repair helper;
  *  - composes the agy prompt through `role-prompt.js`;
  *  - exposes the same per-parent-session `countActive` query as the DSH provider.
  */
 import { join } from 'node:path'
-import { createAgyProvider } from './agy-provider.js'
-import { canUseMacOsReadOnlySandbox } from './agy-acp-client.js'
-import { buildAgyPermissionPolicy } from './agy-permission.js'
-import { PACKAGE_ROOT, resolveRealWithTail } from './shared.js'
-import { checkCommand } from '../guard/command-guard.js'
-import { loadRulePack, redactText } from '../guard/rules.js'
+import { createAgyProvider } from './provider.js'
+import { canUseMacOsReadOnlySandbox } from './acp-client.js'
+import { buildAgyPermissionPolicy } from './permission.js'
+import { PACKAGE_ROOT, resolveRealWithTail } from '../shared.js'
+import { checkCommand } from '../../guard/command-guard.js'
+import { loadRulePack, redactText } from '../../guard/rules.js'
+import { repairIsolatedBackslashesInJson } from '../design-output.js'
 
 // Normalise the bundled skills root through symlinks so a symlinked package
 // install does not make the extraReadRoot containment check reject in-workspace
 // symlinks that point at the bundled skills directory.
 const BUNDLED_SKILLS_ROOT = resolveRealWithTail(join(PACKAGE_ROOT, 'skills')) ?? join(PACKAGE_ROOT, 'skills')
-import { composeAgyFollowUp, composeAgyPrompt, composeAgyRecoveryPrompt, validateAgyStructuredShape } from './role-prompt.js'
+import { composeAgyFollowUp, composeAgyPrompt, composeAgyRecoveryPrompt, validateAgyStructuredShape } from '../role-prompt.js'
 import {
   REVIEW_ROLES,
   ROLE_TOOL_ALLOWLISTS,
@@ -33,7 +35,7 @@ import {
   roleSlugFor,
   roleToolLabel,
   validateAgySpecRef,
-} from './delegation-boundary.js'
+} from '../delegation-boundary.js'
 
 let cachedRedactionPack
 function sanitizeDeniedText(text) {
@@ -88,6 +90,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
     roleModelOf,
     reviewRoles: REVIEW_ROLES,
     validateAgyStructuredShape,
+    repairJson: repairIsolatedBackslashesInJson,
     // Follow-up rounds reuse the conversation's template instead of re-sending it.
     composeFollowUpPrompt: composeAgyFollowUp,
     composeRecoveryPrompt: composeAgyRecoveryPrompt,
@@ -99,7 +102,6 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
   const parentSessionIdOf = agent => agent?.session?.id ?? agent?.id
 
   const dispatch = async (agent, role, roleCfg, args, signal = null, onHandleRegistered = null, extra = {}) => {
-    void signal
     const scope = resolveDelegationScope(agent, role, args)
     if (!scope.ok) {
       return makeToolError(scope.reason, scope.code)
@@ -139,6 +141,7 @@ export function createAgySubagentProvider({ getStore, now, agyBin, clientFactory
       specContext: extra?.specContext ?? null,
       writeSetBaseline: extra?.writeSetBaseline ?? null,
       outputTarget: scope.outputTarget ?? null,
+      signal,
     })
   }
 

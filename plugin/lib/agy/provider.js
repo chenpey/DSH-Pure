@@ -1,16 +1,15 @@
 /**
- * Business-free run facade for `agy acp` sessions.
+ * Business-free run facade for `agy acp` sessions (`plugin/lib/agy/provider.js`).
  *
- * Only Node built-ins and `./agy-acp-client.js` may be imported here; business
- * policies, prompts, role config and store access arrive via injection.
+ * Only Node built-ins and `./acp-client.js` may be imported here; business
+ * policies, prompts, role config, repair helpers and store access arrive via injection.
  */
 import { randomUUID } from 'node:crypto'
 import { Buffer } from 'node:buffer'
 import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createAgyAcpClient, mapStopReasonToStatus } from './agy-acp-client.js'
-import { repairIsolatedBackslashesInJson } from './design-output.js'
+import { createAgyAcpClient, mapStopReasonToStatus } from './acp-client.js'
 
 export const AGY_RUN_DEFAULTS = Object.freeze({
   timeoutSec: 1200,
@@ -74,7 +73,7 @@ function findLastBalancedObject(text) {
   return last
 }
 
-export function extractAgyStructuredOutput(text) {
+export function extractAgyStructuredOutput(text, { repairJson = null } = {}) {
   if (typeof text !== 'string') return { ok: false, error: '输入不是字符串，无法提取结构化输出' }
   FENCE_RE.lastIndex = 0
   let lastFence = null
@@ -87,10 +86,12 @@ export function extractAgyStructuredOutput(text) {
   try {
     return { ok: true, value: JSON.parse(candidate) }
   } catch (error) {
-    const { repaired, changed } = repairIsolatedBackslashesInJson(candidate)
-    if (changed) {
+    if (typeof repairJson === 'function') {
       try {
-        return { ok: true, value: JSON.parse(repaired), repairedBackslashes: true }
+        const result = repairJson(candidate)
+        if (result?.changed) {
+          return { ok: true, value: JSON.parse(result.repaired), repairedBackslashes: true }
+        }
       } catch { /* fall through to fail-closed error */ }
     }
     return { ok: false, error: `JSON 解析失败：${error instanceof Error ? error.message : String(error)}` }
@@ -278,7 +279,7 @@ function accumulateAgyUsage(acc, rawUsage) {
 
 const AGY_TOOL_KINDS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other']
 
-// Same 10-value ToolKind fold as `agy-acp-client.js#state.toolKindCounts`,
+// Same 10-value ToolKind fold as `./acp-client.js#state.toolKindCounts`,
 // recomputed from `state.toolCalls` for client test doubles that only expose
 // the raw tool-call list.
 function toolKindCountsOfClient(client) {
@@ -324,6 +325,7 @@ export function createAgyProvider(options = {}) {
     roleModelOf,
     reviewRoles = new Set(),
     validateAgyStructuredShape = null,
+    repairJson = null,
     composeFollowUpPrompt = null,
     composeRecoveryPrompt = null,
     sanitizeText = null,
@@ -347,7 +349,7 @@ export function createAgyProvider(options = {}) {
   const cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS
   const reviewRoleSet = reviewRoles instanceof Set ? reviewRoles : new Set(reviewRoles ?? [])
 
-  const NON_RESUMABLE_FAILURE_CODES = new Set(['AGY_TOOL_DENIED', 'AGY_EMPTY_OUTPUT', 'AGY_MODE_DRIFT'])
+  const NON_RESUMABLE_FAILURE_CODES = new Set(['AGY_TOOL_DENIED', 'AGY_EMPTY_OUTPUT', 'AGY_MODE_DRIFT', 'AGY_FORBIDDEN_TOOL'])
   // A handle is settled only once its terminal payload is published: while
   // `handle.settling` is in flight (`onBeforeSettle` + `updateAgyRun`), every
   // terminal collector treats it as still in flight and waits for
@@ -471,7 +473,7 @@ export function createAgyProvider(options = {}) {
 
   const buildPayload = (handle) => {
     const text = roundTextOf(handle)
-    const structured = extractAgyStructuredOutput(text)
+    const structured = extractAgyStructuredOutput(text, { repairJson })
     if (typeof validateAgyStructuredShape === 'function' && STRUCTURED_SHAPE_ROLES.has(handle.role)) {
       structured.shape = structured.ok
         ? validateAgyStructuredShape(handle.role, structured.value)
@@ -704,7 +706,7 @@ export function createAgyProvider(options = {}) {
     })()
   }
 
-  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null, specContext = null, writeSetBaseline = null, outputTarget = null }) => {
+  const dispatchAgy = async ({ agent, role, roleCfg = {}, args, promptText, mode, writeSet, hasSpecRef, specRef, roleSlug, preDevSnapshot = null, reviewDiff = null, onHandleRegistered = null, continueFrom = null, sessionKey = null, sessionClaim = null, specContext = null, writeSetBaseline = null, outputTarget = null, signal = null }) => {
     // A follow-up round (`send_message` / `handleAgyContinue`) resumes the same
     // agy conversation: its role, mode, cwd, writeSet scope, name and slug must
     // come from the settled source handle, never from the caller.
@@ -738,6 +740,7 @@ export function createAgyProvider(options = {}) {
     }
     const parentSessionId = agent?.session?.id ?? agent?.id
     if (!parentSessionId) return makeToolError('缺少父会话 ID，无法派发 agy 运行', 'MISSING_PARENT_SESSION')
+    if (signal?.aborted === true) return makeToolError('agy 启动已被取消', 'AGY_CANCELED')
 
     const store = typeof getStore === 'function' ? getStore() : null
     const model = typeof roleModelOf === 'function' ? roleModelOf(roleCfg) : (roleCfg?.model ?? '')
@@ -867,7 +870,30 @@ export function createAgyProvider(options = {}) {
       settle(handle, 'timed_out', null, { deferDispose: true })
     }, deadlineMs))
 
+    let onStartupAbort = null
+    const removeStartupAbort = () => {
+      if (onStartupAbort && typeof signal?.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onStartupAbort)
+      }
+      onStartupAbort = null
+    }
     try {
+      if (signal && typeof signal.addEventListener === 'function') {
+        onStartupAbort = () => {
+          if (!handle.starting || isSettled(handle)) return
+          handle.cancelRequested = true
+          handle.overrideStatus = 'canceled'
+          try { client.cancel() } catch { /* best-effort */ }
+          const cancelError = new Error('agy 启动已被取消')
+          cancelError.code = 'AGY_CANCELED'
+          handle.rejectStartupDeadline?.(cancelError)
+        }
+        signal.addEventListener('abort', onStartupAbort, { once: true })
+        if (signal.aborted === true) {
+          onStartupAbort()
+          await startupDeadlinePromise
+        }
+      }
       await Promise.race([
         (async () => {
           const startInfo = await client.start()
@@ -975,11 +1001,11 @@ export function createAgyProvider(options = {}) {
       handles.delete(runId)
       disposeClient(client)
       releaseSession(handle.sessionKey, handle.sessionClaim)
-      // Preserve AGY_MODE_DRIFT verbatim (must never be rewritten to
-      // AGY_START_FAILED, which would trip failover/breaker). A resumed session
-      // that agy no longer knows stays AGY_SESSION_NOT_FOUND.
-      const failureCode = error?.code === 'AGY_MODE_DRIFT'
-        ? 'AGY_MODE_DRIFT'
+      // Preserve AGY_MODE_DRIFT and AGY_FORBIDDEN_TOOL verbatim (must never be
+      // rewritten to AGY_START_FAILED, which would trip failover/breaker). A
+      // resumed session that agy no longer knows stays AGY_SESSION_NOT_FOUND.
+      const failureCode = (error?.code === 'AGY_MODE_DRIFT' || error?.code === 'AGY_FORBIDDEN_TOOL')
+        ? error.code
         : (continueFrom !== null && error?.code === 'AGY_SESSION_NOT_FOUND'
             ? 'AGY_SESSION_NOT_FOUND'
             : 'AGY_START_FAILED')
@@ -993,6 +1019,8 @@ export function createAgyProvider(options = {}) {
       } catch { /* best-effort cleanup */ }
       const failurePrefix = continueFrom ? 'agy 续聊失败' : 'agy 启动失败'
       return attachRunId(makeToolError(`${failurePrefix}：${msg}${code}`, failureCode))
+    } finally {
+      removeStartupAbort()
     }
 
     const canAttemptReadOnlyShellRecovery = (stopStatus, lastDenied) => stopStatus === 'completed'
@@ -1092,7 +1120,9 @@ export function createAgyProvider(options = {}) {
         if (recoveryClient) disposeClient(recoveryClient)
         handle.roundText = ''
         if (!handle.cancelRequested && !handle.overrideStatus) {
-          handle.failureCode = error?.code === 'AGY_MODE_DRIFT' ? 'AGY_MODE_DRIFT' : 'AGY_TOOL_DENIED'
+          handle.failureCode = (error?.code === 'AGY_MODE_DRIFT' || error?.code === 'AGY_FORBIDDEN_TOOL')
+            ? error.code
+            : 'AGY_TOOL_DENIED'
         }
         const msg = error instanceof Error ? error.message : String(error)
         settle(
@@ -1484,7 +1514,9 @@ export function createAgyProvider(options = {}) {
       if ((handle.round ?? 1) > (latest.round ?? 1)) latest = handle
     }
     if (latest.status === 'failed' && NON_RESUMABLE_FAILURE_CODES.has(latest.failureCode)) {
-      const reasonLabel = latest.failureCode === 'AGY_MODE_DRIFT' ? '权限模式漂移' : '空输出'
+      const reasonLabel = latest.failureCode === 'AGY_MODE_DRIFT'
+        ? '权限模式漂移'
+        : (latest.failureCode === 'AGY_FORBIDDEN_TOOL' ? '禁用编排工具调用' : '空输出')
       return makeToolError(
         `该 agy 运行因 ${latest.failureCode} ${reasonLabel}失败，ACP 会话状态不可可靠续聊，请重新派发对应角色工具`,
         'AGY_CONTINUE_UNAVAILABLE',

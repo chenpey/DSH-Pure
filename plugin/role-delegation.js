@@ -7,15 +7,15 @@
  *    argument validation, tool result envelopes and the 8 tool definitions;
  *  - `plugin/lib/dsh-subagent-provider.js` — DSH native subagent provider
  *    (`agent/created` truth table, `subagents.startActivation` dispatch);
- *  - `plugin/lib/agy-subagent-provider.js` — agy provider facade over the
- *    business-free `plugin/lib/agy-provider.js`.
+ *  - `plugin/lib/agy/subagent-provider.js` — agy provider facade over the
+ *    business-free `plugin/lib/agy/provider.js`.
  *
  * This module routes a role to its provider by `provider` (or, for
  * `provider: 'auto'`, resolves the route through `plugin/lib/model-router.js`
  * on every call and fails over between the entries available now),
  * enforces the per-parent-session concurrency cap under a dispatch lock,
  * registers the tools on the Cordis context, and publishes the preset-realm
- * agy runs to the root-realm `/easydev` RPC via `plugin/lib/agy-feeds.js`.
+ * agy runs to the root-realm `/easydev` RPC via `plugin/lib/agy/index.js`.
  */
 import { CONFIG_ROLES, DEFAULT_MAX_ACTIVE_SHARDS } from './config.js'
 import { getService } from './ctx-service.js'
@@ -35,9 +35,8 @@ import {
 } from './lib/delegation-boundary.js'
 import { buildRoutingSummary, isFailoverError, resolveRouting } from './lib/model-router.js'
 import { createRouteBreaker } from './lib/route-breaker.js'
-import { registerAgyFeed } from './lib/agy-feeds.js'
+import { createAgySubagentProvider, registerAgyFeed } from './lib/agy/index.js'
 import { registerTodoFeed } from './lib/todo-feeds.js'
-import { createAgySubagentProvider } from './lib/agy-subagent-provider.js'
 import { createDshSubagentProvider, RECOVERABLE_DSH_FAILURE_KINDS } from './lib/dsh-subagent-provider.js'
 import { parseDshDesignVerdict } from './lib/role-prompt.js'
 import { createTodoManager, TODO_ID_REQUIRED_ROLES } from './lib/todo-manager.js'
@@ -527,7 +526,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     }
   }
 
-  // G3/G4 agy settlement hook: runs inside `agy-provider.settle()` before the
+  // G3/G4 agy settlement hook: runs inside `agy/provider.js#settle()` before the
   // terminal payload is published and persisted, so `wait_agent` never returns
   // an un-audited result and the store already carries `writeSetViolation`.
   const onAgyBeforeSettle = async (handle, pendingResult) => {
@@ -1716,9 +1715,13 @@ export function createRoleDelegation(ctx, internals = {}) {
     collectSettledAgyRuns: (parentSessionId, maxBytes) => agy.collectSettledRuns(parentSessionId, maxBytes),
     waitAnyAgy: options => agy.waitAny(options),
     countActiveDsh: parentSessionId => dsh.countActive(parentSessionId),
+    consumeDshSettlement: parentSessionId => dsh.consumeDshSettlement(parentSessionId),
+    waitDshSettlementSignal: options => dsh.waitDshSettlementSignal(options),
+    recordDshSettlementDelivery: parentSessionId => dsh.recordDshSettlementDelivery(parentSessionId),
     listAgyRuns: parentSessionId => agy.listRuns(parentSessionId),
     cancelAgyRun: (parentSessionId, runId) => agy.cancelRun(parentSessionId, runId),
     abortAgyRuns: () => agy.abortAll(),
+    dispose: () => dsh.dispose(),
   }
 }
 
@@ -1727,7 +1730,7 @@ export function apply(ctx) {
   const tools = getService(ctx, 'tools')
   const disposers = []
   // Preset realm owns the agy runs and session todos; the root-realm `/easydev`
-  // handler reads them through shared `lib/agy-feeds.js` and `lib/todo-feeds.js`.
+  // handler reads them through shared `lib/agy/index.js` and `lib/todo-feeds.js`.
   const disposeAgyFeed = registerAgyFeed({
     listRuns: sessionId => delegation.listAgyRuns(sessionId),
     cancelRun: (sessionId, runId) => delegation.cancelAgyRun(sessionId, runId),
@@ -1791,6 +1794,7 @@ export function apply(ctx) {
   }
 
   ctx.effect?.(() => () => {
+    try { delegation.dispose?.() } catch {}
     try { delegation.abortAgyRuns() } catch {}
     try { disposeAgyFeed() } catch {}
     try { disposeTodoFeed() } catch {}

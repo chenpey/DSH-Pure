@@ -407,10 +407,10 @@ export function isReadOnlyShellCommand(command, { cwd } = {}) {
           const gitBaseReal = resolveRealWithTail(dirToken.value, { baseDir: cwdReal })
           if (typeof gitBaseReal !== 'string' || gitBaseReal === '') return false
           if (!isStrictlyInside(cwdReal, gitBaseReal, { allowSame: true })) return false
-          if (!isGitDirContained(gitBaseReal, cwdReal)) return false
           segmentBaseDir = gitBaseReal
           subIndex = 3
         }
+        if (!isGitDirContained(segmentBaseDir, cwdReal)) return false
         const subToken = tokens[subIndex]
         if (!subToken || subToken.quoted || !GIT_READONLY_SUBCOMMANDS.has(subToken.value)) return false
         flagSpec = GIT_FLAG_SPEC

@@ -1,7 +1,7 @@
 /**
  * Cross-realm todo feed registry (`plugin/lib/todo-feeds.js`).
  *
- * Mirrors `plugin/lib/agy-feeds.js`: `cordis.patch.yml` isolates
+ * Mirrors `plugin/lib/agy/feeds.js`: `cordis.patch.yml` isolates
  * `easydevStateStore` / `easydevRoleDelegation` inside the preset realm, while
  * the `/easydev` RPC handler lives in the root realm (`plugin/settings-rpc.js`).
  * Both realms share this single ESM module instance so preset-scoped todo

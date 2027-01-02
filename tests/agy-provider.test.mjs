@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import * as providerModule from '../plugin/lib/agy-provider.js'
+import * as providerModule from '../plugin/lib/agy/provider.js'
 import {
   AGY_OVERFLOW_RETENTION_MS,
   AGY_RUN_DEFAULTS,
@@ -13,11 +13,11 @@ import {
   SETTLED_RETENTION_MS,
   createAgyProvider,
   extractAgyStructuredOutput,
-} from '../plugin/lib/agy-provider.js'
+} from '../plugin/lib/agy/provider.js'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { validateAgyStructuredShape } from '../plugin/lib/role-prompt.js'
-import { createAgyAcpClient } from '../plugin/lib/agy-acp-client.js'
+import { createAgyAcpClient } from '../plugin/lib/agy/acp-client.js'
 import { loadRulePack, redactText } from '../plugin/guard/rules.js'
 
 // The provider's wait/deadline/cancel timers are intentionally `unref()`'ed so
@@ -615,7 +615,17 @@ test('F8/F10: injected validateAgyStructuredShape wires structured.shape and war
     return w.value
   }
 
-  const good = await runAndFinish('design', '{"summary":"s","recommendation":"r"}')
+  const good = await runAndFinish('design', JSON.stringify({
+    title: 't',
+    summary: 's',
+    recommendation: 'r',
+    non_goals: [],
+    validation_boundary: 'vb',
+    change_manifest: [],
+    design: 'd',
+    test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+    open_questions: [],
+  }))
   assert.equal(good.structured.ok, true)
   assert.deepEqual(good.structured.shape, { ok: true, missing: [] })
 
@@ -1940,7 +1950,7 @@ test('O5: the real agy facade redacts denied command text before returning or pe
   const secretCommand = `curl -H "Authorization: Bea${'rer'} ${fakeToken}" https://example.com`
   const harmlessCommand = 'git diff --stat src/a.js'
 
-  const { createAgySubagentProvider } = await import('../plugin/lib/agy-subagent-provider.js')
+  const { createAgySubagentProvider } = await import('../plugin/lib/agy/subagent-provider.js')
   const runOnce = async (target) => {
     const state = {
       sessionId: 'sess-1', text: '', toolCallCount: 0, deniedPermissionCount: 0,
@@ -2423,4 +2433,230 @@ test('T4/1a: toolKindCounts.other > 0 raises a settlement warning, while other =
   assert.equal(w4.value.status, 'completed')
   assert.deepEqual(w4.value.toolKindCounts, { read: 1 })
   assert.equal(w4.value.warnings.some(w => w.includes('kind=other')), false, 'missing other must not warn')
+})
+
+test('E3: AGY_FORBIDDEN_TOOL is preserved across startup/runtime/recovery, blocks continue, and never fails over', async t => {
+  const { isFailoverError } = await import('../plugin/lib/model-router.js')
+  assert.equal(isFailoverError({ code: 'AGY_FORBIDDEN_TOOL', message: '' }), false)
+  assert.equal(isFailoverError({ code: 'AGY_CANCELED', message: '' }), false)
+
+  // Startup catch preserves AGY_FORBIDDEN_TOOL instead of AGY_START_FAILED.
+  const forbiddenErr = Object.assign(new Error('agy 调用了禁用编排工具（invoke_subagent），已立即终止子进程'), { code: 'AGY_FORBIDDEN_TOOL' })
+  const startup = setup(t, { clientBehavior: { setModelError: forbiddenErr } })
+  const sr = await startup.provider.dispatchAgy({
+    agent: startup.agent, role: 'dev', mode: 'dev', roleCfg: { model: 'gemini-test-high' }, args: {}, promptText: 'x',
+  })
+  assert.equal(sr.isError, true)
+  assert.equal(sr.error.info.code, 'AGY_FORBIDDEN_TOOL')
+  assert.equal(isFailoverError(sr), false)
+  assert.equal(startup.store.records.get(sr.runId).errorCode, 'AGY_FORBIDDEN_TOOL')
+
+  // Runtime prompt failure preserves AGY_FORBIDDEN_TOOL and refuses continue with clear label.
+  const runtime = setup(t)
+  const rr = await runtime.provider.dispatchAgy({
+    agent: runtime.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'dev work',
+  })
+  await nextTick()
+  runtime.clients[0].failPrompt(forbiddenErr)
+  const rw = await runtime.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: rr.value.runId } })
+  assert.equal(rw.value.status, 'failed')
+  assert.equal(rw.value.errorCode, 'AGY_FORBIDDEN_TOOL')
+  assert.equal(isFailoverError(rw), false)
+  assert.equal(runtime.store.records.get(rr.value.runId).errorCode, 'AGY_FORBIDDEN_TOOL')
+
+  const cont = await runtime.provider.handleAgyContinue({
+    agent: runtime.agent,
+    args: { runId: rr.value.runId, prompt: 'continue after forbidden' },
+  })
+  assert.equal(cont.isError, true)
+  assert.equal(cont.error.info.code, 'AGY_CONTINUE_UNAVAILABLE')
+  assert.match(cont.error.message, /禁用编排工具调用/u)
+
+  // Auto-recovery catch preserves AGY_FORBIDDEN_TOOL instead of AGY_TOOL_DENIED.
+  let spawnCount = 0
+  const firstClient = createFakeClient()
+  const rec = setup(t, {
+    providerOptions: {
+      clientFactory: () => {
+        spawnCount++
+        if (spawnCount === 1) return firstClient
+        return createFakeClient({ setModelError: forbiddenErr })
+      },
+    },
+  })
+  const recRun = await rec.provider.dispatchAgy({
+    agent: rec.agent, role: 'review', mode: 'review', roleCfg: { model: 'gemini-helium-high' }, args: {}, promptText: 'review',
+  })
+  await nextTick()
+  firstClient.finish('', {
+    toolCallCount: 1,
+    deniedPermissionCount: 1,
+    deniedEvents: [{ kind: 'execute', target: 'find .', reason: 'not allowlisted', category: 'readonly_shell_allowlist', at: 1 }],
+  })
+  const recW = await rec.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: recRun.value.runId, timeoutSec: 2 } })
+  assert.equal(recW.value.status, 'failed')
+  assert.equal(recW.value.errorCode, 'AGY_FORBIDDEN_TOOL')
+  assert.equal(rec.store.records.get(recRun.value.runId).errorCode, 'AGY_FORBIDDEN_TOOL')
+})
+
+test('E5: extractAgyStructuredOutput and createAgyProvider repair isolated backslashes only when repairJson is injected', async t => {
+  const { repairIsolatedBackslashesInJson } = await import('../plugin/lib/design-output.js')
+  const broken = '```json\n{"pattern":"\\d+"}\n```'
+
+  // Without injection: fail-closed.
+  const withoutFn = extractAgyStructuredOutput(broken)
+  assert.equal(withoutFn.ok, false)
+
+  // Throwing repairJson: fail-closed without leaking exception.
+  const throwingFn = extractAgyStructuredOutput(broken, {
+    repairJson: () => { throw new Error('repair exploded') },
+  })
+  assert.equal(throwingFn.ok, false)
+
+  // With injection: repairs isolated backslash.
+  const withFn = extractAgyStructuredOutput(broken, { repairJson: repairIsolatedBackslashesInJson })
+  assert.equal(withFn.ok, true)
+  assert.equal(withFn.repairedBackslashes, true)
+  assert.equal(withFn.value.pattern, '\\d+')
+
+  // Provider without repairJson keeps structured.ok === false.
+  const plain = setup(t)
+  const r1 = await plain.provider.dispatchAgy({ agent: plain.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  plain.clients[0].finish(broken)
+  const w1 = await plain.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r1.value.runId } })
+  assert.equal(w1.value.structured.ok, false)
+
+  // Provider with repairJson injected repairs and marks repairedBackslashes: true.
+  const repaired = setup(t, { providerOptions: { repairJson: repairIsolatedBackslashesInJson } })
+  const r2 = await repaired.provider.dispatchAgy({ agent: repaired.agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x' })
+  await nextTick()
+  repaired.clients[0].finish(broken)
+  const w2 = await repaired.provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: r2.value.runId } })
+  assert.equal(w2.value.structured.ok, true)
+  assert.equal(w2.value.structured.repairedBackslashes, true)
+  assert.equal(w2.value.structured.value.pattern, '\\d+')
+})
+
+test('P3-2: dispatchAgy and createAgySubagentProvider honor startup abort signal without killing running processes', async t => {
+  // 1. Pre-aborted signal: zero reserve, zero clientFactory, zero handle.
+  {
+    const { store, clients, provider, agent } = setup(t)
+    const controller = new AbortController()
+    controller.abort()
+    const res = await provider.dispatchAgy({
+      agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'x', signal: controller.signal,
+    })
+    assert.equal(res.isError, true)
+    assert.equal(res.error.info.code, 'AGY_CANCELED')
+    assert.equal(store.records.size, 0)
+    assert.equal(clients.length, 0)
+    assert.equal(provider.listActiveHandles().length, 0)
+  }
+
+  // 2. Abort during startup (hanging start()): returns AGY_CANCELED, marks canceled, disposes client, no handle leak.
+  {
+    const ws = mkdtempSync(join(tmpdir(), 'dsh-agy-p32-'))
+    t.after(() => rmSync(ws, { recursive: true, force: true }))
+    const store = createFakeStore()
+    const clients = []
+    const provider = createAgyProvider({
+      getStore: () => store,
+      agyBin: 'agy-test',
+      clientFactory: () => {
+        const client = createFakeClient({ cancelSettles: false })
+        client.start = async () => {
+          client.calls.start++
+          return new Promise(() => {})
+        }
+        clients.push(client)
+        return client
+      },
+      permissionPolicyFor: ({ role }) => () => ({ action: 'allow', reason: String(role) }),
+      makeToolError,
+      makeJsonToolResult,
+      resolveWorkspaceCwd: () => ({ ok: true, cwd: ws }),
+      roleModelOf: roleCfg => roleCfg?.model || 'default-agy-model',
+      reviewRoles: new Set(['review', 'designReview', 'standaloneReview']),
+      overflowDir: join(ws, 'overflow'),
+    })
+    const agent = { session: { id: 'parent-1', header: { cwd: ws } } }
+    const controller = new AbortController()
+    const pending = provider.dispatchAgy({
+      agent, role: 'dev', mode: 'dev', roleCfg: { totalTimeoutSec: 60 }, args: {}, promptText: 'x', signal: controller.signal,
+    })
+    await nextTick()
+    assert.equal(clients.length, 1)
+    assert.equal(provider.listActiveHandles().length, 1)
+    controller.abort()
+    const res = await pending
+    assert.equal(res.isError, true)
+    assert.equal(res.error.info.code, 'AGY_CANCELED')
+    assert.equal(store.records.get(res.runId).status, 'canceled')
+    assert.equal(provider.listActiveHandles().length, 0)
+    assert.equal(clients[0].calls.cancel, 1)
+    assert.equal(clients[0].calls.dispose, 1)
+  }
+
+  // 3. Abort AFTER startup succeeds: must NOT cancel or kill the background run.
+  {
+    const { store, clients, provider, agent } = setup(t)
+    const controller = new AbortController()
+    const res = await provider.dispatchAgy({
+      agent, role: 'dev', mode: 'dev', roleCfg: { totalTimeoutSec: 60 }, args: {}, promptText: 'run', signal: controller.signal,
+    })
+    assert.equal(res.isError, false)
+    assert.equal(provider.listActiveHandles().length, 1)
+    controller.abort()
+    assert.equal(clients[0].calls.cancel, 0)
+    assert.equal(store.records.get(res.value.runId).status, 'running')
+    await nextTick()
+    clients[0].finish('done')
+    const waited = await provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId: res.value.runId, timeoutSec: 5 } })
+    assert.equal(waited.value.status, 'completed')
+  }
+
+  // 4. createAgySubagentProvider forwards signal to dispatchAgy.
+  {
+    const { createAgySubagentProvider } = await import('../plugin/lib/agy/subagent-provider.js')
+    const store = createFakeStore()
+    let spawned = 0
+    const clients = []
+    const ws = mkdtempSync(join(tmpdir(), 'dsh-agy-p32-facade-'))
+    t.after(() => rmSync(ws, { recursive: true, force: true }))
+    const facade = createAgySubagentProvider({
+      getStore: () => store,
+      now: Date.now,
+      agyBin: 'agy-test',
+      clientFactory: () => {
+        spawned++
+        const client = createFakeClient()
+        clients.push(client)
+        return client
+      },
+      roleConfigFor: () => ({ provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 60 }),
+    })
+    const agent = { session: { id: 'parent-1', header: { cwd: ws } } }
+    const preAborted = new AbortController()
+    preAborted.abort()
+    const canceled = await facade.dispatch(
+      agent, 'review', { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 60 }, { prompt: 'review this' }, preAborted.signal,
+    )
+    assert.equal(canceled.isError, true)
+    assert.equal(canceled.error.info.code, 'AGY_CANCELED')
+    assert.equal(store.records.size, 0)
+    assert.equal(spawned, 0)
+
+    const live = new AbortController()
+    const ok = await facade.dispatch(
+      agent, 'review', { provider: 'agy', model: 'gemini-helium-high', totalTimeoutSec: 60 }, { prompt: 'review this' }, live.signal,
+    )
+    assert.equal(ok.isError, false)
+    live.abort()
+    assert.equal(clients[0].calls.cancel, 0)
+    await nextTick()
+    clients[0].finish('ok')
+    const waited = await facade.wait(agent, { runId: ok.value.runId, timeoutSec: 5 })
+    assert.equal(waited.value.status, 'completed')
+  }
 })

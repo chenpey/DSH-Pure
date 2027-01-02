@@ -1,5 +1,5 @@
 /**
- * Business permission policy for agy ACP tool calls.
+ * Business permission policy for agy ACP tool calls (`plugin/lib/agy/permission.js`).
  *
  * This module is the ONLY agy-side consumer of workspace/writeSet rules; the
  * ACP client and run facade stay business-free and receive this policy by
@@ -10,13 +10,68 @@
  * existing `tests/agy-permission.test.mjs` import surface stays valid.
  */
 import { relative, resolve, sep } from 'node:path'
-import { isStrictlyInside, resolveRealWithTail } from './shared.js'
-import { isPathInWriteSet, resolveWriteSetTargets } from './delegation-boundary.js'
-import { isReadOnlyShellCommand } from '../guard/readonly-shell.js'
+import { isRecord, isStrictlyInside, resolveRealWithTail } from '../shared.js'
+import { isPathInWriteSet, resolveWriteSetTargets } from '../delegation-boundary.js'
+import { isReadOnlyShellCommand } from '../../guard/readonly-shell.js'
+import { isSensitivePath } from '../../guard/path-guard.js'
+import { loadRulePack } from '../../guard/rules.js'
+import { checkWritePayload } from '../../guard/write-guard.js'
 
 export { isReadOnlyShellCommand }
 
 const WRITE_KINDS = new Set(['edit', 'delete', 'move'])
+const WHOLE_FILE_KEYS = ['Content', 'content']
+const INCREMENTAL_TEXT_KEYS = ['Replacement', 'ReplacementContent', 'NewText', 'newText', 'new_string', 'Text']
+const EDITS_ARRAY_KEYS = ['Edits', 'edits']
+
+let cachedRulePack = null
+
+function getRulePack() {
+  if (cachedRulePack === null) {
+    // Only cache successful loads so transient/tamper errors stay fail-closed on retry.
+    cachedRulePack = loadRulePack()
+  }
+  return cachedRulePack
+}
+
+function extractWriteGuardExec(toolCall, targetReal, cwdReal) {
+  let wholeContent = null
+  const edits = []
+  for (const bag of [toolCall?.rawInput, toolCall?.args]) {
+    if (!isRecord(bag)) continue
+    for (const key of WHOLE_FILE_KEYS) {
+      if (typeof bag[key] !== 'string') continue
+      if (wholeContent === null) wholeContent = bag[key]
+      else edits.push({ content: bag[key] })
+    }
+    for (const key of INCREMENTAL_TEXT_KEYS) {
+      if (typeof bag[key] === 'string') edits.push({ new_string: bag[key] })
+    }
+    for (const editsKey of EDITS_ARRAY_KEYS) {
+      if (!Array.isArray(bag[editsKey])) continue
+      for (const item of bag[editsKey]) {
+        if (!isRecord(item)) continue
+        for (const key of WHOLE_FILE_KEYS) {
+          if (typeof item[key] === 'string') edits.push({ content: item[key] })
+        }
+        for (const key of INCREMENTAL_TEXT_KEYS) {
+          if (typeof item[key] === 'string') edits.push({ new_string: item[key] })
+        }
+        if (Array.isArray(item.lines)) edits.push({ lines: item.lines })
+      }
+    }
+  }
+  if (wholeContent === null && edits.length === 0) return null
+  return {
+    name: wholeContent !== null ? 'write' : 'edit',
+    arguments: {
+      file_path: targetReal,
+      ...(wholeContent !== null ? { content: wholeContent } : {}),
+      ...(edits.length > 0 ? { edits } : {}),
+    },
+    agent: { session: { header: { cwd: cwdReal } } },
+  }
+}
 
 function allow(reason) {
   return { action: 'allow', reason }
@@ -146,7 +201,21 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
       if (rawPath === null) {
         return deny(`${kind} 缺少目标路径，拒绝${kind === 'read' ? '读取' : '搜索'}`, 'path_missing')
       }
-      if (insideCwd(rawPath, { allowSame: true }).ok) return allow('工作区内读取/搜索放行')
+      const resolved = insideCwd(rawPath, { allowSame: true })
+      if (resolved.ok) {
+        let sensitive = false
+        try {
+          const pack = getRulePack()
+          sensitive = isSensitivePath(rawPath, cwdReal, pack, { allowSafeCredentialPaths: true })
+            || isSensitivePath(resolved.targetReal, cwdReal, pack, { allowSafeCredentialPaths: true })
+        } catch {
+          return deny(`敏感路径守卫不可用，fail-closed 拒绝读取/搜索：${rawPath}`, 'sensitive_path')
+        }
+        if (sensitive) {
+          return deny(`禁止读取/搜索敏感路径：${rawPath}`, 'sensitive_path')
+        }
+        return allow('工作区内读取/搜索放行')
+      }
       if (insideExtraReadRoots(rawPath)) return allow('内置技能只读目录读取/搜索放行')
       return deny(`禁止读取/搜索工作区外路径：${rawPath}`, 'path_outside_workspace')
     }
@@ -157,12 +226,36 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
       if (rawPath === null) return deny(`${kind} 缺少目标路径，拒绝写入`, 'path_missing')
       const resolved = insideCwd(rawPath)
       if (!resolved.ok) return deny(`禁止写入工作区外路径：${rawPath}`, 'write_outside_workspace')
+      let pack
+      let sensitive = false
+      try {
+        pack = getRulePack()
+        sensitive = isSensitivePath(rawPath, cwdReal, pack, { allowSafeCredentialPaths: false })
+          || isSensitivePath(resolved.targetReal, cwdReal, pack, { allowSafeCredentialPaths: false })
+      } catch {
+        return deny(`敏感路径守卫不可用，fail-closed 拒绝写入：${rawPath}`, 'sensitive_path')
+      }
+      if (sensitive) {
+        return deny(`禁止写入敏感路径：${rawPath}`, 'sensitive_path')
+      }
       if (hasWriteSet && !isPathInWriteSet(allowedReals, resolved.targetReal)) {
         const relPosix = relative(cwdReal, resolved.targetReal).split(sep).join('/')
         return deny(
           `目标路径不在授权 writeSet 白名单内：${relPosix}（允许写入路径，目录条目覆盖其下全部文件：${writeSet.join(', ')}）`,
           'write_outside_writeset',
         )
+      }
+      const guardExec = extractWriteGuardExec(toolCall, resolved.targetReal, cwdReal)
+      if (guardExec !== null) {
+        let rejection
+        try {
+          rejection = checkWritePayload(guardExec, pack)
+        } catch {
+          return deny('写入载荷守卫不可用，fail-closed 拒绝写入', 'write_guard_rejected')
+        }
+        if (typeof rejection === 'string' && rejection !== '') {
+          return deny(rejection, 'write_guard_rejected')
+        }
       }
       return allow('工作区内写操作符合权限与白名单约束')
     }

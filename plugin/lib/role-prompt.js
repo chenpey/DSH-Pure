@@ -36,7 +36,7 @@ const SECTION_MARKER_RE = /^<!-- agy:section:([a-z0-9-]+) -->$/u
 // The prompt must not claim "never run commands", otherwise the model gives up
 // on searching before the host permission policy ever gets a chance to allow
 // the read-only command. The hard boundary lives in `guard/readonly-shell.js`
-// (strict allowlist) + `agy-permission.js` (policy), not in the prompt — say so
+// (strict allowlist) + `agy/permission.js` (policy), not in the prompt — say so
 // plainly rather than leaving the model to guess.
 const READONLY_ACCESS_RULE = '- Access is strictly read-only: never create, edit, or delete files and never trigger a state-changing command. Read-only code search is expected: if you have a shell tool, you may run one provably read-only inspection command (`rg`, `rg --files`, `grep`, `cat`, `ls`, `head`, `tail`, `wc`, `git diff`/`log`/`show`/`status`/`grep`/`blame`/`ls-files`) or a read-only chain of at most 6 segments joined by `&&`, `;`, or `|`, all inside the workspace. Prefer `rg --files` to list files — `find` is NOT allowed. Any search pattern containing a space, `|`, `*`, `?`, `[`, `]`, or a regex backslash must be quoted (e.g. `rg -n "a|b" plugin`); avoid `\\"` inside double quotes (use single quotes instead). Only exact trailing `2>/dev/null` is tolerated; `2>&1`, other `>`/`<` redirections, unquoted `(`, `)`, `{`, `}`, `~`, `||`, background `&`, plus `$` and backticks outside single quotes, are always refused. The host permission policy allows only that narrow lane and denies everything else — and a single denied shell permission ends the current turn immediately, so when in doubt use the built-in read/search tools instead. Do not use browser/URL, download, MCP, or orchestration/subagent tools. If a needed non-shell tool is unavailable, record that gap in your output and proceed with readable evidence. The `read` and `search` tools accept only targets inside the workspace root (cwd), plus the host-whitelisted read-only skills directory and, when this brief ships an automated review diff patch, that patch file; any path outside the workspace (e.g. `/tmp` or other `$TMPDIR` locations) is denied by the host permission policy, and as with shell a single denied call ends the current turn immediately with no retry, so never probe outside the workspace or retry a denied target. When you need out-of-workspace material, record that gap in your output and proceed with readable evidence.'
   + ' Frequently refused forms (one denied command ends the turn immediately, so avoid them): `sed`/`sed -n`, `awk`, `node`, `python`/`python3`, `find`, `rg -a`, `--count-matches`, `git --text`, `git --no-index`, `git log -1` (use `git log -n 1`), `||`, `echo $?`, `$`, unquoted globs, and quoted values starting with `-`. Instead read a slice with the `read_file` tool (offset/limit) rather than `sed -n`, count bytes with one standalone `wc -c <file>`, and never trigger a sandbox failure that forces a refused `BypassSandbox` retry.'
@@ -46,7 +46,7 @@ const READONLY_ACCESS_RULE = '- Access is strictly read-only: never create, edit
 // permission layer cannot block them (probe-verified 2026-01-01). Read-only roles
 // ban them inside READONLY_ACCESS_RULE; `dev` is the only writing role and gets
 // this prompt-level ban, paired with the settlement warning on
-// `toolKindCounts.other > 0` in `agy-provider.js`.
+// `toolKindCounts.other > 0` in `agy/provider.js`.
 const AGY_DEV_SAFETY_RULE = '## 主机安全规则（agy dev）\n'
   + '- 严禁调用编排/调度/子代理/提问类工具（invoke_subagent、swarm、run_workflow、schedule、manage_task、update_steps、define_subagent、manage_subagents、ask_question）：它们不走 session/request_permission 权限通道、主机无法拦截，调用会计入结算 `toolKindCounts.other` 并触发告警；请只用内置读写工具、经审核的 shell 命令与公开只读 search_web。\n\n'
 
@@ -437,8 +437,15 @@ export function validateAgyStructuredShape(role, value) {
     if (typeof value.verdict !== 'string') missing.push('verdict')
     if (!Array.isArray(value.findings)) missing.push('findings')
   } else if (role === 'design') {
+    if (typeof value.title !== 'string' || value.title.trim() === '') missing.push('title')
     if (typeof value.summary !== 'string' || value.summary.trim() === '') missing.push('summary')
     if (typeof value.recommendation !== 'string' || value.recommendation.trim() === '') missing.push('recommendation')
+    if (!Array.isArray(value.non_goals)) missing.push('non_goals')
+    if (typeof value.validation_boundary !== 'string' || value.validation_boundary.trim() === '') missing.push('validation_boundary')
+    if (!Array.isArray(value.change_manifest)) missing.push('change_manifest')
+    if (typeof value.design !== 'string' || value.design.trim() === '') missing.push('design')
+    if (!isPlainObject(value.test_plan) || !Array.isArray(value.test_plan.e2e_cases)) missing.push('test_plan.e2e_cases')
+    if (!Array.isArray(value.open_questions)) missing.push('open_questions')
   }
   return { ok: missing.length === 0, missing }
 }

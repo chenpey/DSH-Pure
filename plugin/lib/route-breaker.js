@@ -31,6 +31,7 @@ export const DEFAULT_BREAKER_OPTIONS = Object.freeze({
   authCooldownMs: 30 * 60_000,
   rateLimitCooldownMs: 60_000,
   transientThreshold: 3,
+  transientWindowMs: 15 * 60_000,
   transientProbeIntervalMs: 5 * 60_000,
   minRetryAfterMs: 1_000,
   maxRetryAfterMs: 300_000,
@@ -40,11 +41,14 @@ const AUTH_RE = /model_not_authorized/iu
 // Same rule as `isFailoverError` so a failure that can fail over is tiered consistently.
 const RATE_LIMIT_RE = QUOTA_RATE_LIMIT_RE
 const RETRY_AFTER_TEXT_RE = /retry[-_ ]after\s*[:=]\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds?)?/iu
+const NUMERIC_RETRY_AFTER_RE = /^\d+(?:\.\d+)?$/u
+const RETRY_AFTER_HTTP_DATE_RE = /\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun),\s+\d{2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT\b/u
 
 /** Extract a clamped Retry-After duration in ms from an error/result envelope, or null. */
 export function parseRetryAfterMs(resultOrError, {
   minRetryAfterMs = DEFAULT_BREAKER_OPTIONS.minRetryAfterMs,
   maxRetryAfterMs = DEFAULT_BREAKER_OPTIONS.maxRetryAfterMs,
+  nowMs = Date.now(),
 } = {}) {
   const clamp = ms => Math.min(maxRetryAfterMs, Math.max(minRetryAfterMs, Math.round(ms)))
   if (resultOrError && typeof resultOrError === 'object') {
@@ -62,18 +66,39 @@ export function parseRetryAfterMs(resultOrError, {
         ? headers.get('retry-after')
         : (headers['retry-after'] ?? headers['Retry-After'])
       if (raw !== undefined && raw !== null) {
-        const numeric = Number(raw)
-        if (Number.isFinite(numeric) && numeric > 0) return clamp(numeric * 1000)
+        if (typeof raw === 'number') {
+          return Number.isFinite(raw) && raw > 0 ? clamp(raw * 1000) : null
+        }
+        if (typeof raw === 'string') {
+          const trimmed = raw.trim()
+          if (trimmed === '') return null
+          if (NUMERIC_RETRY_AFTER_RE.test(trimmed)) {
+            const numeric = Number(trimmed)
+            return Number.isFinite(numeric) && numeric > 0 ? clamp(numeric * 1000) : null
+          }
+          const parsedDate = Date.parse(trimmed)
+          if (!Number.isFinite(parsedDate)) return null
+          const delta = parsedDate - nowMs
+          return delta > 0 ? clamp(delta) : null
+        }
+        return null
       }
     }
   }
   const text = extractText(resultOrError)
   const match = RETRY_AFTER_TEXT_RE.exec(text)
-  if (!match) return null
-  const amount = Number(match[1])
-  if (!Number.isFinite(amount) || amount <= 0) return null
-  const unit = (match[2] ?? 's').toLowerCase()
-  return clamp(unit === 'ms' ? amount : amount * 1000)
+  if (match) {
+    const amount = Number(match[1])
+    if (!Number.isFinite(amount) || amount <= 0) return null
+    const unit = (match[2] ?? 's').toLowerCase()
+    return clamp(unit === 'ms' ? amount : amount * 1000)
+  }
+  const dateMatch = RETRY_AFTER_HTTP_DATE_RE.exec(text)
+  if (!dateMatch) return null
+  const parsedDate = Date.parse(dateMatch[0])
+  if (!Number.isFinite(parsedDate)) return null
+  const delta = parsedDate - nowMs
+  return delta > 0 ? clamp(delta) : null
 }
 
 function extractText(resultOrError) {
@@ -152,17 +177,27 @@ export function createRouteBreaker(options = {}) {
   const recordFailure = (binding, resultOrError, nowMs = now()) => {
     const key = keyOf(binding)
     if (!key) return null
-    const tier = classifyFailoverTier(resultOrError, cfg)
+    const tier = classifyFailoverTier(resultOrError, { ...cfg, nowMs })
     const prev = states.get(key)
-    const consecutiveFails = (prev?.consecutiveFails ?? 0) + 1
+    const prevTransientFails = prev?.transientFails ?? 0
+    const prevLastTransientAt = prev?.lastTransientFailureAt ?? null
     const wasEjected = prev?.ejected === true
     const windowElapsed = wasEjected && nowMs >= (prev.nextProbeAt ?? 0)
+    let transientFails = prevTransientFails
+    let lastTransientFailureAt = prevLastTransientAt
+    if (tier.kind === 'transient') {
+      transientFails = (!wasEjected && prevLastTransientAt !== null && (nowMs - prevLastTransientAt) > cfg.transientWindowMs)
+        ? 1
+        : prevTransientFails + 1
+      lastTransientFailureAt = nowMs
+    }
+    const consecutiveFails = transientFails
     let cooldownMs = 0
     if (tier.kind === 'auth') {
       cooldownMs = cfg.authCooldownMs
     } else if (tier.kind === 'rate_limit') {
       cooldownMs = tier.retryAfterMs ?? cfg.rateLimitCooldownMs
-    } else if (consecutiveFails >= cfg.transientThreshold) {
+    } else if (transientFails >= cfg.transientThreshold) {
       // An in-window failure from an already-dispatched run keeps the base
       // cooldown at 0 so it never pushes `cooldownUntil` past the scheduled
       // probe (which would delay the actual probe via `isBlocked`/`probeDue`);
@@ -172,7 +207,7 @@ export function createRouteBreaker(options = {}) {
         ? Math.max(transientBase, tier.retryAfterMs)
         : transientBase
     }
-    const opening = tier.kind === 'transient' && consecutiveFails >= cfg.transientThreshold
+    const opening = tier.kind === 'transient' && transientFails >= cfg.transientThreshold
     const ejected = wasEjected || opening
     // A failure from an already-dispatched run inside the ejection window must
     // not push the scheduled probe out; a failure at/after the probe window
@@ -183,6 +218,8 @@ export function createRouteBreaker(options = {}) {
     const prevUntil = prev?.cooldownUntil ?? 0
     const next = {
       consecutiveFails,
+      transientFails,
+      lastTransientFailureAt,
       kind: tier.kind,
       lastFailureAt: nowMs,
       // `cooldownUntil === 0` means the binding is only counting (not open).

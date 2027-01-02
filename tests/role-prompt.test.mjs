@@ -304,9 +304,42 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
   assert.deepEqual(validateAgyStructuredShape('review', []), { ok: false, missing: ['<root>'] })
   assert.deepEqual(validateAgyStructuredShape('design', { summary: '', recommendation: 1 }), {
     ok: false,
-    missing: ['summary', 'recommendation'],
+    missing: [
+      'title',
+      'summary',
+      'recommendation',
+      'non_goals',
+      'validation_boundary',
+      'change_manifest',
+      'design',
+      'test_plan.e2e_cases',
+      'open_questions',
+    ],
   })
-  const design = { summary: 's', recommendation: 'r', extra: 1 }
+  assert.deepEqual(validateAgyStructuredShape('design', { summary: 's', recommendation: 'r', extra: 1 }), {
+    ok: false,
+    missing: [
+      'title',
+      'non_goals',
+      'validation_boundary',
+      'change_manifest',
+      'design',
+      'test_plan.e2e_cases',
+      'open_questions',
+    ],
+  })
+  const design = {
+    title: 't',
+    summary: 's',
+    recommendation: 'r',
+    non_goals: [],
+    validation_boundary: 'vb',
+    change_manifest: [],
+    design: 'd',
+    test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+    open_questions: [],
+    extra: 1,
+  }
   assert.deepEqual(validateAgyStructuredShape('design', design), { ok: true, missing: [] })
   assert.deepEqual(validateAgyStructuredShape('review', { verdict: 'approve' }), { ok: false, missing: ['findings'] })
   assert.deepEqual(validateAgyStructuredShape('standaloneReview', { verdict: 'approve', findings: [] }), { ok: true, missing: [] })

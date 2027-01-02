@@ -7,7 +7,7 @@
  * into any Session log.
  *
  * It also serves the session sidebar's agy run card (`agy/list`, `agy/cancel`):
- * preset-isolated agy runs are read through the shared `lib/agy-feeds.js`
+ * preset-isolated agy runs are read through the shared `lib/agy/index.js`
  * registry instead of a root-realm `easydevStateStore` (which never exists here).
  *
  * `update/check` reports whether a newer EasyDev exists on GitHub and whether
@@ -27,7 +27,7 @@
  * Only owner Peers may read or save configuration. All inputs are validated
  * here and again by `easydevConfig` before reaching storage.
  */
-import { listAgyFeeds } from './lib/agy-feeds.js'
+import { listAgyFeeds } from './lib/agy/index.js'
 import { listTodoFeeds } from './lib/todo-feeds.js'
 import { annotatePendingDecisions } from './lib/todo-manager.js'
 import { createModelCatalog } from './lib/model-catalog.js'
@@ -55,7 +55,7 @@ const SETTINGS_RESPONSE_MAX_BYTES = 512 * 1024
 // agy run ids (`sessionId` / `runId`) share one bound on the RPC boundary.
 const AGY_ID_MAX_CHARS = 200
 // Keeps the sidebar's history list at the same size as `AGY_UI_HISTORY_LIMIT`
-// in `agy-provider.js` even when several feeds are merged.
+// in `agy/provider.js` even when several feeds are merged.
 const AGY_HISTORY_LIMIT = 20
 
 function failure(code, message) {

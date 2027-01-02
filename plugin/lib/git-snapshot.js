@@ -882,8 +882,7 @@ export async function executeGitRead(cwd, args = {}, options = {}) {
 
   const gitArgs = []
   if (op === 'status') {
-    gitArgs.push('--no-optional-locks', 'status', '--short', '--branch')
-    if (relPath && relPath !== '.') gitArgs.push('--', relPath)
+    gitArgs.push('--no-optional-locks', 'status', '--short', '--branch', '--', relPath ?? '.', ...SENSITIVE_DIFF_EXCLUDES)
   } else if (op === 'diff') {
     gitArgs.push('diff', '--no-ext-diff', '--no-textconv')
     if (args?.staged === true) gitArgs.push('--cached')

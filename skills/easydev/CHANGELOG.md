@@ -2,6 +2,19 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.53.0 更新说明（2027-01-02）
+
+按中版本升级：`@local/easydev` 0.52.2→0.53.0。落地 `OPTIMIZATION-PLAN.md` Stage 1–4：修复 P1/P2/P3 确定性缺陷并新增工程硬约束（E1–E6）；将 `agy` 模块从 `plugin/lib/agy-*.js` 5 个散落文件收拢为 `plugin/lib/agy/` 门面目录并抽离 `models.js`；补齐 DSH 结算信号/混合 `wait_agent` 竞速、瞬态熔断隔离与 `Retry-After` HTTP-date 解析；同步校准 `SpecDesign.md` 旧路径引用。行为与模块路径变更需重启 DSH 后生效；不改配置/存储 schema、RPC 载荷、内置规则、`client/` 前端产物与依赖，不新增依赖。Stage 4.5（只读角色 `rate_limit` 静默回退）按计划列为 non-goal，未实施。
+
+- **Stage 1（确定性缺陷止血与工程硬约束）**：修复 `todo-turn-gate.js` 写集越界提示 `items:`→`updates:` 参数名漂移（P1-1/E4，并加契约闭环回归）；`agy/permission.js` 对 `read`/`search`/写类工具强制 `isSensitivePath`，并在 `rawInput` 含写入正文时接入 `checkWritePayload` 阻断明文密钥与 `[REDACTED:<Rule>]` 回写（P1-2/E1）；`readonly-shell.js` 对全部 `git` 命令无条件校验 `isGitDirContained`（含裸 `git`，P2-1/E6）；`git-snapshot.js` 的 `status` 无条件追加 `SENSITIVE_DIFF_EXCLUDES`（P2-4/E6）；`role-prompt.js` `validateAgyStructuredShape('design')` 补齐 `title`/`non_goals`/`validation_boundary`/`change_manifest`/`design`/`test_plan.e2e_cases`/`open_questions` 有序校验（P2-5/E2）；`dsh-subagent-provider.js` `turnEffortByChild` 全路径释放并接入 `dispose`（P2-3）。
+- **Stage 2（DSH 混合等待与熔断隔离）**：`dsh-subagent-provider.js` 新增结算信号 `pendingDshSettlements`/`dshSettleWaiters`/`dshDeliveryCredits`、`waitDshSettlementSignal`/`consumeDshSettlement`/`recordDshSettlementDelivery`/`dispose`；`unified-control.js` `wait_agent` 混合竞速决策表（纯 DSH 消费/记 credits、预检、混合 `Promise.race`、每轮最多 0/1 次 `next()`、abort 清理，消除悬空 DSH `next()` 与事件吞噬，P1-3）；`route-breaker.js` 瞬态失败独立计数 `transientFails` + 15 分钟滑动窗口（P2-2）；`parseRetryAfterMs` 支持 `nowMs` 与 RFC 9110 HTTP-date（P3-3）。
+- **Stage 3（agy 收拢、models 抽离与硬拦截）**：`plugin/lib/agy/` 新增 `acp-client.js`/`provider.js`/`permission.js`/`subagent-provider.js`/`feeds.js`/`models.js`/`index.js` 单一门面（精确 10 导出），删除 5 个旧 `plugin/lib/agy-*.js` 并同步迁移全部引用与测试；抽离 agy 模型目录解析/缓存至 `models.js`（`model-catalog.js` 精简并保留原始 internals 透传与缓存错误绑定）；`acp-client.js` 实时 `session/update(tool_call)` 检测 `FORBIDDEN_OTHER_TOOL_NAMES` 并立即 SIGKILL 子进程、落 `AGY_FORBIDDEN_TOOL` 非重试错误码（E3，保留 `update_steps` 与历史 `session/load` 回放）；`provider.js`/`models.js` 切断反向导入改注入 `repairIsolatedBackslashesInJson`，静态 import 白名单扩至两文件（E5）；跨 realm feeds 单例统一从 `plugin/lib/agy/index.js` 导入。`SpecDesign.md` 校准 7 处旧 agy 路径（行 67/99/165/195/203/276/290），保留用户预存 2 行 Enforced over Told 原则；`plugin/lib/todo-feeds.js` 注释旧路径修正为 `plugin/lib/agy/feeds.js`。
+- **Stage 4（P3 打磨）**：`command-guard.js` 新增 `extractShellInlineCommand` 保守提取 `sh/bash/zsh/... -c` 内层命令（跳过 `--`、shell 值旗标与重定向），封堵引号内内联绕过（P3-1）；`agy/provider.js` 将 `signal` 透传至启动前/启动期并支持取消（P3-2）；`shared.js` `resolveRealWithTail` 优先 `realpathSync.native` 归一化大小写（P3-4）。P3-3 已于 Stage 2 落地并带回归。
+- **测试**：更新/新增 `tests/agy-acp-client.test.mjs`、`tests/agy-permission.test.mjs`、`tests/agy-provider.test.mjs`、`tests/guard.test.mjs`、`tests/model-router.test.mjs`、`tests/optimization-phase012.test.mjs`、`tests/role-delegation.test.mjs`、`tests/role-prompt.test.mjs` 等回归用例（含 E1–E6、混合 wait 信号/credits、瞬态窗口、HTTP-date、禁用工具硬阻断、`-c` 内联与 native realpath）。
+- **版本同步**：`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号 0.52.2→0.53.0。
+- **验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`npm test` 退出码 0、**746/746**；`npm run check:client` 退出码 0（`client/bundle.js matches client/index.tsx`）；`node scripts/compose-rules.mjs --check` 退出码 0；`git diff --check` 退出码 0；版本号三处一致性核对通过。
+- **未验证项与残余风险**：`npm run test:py` 与浏览器回归按 CI 在远端执行（本机未跑）；`design.md` 过程稿 22.7 KB 超 16 KB 软上限（4 阶段合并冻结契约的固有体量，设计审接受）；同会话并发两个 `wait_agent` 属规格外场景（不丢事件、不做并发仲裁）；DSH 冷恢复结算轮 `requestedReasoningEffort`/`effectiveReasoningEffort` 记 `null`（有界内存取舍）；Stage 4.5 未实施；本机安装副本需 `easydev-sync` 或更新插件并重启 DSH 生效。
+
 ## 0.52.2 更新说明（2027-01-01）
 
 按小版本（修订）升级：`@local/easydev` 0.52.1→0.52.2。纯文档对齐与小版本发布：补齐 `0.52.0` 落地的四项确定性护栏（G-Web / G-Agy / G-Git / G-Turn）在 `SpecDesign.md` 与 `README.md` 中的缺失规格说明，修正 `skills/easydev/references/agy.md` 过期章节引用并同步版本号；不改任何运行时代码、配置/存储 schema、RPC 契约、内置规则与前端产物，不新增依赖。

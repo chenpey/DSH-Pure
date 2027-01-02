@@ -2,9 +2,11 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.52.2`
+- **版本**：`v0.53.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
+
+> **核心工程原则（Enforced over Told）**：**能够走工程约束的，绝不走提示词约束。** 凡是可以在运行时代码、工具白名单、Schema 校验、权限拦截、状态机门禁或静态单测中确定性强制执行的不变量，必须下沉为硬性工程约束（Enforced），不得依赖提示词约定（Told）兜底；提示词仅用于承载无法机械判定的语义判断、流程偏好与减少无效试错的辅助说明。所有后续需求、重构与评审均须遵守此原则。
 
 ---
 
@@ -62,7 +64,7 @@ flowchart LR
     PreAlloc --> StartAct["2. startActivation (delivery=parent) 立即返回"]
     StartAct --> Created["3. agent/created 校验 subagent/descriptor 并施加 tools.restrict"]
 
-    RoleDel -->|"provider === agy"| AgyProvider["agy-provider: 内存句柄 + agy acp (ACP v1) + 权限策略 -> 统一控制面"]
+    RoleDel -->|"provider === agy"| AgyProvider["agy/provider: 内存句柄 + agy acp (ACP v1) + 权限策略 -> 统一控制面"]
 
     Storage[("DSH storage/storage-domain")] <--> PreAlloc
     Storage <--> Created
@@ -94,7 +96,7 @@ EasyDev/
 │   ├── guard.js & guard/           # 纯 JS 护栏（rules / path-guard / command-guard / write-guard / readonly-shell / result-guard / waiver）
 │   ├── ctx-service.js              # 可选服务访问器（ctx.get）
 │   ├── lib/prompts/                # agy 路径业务提示词模板与 JSON Schema（design / review / common）
-│   ├── lib/                        # shared / session-classifier / model-catalog / model-router / route-breaker / compaction-policy / compaction-sync / compaction-bootstrap / compaction-telemetry / delegation-boundary / role-prompt / design-output / git-snapshot / unified-control / dsh-subagent-provider / agy-subagent-provider / agy-provider / agy-acp-client / agy-permission / agy-feeds / todo-feeds / todo-manager / todo-turn-gate / audit-log / update-check / update-run / rules-sync-core / rules-compose
+│   ├── lib/                        # shared / session-classifier / model-catalog / model-router / route-breaker / compaction-policy / compaction-sync / compaction-bootstrap / compaction-telemetry / delegation-boundary / role-prompt / design-output / git-snapshot / unified-control / dsh-subagent-provider / agy/{subagent-provider,provider,acp-client,permission,feeds,models,index} / todo-feeds / todo-manager / todo-turn-gate / audit-log / update-check / update-run / rules-sync-core / rules-compose
 │   └── preset-locale/easydev/      # 预设中英文文案
 ├── client/                         # Web 客户端原生 React 组件（esbuild 编译生成 client/bundle.js）
 │   ├── index.tsx                   # 注册 plugins.bundle.config 配置卡、输入框任务 Dock 与 Agy 侧栏
@@ -160,7 +162,7 @@ EasyDev/
 
 - **共享并发槽位**：父会话所有委派角色（活跃 DSH 子代理、活跃 `agy` 内存句柄、派发中占位与 `send_message` 冷恢复占位）共享 `workflow.maxActiveShards`（整数 `1..20`，默认 `6`）硬上限；缺 `parentSessionId` 报 `MISSING_PARENT_SESSION`，超限报 `CONCURRENCY_LIMIT_REACHED`，结算或取消即释放槽位。
 - **并行写集互斥（`findWriteSetConflicts`）**：同会话在途或派发中的 `dev` 分片按规范化写集判重，相同或互为祖先/后代目录即报 `WRITESET_CONFLICT`；未声明 `writeSet` 的 `dev` 分片视为占用整个会话工作区，仅支持串行执行（独立 git worktree 互不冲突）。
-- **子树语义写集拦截**：`writeSet` 支持 1..64 条工作区内相对文件或目录路径，由 `plugin/lib/delegation-boundary.js` 的 `resolveWriteSetTargets` 与 `isPathInWriteSet` 统一编译与判定：精确命中直接放行，严格后代仅在条目为已存在目录或尚未创建（`ENOENT`）时放行，已存在普通文件/软链不扩展为目录前缀。DSH 在 `onAgentCreated` 中对所有非 `aborted` 的 `dev` 子代理注册 `attachDevPreExecuteGuard`（覆盖首轮与冷恢复，即使未声明 `writeSet` 或关闭 `enableChecker` 仍生效）：钉死 `baseCwdReal` 并对 `write`/`edit` 施加写集硬拦截，同时对 `bash` 施加 G-Git 只读 `git` 拦截；`agy` 在 `agy-permission.js` 对 `edit`/`delete`/`move` 施加写集硬拦截，并对 `execute` 施加同等 G-Git 拦截。
+- **子树语义写集拦截**：`writeSet` 支持 1..64 条工作区内相对文件或目录路径，由 `plugin/lib/delegation-boundary.js` 的 `resolveWriteSetTargets` 与 `isPathInWriteSet` 统一编译与判定：精确命中直接放行，严格后代仅在条目为已存在目录或尚未创建（`ENOENT`）时放行，已存在普通文件/软链不扩展为目录前缀。DSH 在 `onAgentCreated` 中对所有非 `aborted` 的 `dev` 子代理注册 `attachDevPreExecuteGuard`（覆盖首轮与冷恢复，即使未声明 `writeSet` 或关闭 `enableChecker` 仍生效）：钉死 `baseCwdReal` 并对 `write`/`edit` 施加写集硬拦截，同时对 `bash` 施加 G-Git 只读 `git` 拦截；`agy` 在 `agy/permission.js` 对 `edit`/`delete`/`move` 施加写集硬拦截，并对 `execute` 施加同等 G-Git 拦截。
 - **G3 写集事后核对**：针对声明了 `writeSet` 的 `dev` 分片，首轮派发前与续聊前分别采集加固只读 git 基线（`repoRoot`、`HEAD`、`status --porcelain=v1 -z --untracked-files=all` 路径指纹）；结算时运行 `auditWriteSetChanges` 比对净变更（结合同会话并发兄弟 `dev` 分片的时间窗 `devShardWindows` 归因，避免并发兄弟写集误报；非 git 目录或 git 失败 fail-open）。检出越界时落盘 `writeSetViolation`（最多保留 20 条脱敏路径，敏感路径仅计 `sensitiveCount`），`agy` 终态移除 `nextRequiredStep`，DSH 在下次 `wait_agent` 投递 `[easydev_writeset]`（`dshWriteSetNotice`），并阻断关联 `todoId` 的标 `done`、`delegate_review(stage:"dev")` 与下游派发（`WRITESET_VIOLATION`）。
 
 ### 3.5 DSH 子代理结算、推理档位能力感知、路由熔断与有界恢复
@@ -190,7 +192,7 @@ EasyDev/
 
 ### 4.1 协议、进程沙箱与 `mode=default` 锁定
 
-`plugin/lib/agy-provider.js` 与 `plugin/lib/agy-acp-client.js` 通过 stdio NDJSON JSON-RPC 驱动每轮独立拉起的 `agy acp`（ACP `protocolVersion: 1`），业务策略与存储由 `plugin/lib/agy-subagent-provider.js` 注入。
+`plugin/lib/agy/provider.js` 与 `plugin/lib/agy/acp-client.js` 通过 stdio NDJSON JSON-RPC 驱动每轮独立拉起的 `agy acp`（ACP `protocolVersion: 1`），业务策略与存储由 `plugin/lib/agy/subagent-provider.js` 注入。
 
 - **进程隔离**：只读角色在 macOS 下由外层 `/usr/bin/sandbox-exec` Seatbelt 规则锁死 `cwd` 与 `$HOME` 写权限（放行 `~/.gemini`、`~/Library/Caches` 与临时目录）；非 macOS 与可写角色使用 `agy acp --sandbox --process-per-session`。环境变量按白名单透传，剥离 `API_KEY` / `TOKEN` / `SECRET` / `PASSWORD` / `CREDENTIAL` / `AUTH` 类变量。
 - **模式锁定与漂移即中止**：`session/new`（`mcpServers: []`）后立即将 `mode` 锁定为 `'default'`（`session/set_config_option`，失败回退 `session/set_mode`），并武装 `pinnedModeId = 'default'`。运行期任何 `current_mode_update` 或 `config_option_update` 偏离 `'default'` 时，立即以 `AGY_MODE_DRIFT` 触发 `failProtocol` 并 SIGKILL 子进程，同时阻断待决权限回调。
@@ -198,7 +200,7 @@ EasyDev/
 
 ### 4.2 唯一权限边界 `session/request_permission` 与只读 Shell 白名单
 
-`plugin/lib/agy-permission.js` 按 `readonly` 与 `workspace-write`（`dev`）两类能力执行 fail-closed 裁决：
+`plugin/lib/agy/permission.js` 按 `readonly` 与 `workspace-write`（`dev`）两类能力执行 fail-closed 裁决：
 
 - `think`：放行。
 - `read` / `search`：`read` 必须带目标路径且位于 `cwd`、内置技能目录 `PACKAGE_ROOT/skills/`（realpath 归一化）或宿主审查 `extraReadRoots` 内；`search` 无目标路径放行（用于搜索工具），带路径时走同一 containment 校验。
@@ -271,7 +273,7 @@ EasyDev/
 ### 6.3 会话命令、Agy 侧栏面板与前端构建
 
 - **会话命令（`plugin/commands.js`）**：注册 `easydev-config` 与 `easydev-models`，设 `recordInput: false`，采用 `schemaVersion: 1` JSON 信封（入参 ≤64 KiB、输出 ≤32 KiB）。
-- **Agy 侧栏面板（`client/AgyRunsPanel.tsx`）**：注册到 `conversation.session.panel.section`（`id: 'easydev-agy'`, `order: 55`），通过 `plugin/lib/agy-feeds.js` 跨 realm 读取在途与最近 20 条历史 `agy` 运行（摘要 ≤400 字符），可见时每 5 秒轮询。`agy/list` 经 `todo-manager.js` 的 `annotatePendingDecisions` 按与 Dock / G1 一致的口径为带 `blockedQuestions` 的历史行派生 `pendingDecisionCount` 与 `decisionResolution`（未裁决行显示「待决策 n」角标，已处理行在明细中标明裁决来源或续聊收敛轮次）；取消按钮按 `runId` 集合独立跟踪禁用态。
+- **Agy 侧栏面板（`client/AgyRunsPanel.tsx`）**：注册到 `conversation.session.panel.section`（`id: 'easydev-agy'`, `order: 55`），通过 `plugin/lib/agy/feeds.js` 跨 realm 读取在途与最近 20 条历史 `agy` 运行（摘要 ≤400 字符），可见时每 5 秒轮询。`agy/list` 经 `todo-manager.js` 的 `annotatePendingDecisions` 按与 Dock / G1 一致的口径为带 `blockedQuestions` 的历史行派生 `pendingDecisionCount` 与 `decisionResolution`（未裁决行显示「待决策 n」角标，已处理行在明细中标明裁决来源或续聊收敛轮次）；取消按钮按 `runId` 集合独立跟踪禁用态。
 - **前端构建**：`client/*.tsx` / `.ts` 由 `scripts/build-client.mjs`（esbuild）编译为单文件 `client/bundle.js`，通过 `npm run check:client` 与 `npm test` 校验同步。
 
 ---
@@ -285,7 +287,7 @@ EasyDev/
 - **路径与凭据防护（`path-guard.js`）**：凭据目录清单（`credentialDirNames` / `homeOnlyCredentialDirNames` / `credentialSubpaths`）与正则统一由 `guards/redaction-rules.json` 在 `loadRulePack()` 动态编译，覆盖 `read`/`write`/`edit`/`glob`/`grep`/`easydev_git_read` 等工具。
 - **出网输入防泄密护栏（G-Web，`guard.js`，不受 `enableChecker` 开关影响）**：在 `if (!cfg.enableChecker) return` 之前无条件挂载于 `tools/pre-execute`，覆盖 `web_search` 与 `web_fetch`。规则包不可用时 fail-closed 拒绝（审计 `ruleId: 'pack_unavailable'`）；`web_search` 扫描 `query` 中的固定前缀密钥、`/Users/...` 或 `/home/...` 本地路径及当前工作区路径段（`cwd` 至少两级且按完整路径段匹配）；`web_fetch` 对 `url` 原文及 `decodeURIComponent(url)` 扫描固定前缀密钥与完整 `cwd` 路径段；命中即拦截并记 `guard` 审计（`ruleId: 'web_input_guard'`）。
 - **写回护栏（`write-guard.js`，不可豁免）**：硬拦截向工作区文件写入 `[REDACTED:<Rule>]`（计数增长）、网关占位符（`/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与固定前缀密钥。
-- **命令防呆/防卡死护栏（`command-guard.js`）**：拦截交互命令、无超时网络命令、破坏性操作（`rm -rf` 仅放行 `/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 及 `.tmp-*`）；闭合且定界符被引用的多行 heredoc 正文在语句切分前剥离以避免提交信息误判（`findFixedSecret` 始终扫原文）；`env`/`printenv` 管道仅放行无选项单变量精确匹配；`file://` URL 还原为本地路径并配合引号/反斜杠感知的重定向扫描执行敏感路径检查；**G-Agy** 拦截通过 `bash` 直启 `agy` CLI（仅放行单参数探针 `--version`/`--help`/`-V`/`-v`/`-h`，受 `enableChecker` 控制）；**G-Git** 当传入 `gitReadOnly: true`（由 DSH `dev` 的 `attachDevPreExecuteGuard` 与 `agy dev` 的 `agy-permission.js` 共同启用）时，仅放行 15 个只读 `git` 子命令（`DEV_GIT_SUBCOMMANDS`：`diff`/`log`/`show`/`status`/`grep`/`blame`/`ls-files`/`rev-parse`/`describe`/`rev-list`/`merge-base`/`ls-tree`/`check-ignore`/`cat-file`/`shortlog`，不含 `symbolic-ref`，支持 `git -C <dir>` 并向下传播至命令替换与 `bash -c`），拒绝所有写子命令及 `diff`/`log`/`show` 的 `--output` 写盘参数。
+- **命令防呆/防卡死护栏（`command-guard.js`）**：拦截交互命令、无超时网络命令、破坏性操作（`rm -rf` 仅放行 `/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 及 `.tmp-*`）；闭合且定界符被引用的多行 heredoc 正文在语句切分前剥离以避免提交信息误判（`findFixedSecret` 始终扫原文）；`env`/`printenv` 管道仅放行无选项单变量精确匹配；`file://` URL 还原为本地路径并配合引号/反斜杠感知的重定向扫描执行敏感路径检查；**G-Agy** 拦截通过 `bash` 直启 `agy` CLI（仅放行单参数探针 `--version`/`--help`/`-V`/`-v`/`-h`，受 `enableChecker` 控制）；**G-Git** 当传入 `gitReadOnly: true`（由 DSH `dev` 的 `attachDevPreExecuteGuard` 与 `agy dev` 的 `agy/permission.js` 共同启用）时，仅放行 15 个只读 `git` 子命令（`DEV_GIT_SUBCOMMANDS`：`diff`/`log`/`show`/`status`/`grep`/`blame`/`ls-files`/`rev-parse`/`describe`/`rev-list`/`merge-base`/`ls-tree`/`check-ignore`/`cat-file`/`shortlog`，不含 `symbolic-ref`，支持 `git -C <dir>` 并向下传播至命令替换与 `bash -c`），拒绝所有写子命令及 `diff`/`log`/`show` 的 `--output` 写盘参数。
 - **输出脱敏与大输出运行期提示（`result-guard.js`）**：`tools/execute` 与 `tools/post-execute` 对输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。脱敏后对非 error 且含 `content` 数组的超限结果（`bash`/`execute` >8192 字符，读取/搜索及 `easydev_git_read`/`easydev_todo`/`web_search`/`web_fetch` >32768 字符）克隆 `content` 追加一条模型可见提示，并在 `tool_io` 记 `largeOutput: true` 与首行脱敏命令摘要 `commandSummary`（≤120 字符）。
 - **误报豁免（`waiver.js`，opt-in）**：支持单行 `easydev-guard:allow` 与仓外忽略文件 `$DSH_HOME/easydev-guard-ignore`（仅豁免固定前缀扫描与上下文密钥，硬不变量永不豁免，每次豁免记 `guard(action: "waive")` 审计）。
 

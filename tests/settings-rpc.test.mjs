@@ -8,7 +8,7 @@ import {
 } from '../plugin/settings-rpc.js'
 import { normalizeEasyDevConfig } from '../plugin/config.js'
 import { createModelCatalog, extractContextWindow } from '../plugin/lib/model-catalog.js'
-import { listAgyFeeds, registerAgyFeed } from '../plugin/lib/agy-feeds.js'
+import { listAgyFeeds, registerAgyFeed } from '../plugin/lib/agy/index.js'
 import { registerTodoFeed } from '../plugin/lib/todo-feeds.js'
 
 const ownerPeer = { principal: { kind: 'owner' } }

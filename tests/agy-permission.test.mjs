@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { buildAgyPermissionPolicy, isReadOnlyShellCommand, resolveToolCallPath } from '../plugin/lib/agy-permission.js'
+import { buildAgyPermissionPolicy, isReadOnlyShellCommand, resolveToolCallPath } from '../plugin/lib/agy/permission.js'
 import { checkCommand } from '../plugin/guard.js'
 
 function makeSandbox(t) {
@@ -406,7 +406,7 @@ test('S1.5: quote-aware lexer unlocks quoted search patterns and read-only chain
     'rg -n "a|b" src && cat src/a.js',
     // A bare `--` only ends option parsing; it runs nothing itself.
     'git diff HEAD -- plugin/guard/readonly-shell.js',
-    'rtk git diff HEAD -- plugin/guard/readonly-shell.js plugin/lib/agy-provider.js',
+    'rtk git diff HEAD -- plugin/guard/readonly-shell.js plugin/lib/agy/provider.js',
     'cat -- src/a.js',
     // A numeric or `.` pattern still consumes the pattern slot, so the path that
     // follows it is path-checked instead of being mistaken for the pattern.
@@ -927,5 +927,85 @@ test('Step 2 G-Git: buildAgyPermissionPolicy with gitReadOnly forwards gitReadOn
     const res = policy({ kind: 'execute', rawInput: { CommandLine: cmd } })
     assert.equal(res.action, 'deny', `agy dev must deny: ${cmd}`)
     assert.equal(res.category, 'command_guard_rejected')
+  }
+})
+
+test('Stage 1 E1: buildAgyPermissionPolicy enforces isSensitivePath and checkWritePayload', t => {
+  const { ws } = makeSandbox(t)
+  writeFileSync(join(ws, '.env'), 'SECRET=1\n')
+  writeFileSync(join(ws, '.env.example'), 'SECRET=example\n')
+  writeFileSync(join(ws, '.env.sample'), 'SECRET=sample\n')
+  writeFileSync(join(ws, '.env.template'), 'SECRET=template\n')
+  writeFileSync(join(ws, '.env.dist'), 'SECRET=dist\n')
+  mkdirSync(join(ws, '.git'), { recursive: true })
+  writeFileSync(join(ws, '.git', 'config'), '[core]\n')
+
+  const reader = buildAgyPermissionPolicy({ cwd: ws, canWrite: false, canShell: false })
+  const envRead = reader({ kind: 'read', rawInput: { Path: '.env' } })
+  assert.equal(envRead.action, 'deny')
+  assert.equal(envRead.category, 'sensitive_path')
+  for (const safeEnv of ['.env.example', '.env.sample', '.env.template', '.env.dist']) {
+    assert.equal(reader({ kind: 'read', rawInput: { Path: safeEnv } }).action, 'allow', `expected allow read ${safeEnv}`)
+  }
+
+  const writer = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['.env', '.git/config', 'src/a.js'],
+  })
+  const envEdit = writer({ kind: 'edit', rawInput: { Path: '.env', Content: 'FOO=1\n' } })
+  assert.equal(envEdit.action, 'deny')
+  assert.equal(envEdit.category, 'sensitive_path')
+  const gitConfigEdit = writer({ kind: 'edit', rawInput: { Path: '.git/config', Content: '[core]\n' } })
+  assert.equal(gitConfigEdit.action, 'deny')
+  assert.equal(gitConfigEdit.category, 'sensitive_path')
+
+  const redactedMarker = '[' + 'REDACTED:' + 'GitHub Token]'
+  const writeBack = writer({ kind: 'edit', rawInput: { Path: 'src/a.js', Content: `export const t = '${redactedMarker}'\n` } })
+  assert.equal(writeBack.action, 'deny')
+  assert.equal(writeBack.category, 'write_guard_rejected')
+
+  const fakeGhSecret = 'ghp_' + 'x'.repeat(36)
+  const newTextSecret = writer({ kind: 'edit', rawInput: { Path: 'src/a.js', NewText: `const t = '${fakeGhSecret}'\n` } })
+  assert.equal(newTextSecret.action, 'deny')
+  assert.equal(newTextSecret.category, 'write_guard_rejected')
+
+  const editsSecret = writer({ kind: 'edit', rawInput: { Path: 'src/a.js', Edits: [{ Replacement: `const t = '${fakeGhSecret}'\n` }] } })
+  assert.equal(editsSecret.action, 'deny')
+  assert.equal(editsSecret.category, 'write_guard_rejected')
+
+  const fakeGatewayPlaceholder = '{{' + 'API_KEY_' + 'abcdefgh' + '}}'
+  const placeholderEdit = writer({ kind: 'edit', rawInput: { Path: 'src/a.js', NewText: `const k = '${fakeGatewayPlaceholder}'\n` } })
+  assert.equal(placeholderEdit.action, 'deny')
+  assert.equal(placeholderEdit.category, 'write_guard_rejected')
+
+  assert.equal(writer({ kind: 'edit', rawInput: { Path: 'src/a.js', NewText: 'export const a = 2\n' } }).action, 'allow')
+})
+
+test('Stage 1 P2-1/E6: isReadOnlyShellCommand rejects bare/rtk/-C git when root .git escapes cwd', t => {
+  const { root, ws, outside } = makeSandbox(t)
+  const extGit = join(root, 'ext-git')
+  mkdirSync(extGit, { recursive: true })
+  const dotGitPath = join(ws, '.git')
+
+  // Case 1: gitdir pointer file pointing outside cwd
+  writeFileSync(dotGitPath, `gitdir: ${extGit}\n`, 'utf8')
+  for (const cmd of ['git log -n 1', 'rtk git status', 'git -C . log -n 1']) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), false, `gitdir pointer must deny: ${cmd}`)
+  }
+
+  // Case 2: symlink .git pointing outside cwd
+  rmSync(dotGitPath, { force: true })
+  symlinkSync(outside, dotGitPath)
+  for (const cmd of ['git log -n 1', 'rtk git status', 'git -C . log -n 1']) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), false, `symlink .git must deny: ${cmd}`)
+  }
+
+  // Case 3: normal in-repo .git directory stays allowed
+  rmSync(dotGitPath, { force: true })
+  mkdirSync(dotGitPath, { recursive: true })
+  for (const cmd of ['git log -n 1', 'rtk git status', 'git -C . log -n 1']) {
+    assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), true, `normal .git must allow: ${cmd}`)
   }
 })

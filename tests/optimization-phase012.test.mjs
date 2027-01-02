@@ -20,6 +20,7 @@ import { apply as applyGuard, classifyBashCommand } from '../plugin/guard.js'
 import { createAuditLog } from '../plugin/lib/audit-log.js'
 import { compactionAuditEvent } from '../plugin/lib/compaction-telemetry.js'
 import { resolveRoleForArgs } from '../plugin/lib/delegation-boundary.js'
+import { createDshSubagentProvider } from '../plugin/lib/dsh-subagent-provider.js'
 import {
   DESIGN_RENDER_TEMPLATE_VERSION,
   DESIGN_SOFT_CAP_FULL_BYTES,
@@ -930,19 +931,28 @@ test('P2-6 & P1-7/P1-8/P2-1: unified-control formats real DSH summaries, attache
   assert.match(decision1.content[1].text, /\[easydev_progress\].*dev-1\(dev, elapsed=42s, tools=7\)/u)
 
   // Case B: mixed race where agy timer expires first -> must attach runningDsh AND record real activeCount/activeRoles (not remaining)
+  let caseBNextCalls = 0
+  let caseBDshAborted = false
   const mixedDelegation = {
     getAuditLog: () => auditLog,
     hasAgyPendingOrActive: () => true,
     collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+    consumeDshSettlement: () => false,
+    recordDshSettlementDelivery: () => {},
     countActiveDsh: async () => 1,
     activeDshSummaries: () => [dshRow],
     activeAgySummaries: () => [agyRow],
+    waitDshSettlementSignal: ({ signal }) => new Promise(() => {
+      signal?.addEventListener?.('abort', () => { caseBDshAborted = true }, { once: true })
+    }),
     waitAnyAgy: async () => ({ timedOut: true, results: [], remaining: 0, running: [agyRow] }),
   }
   const execMw2 = createUnifiedControlMiddleware({ delegation: mixedDelegation })
   const contentMw2 = createUnifiedControlContentMiddleware({ delegation: mixedDelegation })
   const exec2 = { name: 'wait_agent', arguments: { timeout_ms: 30_000 }, agent: { session: { id: 'parent-1' } } }
-  const rawResult2 = await execMw2(exec2, () => new Promise(() => {})) // DSH never resolves; agy wins
+  const rawResult2 = await execMw2(exec2, () => { caseBNextCalls += 1; return new Promise(() => {}) }) // agy wins; next() must not be called
+  assert.equal(caseBNextCalls, 0)
+  assert.equal(caseBDshAborted, true)
   assert.deepEqual(rawResult2.value, { timedOut: true })
   const decision2 = await contentMw2(exec2, rawResult2, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
   const parsedPayload = JSON.parse(decision2.content[0].text)
@@ -951,24 +961,36 @@ test('P2-6 & P1-7/P1-8/P2-1: unified-control formats real DSH summaries, attache
   assert.equal(parsedPayload.runningDsh.length, 1)
   assert.equal(parsedPayload.runningDsh[0].name, 'dev-1')
 
-  // Case C: mixed race where DSH timer expires first -> must attach runningAgy + runningDsh AND emit mixed wait_cycle
+  // Case C: mixed race where DSH signal times out first -> 0 calls to next(), must attach runningAgy + runningDsh AND emit mixed wait_cycle
+  let caseCNextCalls = 0
+  let caseCAgyAborted = false
   const mixedDshFirstDelegation = {
     getAuditLog: () => auditLog,
     hasAgyPendingOrActive: () => true,
     collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+    consumeDshSettlement: () => false,
+    recordDshSettlementDelivery: () => {},
     countActiveDsh: async () => 1,
     activeDshSummaries: () => [dshRow],
     activeAgySummaries: () => [agyRow],
-    waitAnyAgy: () => new Promise(() => {}), // agy never resolves; DSH wins
+    waitDshSettlementSignal: async () => ({ settled: false, timedOut: true, aborted: false }),
+    waitAnyAgy: ({ signal }) => new Promise(() => {
+      signal?.addEventListener?.('abort', () => { caseCAgyAborted = true }, { once: true })
+    }), // agy never resolves; DSH signal timeout wins
   }
   const execMw3 = createUnifiedControlMiddleware({ delegation: mixedDshFirstDelegation })
   const contentMw3 = createUnifiedControlContentMiddleware({ delegation: mixedDshFirstDelegation })
   const exec3 = { name: 'wait_agent', arguments: { timeout_ms: 30_000 }, agent: { session: { id: 'parent-1' } } }
-  const rawResult3 = await execMw3(exec3, async () => ({
-    isError: false,
-    value: { timedOut: true },
-    content: [{ type: 'text', text: 'dsh timed out' }],
-  }))
+  const rawResult3 = await execMw3(exec3, async () => {
+    caseCNextCalls += 1
+    return {
+      isError: false,
+      value: { timedOut: true },
+      content: [{ type: 'text', text: 'dsh timed out' }],
+    }
+  })
+  assert.equal(caseCNextCalls, 0)
+  assert.equal(caseCAgyAborted, true)
   assert.deepEqual(rawResult3.value, { timedOut: true })
   const decision3 = await contentMw3(exec3, rawResult3, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
   const parsedPayload3 = JSON.parse(decision3.content[0].text)
@@ -1036,7 +1058,7 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
     // 1. Round 1 with isolated backslash in JSON + blockedQuestions -> repairs JSON, writes v1, preserves top-level blockedQuestions/nextRequiredStep, records runner:'agy' settlement with real metrics
     const d1 = await delegation.dispatchRole(parent, 'design', { prompt: 'Design v1', outputPath: 'scratch/agy/design.md' })
     assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
-    const brokenJson = '{"summary":"Use regex \\d+ matcher","recommendation":"Keep it simple","open_questions":["Q1"],"blockedQuestions":[{"question":"Need user pick"}]}'
+    const brokenJson = '{"title":"Regex Design","summary":"Use regex \\d+ matcher","recommendation":"Keep it simple","non_goals":[],"validation_boundary":"entry","change_manifest":[],"design":"matcher body","test_plan":{"budget":"1 E2E","e2e_cases":[],"do_not_test":[]},"open_questions":["Q1"],"blockedQuestions":[{"question":"Need user pick"}]}'
     clock += 2500
     clients[0].state.toolCallCount = 3
     clients[0].finish(brokenJson)
@@ -1066,7 +1088,17 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
     clock += 60_000
     const d2 = await delegation.handleAgyContinue(parent, { runId: d1.value.runId, prompt: 'Update to v2' })
     assert.equal(d2.isError, false, JSON.stringify(d2.error ?? {}))
-    clients[1].finish(JSON.stringify({ summary: 'v2 summary', recommendation: 'v2 rec', open_questions: [] }))
+    clients[1].finish(JSON.stringify({
+      title: 'Regex Design v2',
+      summary: 'v2 summary',
+      recommendation: 'v2 rec',
+      non_goals: [],
+      validation_boundary: 'entry',
+      change_manifest: [],
+      design: 'matcher v2',
+      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      open_questions: [],
+    }))
     const w2 = await delegation.handleAgyWait(parent, { runId: d2.value.runId })
     assert.equal(w2.value.terminal, true)
     assert.equal(w2.value.outputPath, 'scratch/agy/design.md')
@@ -1079,14 +1111,34 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
     writeFileSync(join(ws, 'scratch/pre/design.md'), 'ORIGINAL_DO_NOT_TOUCH\n', 'utf8')
     const e1 = await delegation.dispatchRole(parent, 'design', { prompt: 'Try overwrite', outputPath: 'scratch/pre/design.md' })
     assert.equal(e1.isError, false)
-    clients[2].finish(JSON.stringify({ summary: 'round 1 attempt', recommendation: 'rec' }))
+    clients[2].finish(JSON.stringify({
+      title: 'Round 1',
+      summary: 'round 1 attempt',
+      recommendation: 'rec',
+      non_goals: [],
+      validation_boundary: 'entry',
+      change_manifest: [],
+      design: 'body',
+      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      open_questions: [],
+    }))
     const we1 = await delegation.handleAgyWait(parent, { runId: e1.value.runId })
     assert.equal(we1.value.terminal, true)
     assert.ok(we1.value.warnings.some(w => w.includes('DESIGN_OUTPUT_WRITE_FAILED (EEXIST)')))
     assert.equal(readFileSync(join(ws, 'scratch/pre/design.md'), 'utf8'), 'ORIGINAL_DO_NOT_TOUCH\n')
     const e2 = await delegation.handleAgyContinue(parent, { runId: e1.value.runId, prompt: 'Round 2 still must not overwrite' })
     assert.equal(e2.isError, false)
-    clients[3].finish(JSON.stringify({ summary: 'round 2 attempt', recommendation: 'rec2' }))
+    clients[3].finish(JSON.stringify({
+      title: 'Round 2',
+      summary: 'round 2 attempt',
+      recommendation: 'rec2',
+      non_goals: [],
+      validation_boundary: 'entry',
+      change_manifest: [],
+      design: 'body',
+      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      open_questions: [],
+    }))
     const we2 = await delegation.handleAgyWait(parent, { runId: e2.value.runId })
     assert.equal(we2.value.terminal, true)
     assert.ok(we2.value.warnings.some(w => w.includes('DESIGN_OUTPUT_WRITE_FAILED (EEXIST)')))
@@ -1745,5 +1797,259 @@ test('Phase 1 audit-report: parses JSONL, filters by since/session, aggregates Â
     assert.deepEqual(resolveAuditFiles(base, { allRotations: true }), [`${base}.2`, `${base}.1`, base])
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-token, and DSH settlement signal', async () => {
+  const parentId = 'p13-parent'
+  const dshRow = { childId: 'dsh-1', name: 'dev-1', role: 'dev', elapsedSec: 3, toolCallCount: 1 }
+  const agyRow = { runId: 'agy-1', name: 'design-1', role: 'design', status: 'running' }
+
+  // 1. Mixed race: agy wins in 50ms -> 0 calls to next(), dshAbort triggered, returns agy results + runningDsh
+  {
+    const auditLog = createAuditLog()
+    let nextCalls = 0
+    let dshAborted = false
+    let seenDshTimeout = null
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [dshRow],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: ({ timeoutMs, signal }) => new Promise(() => {
+        seenDshTimeout = timeoutMs
+        signal?.addEventListener?.('abort', () => { dshAborted = true }, { once: true })
+      }),
+      waitAnyAgy: async () => {
+        await new Promise(r => setTimeout(r, 50))
+        return { timedOut: false, results: [{ runId: 'agy-1', status: 'completed' }], remaining: 0, running: [] }
+      },
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 25_000 }, agent: { session: { id: parentId } } }
+    const res = await execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
+    const dec = await contentMw(exec, res, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(nextCalls, 0)
+    assert.equal(dshAborted, true)
+    assert.equal(seenDshTimeout, 25_000)
+    assert.equal(payload.agyResults.length, 1)
+    assert.equal(payload.runningDsh[0].name, 'dev-1')
+  }
+
+  // 2. Mixed race: dsh settled wins -> exact 1 call to next(), agyAbort triggered, no re-consume/re-credit
+  {
+    const auditLog = createAuditLog()
+    let nextCalls = 0
+    let consumeCalls = 0
+    let creditCalls = 0
+    let agyAborted = false
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => { consumeCalls += 1; return false },
+      recordDshSettlementDelivery: () => { creditCalls += 1 },
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: async () => ({ settled: true, timedOut: false, aborted: false }),
+      waitAnyAgy: ({ signal }) => new Promise(() => {
+        signal?.addEventListener?.('abort', () => { agyAborted = true }, { once: true })
+      }),
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } }
+    const res = await execMw(exec, async () => {
+      nextCalls += 1
+      return { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh done' }] }
+    })
+    assert.equal(nextCalls, 1)
+    assert.equal(consumeCalls, 1, 'only pre-check should call consumeDshSettlement')
+    assert.equal(creditCalls, 0, 'mixed dsh winner must not record delivery credit')
+    assert.equal(agyAborted, true)
+    assert.deepEqual(res.value, { timedOut: false })
+  }
+
+  // 3. Mixed race: abort path cleans up both sides and calls next() 0 times
+  {
+    const controller = new AbortController()
+    let nextCalls = 0
+    let dshAborted = false
+    let agyAborted = false
+    const delegation = {
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [dshRow],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: ({ signal }) => new Promise(resolve => {
+        signal?.addEventListener?.('abort', () => {
+          dshAborted = true
+          resolve({ settled: false, timedOut: false, aborted: true })
+        }, { once: true })
+      }),
+      waitAnyAgy: ({ signal }) => new Promise(() => {
+        signal?.addEventListener?.('abort', () => { agyAborted = true }, { once: true })
+      }),
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 20_000 }, agent: { session: { id: parentId } }, signal: controller.signal }
+    const pending = execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
+    setTimeout(() => controller.abort(), 15)
+    const res = await pending
+    assert.equal(nextCalls, 0)
+    assert.equal(dshAborted, true)
+    assert.equal(agyAborted, true)
+    assert.deepEqual(res.value, { timedOut: true })
+  }
+
+  // 4. Pre-check before countActiveDsh: consumeDshSettlement()===true -> immediate 1 next(), mode:'mixed', no countActiveDsh or re-consume
+  {
+    const auditLog = createAuditLog()
+    let nextCalls = 0
+    let countActiveCalls = 0
+    let consumeCalls = 0
+    let creditCalls = 0
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => { consumeCalls += 1; return consumeCalls === 1 },
+      recordDshSettlementDelivery: () => { creditCalls += 1 },
+      countActiveDsh: async () => { countActiveCalls += 1; return 1 },
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [agyRow],
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } }
+    const res = await execMw(exec, async () => {
+      nextCalls += 1
+      return { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'early dsh' }] }
+    })
+    assert.equal(nextCalls, 1)
+    assert.equal(countActiveCalls, 0)
+    assert.equal(consumeCalls, 1)
+    assert.equal(creditCalls, 0)
+    assert.deepEqual(res.value, { timedOut: false })
+    const events = auditLog.recent({ sessionId: parentId, kind: 'wait_cycle' })
+    assert.equal(events.length, 1)
+    assert.equal(events[0].mode, 'mixed')
+  }
+
+  // 5. Real createDshSubagentProvider signals: no onTerminalPersisted required, single winner among waiters, timeout/abort/dispose, credits anti-ghost-token
+  {
+    let clock = 1_000_000
+    const records = new Map()
+    const handles = new Map()
+    const store = {
+      getSubagent: async id => records.get(id) ?? null,
+      updateSubagentStatus: async (id, status, patch = {}) => {
+        const prev = records.get(id)
+        if (prev) records.set(id, { ...prev, status, ...patch })
+      },
+      listSubagentsByParent: async () => [...records.values()],
+      runLazyGc: async () => {},
+    }
+    const provider = createDshSubagentProvider({
+      ctx: { logger: { warn() {}, debug() {} } },
+      getStore: () => store,
+      getHandles: () => handles,
+      getEasyDevService: () => null,
+      presetId: 'test',
+      now: () => clock,
+      // Deliberately omit `onTerminalPersisted` to verify signal still fires.
+    })
+
+    const settleChild = async childId => {
+      records.set(childId, {
+        childId,
+        parentSessionId: parentId,
+        name: childId,
+        role: 'scout',
+        status: 'active',
+        createdAt: clock,
+      })
+      await provider.onSubagentStart({ childId })
+      await provider.onSubagentEnd({ childId, stopReason: 'completed' })
+    }
+
+    // Two waiters: one settlement wakes only one winner; the other waits until next settlement.
+    const w1 = provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 2_000 })
+    const w2 = provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 2_000 })
+    await settleChild('c-1')
+    const firstWinner = await Promise.race([
+      w1.then(r => ({ which: 'w1', r })),
+      w2.then(r => ({ which: 'w2', r })),
+    ])
+    assert.deepEqual(firstWinner.r, { settled: true, timedOut: false, aborted: false })
+    await settleChild('c-2')
+    const [r1, r2] = await Promise.all([w1, w2])
+    assert.deepEqual(r1, { settled: true, timedOut: false, aborted: false })
+    assert.deepEqual(r2, { settled: true, timedOut: false, aborted: false })
+
+    // Timeout & abort & dispose
+    const timeoutRes = await provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 20 })
+    assert.deepEqual(timeoutRes, { settled: false, timedOut: true, aborted: false })
+
+    const ac = new AbortController()
+    const abortedWait = provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 5_000, signal: ac.signal })
+    ac.abort()
+    assert.deepEqual(await abortedWait, { settled: false, timedOut: false, aborted: true })
+
+    const disposeWait = provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 5_000 })
+    provider.dispose()
+    provider.dispose()
+    assert.deepEqual(await disposeWait, { settled: false, timedOut: false, aborted: true })
+
+    // Credits regression (construction-notes #8): pure DSH next() succeeds before persist -> records credit
+    // -> later onSubagentEnd consumes credit (no ghost token) -> mixed wait lets agy win in 50ms with 0 next()
+    let hasAgy = false
+    let mixedNextCalls = 0
+    const delegationWithRealDsh = {
+      hasAgyPendingOrActive: () => hasAgy,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: p => provider.consumeDshSettlement(p),
+      waitDshSettlementSignal: opts => provider.waitDshSettlementSignal(opts),
+      recordDshSettlementDelivery: p => provider.recordDshSettlementDelivery(p),
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [dshRow],
+      activeAgySummaries: () => [agyRow],
+      waitAnyAgy: async () => {
+        await new Promise(r => setTimeout(r, 50))
+        return { timedOut: false, results: [{ runId: 'agy-1', status: 'completed' }], remaining: 0, running: [] }
+      },
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation: delegationWithRealDsh })
+    const pureRes = await execMw(
+      { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } },
+      async () => ({ isError: false, value: { timedOut: false } }),
+    )
+    assert.deepEqual(pureRes.value, { timedOut: false })
+    await settleChild('c-credit-1')
+    assert.equal(provider.consumeDshSettlement(parentId), false, 'credit must absorb late persistence with no ghost token')
+
+    hasAgy = true
+    const mixedRes = await execMw(
+      { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } },
+      async () => { mixedNextCalls += 1; return { isError: false, value: { timedOut: false } } },
+    )
+    assert.equal(mixedNextCalls, 0)
+    assert.deepEqual(mixedRes.value, { timedOut: false })
+
+    // Expired credit is discarded so settlement increments pending normally
+    provider.recordDshSettlementDelivery(parentId)
+    clock += 60_001
+    await settleChild('c-credit-expired')
+    assert.equal(provider.consumeDshSettlement(parentId), true)
+    assert.equal(provider.consumeDshSettlement(parentId), false)
+    provider.dispose()
   }
 })
