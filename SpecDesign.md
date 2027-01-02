@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.54.0`
+- **版本**：`v0.54.1`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -227,7 +227,7 @@ EasyDev/
 
 ### 5.1 `easydev_todo` 账本、依赖图与派发门禁
 
-- **账本与原子存储**：主会话通过 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，存入 `state-store.js` 的 `todo-<sessionId>` 键（特殊字符自动哈希为 `todo-h-<sha256前32位>`）。所有写入与单调自增 ID（`t1`, `t2`…，`replace: true` 重建时 `nextSeq` 保持递增）在 `withKeyLock` 内原子完成；存在未完成项时 `init` 需显式传 `replace: true`（否则 `TODO_REPLACE_REQUIRED`）。`todo-` 记录仅在超过 24 小时冷启动窗且确认会话永久删除时清理。
+- **账本与原子存储**：主会话通过 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单（`init` / `add` 的批量字段正名为 `items`，`todos` 作为别名在入口归一化，两者并存取 `items`；批量载荷不可用时 `INVALID_ARGS` 文案附带原因：缺键时列出实际收到的顶层键、非数组时的实际类型、空数组或超过 `MAX_TODO_ITEMS` 的条数），存入 `state-store.js` 的 `todo-<sessionId>` 键（特殊字符自动哈希为 `todo-h-<sha256前32位>`）。所有写入与单调自增 ID（`t1`, `t2`…，`replace: true` 重建时 `nextSeq` 保持递增）在 `withKeyLock` 内原子完成；存在未完成项时 `init` 需显式传 `replace: true`（否则 `TODO_REPLACE_REQUIRED`）。`todo-` 记录仅在超过 24 小时冷启动窗且确认会话永久删除时清理。
 - **依赖图与并行建议**：任务项支持 `writeSet`（1..64 条，传 `todoId` 派发 `delegate_dev` 且未显式指定 `writeSet` 时自动继承）与 `dependsOn`（最多 16 项，写入时拒绝自依赖、悬空引用与全图环路）。每次响应附带只读 `parallelHint`（`advisory: true`，含 `readyTodoIds`、`readyBatch`、`conflictPairs`、`remainingSlots`、`maxActiveShards`，以及伪依赖 `disjointDependsOn` 与缺写集就绪项 `unscopedReadyIds`）。`wait_agent` 入口（等待前）经 `getMissedParallelReady` 探测单派 `dev` 漏并行：存在恰好 1 个在途 `dev`（带非空 `writeSet`）、剩余槽位 `>=1` 且仍有写集互斥的就绪任务时，经模块级 `WeakMap` 在非 error 返回时投递非阻断 `[easydev parallel]` 提醒（DSH 追加 `content` 文本块、`agy`/混合写 `enrichedPayload.parallelNotice`，不改动 `decision.value`）并记入 `wait_cycle.missedParallelReadyCount`。`update` 支持 `decision: "user|parent|default: <摘要>"`（1..500 字符，脱敏落盘为 `{ runId, source, summary, resolvedAt }`）。
 - **硬门禁（G1 / G2 / B1 / B2）**：
   - **G1（标 `done` 门禁）**：`easydev_todo(op:"update")` 将任务置为 `done` 时校验会话 run 快照——存在未裁决 `blockedQuestions` 且未带 `decision` 报 `UNRESOLVED_DECISIONS`，存在未核销 `writeSetViolation` 且未带 `decision` 报 `WRITESET_VIOLATION`；携带 `decision` 可与 `status: "done"` 同次原子核销。

@@ -2,6 +2,18 @@
 
 版本变更记录。最近一次更新见 [README](README.md)。
 
+## 0.54.1 更新说明（2027-01-02）
+
+按小版本（修订）升级：`@local/easydev` 0.54.0→0.54.1。修复 `easydev_todo(op:"init")` 在模型按内置 todo 形状传 `todos` 而非 `items` 时只报 `INVALID_ARGS`（`init 需要 1..50 条任务 items`）、既不接受也不指明真实原因的问题：批量载荷入口归一化 `todos` 别名，并把「缺键 / 非数组 / 空数组 / 超限」的具体原因写进错误文案。无配置 schema、存储 schema、工具 JSON schema 形状或 `client/` 产物变更，不新增依赖。
+
+- **别名归一化（`plugin/lib/todo-manager.js` `handleTodo`）**：`init` 与 `add` 的批量字段仍以 `items` 为正名，`pickItemsArg()` 仅在 `args.items === undefined` 时回落到 `args.todos`；两者并存时 `items` 胜出（不静默丢弃正名载荷）。`todos` 不绕过任何既有校验：`replace: true` 守卫与 `TODO_REPLACE_REQUIRED`、`MAX_TODO_ITEMS`（50）、`validateNewItem`（title/status/note/writeSet/dependsOn 与路径边界）及 `validateDependsOnRefs` 原样适用；`get` / `update` 分支与工具 JSON schema 形状不变。
+- **报错自诊断（`whyItemsRejected()`）**：`init` / `add` 的 `INVALID_ARGS` 文案在原句后追加 `：` 与原因——`缺少 items（实际收到键：…）`（按 `op` 之外的实际顶层键列出，空则写 `无`）、`items 必须是数组，实际为 <type|null>`、`items 为空数组`、`items 共 N 条，超过上限 50`。
+- **工具描述（`plugin/lib/delegation-boundary.js`）**：`easydev_todo.items.description` 由 `init/add items (not "todos").` 改为 `init/add items (todos accepted).`；`easydev_todo` schema 实测 2489 B → **2490 B**（预算 ≤ 2500 B，`tests/client-contract.test.mjs` 的字节断言保持通过）。
+- **回归测试（`tests/todo-progress.test.mjs`）**：新增「easydev_todo normalizes the `todos` alias to `items` and names the received keys on unusable payloads」——覆盖 `init`/`add` 经 `todos` 成功落盘（含 `writeSet`/`dependsOn` 传递）、`items` 与 `todos` 并存取 `items`、错键 `tasks` 的文案逐字匹配、非数组 / 空数组 / 51 条超限各自原因、`add` 自带文案，并断言全部被拒调用零写入。改前失败（`viaAlias.isError` 实际 `true`、期望 `false`），改后通过。
+- **文档与版本同步**：`README.md` 任务清单段与 `SpecDesign.md` §5.1 补「`items` 正名 + `todos` 别名 + `INVALID_ARGS` 原因文案」；`package.json`、`package-lock.json`（顶层与 `packages[""]`）、`README.md`、`SpecDesign.md` 版本号 0.54.0→0.54.1。
+- **验证（执行目录 `/Users/chenpey/workspace/easydev`）**：`npm test` 退出码 0、**754/754**（tests 754, pass 754, fail 0, cancelled 0, skipped 0）；`npm run check:client` 退出码 0；`node scripts/compose-rules.mjs --check` 退出码 0；`git diff --check` 退出码 0；改前定向复现：`node --test --test-name-pattern="normalizes the" tests/todo-progress.test.mjs` 断言失败，改后同命令 1/1 通过，`tests/todo-progress.test.mjs` + `tests/client-contract.test.mjs` 63/63 通过。
+- **未验证项与残余风险**：`npm run test:py` 与浏览器回归未在本次变更面内、留待 CI；`~/.dsh/profiles/desktop` 下的本机安装副本仍为旧版，需 `easydev-sync` 或更新插件并重启 DSH 才生效；`update` 批量字段 `updates` 与其它近义键（`tasks` 等）仍只报错不归一化，仅靠新文案点名实际收到的键。
+
 ## 0.54.0 更新说明（2027-01-02）
 
 按中版本升级：`@local/easydev` 0.53.1→0.54.0。落地 `OPTIMIZATION-PLAN-next.md` 的 PR#1–PR#4 与阶段 5A 统计口径（阶段 5B/5C 因样本/实验门槛未达列为 non-goal，未实施），零新增运行时依赖，不改 `client/` 前端产物。

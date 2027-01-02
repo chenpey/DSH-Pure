@@ -749,7 +749,7 @@ export function buildDelegationTools(delegation) {
               },
             },
           },
-          description: 'init/add items (not "todos").',
+          description: 'init/add items (todos accepted).',
         },
         updates: {
           type: 'array',

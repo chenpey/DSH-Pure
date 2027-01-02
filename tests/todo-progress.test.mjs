@@ -2471,3 +2471,71 @@ test('PR#3 P1: getMissedParallelReady enforces single scoped active shard, slot 
     cwd: wsDir,
   }), { count: 0, readyIds: [] })
 })
+
+test('easydev_todo normalizes the `todos` alias to `items` and names the received keys on unusable payloads', async () => {
+  const { delegation } = makeHarness({})
+  const agent = makeAgent('sess-todo-alias')
+
+  // init: models drift to the built-in todo shape (`todos`); it is accepted as `items`.
+  const viaAlias = await delegation.handleTodo(agent, {
+    op: 'init',
+    todos: [
+      { title: '实现', status: 'in_progress', writeSet: ['src/a.js'] },
+      { title: '审查', dependsOn: ['t1'] },
+    ],
+  })
+  assert.equal(viaAlias.isError, false)
+  assert.deepEqual(viaAlias.value.items.map(i => [i.id, i.title, i.status]), [
+    ['t1', '实现', 'in_progress'],
+    ['t2', '审查', 'pending'],
+  ])
+  assert.deepEqual(viaAlias.value.items[0].writeSet, ['src/a.js'])
+  assert.deepEqual(viaAlias.value.items[1].dependsOn, ['t1'])
+
+  // add: the alias appends too.
+  const added = await delegation.handleTodo(agent, { op: 'add', todos: [{ title: '交付' }] })
+  assert.equal(added.isError, false)
+  assert.deepEqual(added.value.items.map(i => i.id), ['t1', 't2', 't3'])
+
+  // Canonical `items` wins when both keys are present.
+  const both = await delegation.handleTodo(agent, {
+    op: 'add',
+    items: [{ title: '规范字段' }],
+    todos: [{ title: '别名字段' }],
+  })
+  assert.equal(both.isError, false)
+  assert.deepEqual(both.value.items.slice(3).map(i => i.title), ['规范字段'])
+
+  // A wrong key is still rejected, but the error names the keys that actually arrived.
+  const wrongKey = await delegation.handleTodo(agent, { op: 'init', tasks: [{ title: '错键' }] })
+  assert.equal(wrongKey.isError, true)
+  assert.equal(wrongKey.error.info.code, 'INVALID_ARGS')
+  assert.match(wrongKey.error.message, /^init 需要 1\.\.50 条任务 items：缺少 items（实际收到键：tasks）$/)
+
+  // The alias never bypasses shape validation.
+  const badAlias = await delegation.handleTodo(agent, { op: 'init', replace: true, todos: 'oops' })
+  assert.equal(badAlias.isError, true)
+  assert.equal(badAlias.error.info.code, 'INVALID_ARGS')
+  assert.match(badAlias.error.message, /items 必须是数组，实际为 string/)
+
+  const empty = await delegation.handleTodo(agent, { op: 'init', todos: [] })
+  assert.equal(empty.isError, true)
+  assert.match(empty.error.message, /items 为空数组/)
+
+  const tooMany = await delegation.handleTodo(agent, {
+    op: 'init',
+    todos: Array.from({ length: 51 }, (_, i) => ({ title: `任务 ${i}` })),
+  })
+  assert.equal(tooMany.isError, true)
+  assert.match(tooMany.error.message, /items 共 51 条，超过上限 50/)
+
+  // add keeps its own wording and gains the same diagnosis.
+  const badAdd = await delegation.handleTodo(agent, { op: 'add', tasks: [{ title: '错键' }] })
+  assert.equal(badAdd.isError, true)
+  assert.equal(badAdd.error.info.code, 'INVALID_ARGS')
+  assert.match(badAdd.error.message, /^add 需要非空 items 数组（或单条 title），最多 50 条：缺少 items（实际收到键：tasks）$/)
+
+  // No rejected call wrote anything.
+  const after = await delegation.handleTodo(agent, { op: 'get' })
+  assert.equal(after.value.items.length, 4)
+})

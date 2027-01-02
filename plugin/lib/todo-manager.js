@@ -763,16 +763,31 @@ export function createTodoManager({
       }
     }
 
+    // Models routinely emit the built-in todo shape (`todos`) instead of `items`; `items` stays canonical and wins when both are present.
+    const pickItemsArg = () => (args.items !== undefined ? args.items : args.todos)
+    // Name why the payload was rejected: key drift is the common cause and a bare required-count does not say so.
+    const whyItemsRejected = () => {
+      const value = pickItemsArg()
+      if (value === undefined) {
+        const keys = Object.keys(args).filter(key => key !== 'op')
+        return `缺少 items（实际收到键：${keys.length > 0 ? keys.join('、') : '无'}）`
+      }
+      if (!Array.isArray(value)) return `items 必须是数组，实际为 ${value === null ? 'null' : typeof value}`
+      if (value.length === 0) return 'items 为空数组'
+      return `items 共 ${value.length} 条，超过上限 ${MAX_TODO_ITEMS}`
+    }
+
     if (op === 'init') {
-      if (!Array.isArray(args.items) || args.items.length === 0 || args.items.length > MAX_TODO_ITEMS) {
-        return makeToolError(`init 需要 1..${MAX_TODO_ITEMS} 条任务 items`, 'INVALID_ARGS')
+      const rawItems = pickItemsArg()
+      if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_TODO_ITEMS) {
+        return makeToolError(`init 需要 1..${MAX_TODO_ITEMS} 条任务 items：${whyItemsRejected()}`, 'INVALID_ARGS')
       }
       if (args.replace !== undefined && typeof args.replace !== 'boolean') {
         return makeToolError('init 的 replace 参数必须是布尔值', 'INVALID_ARGS')
       }
       const validated = []
-      for (let i = 0; i < args.items.length; i++) {
-        const check = validateNewItem(args.items[i], i, cwd)
+      for (let i = 0; i < rawItems.length; i++) {
+        const check = validateNewItem(rawItems[i], i, cwd)
         if (!check.ok) return makeToolError(check.reason, 'INVALID_ARGS')
         validated.push(check.item)
       }
@@ -831,13 +846,17 @@ export function createTodoManager({
     }
 
     if (op === 'add') {
-      const rawItems = Array.isArray(args.items)
-        ? args.items
+      const candidateItems = pickItemsArg()
+      const rawItems = Array.isArray(candidateItems)
+        ? candidateItems
         : (args.title !== undefined
             ? [{ title: args.title, status: args.status, note: args.note, writeSet: args.writeSet, dependsOn: args.dependsOn }]
             : null)
       if (!Array.isArray(rawItems) || rawItems.length === 0 || rawItems.length > MAX_TODO_ITEMS) {
-        return makeToolError(`add 需要非空 items 数组（或单条 title），最多 ${MAX_TODO_ITEMS} 条`, 'INVALID_ARGS')
+        return makeToolError(
+          `add 需要非空 items 数组（或单条 title），最多 ${MAX_TODO_ITEMS} 条：${whyItemsRejected()}`,
+          'INVALID_ARGS',
+        )
       }
       const validated = []
       for (let i = 0; i < rawItems.length; i++) {
