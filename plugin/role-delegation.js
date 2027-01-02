@@ -50,7 +50,7 @@ import {
   resolveGitRepoRoot,
 } from './lib/git-snapshot.js'
 import { createUnifiedControlContentMiddleware, createUnifiedControlMiddleware } from './lib/unified-control.js'
-import { DESIGN_SOFT_CAP_FULL_BYTES, renderDesignMarkdown, renderTruncatedDesignDraft, writeDesignFileAtomically } from './lib/design-output.js'
+import { DESIGN_SOFT_CAP_FULL_BYTES, formatSoftCapWarning, renderDesignMarkdown, renderTruncatedDesignDraft, writeDesignFileAtomically } from './lib/design-output.js'
 import { createCompactionTelemetry } from './lib/compaction-telemetry.js'
 import { createTodoTurnGate } from './lib/todo-turn-gate.js'
 
@@ -572,7 +572,7 @@ export function createRoleDelegation(ctx, internals = {}) {
           }
           const designWarnings = Array.isArray(rendered.warnings) ? [...rendered.warnings] : []
           if (writeRes.bytes > DESIGN_SOFT_CAP_FULL_BYTES) {
-            designWarnings.push(`DESIGN_OUTPUT_SOFT_CAP: 渲染后设计稿体积 ${writeRes.bytes} bytes 超过软上限 ${DESIGN_SOFT_CAP_FULL_BYTES} bytes（请核对摘要是否说明原因或精简重复内容）`)
+            designWarnings.push(formatSoftCapWarning(writeRes.bytes, DESIGN_SOFT_CAP_FULL_BYTES, rendered.sectionBytes))
           }
           if (designWarnings.length > 0) {
             outcome.warnings = designWarnings
@@ -1680,6 +1680,18 @@ export function createRoleDelegation(ctx, internals = {}) {
     })
   }
 
+  const checkMissedParallelReady = async (parentSessionId, cwd = '') => {
+    const [activeDshDevs, activeAgyDevs] = await Promise.all([
+      typeof dsh.listActiveDevShards === 'function' ? dsh.listActiveDevShards(parentSessionId) : [],
+      typeof agy.listActiveDevShards === 'function' ? Promise.resolve(agy.listActiveDevShards(parentSessionId)) : [],
+    ])
+    const activeDevShards = [
+      ...(Array.isArray(activeDshDevs) ? activeDshDevs : []),
+      ...(Array.isArray(activeAgyDevs) ? activeAgyDevs : []),
+    ]
+    return todoManager.getMissedParallelReady(parentSessionId, { activeDevShards, cwd })
+  }
+
   return {
     get activeHandles() { return getHandles() },
     routeBreaker,
@@ -1696,6 +1708,7 @@ export function createRoleDelegation(ctx, internals = {}) {
     drainDesignOutputNoticeText: parentSessionId => dsh.drainDesignOutputNoticeText(parentSessionId),
     listDshEmptyReplyRows: parentSessionId => dsh.listEmptyReplyFailedRows(parentSessionId),
     activeDshSummaries: parentSessionId => dsh.activeSummaries(parentSessionId),
+    checkMissedParallelReady,
     getAuditLog,
     dispatchRole,
     handleGetConfig,

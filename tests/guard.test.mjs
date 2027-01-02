@@ -158,7 +158,8 @@ test('guard large-output hint covers easydev_git_read/easydev_todo/web_search/we
     )
     assert.deepEqual(overLimit.value, { ok: true }, `${tool}: value (host schema) must stay untouched`)
     assert.equal(overLimit.content.length, 2, `${tool}: 32769 chars must append exactly one hint block`)
-    assert.ok(overLimit.content[1].text.includes(`本次 ${tool} 输出 32769 字符（> 32768）`), `${tool}: hint quotes the exact count and limit`)
+    assert.ok(overLimit.content[1].text.includes(`本次 ${tool} 输出较大（32769 字符 > 32768）`), `${tool}: hint quotes the exact count and limit`)
+    assert.equal(overLimit.content[1].text.includes('已完整返回'), false, `${tool}: hint must not claim full output was returned`)
     assert.equal(toolIoEvents.at(-1).largeOutput, true, `${tool}: 32769 must record tool_io.largeOutput`)
   }
 })
@@ -3173,5 +3174,75 @@ test('P3-4: resolveRealWithTail normalizes on-disk casing on case-insensitive fi
     resolveRealWithTail(join(dir, 'realdir', 'missing', 'tail')),
     join(nativeRealpath(realDir), 'missing', 'tail'),
   )
+})
+
+test('optnext PR1 largeOutputHint emits neutral wording for bash, read, and grep', async () => {
+  const handlers = new Map()
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  applyGuard(ctx, {}, { auditLog: { recordGuard() {}, recordToolIo() {} } })
+  const execHook = handlers.get('tools/execute')
+  const agent = { session: { id: 'sess-optnext-pr1-hint' } }
+  const overhead = JSON.stringify([{ type: 'text', text: '' }]).length
+  const contentAt = chars => [{ type: 'text', text: 'x'.repeat(chars - overhead) }]
+
+  const cases = [
+    {
+      tool: 'bash',
+      chars: 8193,
+      limit: 8192,
+      expected: '[easydev guard] 本次 bash 输出较大（8193 字符 > 8192）；后续请只取所需片段（如 head/grep/sed -n 或先落盘再按需读取），避免上下文膨胀。',
+    },
+    {
+      tool: 'read',
+      chars: 32769,
+      limit: 32768,
+      expected: '[easydev guard] 本次 read 输出较大（32769 字符 > 32768）；后续请只取所需片段（使用 limit/offset 或更窄的 pattern），避免上下文膨胀。',
+    },
+    {
+      tool: 'grep',
+      chars: 32769,
+      limit: 32768,
+      expected: '[easydev guard] 本次 grep 输出较大（32769 字符 > 32768）；后续请只取所需片段（使用 limit/offset 或更窄的 pattern），避免上下文膨胀。',
+    },
+  ]
+
+  for (const { tool, chars, expected } of cases) {
+    const res = await execHook(
+      { name: tool, arguments: {}, agent },
+      async () => ({ isError: false, value: { ok: true }, content: contentAt(chars) }),
+    )
+    assert.equal(res.content.length, 2, `${tool}: must append exactly one hint block`)
+    const hint = res.content[1].text
+    assert.equal(hint, expected, `${tool}: hint must match neutral wording`)
+    assert.equal(hint.includes('已完整返回'), false, `${tool}: hint must not claim full output was returned`)
+    assert.equal(hint.includes('已落盘'), false, `${tool}: hint must not imply output was already spilled`)
+    assert.equal(hint.includes('全文'), false, `${tool}: hint must not imply full text is available`)
+  }
+})
+
+test('optnext PR1 post-execute passes through upstream accept decision unchanged', async () => {
+  const handlers = new Map()
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  applyGuard(ctx, {}, { auditLog: { recordGuard() {}, recordToolIo() {} } })
+  const postHook = handlers.get('tools/post-execute')
+  const agent = { session: { id: 'sess-optnext-pr1-passthrough' } }
+
+  const upstreamDecision = {
+    kind: 'accept',
+    content: [{ type: 'text', text: 'token=[REDACTED:GitHub Token]' }],
+  }
+  const alreadyRedactedResult = {
+    isError: false,
+    value: { ok: true, content: 'token=[REDACTED:GitHub Token]' },
+    content: [{ type: 'text', text: 'token=[REDACTED:GitHub Token]' }],
+  }
+
+  const out = await postHook(
+    { name: 'read', arguments: { file_path: 'src/a.js' }, agent },
+    alreadyRedactedResult,
+    async () => upstreamDecision,
+  )
+  assert.equal(out, upstreamDecision, 'unchanged accept decision must be returned by strict reference equality')
+  assert.equal(Object.hasOwn(out, 'value'), false, 'passthrough decision must not gain an own value property')
 })
 

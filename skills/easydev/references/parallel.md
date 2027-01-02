@@ -21,6 +21,8 @@
 
 **并发质量闸**（跨档不降级）：写集互斥（契约见 [roles.md#开发角色](roles.md#开发角色)，目录与祖先/后代判冲突），共享写点归主代理；契约预冻结；无未完片间依赖；子代理禁改共享 Git 索引。
 
+**写集波次排期**：按互斥生产写集划分并行波次，禁止机械按文档 Stage 序号串行；同文件跨阶段小改合并进同一 `dev` 分片；共用大测试文件（如 `tests/guard.test.mjs`、`tests/role-delegation.test.mjs`）时归并到 1 片或独立收尾波，不得因此退回串行。`parallelHint` 提供 `disjointDependsOn`/`unscopedReadyIds` 辅助排查，单派 `dev` 调 `wait_agent` 有漏并行槽位时附非阻断 `[easydev parallel]` 提醒。
+
 **红绿前置**（新功能/Bug 且 `W≥2`）：按 [engineering.md#测试硬约束与选择](engineering.md#测试硬约束与选择) 串行落最小失败测试（红测）入基线并排除于各片 `writeSet`，再并行实现、停写核边界后统一跑绿测；红测依赖未存在符号改用独立工作树或按 `S1` 退单写。
 
 **隔离方式**：

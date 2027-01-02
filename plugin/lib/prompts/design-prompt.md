@@ -68,17 +68,13 @@ improvise error codes, or add defensive bloat.
   supported concurrency). An empty `risks: []` is valid; exclude extreme or
   unreachable hazards (OOM, disk full, clock skew, same-UID races, or inputs
   already rejected at `validation_boundary`).
-- **Closed E2E-first `test_plan`**:
-  - Set a strict `budget` (typically 1-2 E2E happy-path flows + 1-3 real
-    external boundary-failure cases, merging same-class invalid inputs into one
-    table-driven/parameterized test and extending an existing `target_test_file`
-    whenever one exists).
-  - Every item in `e2e_cases` must trigger a real public or integration
-    entrypoint (CLI, HTTP/RPC, mounted plugin/hook pipeline, or public SDK API),
-    not private internal helpers (except pure stateless parsers/algorithms).
-  - Populate `do_not_test` with explicit anti-bloat exclusions: internal
-    defensive branches behind `validation_boundary`, mocked internal call
-    counts, prose/Markdown substring assertions, and unreachable edge hazards.
+- **Observable `acceptance` criteria (1-5 items)**:
+  - List 1-5 concise strings describing observable external behaviors or
+    boundary invariants that define done.
+  - Do NOT write test case tables, test file names/paths, or internal-branch
+    checklists in the design document. List only production, config, docs, and
+    shared test harnesses in `change_manifest`; implementers derive E2E tests
+    from `acceptance` and `engineering.md` under `writeSet`.
 
 # What a good proposal contains
 
@@ -86,8 +82,8 @@ improvise error codes, or add defensive bloat.
   (chosen approach) concise: combined <= 5 sentences, and do not restate them at
   the start of `design`.
 - Fill `non_goals`, `validation_boundary`, and `change_manifest` completely so
-  every write target and unchanged caller is accounted for; keep `do_not_test`
-  focused on test-specific exclusions without duplicating `non_goals`.
+  every production, config, docs, and shared-harness write target and unchanged
+  caller is accounted for.
 - Keep `design` (Markdown) concise and high-signal: complex signatures and data
   structures, literal error codes and semantics, state/data ownership and
   invariants, reachable failure recovery, and migration/compatibility notes only
@@ -96,10 +92,11 @@ improvise error codes, or add defensive bloat.
   `design`, and do not restate prose already in `references/*.md`.
 - Rendered `design.md` has a single top-level `## 冻结施工规格` block (with
   `alternatives` placed in the bottom appendix) and no minimum size floor. Soft
-  upper cap: <= 8 KB for local changes, <= 16 KB for `full` tasks; if exceeded,
-  add one sentence at the end of `summary` explaining why.
+  upper cap: <= 8 KB for local changes, <= 16 KB for `full` tasks. When work
+  spans >= 3 independent PRs or > 15 production files, split by Stage into
+  independently frozen `design-stageN.md` documents.
 - Always emit `open_questions` (`[]` when resolved). Only populate `decisions`,
   `risks`, and `alternatives` when there is substantive content (return `[]`
   otherwise; multi-option selection tasks must populate `alternatives`), plus
-  the closed `test_plan` and workspace or external `references` you actually
+  1-5 `acceptance` items and workspace or external `references` you actually
   read.

@@ -18,7 +18,7 @@
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path'
 import { isSensitivePath } from '../guard/path-guard.js'
 import { loadRulePack } from '../guard/rules.js'
 import { checkWritePayload } from '../guard/write-guard.js'
@@ -41,7 +41,7 @@ const RENDERER_SECTION_TITLES = new Set([
   '单一校验边界',
   '变更锚点清单',
   '详细契约与设计',
-  '闭合 e2e 测试计划',
+  '验收标准',
   '关键决策',
   '可达风险',
   '未决问题',
@@ -49,6 +49,23 @@ const RENDERER_SECTION_TITLES = new Set([
   '参考依据',
   '附录：已排除备选方案',
 ])
+const FORBIDDEN_DESIGN_SECTION_RE = /(?:测试计划|闭合\s*e2e|\btest[\s_-]*plan\b)/iu
+const DESIGN_MISSING_ACCEPTANCE_WARNING = 'DESIGN_MISSING_ACCEPTANCE: 缺少「### 验收标准」节（请补充 1–5 条可观测外部行为/边界不变量）'
+// shortcut: heuristic lint thresholds for 16 KB design docs; tune with observed false-positive rates.
+const DESIGN_MANIFEST_RESP_MAX_CHARS = 80
+const DESIGN_MANIFEST_BULK_DELETE_MIN = 3
+const DESIGN_DUP_SENTENCE_MIN_CHARS = 30
+const DESIGN_DUP_PARAM_MIN_CHARS = 30
+const DESIGN_LINT_MAX_PER_RULE = 3
+const MANIFEST_LINE_REF_RE = /(?::L?\d+(?:-\d+)?|#L\d+(?:-L?\d+)?|\bL\d+(?:[-–]\d+)?\b)/u
+const LONG_PARAM_RE = /(?:\([^()\n]{28,}\)|\{[^{}\n]{28,}\})/gu
+const MANIFEST_HEADING_RE = /change_manifest|变更(?:锚点)?清单/iu
+const URL_RE = /https?:\/\//iu
+const HAN_RE = /\p{Script=Han}/gu
+
+function formatForbiddenSectionWarning(rawTitle) {
+  return `DESIGN_FORBIDDEN_SECTION: 检测到禁止章节标题「${rawTitle}」（请改用「验收标准（acceptance）」1–5 条可观测行为，不要在设计稿中写测试计划/用例表）`
+}
 const UNSAFE_PATH_CONTROL_RE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/u
 const REDACTED_MARKER_RE = /\[REDACTED:[^\]\n]+\]/u
 const HEX_4_RE = /^[0-9a-fA-F]{4}$/u
@@ -229,6 +246,9 @@ export function normalizeDesignBodyMarkdown(markdown) {
     const dupKey = normalizeDuplicateHeadingKey(rawTitle)
     const collisionKey = normalizeSectionCollisionKey(rawTitle)
 
+    if (FORBIDDEN_DESIGN_SECTION_RE.test(rawTitle)) {
+      addWarning(formatForbiddenSectionWarning(rawTitle))
+    }
     if (RENDERER_SECTION_TITLES.has(collisionKey)) {
       addWarning(`DESIGN_HEADING_COLLISION: design 字段包含与渲染器标准节同名的标题「${rawTitle}」（已自动降级为 ####，未删除正文）`)
     }
@@ -260,6 +280,258 @@ export function normalizeDesignBodyMarkdown(markdown) {
 }
 
 /**
+ * Compute UTF-8 byte breakdown per top-level `## ` / `### ` section outside
+ * fenced code blocks (including nested `####+` headings and code blocks).
+ */
+export function computeDesignSectionBytes(markdown) {
+  if (typeof markdown !== 'string' || markdown === '') {
+    return { totalBytes: 0, sections: [] }
+  }
+  const text = markdown.replace(/\r\n/gu, '\n')
+  const totalBytes = Buffer.byteLength(text, 'utf8')
+  const lines = text.split('\n')
+  const rawSections = []
+  let current = null
+  let fence = null
+
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence)
+    if (fence || nextFence) {
+      fence = nextFence
+      if (current) current.lines.push(line)
+      continue
+    }
+    const match = ATX_HEADING_RE.exec(line)
+    if (match && (match[1].length === 2 || match[1].length === 3)) {
+      if (current) rawSections.push(current)
+      current = { title: match[2].trim(), lines: [line] }
+      continue
+    }
+    if (current) current.lines.push(line)
+  }
+  if (current) rawSections.push(current)
+
+  const sections = rawSections
+    .map(sec => {
+      const bytes = Buffer.byteLength(sec.lines.join('\n'), 'utf8')
+      const pct = totalBytes > 0 ? Math.round((bytes / totalBytes) * 1000) / 10 : 0
+      return { title: sec.title, bytes, pct }
+    })
+    .sort((a, b) => b.bytes - a.bytes)
+
+  return { totalBytes, sections }
+}
+
+/**
+ * Format the `DESIGN_OUTPUT_SOFT_CAP` warning with Top-3 section byte shares.
+ */
+export function formatSoftCapWarning(bytes, softCapBytes, sectionBytes) {
+  const top3 = Array.isArray(sectionBytes?.sections) ? sectionBytes.sections.slice(0, 3) : []
+  if (top3.length === 0) {
+    return `DESIGN_OUTPUT_SOFT_CAP: 体积 ${bytes} bytes 超过软上限 ${softCapBytes} bytes（请精简重复内容或按 Stage 拆稿）`
+  }
+  const top3Text = top3
+    .map(s => `「${s.title}」${s.bytes}B(${s.pct}%)`)
+    .join('、')
+  return `DESIGN_OUTPUT_SOFT_CAP: 体积 ${bytes} bytes 超过软上限 ${softCapBytes} bytes（Top-3 分节：${top3Text}；请精简重复内容或按 Stage 拆稿）`
+}
+
+function splitMarkdownTableRow(line) {
+  let trimmed = line.trim()
+  if (!trimmed.startsWith('|')) return null
+  trimmed = trimmed.slice(1)
+  if (trimmed.endsWith('|') && !trimmed.endsWith('\\|')) trimmed = trimmed.slice(0, -1)
+  const cells = []
+  let cur = ''
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i]
+    if (ch === '\\' && trimmed[i + 1] === '|') {
+      cur += '|'
+      i += 1
+      continue
+    }
+    if (ch === '|') {
+      cells.push(cur.trim())
+      cur = ''
+      continue
+    }
+    cur += ch
+  }
+  cells.push(cur.trim())
+  return cells
+}
+
+function extractManifestRowsFromMarkdown(lines) {
+  const rows = []
+  let inManifest = false
+  let fence = null
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence)
+    if (fence || nextFence) {
+      fence = nextFence
+      continue
+    }
+    const heading = ATX_HEADING_RE.exec(line)
+    if (heading && (heading[1].length === 2 || heading[1].length === 3)) {
+      inManifest = MANIFEST_HEADING_RE.test(heading[2].trim())
+      continue
+    }
+    if (!inManifest) continue
+    const cells = splitMarkdownTableRow(line)
+    if (!cells || cells.length < 4) continue
+    if (cells.every(c => /^:?-{1,}:?$/u.test(c))) continue
+    const firstLower = cells[0].replace(/^`|`$/gu, '').trim().toLowerCase()
+    if (cells[0] === '路径' || firstLower === 'path') continue
+    rows.push({
+      path: cells[0].replace(/^`|`$/gu, '').trim(),
+      action: cells[1].trim().toLowerCase(),
+      resp: cells[3].trim(),
+    })
+  }
+  return rows
+}
+
+function parseNonFenceSections(lines) {
+  const sections = []
+  let current = null
+  let fence = null
+  for (const line of lines) {
+    const nextFence = updateFenceState(line, fence)
+    if (fence || nextFence) {
+      fence = nextFence
+      continue
+    }
+    const heading = ATX_HEADING_RE.exec(line)
+    if (heading && (heading[1].length === 2 || heading[1].length === 3)) {
+      if (current) sections.push(current)
+      current = { idx: sections.length, title: heading[2].trim(), lines: [] }
+      continue
+    }
+    if (current) current.lines.push(line)
+  }
+  if (current) sections.push(current)
+  return sections
+}
+
+function previewSnippet(text) {
+  const chars = Array.from(text)
+  return chars.length > 48 ? `${chars.slice(0, 48).join('')}…` : text
+}
+
+/**
+ * Lightweight redundancy and manifest lint for rendered or raw Markdown design
+ * outputs. Never scans `design` body prose for `file:line` references.
+ */
+export function lintDesignRedundancy({ markdown, structured = null } = {}) {
+  const text = typeof markdown === 'string' ? markdown.replace(/\r\n/gu, '\n') : ''
+  const lines = text === '' ? [] : text.split('\n')
+  const warnings = []
+
+  // Rule 1 & Rule 2 inspect change_manifest only (never design body prose).
+  const manifestRows = Array.isArray(structured?.change_manifest)
+    ? structured.change_manifest.map(item => ({
+      path: String(item?.path ?? '').trim(),
+      action: String(item?.action ?? '').trim().toLowerCase(),
+      resp: String(item?.responsibility ?? '').trim(),
+    }))
+    : extractManifestRowsFromMarkdown(lines)
+
+  let verboseCount = 0
+  const deleteCountsByDir = new Map()
+  for (const row of manifestRows) {
+    if (verboseCount < DESIGN_LINT_MAX_PER_RULE) {
+      const respLen = Array.from(row.resp).length
+      const tooLong = respLen > DESIGN_MANIFEST_RESP_MAX_CHARS
+      const hasLineRef = MANIFEST_LINE_REF_RE.test(row.resp)
+      if (tooLong || hasLineRef) {
+        const reason = tooLong && hasLineRef
+          ? `职责超 ${DESIGN_MANIFEST_RESP_MAX_CHARS} 字（${respLen}）且含行号引用`
+          : (tooLong ? `职责超 ${DESIGN_MANIFEST_RESP_MAX_CHARS} 字（${respLen}）` : '职责含行号引用')
+        warnings.push(`DESIGN_MANIFEST_VERBOSE: change_manifest 项「${row.path || '（空）'}」${reason}（请仅写一句职责，行号/签名放 design 正文）`)
+        verboseCount += 1
+      }
+    }
+    if (row.action === 'delete' && row.path !== '') {
+      const normalizedPath = row.path.replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+$/u, '')
+      const dir = posix.dirname(normalizedPath)
+      deleteCountsByDir.set(dir, (deleteCountsByDir.get(dir) ?? 0) + 1)
+    }
+  }
+
+  let bulkDeleteCount = 0
+  for (const [dir, count] of deleteCountsByDir) {
+    if (bulkDeleteCount >= DESIGN_LINT_MAX_PER_RULE) break
+    if (count >= DESIGN_MANIFEST_BULK_DELETE_MIN) {
+      warnings.push(`DESIGN_MANIFEST_BULK_DELETE: change_manifest 目录「${dir}」有 ${count} 条 delete 未合并（请合并为一条目录级或模式级描述）`)
+      bulkDeleteCount += 1
+    }
+  }
+
+  // Rule 3: cross-section duplicates outside fences (distinct ##/### sections).
+  const sections = parseNonFenceSections(lines)
+  const seenSentences = new Map()
+  const seenParams = new Map()
+  const emittedDupKeys = new Set()
+  const emittedSentenceTexts = []
+  let dupCount = 0
+
+  for (const sec of sections) {
+    if (dupCount >= DESIGN_LINT_MAX_PER_RULE) break
+    for (const rawLine of sec.lines) {
+      if (dupCount >= DESIGN_LINT_MAX_PER_RULE) break
+      if (ATX_HEADING_RE.test(rawLine)) continue
+      const stripped = rawLine
+        .replace(/^\s*(?:[-*+]|\d+\.|>)\s+/u, '')
+        .replace(/\*\*|__/gu, '')
+      for (const part of stripped.split(/(?:[。！？；\n]+|\.\s+)/u)) {
+        if (dupCount >= DESIGN_LINT_MAX_PER_RULE) break
+        const norm = part.replace(/\s+/gu, ' ').trim()
+        if (norm === '' || /^[\s|:-]+$/u.test(norm) || URL_RE.test(norm)) continue
+        if (Array.from(norm).length < DESIGN_DUP_SENTENCE_MIN_CHARS) continue
+        if (!(/\s/u.test(norm) || (norm.match(HAN_RE)?.length ?? 0) >= 6)) continue
+        const prev = seenSentences.get(norm)
+        if (!prev) {
+          seenSentences.set(norm, sec)
+        } else if (prev.idx !== sec.idx && !emittedDupKeys.has(norm)) {
+          emittedDupKeys.add(norm)
+          emittedSentenceTexts.push(norm)
+          warnings.push(`DESIGN_CROSS_SECTION_DUP: 分节「${prev.title}」与「${sec.title}」存在重复内容「${previewSnippet(norm)}」（每事实只写一次）`)
+          dupCount += 1
+        }
+      }
+    }
+  }
+
+  for (const sec of sections) {
+    if (dupCount >= DESIGN_LINT_MAX_PER_RULE) break
+    for (const rawLine of sec.lines) {
+      if (dupCount >= DESIGN_LINT_MAX_PER_RULE) break
+      if (ATX_HEADING_RE.test(rawLine)) continue
+      for (const match of rawLine.matchAll(LONG_PARAM_RE)) {
+        if (dupCount >= DESIGN_LINT_MAX_PER_RULE) break
+        const norm = match[0].replace(/\s+/gu, ' ').trim()
+        if (Array.from(norm).length < DESIGN_DUP_PARAM_MIN_CHARS) continue
+        if (!/[,:]/u.test(norm) || URL_RE.test(norm)) continue
+        const prev = seenParams.get(norm)
+        if (!prev) {
+          seenParams.set(norm, sec)
+        } else if (
+          prev.idx !== sec.idx
+          && !emittedDupKeys.has(norm)
+          && !emittedSentenceTexts.some(sentence => sentence.includes(norm))
+        ) {
+          emittedDupKeys.add(norm)
+          warnings.push(`DESIGN_CROSS_SECTION_DUP: 分节「${prev.title}」与「${sec.title}」存在重复内容「${previewSnippet(norm)}」（每事实只写一次）`)
+          dupCount += 1
+        }
+      }
+    }
+  }
+
+  return warnings
+}
+
+/**
  * Read-only, fence-aware static inspector for raw Markdown design outputs
  * (used on the DSH path before/after atomic write). Never mutates content.
  */
@@ -282,6 +554,7 @@ export function inspectDesignMarkdown(markdown, { softCapBytes = DESIGN_SOFT_CAP
   const stack = []
   const seenByParent = new Map()
   let frozenBlockCount = 0
+  let hasAcceptanceSection = false
   let fence = null
 
   for (const line of lines) {
@@ -300,6 +573,12 @@ export function inspectDesignMarkdown(markdown, { softCapBytes = DESIGN_SOFT_CAP
 
     if (isTopFrozenHeading) {
       frozenBlockCount += 1
+    }
+    if (collisionKey === '验收标准') {
+      hasAcceptanceSection = true
+    }
+    if (FORBIDDEN_DESIGN_SECTION_RE.test(rawTitle)) {
+      addWarning(formatForbiddenSectionWarning(rawTitle))
     }
 
     while (stack.length > 0 && stack[stack.length - 1].level >= level) {
@@ -327,11 +606,18 @@ export function inspectDesignMarkdown(markdown, { softCapBytes = DESIGN_SOFT_CAP
   if (frozenBlockCount > 1) {
     addWarning(`检测到 ${frozenBlockCount} 个顶层「## 冻结施工规格」块（应唯一）`)
   }
+  if (text.trim() !== '' && !hasAcceptanceSection) {
+    addWarning(DESIGN_MISSING_ACCEPTANCE_WARNING)
+  }
+  const sectionBytes = computeDesignSectionBytes(text)
   if (Number.isFinite(softCapBytes) && softCapBytes > 0 && bytes > softCapBytes) {
-    addWarning(`体积 ${bytes} bytes 超过软上限 ${softCapBytes} bytes（请核对摘要是否说明原因或精简重复内容）`)
+    addWarning(formatSoftCapWarning(bytes, softCapBytes, sectionBytes))
+  }
+  for (const w of lintDesignRedundancy({ markdown: text })) {
+    addWarning(w)
   }
 
-  return { hasVersionHeader, bytes, warnings }
+  return { hasVersionHeader, bytes, warnings, sectionBytes }
 }
 
 /**
@@ -392,26 +678,12 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
     for (const w of normalized.warnings) renderWarnings.push(w)
   }
 
-  const testPlan = value?.test_plan && typeof value.test_plan === 'object' ? value.test_plan : null
-  if (testPlan) {
-    lines.push('### 闭合 E2E 测试计划（test_plan）', '')
-    sections.push('闭合 E2E 测试计划（test_plan）')
-    if (typeof testPlan.budget === 'string' && testPlan.budget.trim() !== '') {
-      lines.push(`- **用例预算**：${testPlan.budget.trim()}`)
-    }
-    const cases = Array.isArray(testPlan.e2e_cases) ? testPlan.e2e_cases : []
-    if (cases.length > 0) {
-      lines.push('', '| 入口 | 场景 | 预期 | 目标测试文件 |')
-      lines.push('| --- | --- | --- | --- |')
-      for (const c of cases) {
-        lines.push(`| ${escapeCell(c?.entrypoint)} | ${escapeCell(c?.scenario)} | ${escapeCell(c?.expected)} | \`${escapeCell(c?.target_test_file)}\` |`)
-      }
-    }
-    const doNotTest = Array.isArray(testPlan.do_not_test) ? testPlan.do_not_test : []
-    if (doNotTest.length > 0) {
-      lines.push('', '**显式禁测清单（do_not_test）**：')
-      for (const item of doNotTest) lines.push(`- ${String(item).trim()}`)
-    }
+  lines.push('### 验收标准（acceptance）', '')
+  sections.push('验收标准（acceptance）')
+  const acceptance = Array.isArray(value?.acceptance) ? value.acceptance : []
+  if (acceptance.length === 0) lines.push('- （无）', '')
+  else {
+    for (const item of acceptance) lines.push(`- ${String(item).trim()}`)
     lines.push('')
   }
 
@@ -477,12 +749,23 @@ export function renderDesignMarkdown(value, { version = 1, frozenAt } = {}) {
     lines.push('')
   }
 
+  const markdown = `${lines.join('\n').trimEnd()}\n`
+  const sectionBytes = computeDesignSectionBytes(markdown)
+  const seenWarnings = new Set(renderWarnings)
+  for (const w of lintDesignRedundancy({ markdown, structured: value })) {
+    if (!seenWarnings.has(w)) {
+      seenWarnings.add(w)
+      renderWarnings.push(w)
+    }
+  }
+
   return {
-    markdown: `${lines.join('\n').trimEnd()}\n`,
+    markdown,
     sections,
     truncatedFields: [],
     warnings: renderWarnings,
     templateVersion: DESIGN_RENDER_TEMPLATE_VERSION,
+    sectionBytes,
   }
 }
 

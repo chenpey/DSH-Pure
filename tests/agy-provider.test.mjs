@@ -623,7 +623,7 @@ test('F8/F10: injected validateAgyStructuredShape wires structured.shape and war
     validation_boundary: 'vb',
     change_manifest: [],
     design: 'd',
-    test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+    acceptance: ['observable behavior'],
     open_questions: [],
   }))
   assert.equal(good.structured.ok, true)

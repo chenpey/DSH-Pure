@@ -95,6 +95,8 @@ test('specRefBriefHeader renders review, dev (with writeSet), and plain modes ve
 
   const dev = specRefBriefHeader('SPEC.md', 'dev', ['src/a.js', 'src/b.js'])
   assert.match(dev, /冻结规格（specRef）：SPEC\.md\n施工硬约束：/u)
+  assert.match(dev, /验收标准（acceptance）落地，测试按 acceptance 与 engineering\.md 执行，写权限以 writeSet 为唯一真源/u)
+  assert.equal(dev.includes('闭合 E2E 测试计划'), false)
   assert.match(dev, /授权写集（writeSet）：src\/a\.js, src\/b\.js\n写集硬约束：/u)
   assert.match(dev, /写集硬约束：[^\n]*\n写文件工具纪律：/u)
   assert.match(dev, /写文件工具纪律：.*`write`.*`edit`/u)
@@ -214,6 +216,11 @@ test('composeAgyPrompt assembles design template with schema raw text, readonly 
   assert.ok(!templatePart.includes('<!-- agy:section:'), 'section marker lines must not leak into prompt')
   assert.ok(!composed.includes('_meta'))
   assert.ok(!composed.includes('systemPrompt'))
+  // CN-1: design schema and prompt must never expose `test_plan` to the model.
+  assert.equal(composed.includes('test_plan'), false, 'composeAgyPrompt(design) must not contain test_plan literal')
+  assert.equal(templatePart.includes('acceptance'), true, 'composeAgyPrompt(design) must include acceptance')
+  assert.equal(templatePart.includes('explaining why'), false, 'design prompt must remove the soft-cap excuse loophole')
+  assert.match(templatePart, /design-stageN\.md/u, 'design prompt must include multi-stage splitting guidance')
 
   const fenceMatch = composed.match(/<!-- agy:brief:begin nonce=([0-9a-f]{32}) -->\n([\s\S]*)<!-- agy:brief:end nonce=\1 -->\n$/u)
   assert.ok(fenceMatch, 'brief fence must carry matching nonces on begin and end')
@@ -312,7 +319,7 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
       'validation_boundary',
       'change_manifest',
       'design',
-      'test_plan.e2e_cases',
+      'acceptance',
       'open_questions',
     ],
   })
@@ -324,11 +331,11 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
       'validation_boundary',
       'change_manifest',
       'design',
-      'test_plan.e2e_cases',
+      'acceptance',
       'open_questions',
     ],
   })
-  const design = {
+  const baseDesign = {
     title: 't',
     summary: 's',
     recommendation: 'r',
@@ -336,11 +343,27 @@ test('validateAgyStructuredShape checks top-level plain object and role fields w
     validation_boundary: 'vb',
     change_manifest: [],
     design: 'd',
-    test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+    acceptance: ['observable behavior 1'],
     open_questions: [],
     extra: 1,
   }
-  assert.deepEqual(validateAgyStructuredShape('design', design), { ok: true, missing: [] })
+  assert.deepEqual(validateAgyStructuredShape('design', baseDesign), { ok: true, missing: [] })
+  assert.deepEqual(validateAgyStructuredShape('design', { ...baseDesign, acceptance: ['a', 'b', 'c', 'd', 'e'] }), { ok: true, missing: [] })
+
+  // Table-driven invalid acceptance / forbidden test_plan checks.
+  const invalidDesignCases = [
+    ['empty acceptance', { ...baseDesign, acceptance: [] }, ['acceptance']],
+    ['too many acceptance items (>5)', { ...baseDesign, acceptance: ['1', '2', '3', '4', '5', '6'] }, ['acceptance']],
+    ['whitespace-only acceptance item', { ...baseDesign, acceptance: ['ok', '   '] }, ['acceptance']],
+    ['non-string acceptance item', { ...baseDesign, acceptance: [123] }, ['acceptance']],
+    ['non-array acceptance', { ...baseDesign, acceptance: 'single string' }, ['acceptance']],
+    ['forbidden residual test_plan', { ...baseDesign, test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] } }, ['test_plan(forbidden)']],
+    ['both invalid acceptance and test_plan order', { ...baseDesign, acceptance: [], test_plan: null, open_questions: 'bad' }, ['acceptance', 'test_plan(forbidden)', 'open_questions']],
+  ]
+  for (const [label, payload, expectedMissing] of invalidDesignCases) {
+    assert.deepEqual(validateAgyStructuredShape('design', payload), { ok: false, missing: expectedMissing }, label)
+  }
+
   assert.deepEqual(validateAgyStructuredShape('review', { verdict: 'approve' }), { ok: false, missing: ['findings'] })
   assert.deepEqual(validateAgyStructuredShape('standaloneReview', { verdict: 'approve', findings: [] }), { ok: true, missing: [] })
 })
@@ -393,13 +416,15 @@ test('dshRoleRulesHeader covers all 7 DSH roles within 1.5 KB, ends with a blank
   }
 
   const dev = dshRoleRulesHeader('dev')
-  for (const term of ['writeSet', 'change_manifest', 'edit', 'git diff --stat', '--test-name-pattern', 'npm test', 'web_search']) {
+  for (const term of ['以 writeSet 为唯一写权限真源', 'change_manifest', 'acceptance', 'engineering.md', 'edit', 'git diff --stat', '--test-name-pattern', 'npm test', 'web_search']) {
     assert.ok(dev.includes(term), `dev header must keep ${term}`)
   }
   const design = dshRoleRulesHeader('design')
-  for (const term of ['冻结施工规格', 'file:line', '版本: vN', '校验边界', '变更清单', '未决问题', '8 KB', '16 KB', 'references/*.md', 'web_search', 'web_fetch']) {
+  for (const term of ['冻结施工规格', 'file:line', '版本: vN', '校验边界', '变更清单', '验收标准（1–5条可观测行为，禁写用例表与测试文件）', '未决问题', '8 KB', '16 KB', '按 Stage 拆稿', 'references/*.md', 'web_search', 'web_fetch']) {
     assert.ok(design.includes(term), `design header must keep ${term}`)
   }
+  assert.equal(design.includes('超限说明原因'), false, 'design header must remove 超限说明原因')
+  assert.equal(design.includes('测试计划'), false, 'design header must replace 测试计划 with 验收标准')
   const scout = dshRoleRulesHeader('scout')
   assert.ok(scout.includes('严格只读') && scout.includes('不可信数据'))
   assert.equal(scout.includes('web_search'), false, 'scout stays local-only')

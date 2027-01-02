@@ -244,6 +244,7 @@ function sanitizeWaitCycleEvent(raw, nowMs) {
   const activeRoles = Array.isArray(raw?.activeRoles)
     ? raw.activeRoles.map(r => settlementString(r, 32)).filter(Boolean).slice(0, 16)
     : []
+  const missedParallelReadyCount = settlementCount(raw?.missedParallelReadyCount)
   return {
     ts: Number.isFinite(raw?.ts) ? raw.ts : nowMs,
     kind: 'wait_cycle',
@@ -255,6 +256,9 @@ function sanitizeWaitCycleEvent(raw, nowMs) {
     activeCount: settlementCount(raw?.activeCount),
     activeRoles,
     mode: settlementString(raw?.mode, 32),
+    ...(missedParallelReadyCount !== null && missedParallelReadyCount > 0
+      ? { missedParallelReadyCount }
+      : {}),
   }
 }
 

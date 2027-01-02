@@ -19,6 +19,7 @@ import {
   MAX_TODO_ITEMS,
   MAX_TODO_NOTE_CHARS,
   MAX_TODO_TITLE_CHARS,
+  createTodoManager,
 } from '../plugin/lib/todo-manager.js'
 
 function createMemoryStorage() {
@@ -2287,4 +2288,186 @@ test('B2 E2E: dev & review(stage:"dev") require an existing todoId when open tod
   const rec = await store.getSubagent(inherited.value.childId)
   assert.deepEqual(rec.writeSet, ['src/reuse.js'], 'writeSet inheritance must reuse the same todo record')
   await settle(inherited)
+})
+
+// --- PR#3 P1: disjointDependsOn, unscopedReadyIds, getMissedParallelReady ---
+
+test('PR#3 P1: parallelHint reports disjointDependsOn and unscopedReadyIds with exact gating', async () => {
+  const { delegation } = makeHarness({
+    config: normalizeEasyDevConfig({
+      roles: { dev: { provider: 'p', model: 'm' } },
+      workflow: { maxActiveShards: 3 },
+    }),
+  })
+
+  // 1. disjointDependsOn: lists [a.id, b.id] only for pending b with disjoint non-empty writeSet depending on non-terminal a with non-empty writeSet.
+  const depAgent = makeAgent('sess-pr3-disjoint')
+  const depInit = await delegation.handleTodo(depAgent, {
+    op: 'init',
+    items: [
+      { title: 'a1 pending scoped', status: 'pending', writeSet: ['src/a.js'] }, // t1
+      { title: 'b1 disjoint dep on t1', status: 'pending', writeSet: ['src/b.js'], dependsOn: ['t1'] }, // t2 -> [t1, t2]
+      { title: 'b2 overlapping dep on t1', status: 'pending', writeSet: ['src/a.js'], dependsOn: ['t1'] }, // t3 -> no
+      { title: 'b3 unscoped dep on t1', status: 'pending', dependsOn: ['t1'] }, // t4 -> no
+      { title: 'a2 unscoped', status: 'in_progress' }, // t5
+      { title: 'b4 dep on unscoped t5', status: 'pending', writeSet: ['src/c.js'], dependsOn: ['t5'] }, // t6 -> no
+      { title: 'a3 done scoped', status: 'done', writeSet: ['src/d.js'] }, // t7
+      { title: 'b5 dep on done t7', status: 'pending', writeSet: ['src/e.js'], dependsOn: ['t7'] }, // t8 -> no (terminal)
+      { title: 'a4 in_progress scoped', status: 'in_progress', writeSet: ['src/f.js'] }, // t9
+      { title: 'b6 disjoint dep on in_progress t9', status: 'pending', writeSet: ['src/g.js'], dependsOn: ['t9'] }, // t10 -> [t9, t10]
+      { title: 'b7 already in_progress dep on t1', status: 'in_progress', writeSet: ['src/h.js'], dependsOn: ['t1'] }, // t11 -> no (not pending)
+      { title: 'a5 blocked scoped', status: 'blocked', writeSet: ['src/i.js'] }, // t12
+      { title: 'b8 disjoint dep on blocked t12', status: 'pending', writeSet: ['src/j.js'], dependsOn: ['t12'] }, // t13 -> [t12, t13]
+      { title: 'b9 skipped dep', status: 'skipped', writeSet: ['src/k.js'] }, // t14
+      { title: 'b10 dep on skipped t14', status: 'pending', writeSet: ['src/l.js'], dependsOn: ['t14'] }, // t15 -> no (terminal)
+    ],
+  })
+  assert.equal(depInit.isError, false, JSON.stringify(depInit.error ?? {}))
+  assert.deepEqual(depInit.value.parallelHint.disjointDependsOn, [
+    ['t1', 't2'],
+    ['t9', 't10'],
+    ['t12', 't13'],
+  ])
+  assert.deepEqual(depInit.value.parallelHint.unscopedReadyIds, [])
+
+  // 2. unscopedReadyIds: >=2 ready unscoped items with readyBatch empty & remainingSlots > 0.
+  const unscopedAgent = makeAgent('sess-pr3-unscoped')
+  const twoUnscoped = await delegation.handleTodo(unscopedAgent, {
+    op: 'init',
+    items: [
+      { title: 'unscoped 1' }, // t1
+      { title: 'unscoped 2' }, // t2
+    ],
+  })
+  assert.equal(twoUnscoped.isError, false)
+  assert.deepEqual(twoUnscoped.value.parallelHint.readyBatch, [])
+  assert.deepEqual(twoUnscoped.value.parallelHint.unscopedReadyIds, ['t1', 't2'])
+
+  // Adding a scoped ready item populates readyBatch -> unscopedReadyIds becomes [].
+  const withScoped = await delegation.handleTodo(unscopedAgent, {
+    op: 'add',
+    items: [{ title: 'scoped 3', writeSet: ['src/scoped.js'] }],
+  })
+  assert.equal(withScoped.isError, false)
+  assert.deepEqual(withScoped.value.parallelHint.readyBatch, ['t3'])
+  assert.deepEqual(withScoped.value.parallelHint.unscopedReadyIds, [])
+
+  // Single ready unscoped item -> [].
+  const singleUnscoped = await delegation.handleTodo(makeAgent('sess-pr3-single'), {
+    op: 'init',
+    items: [{ title: 'only one' }],
+  })
+  assert.equal(singleUnscoped.isError, false)
+  assert.deepEqual(singleUnscoped.value.parallelHint.unscopedReadyIds, [])
+
+  // remainingSlots === 0 -> [].
+  const { delegation: fullDelegation } = makeHarness({
+    subagents: {
+      listAuthorizedModels: async () => [{ provider: 'p', model: 'm' }],
+      startActivation: async opts => ({ childId: opts.childId, result: new Promise(() => {}), dispose: async () => {} }),
+    },
+    maxActiveShards: 1,
+    config: normalizeEasyDevConfig({ roles: { scout: { provider: 'p', model: 'm' } } }),
+  })
+  const fullAgent = makeAgent('sess-pr3-full-slots')
+  await fullDelegation.handleTodo(fullAgent, {
+    op: 'init',
+    items: [{ title: 'u1' }, { title: 'u2' }],
+  })
+  const holder = await fullDelegation.dispatchRole(fullAgent, 'scout', { prompt: 'hold' })
+  assert.equal(holder.isError, false)
+  const atZero = await fullDelegation.handleTodo(fullAgent, { op: 'get' })
+  assert.equal(atZero.value.parallelHint.remainingSlots, 0)
+  assert.deepEqual(atZero.value.parallelHint.unscopedReadyIds, [])
+
+  // remainingSlots === null (no getSlotBudget) still reports unscopedReadyIds when >=2 ready & readyBatch empty.
+  const { store: noBudgetStore } = makeHarness()
+  const noBudgetManager = createTodoManager({ getStore: () => noBudgetStore })
+  const noBudgetRes = await noBudgetManager.handleTodo(makeAgent('sess-pr3-null-slots'), {
+    op: 'init',
+    items: [{ title: 'u1' }, { title: 'u2' }],
+  })
+  assert.equal(noBudgetRes.isError, false)
+  assert.equal(noBudgetRes.value.parallelHint.remainingSlots, null)
+  assert.deepEqual(noBudgetRes.value.parallelHint.unscopedReadyIds, ['t1', 't2'])
+})
+
+test('PR#3 P1: getMissedParallelReady enforces single scoped active shard, slot budget, greedy disjoint scan, and cwd fallback', async () => {
+  const { store } = makeHarness()
+  let slotBudget = { activeShards: 1, maxActiveShards: 3 }
+  const manager = createTodoManager({
+    getStore: () => store,
+    getSlotBudget: async () => slotBudget,
+  })
+  const wsDir = process.cwd()
+  const agent = makeAgentIn('sess-pr3-missed', wsDir)
+
+  await manager.handleTodo(agent, {
+    op: 'init',
+    items: [
+      { title: 'active item', status: 'in_progress', writeSet: ['src/a.js'] }, // t1
+      { title: 'conflicts with active', status: 'pending', writeSet: ['src/a.js'] }, // t2
+      { title: 'disjoint b', status: 'pending', writeSet: ['src/b.js'] }, // t3
+      { title: 'overlaps b', status: 'pending', writeSet: ['src/b.js'] }, // t4
+      { title: 'unscoped pending', status: 'pending' }, // t5
+      { title: 'blocked by t1', status: 'pending', writeSet: ['src/c.js'], dependsOn: ['t1'] }, // t6
+      { title: 'disjoint d', status: 'pending', writeSet: ['src/d.js'] }, // t7
+      { title: 'disjoint e (over cap)', status: 'pending', writeSet: ['src/e.js'] }, // t8
+    ],
+  })
+
+  // Happy path: remainingSlots=2 -> t3 and t7 selected; t2 conflicts with active, t4 conflicts with t3, t5 unscoped, t6 dep unsatisfied, t8 exceeds cap.
+  const missed = await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir }],
+    cwd: wsDir,
+  })
+  assert.deepEqual(missed, { count: 2, readyIds: ['t3', 't7'] })
+
+  // cwd omitted falls back to activeDev.cwd.
+  const fallbackCwd = await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir }],
+  })
+  assert.deepEqual(fallbackCwd, { count: 2, readyIds: ['t3', 't7'] })
+
+  // remainingSlots=1 caps result at 1.
+  slotBudget = { activeShards: 1, maxActiveShards: 2 }
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir }],
+    cwd: wsDir,
+  }), { count: 1, readyIds: ['t3'] })
+
+  // Precondition failures return { count: 0, readyIds: [] }.
+  slotBudget = { activeShards: 1, maxActiveShards: 1 }
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir }],
+    cwd: wsDir,
+  }), { count: 0, readyIds: [] })
+
+  slotBudget = { activeShards: 1, maxActiveShards: 4 }
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, { activeDevShards: [], cwd: wsDir }), { count: 0, readyIds: [] })
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [
+      { id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir },
+      { id: 'dev-2', writeSet: ['src/b.js'], cwd: wsDir },
+    ],
+    cwd: wsDir,
+  }), { count: 0, readyIds: [] })
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: null, cwd: wsDir }],
+    cwd: wsDir,
+  }), { count: 0, readyIds: [] })
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: [], cwd: wsDir }],
+    cwd: wsDir,
+  }), { count: 0, readyIds: [] })
+  assert.deepEqual(await manager.getMissedParallelReady('   ', {
+    activeDevShards: [{ id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir }],
+    cwd: wsDir,
+  }), { count: 0, readyIds: [] })
+
+  slotBudget = null
+  assert.deepEqual(await manager.getMissedParallelReady(agent.id, {
+    activeDevShards: [{ id: 'dev-1', writeSet: ['src/a.js'], cwd: wsDir }],
+    cwd: wsDir,
+  }), { count: 0, readyIds: [] })
 })

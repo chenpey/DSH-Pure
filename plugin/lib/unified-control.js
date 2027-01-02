@@ -64,6 +64,16 @@ function defaultSleep(ms, signal) {
 
 /** Rich agy payloads waiting for the `tools/post-execute` content phase, keyed by call execution. */
 const richPayloads = new WeakMap()
+/** Missed-parallel-dispatch notices captured at `wait_agent` entry, keyed by call execution. */
+const parallelNotices = new WeakMap()
+const PARALLEL_NOTICE_MAX_IDS = 5
+
+function buildMissedParallelNotice(count, readyIds) {
+  const ids = Array.isArray(readyIds) ? readyIds : []
+  const shown = ids.slice(0, PARALLEL_NOTICE_MAX_IDS).join(', ')
+  const idsText = count > PARALLEL_NOTICE_MAX_IDS ? `${shown} 等 ${count} 项` : shown
+  return `[easydev parallel] 仍有 ${count} 个写集互斥的就绪任务（${idsText}）可与在途分片并行；非合法串行 S1–S4 时下轮请同轮并发派齐再 wait_agent`
+}
 
 function parentSessionIdOf(exec) {
   const id = exec?.agent?.session?.id ?? exec?.agent?.id ?? null
@@ -247,8 +257,13 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
     const decision = await next()
     const payload = exec !== null && typeof exec === 'object' ? richPayloads.get(exec) : undefined
     if (payload !== undefined) richPayloads.delete(exec)
+    const parallelNoticeRaw = exec !== null && typeof exec === 'object' ? parallelNotices.get(exec) : undefined
+    if (parallelNoticeRaw !== undefined) parallelNotices.delete(exec)
     if (decision?.kind !== 'accept' || Object.hasOwn(decision, 'value')) return decision
 
+    const parallelNotice = exec?.name === 'wait_agent' && result?.isError !== true && typeof parallelNoticeRaw === 'string' && parallelNoticeRaw !== ''
+      ? parallelNoticeRaw
+      : null
     const recoverySessionId = pendingRecoverySession(exec, result)
     const writeSetSessionId = pendingWriteSetSession(exec, result)
     const designOutputSessionId = pendingDesignOutputSession(exec, result)
@@ -272,7 +287,7 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       const progressNotice = buildDshProgressNotice(exec, result)
       const todoReminder = await maybeTodoReminder(exec, result)
       if (!baseContent) return decision
-      const additions = [recoveryNotice, writeSetNotice, designOutputNotice, progressNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
+      const additions = [recoveryNotice, writeSetNotice, designOutputNotice, progressNotice, parallelNotice, todoReminder].filter(text => typeof text === 'string' && text !== '')
       if (additions.length === 0) return decision
       const content = [...baseContent, ...additions.map(text => ({ type: 'text', text }))]
       return decision.additionalContexts === undefined
@@ -292,6 +307,7 @@ export function createUnifiedControlContentMiddleware({ delegation = null } = {}
       ...(recoveryNotice ? { dshRecoveryNotice: recoveryNotice } : {}),
       ...(writeSetNotice ? { dshWriteSetNotice: writeSetNotice } : {}),
       ...(designOutputNotice ? { dshDesignOutputNotice: designOutputNotice } : {}),
+      ...(parallelNotice ? { parallelNotice } : {}),
       ...(todoReminder ? { todoReminder } : {}),
     }
     const enrichedPayload = Object.keys(additions).length > 0 ? { ...payload, ...additions } : payload
@@ -440,6 +456,21 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
     }
 
     const waitStartedAt = Date.now()
+    const rawCwd = exec?.agent?.session?.header?.cwd
+    const cwd = typeof rawCwd === 'string' && rawCwd.trim() !== '' ? rawCwd.trim() : ''
+    let missedParallelReadyCount = 0
+    if (typeof delegation?.checkMissedParallelReady === 'function') {
+      try {
+        const missed = await delegation.checkMissedParallelReady(parentSessionId, cwd)
+        const count = Number.isInteger(missed?.count) && missed.count > 0 ? missed.count : 0
+        if (count > 0) {
+          missedParallelReadyCount = count
+          if (exec !== null && typeof exec === 'object') {
+            parallelNotices.set(exec, buildMissedParallelNotice(count, missed.readyIds))
+          }
+        }
+      } catch { /* best-effort telemetry */ }
+    }
     const rolesOf = (...lists) => lists.flat().map(r => r?.role).filter(r => typeof r === 'string' && r !== '')
     const emitWaitCycle = ({ mode, timedOut, settledCount, activeCount, activeRoles = [] }) => {
       try {
@@ -452,6 +483,7 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
           activeCount,
           activeRoles,
           mode,
+          ...(missedParallelReadyCount > 0 ? { missedParallelReadyCount } : {}),
         })
       } catch { /* best-effort telemetry */ }
     }

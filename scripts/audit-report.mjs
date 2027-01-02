@@ -16,6 +16,16 @@ import { existsSync, readFileSync } from 'node:fs'
 import { DEFAULT_AUDIT_MAX_BACKUPS, defaultAuditLogPath } from '../plugin/lib/audit-log.js'
 import { isMainModule } from './lib/cli-utils.mjs'
 
+export const TOOL_IO_BUCKET_TOOLS = Object.freeze(['bash', 'grep', 'read', 'web_fetch'])
+export const TOOL_IO_BUCKET_KEYS = Object.freeze(['lt8k', '8kTo16k', '16kTo45k', 'gt45k'])
+
+function toolIoBucketKey(modelChars) {
+  if (modelChars < 8192) return 'lt8k'
+  if (modelChars < 16384) return '8kTo16k'
+  if (modelChars <= 46080) return '16kTo45k'
+  return 'gt45k'
+}
+
 const DURATION_RE = /^(\d+(?:\.\d+)?)\s*([smhdw])$/iu
 const DURATION_UNITS_MS = {
   s: 1_000,
@@ -169,6 +179,9 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
 
   // Tool I/O
   const toolStats = new Map()
+  const toolIoBuckets = Object.fromEntries(
+    TOOL_IO_BUCKET_TOOLS.map(tool => [tool, { total: 0, lt8k: 0, '8kTo16k': 0, '16kTo45k': 0, gt45k: 0 }]),
+  )
   const sessionModelChars = new Map()
   const bashByClass = new Map()
   const largeBashSummaries = new Map()
@@ -183,6 +196,8 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
   // Wait cycles
   let waitTotal = 0
   let waitTimedOut = 0
+  let missedParallelCycles = 0
+  let missedParallelReadyTotal = 0
   const waitByMode = new Map()
   const waitedMsList = []
 
@@ -263,6 +278,13 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
       if (ev.largeOutput === true) ts.largeOutput++
       if (ev.isError === true) ts.errors++
 
+      const bucketTool = tool === 'execute' ? 'bash' : tool
+      if (Object.hasOwn(toolIoBuckets, bucketTool)) {
+        const bucket = toolIoBuckets[bucketTool]
+        bucket.total++
+        bucket[toolIoBucketKey(modelChars)]++
+      }
+
       if (tool === 'bash' || tool === 'execute') {
         const cls = ev.commandClass ?? 'other'
         let bc = bashByClass.get(cls)
@@ -293,6 +315,10 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
     } else if (kind === 'wait_cycle') {
       waitTotal++
       if (ev.timedOut === true) waitTimedOut++
+      if (Number.isFinite(ev.missedParallelReadyCount) && ev.missedParallelReadyCount > 0) {
+        missedParallelCycles++
+        missedParallelReadyTotal += Math.floor(ev.missedParallelReadyCount)
+      }
       const mode = ev.mode ?? 'unknown'
       let wm = waitByMode.get(mode)
       if (!wm) {
@@ -429,6 +455,12 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
         repeatRatePct: pct(readRepeatHits, readRepeatChecked),
         shareOfAllToolsPct: pct(readModelChars, totalToolModelChars),
       },
+      buckets: Object.fromEntries(
+        TOOL_IO_BUCKET_TOOLS.map(tool => {
+          const b = toolIoBuckets[tool]
+          return [tool, { ...b, midBucketSharePct: pct(b['16kTo45k'], b.total) }]
+        }),
+      ),
     },
     orchestration: {
       waitCycle: {
@@ -438,6 +470,9 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
         p50WaitedMs: percentile(waitedMsList, 50),
         p90WaitedMs: percentile(waitedMsList, 90),
         byMode: [...waitByMode.values()].sort((a, b) => b.count - a.count),
+        missedParallelCycles,
+        missedParallelRatePct: pct(missedParallelCycles, waitTotal),
+        missedParallelReadyTotal,
       },
       todoGate: {
         total: todoGateTotal,
@@ -544,6 +579,15 @@ export function formatAuditReport(summary, { files = [], parseErrors = 0 } = {})
   }
   lines.push(`grep: n=${io.grep.total}, truncated=${io.grep.truncated} (${io.grep.truncatedRatePct}%), share=${io.grep.shareOfAllToolsPct}%`)
   lines.push(`read: n=${io.read.total}, hasRange=${io.read.hasRange} (${io.read.hasRangeRatePct}%), repeat=${io.read.repeatHits}/${io.read.repeatChecked} (${io.read.repeatRatePct}%), share=${io.read.shareOfAllToolsPct}%`)
+  const nonEmptyBuckets = TOOL_IO_BUCKET_TOOLS
+    .map(tool => [tool, io.buckets?.[tool]])
+    .filter(([, b]) => b && b.total > 0)
+  if (nonEmptyBuckets.length > 0) {
+    lines.push('modelChars buckets (<8KB / 8-16KB / 16-45KB / >45KB):')
+    for (const [tool, b] of nonEmptyBuckets) {
+      lines.push(`  - ${tool}: n=${b.total}, lt8k=${b.lt8k}, 8kTo16k=${b['8kTo16k']}, 16kTo45k=${b['16kTo45k']} (${b.midBucketSharePct}%), gt45k=${b.gt45k}`)
+    }
+  }
   if (io.bash.topLargeSummaries.length > 0) {
     lines.push('Top largeOutput bash summaries (redacted):')
     for (const item of io.bash.topLargeSummaries) {
@@ -554,7 +598,7 @@ export function formatAuditReport(summary, { files = [], parseErrors = 0 } = {})
   lines.push('')
   lines.push('--- 4. Orchestration & Context Health ---')
   const wc = summary.orchestration.waitCycle
-  lines.push(`wait_cycle: n=${wc.total}, timedOut=${wc.timedOut} (${wc.timeoutRatePct}%), p50=${fmtMs(wc.p50WaitedMs)}, p90=${fmtMs(wc.p90WaitedMs)}`)
+  lines.push(`wait_cycle: n=${wc.total}, timedOut=${wc.timedOut} (${wc.timeoutRatePct}%), p50=${fmtMs(wc.p50WaitedMs)}, p90=${fmtMs(wc.p90WaitedMs)}, missedParallel=${wc.missedParallelCycles} (${wc.missedParallelRatePct}%, totalReady=${wc.missedParallelReadyTotal})`)
   if (wc.byMode.length > 0) {
     lines.push(`  by mode: ${wc.byMode.map(m => `${m.mode}=${m.count}(to:${m.timedOut})`).join(', ')}`)
   }

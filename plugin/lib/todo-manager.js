@@ -215,14 +215,25 @@ function validateDependsOnRefs(allItems, itemsToCheck = allItems) {
   return { ok: true }
 }
 
-function computeParallelHint(items, cwd, slotBudget) {
+function computeRemainingSlots(slotBudget) {
+  const maxActiveShards = Number.isInteger(slotBudget?.maxActiveShards) ? slotBudget.maxActiveShards : null
+  const activeShards = Number.isInteger(slotBudget?.activeShards) ? slotBudget.activeShards : 0
+  const remainingSlots = maxActiveShards !== null ? Math.max(0, maxActiveShards - activeShards) : null
+  return { maxActiveShards, remainingSlots }
+}
+
+function getReadyPendingItems(items) {
   const doneIds = new Set(
     items.filter(it => TERMINAL_TODO_STATUSES.has(it.status)).map(it => it.id),
   )
-  const readyItems = items.filter(it => (
+  return items.filter(it => (
     it.status === 'pending'
     && (!Array.isArray(it.dependsOn) || it.dependsOn.every(dep => doneIds.has(dep)))
   ))
+}
+
+function computeParallelHint(items, cwd, slotBudget) {
+  const readyItems = getReadyPendingItems(items)
   const readyTodoIds = readyItems.map(it => it.id)
   const scopedReady = readyItems.filter(it => Array.isArray(it.writeSet) && it.writeSet.length > 0)
   const conflictPairs = []
@@ -234,9 +245,7 @@ function computeParallelHint(items, cwd, slotBudget) {
       if (conflicts.length > 0) conflictPairs.push([a.id, b.id])
     }
   }
-  const maxActiveShards = Number.isInteger(slotBudget?.maxActiveShards) ? slotBudget.maxActiveShards : null
-  const activeShards = Number.isInteger(slotBudget?.activeShards) ? slotBudget.activeShards : 0
-  const remainingSlots = maxActiveShards !== null ? Math.max(0, maxActiveShards - activeShards) : null
+  const { maxActiveShards, remainingSlots } = computeRemainingSlots(slotBudget)
   const batchCap = remainingSlots !== null ? remainingSlots : scopedReady.length
   const selected = []
   const readyBatch = []
@@ -248,6 +257,33 @@ function computeParallelHint(items, cwd, slotBudget) {
       readyBatch.push(item.id)
     }
   }
+  const itemsById = new Map(items.map(it => [it.id, it]))
+  const disjointDependsOn = []
+  const seenDisjoint = new Set()
+  for (const b of items) {
+    if (b.status !== 'pending') continue
+    if (!Array.isArray(b.dependsOn) || b.dependsOn.length === 0) continue
+    if (!Array.isArray(b.writeSet) || b.writeSet.length === 0) continue
+    for (const depId of b.dependsOn) {
+      const a = itemsById.get(depId)
+      if (!a || TERMINAL_TODO_STATUSES.has(a.status)) continue
+      if (!Array.isArray(a.writeSet) || a.writeSet.length === 0) continue
+      const key = `${a.id}\0${b.id}`
+      if (seenDisjoint.has(key)) continue
+      const conflicts = findWriteSetConflicts(b.writeSet, cwd, [{ id: a.id, writeSet: a.writeSet, cwd }])
+      if (conflicts.length === 0) {
+        seenDisjoint.add(key)
+        disjointDependsOn.push([a.id, b.id])
+      }
+    }
+  }
+  const unscopedReadyIds = (
+    readyItems.length >= 2
+    && readyBatch.length === 0
+    && (remainingSlots === null || remainingSlots > 0)
+  )
+    ? readyItems.filter(it => !Array.isArray(it.writeSet) || it.writeSet.length === 0).map(it => it.id)
+    : []
   return {
     advisory: true,
     readyTodoIds,
@@ -255,6 +291,8 @@ function computeParallelHint(items, cwd, slotBudget) {
     conflictPairs,
     remainingSlots,
     maxActiveShards,
+    disjointDependsOn,
+    unscopedReadyIds,
   }
 }
 
@@ -1364,6 +1402,39 @@ export function createTodoManager({
     return { ok: true }
   }
 
+  const getMissedParallelReady = async (sessionId, { activeDevShards = [], cwd = '' } = {}) => {
+    const empty = { count: 0, readyIds: [] }
+    if (typeof sessionId !== 'string' || sessionId.trim() === '') return empty
+    const sid = sessionId.trim()
+    if (!Array.isArray(activeDevShards) || activeDevShards.length !== 1) return empty
+    const activeDev = activeDevShards[0]
+    if (!Array.isArray(activeDev?.writeSet) || activeDev.writeSet.length === 0) return empty
+    if (typeof getSlotBudget !== 'function') return empty
+    let slotBudget = null
+    try { slotBudget = await getSlotBudget(sid) } catch { slotBudget = null }
+    const { remainingSlots } = computeRemainingSlots(slotBudget)
+    if (remainingSlots === null || remainingSlots < 1) return empty
+    let record = null
+    try { record = await getStore().getTodoList(sid) } catch { return empty }
+    const items = Array.isArray(record?.items) ? record.items : []
+    if (items.length === 0) return empty
+    const scopedReady = getReadyPendingItems(items)
+      .filter(it => Array.isArray(it.writeSet) && it.writeSet.length > 0)
+    if (scopedReady.length === 0) return empty
+    const effectiveCwd = cwd || activeDev.cwd || ''
+    const selected = [...activeDevShards]
+    const readyIds = []
+    for (const item of scopedReady) {
+      if (readyIds.length >= remainingSlots) break
+      const conflicts = findWriteSetConflicts(item.writeSet, effectiveCwd, selected)
+      if (conflicts.length === 0) {
+        selected.push({ id: item.id, writeSet: item.writeSet, cwd: effectiveCwd })
+        readyIds.push(item.id)
+      }
+    }
+    return { count: readyIds.length, readyIds }
+  }
+
   return {
     handleTodo,
     getSnapshot,
@@ -1371,5 +1442,6 @@ export function createTodoManager({
     autoCompleteSettled,
     getSyncReminder,
     checkDispatchGates,
+    getMissedParallelReady,
   }
 }

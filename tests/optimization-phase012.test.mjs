@@ -22,9 +22,12 @@ import { compactionAuditEvent } from '../plugin/lib/compaction-telemetry.js'
 import { resolveRoleForArgs } from '../plugin/lib/delegation-boundary.js'
 import { createDshSubagentProvider } from '../plugin/lib/dsh-subagent-provider.js'
 import {
+  computeDesignSectionBytes,
   DESIGN_RENDER_TEMPLATE_VERSION,
   DESIGN_SOFT_CAP_FULL_BYTES,
+  formatSoftCapWarning,
   inspectDesignMarkdown,
+  lintDesignRedundancy,
   normalizeDesignBodyMarkdown,
   renderDesignMarkdown,
   renderTruncatedDesignDraft,
@@ -45,6 +48,8 @@ import {
   parseSinceArg,
   resolveAuditFiles,
   summarizeAuditEvents,
+  TOOL_IO_BUCKET_KEYS,
+  TOOL_IO_BUCKET_TOOLS,
 } from '../scripts/audit-report.mjs'
 
 function createMemoryStorage() {
@@ -223,11 +228,7 @@ test('P0-2: validateDesignOutputPath, renderDesignMarkdown header line, and writ
         { path: 'src/cache.js', action: 'create', symbols: 'createLru', responsibility: 'LRU store' },
       ],
       design: 'Keep keys hashed.',
-      test_plan: {
-        budget: '2 E2E',
-        e2e_cases: [{ entrypoint: 'createLru', scenario: 'evicts oldest', expected: 'size <= max', target_test_file: 'tests/cache.test.mjs' }],
-        do_not_test: ['private helpers'],
-      },
+      acceptance: ['Evicts oldest entry when capacity is exceeded'],
       decisions: [{ decision: 'Map over array', rationale: 'O(1) delete/set' }],
       risks: [],
       open_questions: [],
@@ -236,6 +237,8 @@ test('P0-2: validateDesignOutputPath, renderDesignMarkdown header line, and writ
     }, { version: 1, frozenAt: '2026-12-31T00:00:00.000Z' })
     assert.equal(rendered.templateVersion, DESIGN_RENDER_TEMPLATE_VERSION)
     assert.match(rendered.markdown, /^版本: v1｜冻结时间: 2026-12-31T00:00:00\.000Z\n\n# Cache Layer/u)
+    assert.match(rendered.markdown, /### 验收标准（acceptance）/u)
+    assert.equal(rendered.markdown.includes('### 闭合 E2E 测试计划'), false)
     assert.match(rendered.markdown, /## 附录：已排除备选方案/u)
 
     const blockedRedacted = writeDesignFileAtomically({
@@ -617,8 +620,8 @@ test('guard large-output runtime hint: bash/execute > 8192 and read > 32768 appe
   assert.deepEqual(bashResult.value, { exitCode: 0, stdout: 'ok' }, 'value (host schema) must stay untouched')
   assert.equal(bashResult.content.length, 2, 'exactly one hint block is appended')
   assert.equal(bashResult.content[0].text, bigBashText)
-  assert.match(bashResult.content[1].text, /^\[easydev guard\] 本次 bash 输出 \d+ 字符（> 8192）：已完整返回；后续请只取所需片段/u)
-  assert.match(bashResult.content[1].text, /head\/grep\/sed -n/u)
+  assert.match(bashResult.content[1].text, /^\[easydev guard\] 本次 bash 输出较大（\d+ 字符 > 8192）；后续请只取所需片段（如 head\/grep\/sed -n 或先落盘再按需读取），避免上下文膨胀。$/u)
+  assert.equal(bashResult.content[1].text.includes('已完整返回'), false)
   const bashIo = toolIoEvents.at(-1)
   assert.equal(bashIo.largeOutput, true)
   assert.equal(bashIo.commandSummary.length, 120)
@@ -633,7 +636,8 @@ test('guard large-output runtime hint: bash/execute > 8192 and read > 32768 appe
     async () => ({ isError: false, value: { exitCode: 1 }, content: [{ type: 'text', text: 'e'.repeat(8300) }] }),
   )
   assert.equal(execResult.content.length, 2)
-  assert.match(execResult.content[1].text, /^\[easydev guard\] 本次 execute 输出 \d+ 字符（> 8192）/u)
+  assert.match(execResult.content[1].text, /^\[easydev guard\] 本次 execute 输出较大（\d+ 字符 > 8192）；后续请只取所需片段（如 head\/grep\/sed -n 或先落盘再按需读取），避免上下文膨胀。$/u)
+  assert.equal(execResult.content[1].text.includes('已完整返回'), false)
 
   // 3. small output: no hint, no largeOutput field, commandSummary still recorded.
   const small = await execHook(
@@ -666,7 +670,8 @@ test('guard large-output runtime hint: bash/execute > 8192 and read > 32768 appe
     async () => ({ isError: false, value: { returnedLines: 400 }, content: [{ type: 'text', text: 'r'.repeat(33_000) }] }),
   )
   assert.equal(readBig.content.length, 2)
-  assert.match(readBig.content[1].text, /^\[easydev guard\] 本次 read 输出 \d+ 字符（> 32768）：已完整返回；后续请只取所需片段（使用 limit\/offset/u)
+  assert.match(readBig.content[1].text, /^\[easydev guard\] 本次 read 输出较大（\d+ 字符 > 32768）；后续请只取所需片段（使用 limit\/offset 或更窄的 pattern），避免上下文膨胀。$/u)
+  assert.equal(readBig.content[1].text.includes('已完整返回'), false)
   const readIo = toolIoEvents.at(-1)
   assert.equal(readIo.largeOutput, true)
   assert.equal(Object.hasOwn(readIo, 'commandSummary'), false, 'non-shell tools never record a command summary')
@@ -708,7 +713,8 @@ test('guard large-output boundary thresholds (8192/8193, 32768/32769), grep/glob
   assert.equal(Object.hasOwn(toolIoEvents.at(-1), 'largeOutput'), false)
   const bash8193 = await bashAt(8193)
   assert.equal(bash8193.content.length, 2, '8193 chars crosses the bash threshold')
-  assert.match(bash8193.content[1].text, /（> 8192）：已完整返回/u)
+  assert.match(bash8193.content[1].text, /^\[easydev guard\] 本次 bash 输出较大（8193 字符 > 8192）；后续请只取所需片段（如 head\/grep\/sed -n 或先落盘再按需读取），避免上下文膨胀。$/u)
+  assert.equal(bash8193.content[1].text.includes('已完整返回'), false)
   assert.equal(toolIoEvents.at(-1).largeOutput, true)
 
   const readAt = async target => execHook(
@@ -719,7 +725,8 @@ test('guard large-output boundary thresholds (8192/8193, 32768/32769), grep/glob
   assert.equal(read32768.content.length, 1, '32768 chars stays below the read hint')
   const read32769 = await readAt(32769)
   assert.equal(read32769.content.length, 2, '32769 chars crosses the read threshold')
-  assert.match(read32769.content[1].text, /（> 32768）：已完整返回；后续请只取所需片段（使用 limit\/offset 或更窄的 pattern）/u)
+  assert.match(read32769.content[1].text, /^\[easydev guard\] 本次 read 输出较大（32769 字符 > 32768）；后续请只取所需片段（使用 limit\/offset 或更窄的 pattern），避免上下文膨胀。$/u)
+  assert.equal(read32769.content[1].text.includes('已完整返回'), false)
 
   // grep / glob / read_image share the 32768 threshold and the limit/offset/pattern hint.
   for (const tool of ['grep', 'glob', 'read_image']) {
@@ -731,8 +738,9 @@ test('guard large-output boundary thresholds (8192/8193, 32768/32769), grep/glob
     assert.equal(res.content.length, 2, `${tool} must append the hint above 32768 chars`)
     assert.match(
       res.content[1].text,
-      new RegExp(`^\\[easydev guard\\] 本次 ${tool} 输出 \\d+ 字符（> 32768）：已完整返回；后续请只取所需片段（使用 limit/offset 或更窄的 pattern）`, 'u'),
+      new RegExp(`^\\[easydev guard\\] 本次 ${tool} 输出较大（32769 字符 > 32768）；后续请只取所需片段（使用 limit/offset 或更窄的 pattern），避免上下文膨胀。$`, 'u'),
     )
+    assert.equal(res.content[1].text.includes('已完整返回'), false)
     assert.equal(toolIoEvents.at(-1).largeOutput, true)
   }
 
@@ -1058,7 +1066,7 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
     // 1. Round 1 with isolated backslash in JSON + blockedQuestions -> repairs JSON, writes v1, preserves top-level blockedQuestions/nextRequiredStep, records runner:'agy' settlement with real metrics
     const d1 = await delegation.dispatchRole(parent, 'design', { prompt: 'Design v1', outputPath: 'scratch/agy/design.md' })
     assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
-    const brokenJson = '{"title":"Regex Design","summary":"Use regex \\d+ matcher","recommendation":"Keep it simple","non_goals":[],"validation_boundary":"entry","change_manifest":[],"design":"matcher body","test_plan":{"budget":"1 E2E","e2e_cases":[],"do_not_test":[]},"open_questions":["Q1"],"blockedQuestions":[{"question":"Need user pick"}]}'
+    const brokenJson = '{"title":"Regex Design","summary":"Use regex \\d+ matcher","recommendation":"Keep it simple","non_goals":[],"validation_boundary":"entry","change_manifest":[],"design":"matcher body","acceptance":["Matches digit sequences safely"],"open_questions":["Q1"],"blockedQuestions":[{"question":"Need user pick"}]}'
     clock += 2500
     clients[0].state.toolCallCount = 3
     clients[0].finish(brokenJson)
@@ -1096,7 +1104,7 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
       validation_boundary: 'entry',
       change_manifest: [],
       design: 'matcher v2',
-      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      acceptance: ['Matches v2 pattern'],
       open_questions: [],
     }))
     const w2 = await delegation.handleAgyWait(parent, { runId: d2.value.runId })
@@ -1119,7 +1127,7 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
       validation_boundary: 'entry',
       change_manifest: [],
       design: 'body',
-      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      acceptance: ['Preserves existing file on conflict'],
       open_questions: [],
     }))
     const we1 = await delegation.handleAgyWait(parent, { runId: e1.value.runId })
@@ -1136,7 +1144,7 @@ test('P0-2 agy wiring: delegate_design(outputPath) repair + v1/v2 overwrite + EE
       validation_boundary: 'entry',
       change_manifest: [],
       design: 'body',
-      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      acceptance: ['Still preserves existing file on round 2'],
       open_questions: [],
     }))
     const we2 = await delegation.handleAgyWait(parent, { runId: e2.value.runId })
@@ -1481,7 +1489,7 @@ test('P1: normalizeDesignBodyMarkdown demotes headings outside fences, ignores c
     validation_boundary: 'CLI only',
     change_manifest: [],
     design: raw,
-    test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+    acceptance: ['Preserves body text without deleting content'],
     decisions: [],
     risks: [],
     open_questions: [],
@@ -1489,11 +1497,13 @@ test('P1: normalizeDesignBodyMarkdown demotes headings outside fences, ignores c
     alternatives: [],
   }, { version: 1, frozenAt: '2026-12-31T00:00:00.000Z' })
   assert.ok(rendered.warnings.length >= 3)
+  assert.equal(rendered.markdown.includes('### 验收标准（acceptance）'), true)
+  assert.equal(rendered.markdown.includes('### 闭合 E2E 测试计划'), false)
   assert.equal(rendered.markdown.includes('### 可达风险（risks）'), false, 'empty risks section is omitted')
   assert.equal(rendered.markdown.includes('### 未决问题（open_questions）'), true, 'open_questions section is always kept')
 })
 
-test('P1: inspectDesignMarkdown detects version line variants, duplicate frozen blocks without double warning, same-parent duplicates, and >16KB soft cap', () => {
+test('P1: inspectDesignMarkdown detects version line variants, duplicate frozen blocks without double warning, same-parent duplicates, missing acceptance, and >16KB soft cap', () => {
   const clean = [
     '版本：V2｜冻结时间: 2026-12-31T00:00:00Z',
     '',
@@ -1502,6 +1512,8 @@ test('P1: inspectDesignMarkdown detects version line variants, duplicate frozen 
     '#### 错误码',
     '### 接口 A（二）',
     '#### 错误码',
+    '### 验收标准',
+    '- 可观测行为保持一致',
   ].join('\n')
   const ok = inspectDesignMarkdown(clean)
   assert.equal(ok.hasVersionHeader, true, 'full-width colon and uppercase V must be accepted')
@@ -1522,7 +1534,8 @@ test('P1: inspectDesignMarkdown detects version line variants, duplicate frozen 
   assert.ok(bad.warnings.some(w => w.includes('重复标题「契约」')))
   assert.ok(bad.warnings.some(w => w.includes('顶层「## 冻结施工规格」块')))
   assert.equal(bad.warnings.some(w => w.includes('重复标题「冻结施工规格」')), false, 'duplicate top frozen block must not emit a redundant generic duplicate warning')
-  assert.ok(bad.warnings.some(w => w.includes('超过软上限')))
+  assert.ok(bad.warnings.some(w => w.includes('DESIGN_MISSING_ACCEPTANCE')))
+  assert.ok(bad.warnings.some(w => w.includes('DESIGN_OUTPUT_SOFT_CAP') && w.includes('Top-3 分节：')))
 })
 
 test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, and DSH continuation version-header guard)', async t => {
@@ -1559,6 +1572,8 @@ test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, a
       'A'.repeat(DESIGN_SOFT_CAP_FULL_BYTES + 64),
       '### 契约',
       'B',
+      '### 验收标准',
+      '- 输出符合契约',
     ].join('\n')
     await delegation.onSubagentEnd({
       id: childId,
@@ -1573,7 +1588,13 @@ test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, a
       { isError: false, value: { timedOut: false } },
       async () => ({ kind: 'accept', content: [{ type: 'text', text: 'settled' }] }),
     )
-    assert.ok(wait1.content.some(c => c.text.includes('[easydev_design_output]') && c.text.includes('告警：') && c.text.includes('重复标题「契约」') && c.text.includes('超过软上限')))
+    assert.ok(wait1.content.some(c => (
+      c.text.includes('[easydev_design_output]')
+      && c.text.includes('告警：')
+      && c.text.includes('重复标题「契约」')
+      && c.text.includes('DESIGN_OUTPUT_SOFT_CAP')
+      && c.text.includes('Top-3 分节：')
+    )))
 
     // Round 2: short reply missing version header -> refuse overwrite, keep v1 intact
     await delegation.onSubagentStart({ id: childId })
@@ -1624,7 +1645,7 @@ test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, a
       validation_boundary: 'CLI only',
       change_manifest: [],
       design: `## 摘要\n\n${'z'.repeat(DESIGN_SOFT_CAP_FULL_BYTES + 128)}`,
-      test_plan: { budget: '1 E2E', e2e_cases: [], do_not_test: [] },
+      acceptance: ['Renders oversized design with Top-3 section bytes'],
       decisions: [],
       risks: [],
       open_questions: [],
@@ -1635,7 +1656,11 @@ test('P1: DSH and agy end-to-end warning wiring (soft cap, heading collisions, a
     assert.equal(wAgy.value.terminal, true)
     assert.equal(wAgy.value.outputPath, 'scratch/agy-p1/design.md')
     assert.ok(wAgy.value.warnings.some(w => w.includes('DESIGN_HEADING_COLLISION')))
-    assert.ok(wAgy.value.warnings.some(w => w.includes('DESIGN_OUTPUT_SOFT_CAP')))
+    assert.ok(wAgy.value.warnings.some(w => (
+      w.includes('DESIGN_OUTPUT_SOFT_CAP')
+      && w.includes('Top-3 分节：')
+      && w.includes('「详细契约与设计」')
+    )))
     assert.equal(agyAudit.recent({ sessionId: 'p-agy-p1', kind: 'settlement' }).at(-1).designOutputOutcome, 'written')
   } finally {
     rmSync(ws, { recursive: true, force: true })
@@ -2051,5 +2076,295 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
     assert.equal(provider.consumeDshSettlement(parentId), true)
     assert.equal(provider.consumeDshSettlement(parentId), false)
     provider.dispose()
+  }
+})
+
+test('PR#2/#4 integration: dual-path DESIGN_FORBIDDEN_SECTION, 16KB sectionBytes Top-3, and lintDesignRedundancy', () => {
+  // (a) Dual-path DESIGN_FORBIDDEN_SECTION (fenced headings must never trigger).
+  const cases = [
+    { title: '测试计划', expectWarn: true },
+    { title: '闭合 E2E 测试计划', expectWarn: true },
+    { title: 'test_plan', expectWarn: true },
+    { title: 'test-plan', expectWarn: true },
+    { title: '验收标准', expectWarn: false },
+  ]
+  for (const { title, expectWarn } of cases) {
+    const body = `### ${title}\n\n- item\n\n\`\`\`md\n### 测试计划\n### test_plan\n\`\`\`\n`
+    const agyNorm = normalizeDesignBodyMarkdown(body)
+    const agyRendered = renderDesignMarkdown({
+      title: 'Forbidden Check',
+      summary: 's',
+      recommendation: 'r',
+      non_goals: [],
+      validation_boundary: 'entry',
+      change_manifest: [],
+      design: body,
+      acceptance: ['Rejects forbidden section titles'],
+      open_questions: [],
+    }, { version: 1, frozenAt: '2027-01-01T00:00:00.000Z' })
+    const dshDoc = `版本: v1｜冻结时间: 2027-01-01T00:00:00Z\n\n## 冻结施工规格\n### 验收标准\n- ok\n${body}`
+    const dshRes = inspectDesignMarkdown(dshDoc)
+    const matchFn = w => w.includes('DESIGN_FORBIDDEN_SECTION') && w.includes(`「${title}」`)
+    assert.equal(agyNorm.warnings.some(matchFn), expectWarn, `agy normalizeDesignBodyMarkdown: ${title}`)
+    assert.equal(agyRendered.warnings.some(matchFn), expectWarn, `agy renderDesignMarkdown: ${title}`)
+    assert.equal(dshRes.warnings.some(matchFn), expectWarn, `dsh inspectDesignMarkdown: ${title}`)
+    assert.equal(agyNorm.warnings.some(w => w.includes('DESIGN_FORBIDDEN_SECTION') && w.includes('「测试计划」') && title !== '测试计划'), false, 'fenced heading must not warn')
+  }
+
+  // (b) 16 KB sectionBytes Top-3 breakdown across both paths.
+  const secDoc = [
+    '版本: v1｜冻结时间: 2027-01-01T00:00:00Z',
+    '',
+    '## 冻结施工规格',
+    '### Alpha',
+    'a'.repeat(10_000),
+    '### Beta',
+    'b'.repeat(5_000),
+    '### Gamma',
+    'c'.repeat(2_000),
+    '### 验收标准',
+    '- ok',
+  ].join('\n')
+  const computed = computeDesignSectionBytes(secDoc)
+  assert.equal(computed.totalBytes, Buffer.byteLength(secDoc, 'utf8'))
+  assert.equal(computed.sections[0].title, 'Alpha')
+  assert.equal(computed.sections[1].title, 'Beta')
+  assert.equal(computed.sections[2].title, 'Gamma')
+  const top3Msg = formatSoftCapWarning(computed.totalBytes, DESIGN_SOFT_CAP_FULL_BYTES, computed)
+  assert.match(top3Msg, /^DESIGN_OUTPUT_SOFT_CAP: 体积 \d+ bytes 超过软上限 16384 bytes（Top-3 分节：「Alpha」\d+B\([\d.]+%\)、「Beta」\d+B\([\d.]+%\)、「Gamma」\d+B\([\d.]+%\)；请精简重复内容或按 Stage 拆稿）$/u)
+  assert.equal(formatSoftCapWarning(17000, DESIGN_SOFT_CAP_FULL_BYTES, { totalBytes: 17000, sections: [] }).includes('Top-3'), false)
+
+  const dshOver = inspectDesignMarkdown(secDoc)
+  assert.ok(dshOver.sectionBytes.sections.length >= 4)
+  assert.ok(dshOver.warnings.includes(top3Msg))
+
+  const agyOver = renderDesignMarkdown({
+    title: 'Big',
+    summary: 's',
+    recommendation: 'r',
+    non_goals: [],
+    validation_boundary: 'entry',
+    change_manifest: [],
+    design: 'x'.repeat(DESIGN_SOFT_CAP_FULL_BYTES + 10),
+    acceptance: ['ok'],
+    open_questions: [],
+  }, { version: 1, frozenAt: '2027-01-01T00:00:00.000Z' })
+  assert.equal(agyOver.sectionBytes.sections[0].title, '详细契约与设计')
+  assert.match(formatSoftCapWarning(agyOver.sectionBytes.totalBytes, DESIGN_SOFT_CAP_FULL_BYTES, agyOver.sectionBytes), /Top-3 分节：「详细契约与设计」/u)
+
+  // (c) lintDesignRedundancy dual-path checks + zero false positives on body prose.
+  const longResp = '负责实现核心模块业务逻辑与状态同步'.repeat(6) // 102 chars (> 80 code points)
+  const dupSentence = '该接口在调用超时或远端服务返回异常状态时必须保持幂等并且记录结构化诊断信息以便排查问题'
+  const dupParam = '(sessionId: string, activeDevShards: Array<Shard>, cwd: string)'
+  const agyLint = renderDesignMarkdown({
+    title: 'Lint',
+    summary: `${dupSentence}。配置签名 ${dupParam}。`,
+    recommendation: 'rec',
+    non_goals: [],
+    validation_boundary: 'entry',
+    change_manifest: [
+      { path: 'src/a.js', action: 'modify', symbols: 'fnA', responsibility: longResp },
+      { path: 'src/b.js', action: 'modify', symbols: 'fnB', responsibility: '修 foo.js:L12-20 逻辑' },
+      { path: 'src/old/1.js', action: 'delete', symbols: '-', responsibility: '删旧文件' },
+      { path: 'src/old/2.js', action: 'delete', symbols: '-', responsibility: '删旧文件' },
+      { path: './src/old/3.js', action: 'delete', symbols: '-', responsibility: '删旧文件' },
+      { path: 'src/other/1.js', action: 'delete', symbols: '-', responsibility: '删旧文件' },
+      { path: 'src/other/2.js', action: 'delete', symbols: '-', responsibility: '删旧文件' },
+    ],
+    design: `${dupSentence}。\n\n参见 plugin/foo.js:42 与 L10-L20 及符号 createRoleDelegation，不该误报。\n签名 ${dupParam}。\n参考链接 https://example.com/very/long/documentation/path/that/exceeds/thirty/chars\n\`\`\`js\n// ${dupSentence}\n\`\`\``,
+    acceptance: ['ok'],
+    open_questions: [],
+  }, { version: 1, frozenAt: '2027-01-01T00:00:00.000Z' })
+  assert.ok(agyLint.warnings.some(w => w.includes('DESIGN_MANIFEST_VERBOSE') && w.includes('src/a.js')))
+  assert.ok(agyLint.warnings.some(w => w.includes('DESIGN_MANIFEST_VERBOSE') && w.includes('src/b.js')))
+  assert.ok(agyLint.warnings.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE') && w.includes('src/old') && w.includes('3 条')))
+  assert.equal(agyLint.warnings.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE') && w.includes('src/other')), false)
+  assert.ok(agyLint.warnings.some(w => w.includes('DESIGN_CROSS_SECTION_DUP') && w.includes('该接口在调用超时')))
+  assert.equal(agyLint.warnings.some(w => w.includes('plugin/foo.js:42')), false)
+  assert.equal(agyLint.warnings.some(w => w.includes('createRoleDelegation')), false)
+
+  const dshLintDoc = [
+    '版本: v1｜冻结时间: 2027-01-01T00:00:00Z',
+    '',
+    '## 冻结施工规格',
+    '### 摘要',
+    dupSentence,
+    '### 变更锚点清单（change_manifest）',
+    '| 路径 | 动作 | 符号 | 职责 |',
+    '| --- | --- | --- | --- |',
+    `| \`src/a.js\` | modify | fnA | ${longResp} |`,
+    '| `src/b.js` | modify | fnB | 改 #L15 处判断 |',
+    '| `src/old/1.js` | delete | - | 删除 |',
+    '| `src/old/2.js` | delete | - | 删除 |',
+    '| `src/old/3.js` | delete | - | 删除 |',
+    '### 详细契约与设计',
+    `参数：${dupParam}`,
+    '参考 plugin/bar.js:88 不应误报；重复链接 https://example.com/very/long/url/should/be/ignored',
+    '### 验收标准',
+    `- 参数：${dupParam}`,
+    `- ${dupSentence}`,
+    '- 参考链接 https://example.com/very/long/url/should/be/ignored',
+  ].join('\n')
+  const dshLint = inspectDesignMarkdown(dshLintDoc)
+  assert.ok(dshLint.warnings.some(w => w.includes('DESIGN_MANIFEST_VERBOSE') && w.includes('src/a.js')))
+  assert.ok(dshLint.warnings.some(w => w.includes('DESIGN_MANIFEST_VERBOSE') && w.includes('src/b.js')))
+  assert.ok(dshLint.warnings.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE') && w.includes('src/old')))
+  assert.ok(dshLint.warnings.some(w => w.includes('DESIGN_CROSS_SECTION_DUP') && w.includes('该接口在调用超时')))
+  assert.ok(dshLint.warnings.some(w => w.includes('DESIGN_CROSS_SECTION_DUP') && w.includes('activeDevShards')))
+  assert.equal(dshLint.warnings.some(w => w.includes('example.com')), false)
+  assert.equal(dshLint.warnings.some(w => w.includes('plugin/bar.js:88')), false)
+
+  // Clean body prose with file:line references emits zero lint warnings.
+  assert.deepEqual(lintDesignRedundancy({
+    markdown: '### 详细契约与设计\n\n见 plugin/role-delegation.js:574 与 formatSoftCapWarning。\n### 验收标准\n- 正常完成\n',
+  }), [])
+})
+
+test('PR#3 & 5A integration: wait_agent missed-parallel notice, sparse audit-log, role-delegation checkMissedParallelReady, and audit-report 4-tool buckets', async () => {
+  // (d) wait_agent missed parallel notice across DSH, agy/mixed, >5 IDs, isError, zero/missing.
+  const seenCwds = []
+  const makeWaitCase = ({ missed, hasAgy = false, isError = false, omitCheck = false }) => {
+    const auditLog = createAuditLog()
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => hasAgy,
+      collectSettledAgyRuns: () => ({ results: hasAgy ? [{ runId: 'agy-1', status: 'completed' }] : [], remaining: 0 }),
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [],
+      ...(omitCheck ? {} : {
+        checkMissedParallelReady: async (sid, cwd) => {
+          seenCwds.push([sid, cwd])
+          return missed
+        },
+      }),
+    }
+    return { auditLog, execMw: createUnifiedControlMiddleware({ delegation }), contentMw: createUnifiedControlContentMiddleware({ delegation }), isError }
+  }
+
+  const runWait = async (ctx, execArgs = {}) => {
+    const exec = {
+      name: 'wait_agent',
+      arguments: { timeout_ms: 15_000 },
+      agent: { session: { id: 'sess-mp', header: { cwd: '/repo/ws' } } },
+      ...execArgs,
+    }
+    const raw = await ctx.execMw(exec, async () => ({
+      isError: ctx.isError,
+      value: { timedOut: false },
+      content: [{ type: 'text', text: 'done' }],
+    }))
+    const dec = await ctx.contentMw(exec, raw, async () => ({ kind: 'accept', content: raw.content ?? [{ type: 'text', text: '{}' }] }))
+    return { raw, dec, events: ctx.auditLog.recent({ sessionId: 'sess-mp', kind: 'wait_cycle' }) }
+  }
+
+  // DSH path with count=2
+  const dshHit = await runWait(makeWaitCase({ missed: { count: 2, readyIds: ['t2', 't3'] } }))
+  assert.deepEqual(dshHit.raw.value, { timedOut: false })
+  assert.equal(Object.hasOwn(dshHit.dec, 'value'), false)
+  assert.equal(dshHit.dec.content[1].text, '[easydev parallel] 仍有 2 个写集互斥的就绪任务（t2, t3）可与在途分片并行；非合法串行 S1–S4 时下轮请同轮并发派齐再 wait_agent')
+  assert.equal(dshHit.events[0].missedParallelReadyCount, 2)
+  assert.deepEqual(seenCwds.at(-1), ['sess-mp', '/repo/ws'])
+
+  // >5 IDs truncation
+  const manyHit = await runWait(makeWaitCase({ missed: { count: 6, readyIds: ['t2', 't3', 't4', 't5', 't6', 't7'] } }))
+  assert.equal(manyHit.dec.content[1].text, '[easydev parallel] 仍有 6 个写集互斥的就绪任务（t2, t3, t4, t5, t6 等 6 项）可与在途分片并行；非合法串行 S1–S4 时下轮请同轮并发派齐再 wait_agent')
+  assert.equal(manyHit.events[0].missedParallelReadyCount, 6)
+
+  // agy/mixed path (payload !== undefined) -> enrichedPayload.parallelNotice
+  const agyHit = await runWait(makeWaitCase({ missed: { count: 1, readyIds: ['t4'] }, hasAgy: true }))
+  assert.deepEqual(agyHit.raw.value, { timedOut: false })
+  assert.equal(Object.hasOwn(agyHit.dec, 'value'), false)
+  const agyPayload = JSON.parse(agyHit.dec.content[0].text)
+  assert.equal(agyPayload.parallelNotice, '[easydev parallel] 仍有 1 个写集互斥的就绪任务（t4）可与在途分片并行；非合法串行 S1–S4 时下轮请同轮并发派齐再 wait_agent')
+  assert.equal(agyHit.events[0].missedParallelReadyCount, 1)
+
+  // isError -> no notice appended
+  const errCase = await runWait(makeWaitCase({ missed: { count: 2, readyIds: ['t2', 't3'] }, isError: true }))
+  assert.equal(errCase.dec.content.length, 1)
+
+  // count=0 / missing checkMissedParallelReady -> zero noise, sparse audit field omitted
+  const zeroCase = await runWait(makeWaitCase({ missed: { count: 0, readyIds: [] } }))
+  assert.equal(zeroCase.dec.content.length, 1)
+  assert.equal(Object.hasOwn(zeroCase.events[0], 'missedParallelReadyCount'), false)
+
+  const missingCase = await runWait(makeWaitCase({ missed: null, omitCheck: true }))
+  assert.equal(missingCase.dec.content.length, 1)
+  assert.equal(Object.hasOwn(missingCase.events[0], 'missedParallelReadyCount'), false)
+
+  // (e) audit-log wait_cycle sparse missedParallelReadyCount
+  const log = createAuditLog()
+  for (const val of [3, 0, -2, undefined, null, '4']) {
+    log.recordWaitCycle({ sessionId: 's-sparse', mode: 'dsh', timedOut: false, missedParallelReadyCount: val })
+  }
+  const sparse = log.recent({ sessionId: 's-sparse', kind: 'wait_cycle' })
+  assert.equal(sparse[0].missedParallelReadyCount, 3)
+  for (let i = 1; i < sparse.length; i++) {
+    assert.equal(Object.hasOwn(sparse[i], 'missedParallelReadyCount'), false, `index ${i} must omit missedParallelReadyCount`)
+  }
+
+  // (f) audit-report.mjs 4-tool 4-bucket boundaries, execute->bash, midBucketSharePct, and missedParallel summary
+  assert.deepEqual(TOOL_IO_BUCKET_TOOLS, ['bash', 'grep', 'read', 'web_fetch'])
+  assert.deepEqual(TOOL_IO_BUCKET_KEYS, ['lt8k', '8kTo16k', '16kTo45k', 'gt45k'])
+  const baseTs = Date.parse('2027-01-01T12:00:00.000Z')
+  const bucketEvents = [
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'bash', modelChars: 8191 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'bash', modelChars: 8192 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'execute', modelChars: 16383 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'bash', modelChars: 16384 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'bash', modelChars: 46080 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'bash', modelChars: 46081 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'read', modelChars: 1000 },
+    { ts: baseTs, kind: 'tool_io', sessionId: 'sb', tool: 'edit', modelChars: 20_000 },
+    { ts: baseTs, kind: 'wait_cycle', sessionId: 'sb', mode: 'dsh', timedOut: false, waitedMs: 1000, missedParallelReadyCount: 2 },
+    { ts: baseTs, kind: 'wait_cycle', sessionId: 'sb', mode: 'dsh', timedOut: false, waitedMs: 1000, missedParallelReadyCount: 1 },
+    { ts: baseTs, kind: 'wait_cycle', sessionId: 'sb', mode: 'dsh', timedOut: false, waitedMs: 1000 },
+  ]
+  const summary = summarizeAuditEvents(bucketEvents)
+  assert.deepEqual(summary.toolIo.buckets.bash, { total: 6, lt8k: 1, '8kTo16k': 2, '16kTo45k': 2, gt45k: 1, midBucketSharePct: 33.3 })
+  assert.deepEqual(summary.toolIo.buckets.read, { total: 1, lt8k: 1, '8kTo16k': 0, '16kTo45k': 0, gt45k: 0, midBucketSharePct: 0 })
+  assert.deepEqual(summary.toolIo.buckets.grep, { total: 0, lt8k: 0, '8kTo16k': 0, '16kTo45k': 0, gt45k: 0, midBucketSharePct: 0 })
+  assert.deepEqual(summary.toolIo.buckets.web_fetch, { total: 0, lt8k: 0, '8kTo16k': 0, '16kTo45k': 0, gt45k: 0, midBucketSharePct: 0 })
+  assert.equal(summary.orchestration.waitCycle.missedParallelCycles, 2)
+  assert.equal(summary.orchestration.waitCycle.missedParallelRatePct, 66.7)
+  assert.equal(summary.orchestration.waitCycle.missedParallelReadyTotal, 3)
+
+  const report = formatAuditReport(summary)
+  assert.match(report, /modelChars buckets \(<8KB \/ 8-16KB \/ 16-45KB \/ >45KB\):/u)
+  assert.match(report, /- bash: n=6, lt8k=1, 8kTo16k=2, 16kTo45k=2 \(33\.3%\), gt45k=1/u)
+  assert.match(report, /- read: n=1, lt8k=1/u)
+  assert.equal(report.includes('  - grep: n=0'), false, 'empty buckets must be omitted from report text')
+  assert.match(report, /wait_cycle:.*missedParallel=2 \(66\.7%, totalReady=3\)/u)
+
+  // (g) role-delegation checkMissedParallelReady end-to-end wiring via real todoManager + active DSH dev shard
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-mp-wire-'))
+  try {
+    const subagents = {
+      async startActivation(opts) {
+        const id = opts.id ?? opts.childId
+        return { id, childId: id, name: opts.name, result: new Promise(() => {}) }
+      },
+    }
+    const { delegation } = makeDelegationHarness({ subagents })
+    const parent = { session: { id: 'sess-mp-wire', header: { cwd: ws } } }
+    const init = await delegation.handleTodo(parent, {
+      op: 'init',
+      items: [
+        { title: 'Task A', writeSet: ['src/a.js'] },
+        { title: 'Task B', writeSet: ['src/b.js'] },
+      ],
+    })
+    assert.equal(init.isError, false)
+    assert.deepEqual(await delegation.checkMissedParallelReady('sess-mp-wire', ws), { count: 0, readyIds: [] })
+
+    const devA = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Edit A',
+      todoId: 't1',
+      writeSet: ['src/a.js'],
+      name: 'dev-a',
+    })
+    assert.equal(devA.isError, false, JSON.stringify(devA.error ?? {}))
+    assert.deepEqual(await delegation.checkMissedParallelReady('sess-mp-wire', ws), { count: 1, readyIds: ['t2'] })
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
   }
 })

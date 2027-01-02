@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.53.1`
+- **版本**：`v0.54.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -163,7 +163,7 @@ EasyDev/
 - **共享并发槽位**：父会话所有委派角色（活跃 DSH 子代理、活跃 `agy` 内存句柄、派发中占位与 `send_message` 冷恢复占位）共享 `workflow.maxActiveShards`（整数 `1..20`，默认 `6`）硬上限；缺 `parentSessionId` 报 `MISSING_PARENT_SESSION`，超限报 `CONCURRENCY_LIMIT_REACHED`，结算或取消即释放槽位。
 - **并行写集互斥（`findWriteSetConflicts`）**：同会话在途或派发中的 `dev` 分片按规范化写集判重，相同或互为祖先/后代目录即报 `WRITESET_CONFLICT`；未声明 `writeSet` 的 `dev` 分片视为占用整个会话工作区，仅支持串行执行（独立 git worktree 互不冲突）。
 - **子树语义写集拦截**：`writeSet` 支持 1..64 条工作区内相对文件或目录路径，由 `plugin/lib/delegation-boundary.js` 的 `resolveWriteSetTargets` 与 `isPathInWriteSet` 统一编译与判定：精确命中直接放行，严格后代仅在条目为已存在目录或尚未创建（`ENOENT`）时放行，已存在普通文件/软链不扩展为目录前缀。DSH 在 `onAgentCreated` 中对所有非 `aborted` 的 `dev` 子代理注册 `attachDevPreExecuteGuard`（覆盖首轮与冷恢复，即使未声明 `writeSet` 或关闭 `enableChecker` 仍生效）：钉死 `baseCwdReal` 并对 `write`/`edit` 施加写集硬拦截，同时对 `bash` 施加 G-Git 只读 `git` 拦截；`agy` 在 `agy/permission.js` 对 `edit`/`delete`/`move` 施加写集硬拦截，并对 `execute` 施加同等 G-Git 拦截。
-- **G3 写集事后核对**：针对声明了 `writeSet` 的 `dev` 分片，首轮派发前与续聊前分别采集加固只读 git 基线（`repoRoot`、`HEAD`、`status --porcelain=v1 -z --untracked-files=all` 路径指纹）；结算时运行 `auditWriteSetChanges` 比对净变更（结合同会话并发兄弟 `dev` 分片的时间窗 `devShardWindows` 归因，避免并发兄弟写集误报；非 git 目录或 git 失败 fail-open）。检出越界时落盘 `writeSetViolation`（最多保留 20 条脱敏路径，敏感路径仅计 `sensitiveCount`），`agy` 终态移除 `nextRequiredStep`，DSH 在下次 `wait_agent` 投递 `[easydev_writeset]`（`dshWriteSetNotice`），并阻断关联 `todoId` 的标 `done`、`delegate_review(stage:"dev")` 与下游派发（`WRITESET_VIOLATION`）。
+- **G3 写集事后核对**：`writeSet` 是 G3 写边界唯一真源（普通测试文件由主代理派发时并入 `writeSet`）。针对声明了 `writeSet` 的 `dev` 分片，首轮派发前与续聊前分别采集加固只读 git 基线（`repoRoot`、`HEAD`、`status --porcelain=v1 -z --untracked-files=all` 路径指纹）；结算时运行 `auditWriteSetChanges` 比对净变更（结合同会话并发兄弟 `dev` 分片的时间窗 `devShardWindows` 归因，避免并发兄弟写集误报；非 git 目录或 git 失败 fail-open）。检出越界时落盘 `writeSetViolation`（最多保留 20 条脱敏路径，敏感路径仅计 `sensitiveCount`），`agy` 终态移除 `nextRequiredStep`，DSH 在下次 `wait_agent` 投递 `[easydev_writeset]`（`dshWriteSetNotice`），并阻断关联 `todoId` 的标 `done`、`delegate_review(stage:"dev")` 与下游派发（`WRITESET_VIOLATION`）。
 
 ### 3.5 DSH 子代理结算、推理档位能力感知、路由熔断与有界恢复
 
@@ -183,8 +183,8 @@ EasyDev/
   - DSH 路径：仅当 `completed`、审中文件未变、首行不以 `[条件放行]` 起头且末尾非空行唯一匹配 `EASYDEV_DESIGN_VERDICT: approve` 时记 `approved`。
   - 续审在新轮开始时重算磁盘 `sha256`，通过即刷新审批指纹；`spec-` 记录满 7 天惰性 GC。
 - **设计产物原子落盘（`plugin/lib/design-output.js`）**：`delegate_design(outputPath=…)` 在结算前将设计稿原子写入工作区（限定工作区内、非 `.git`、非敏感路径、过 `write-guard.js` 校验；首轮遇既有文件报 `EEXIST`，续聊允许覆盖本 run 自有稿）：
-  - `agy` 路径：由 `renderDesignMarkdown` 渲染为完整 `design.md`，对正文围栏外的 `#`/`##`/`###` 标题降级为 `####`（围栏内保持原样），检测同名渲染节（`DESIGN_HEADING_COLLISION`）、同父节重复标题（`DESIGN_DUPLICATE_HEADING`）与 >16 KB 软上限（`DESIGN_OUTPUT_SOFT_CAP`）并随 `warnings` 回报；JSON 截断或形状校验失败（`DESIGN_OUTPUT_TRUNCATED`）时由 `renderTruncatedDesignDraft` 将原始输出（≤256 KiB）带「截断稿 · 仅供回收」横幅落盘，终态标 `designOutputTruncated: true`、`designOutputOutcome: 'truncated_salvaged'`，严禁直接作为冻结设计。
-  - DSH 路径：由 `inspectDesignMarkdown` 检查首行版本头（`版本: vN`）、多份顶层 `## 冻结施工规格`、同父节重复标题与 16 KB 软上限；续聊（`turnSeq > 1`）首行缺版本头时拒绝覆盖并报 `MISSING_VERSION_HEADER`。所有落盘结果均以 `designOutputOutcome` 透传进 `settlement` 审计。
+  - `agy` 路径：契约改用 `acceptance`（1–5 条非空可观测行为）替代原 `test_plan`，`validateAgyStructuredShape('design')` 拒绝 0/超 5 条 `acceptance` 与残余 `test_plan`（`test_plan(forbidden)`）；由 `renderDesignMarkdown` 渲染为完整 `design.md` 并固定输出 `### 验收标准（acceptance）`（空回退 `- （无）`），对正文围栏外的 `#`/`##`/`###` 标题降级为 `####`（围栏内保持原样），检测同名渲染节（`DESIGN_HEADING_COLLISION`）、同父节重复标题（`DESIGN_DUPLICATE_HEADING`）、禁写标题（`DESIGN_FORBIDDEN_SECTION`）、>16 KB 软上限（`DESIGN_OUTPUT_SOFT_CAP`，经 `formatSoftCapWarning` 附 Top-3 分节字节占比 `sectionBytes` 与精简/按 Stage 拆稿指引）及 `lintDesignRedundancy` 三条规则（`DESIGN_MANIFEST_VERBOSE`、`DESIGN_MANIFEST_BULK_DELETE`、`DESIGN_CROSS_SECTION_DUP`，不检查正文 `file:line`）并随 `warnings` 回报；JSON 截断或形状校验失败（`DESIGN_OUTPUT_TRUNCATED`）时由 `renderTruncatedDesignDraft` 将原始输出（≤256 KiB）带「截断稿 · 仅供回收」横幅落盘，终态标 `designOutputTruncated: true`、`designOutputOutcome: 'truncated_salvaged'`，严禁直接作为冻结设计。
+  - DSH 路径：由 `inspectDesignMarkdown` 检查首行版本头（`版本: vN`）、多份顶层 `## 冻结施工规格`、同父节重复标题、禁写标题（`DESIGN_FORBIDDEN_SECTION`）、缺 `### 验收标准` 节告警（`DESIGN_MISSING_ACCEPTANCE`）、16 KB 软上限（附 Top-3 `sectionBytes`）与 `lintDesignRedundancy` 三条规则；续聊（`turnSeq > 1`）首行缺版本头时拒绝覆盖并报 `MISSING_VERSION_HEADER`。所有落盘结果均以 `designOutputOutcome` 透传进 `settlement` 审计。
 
 ---
 
@@ -228,7 +228,7 @@ EasyDev/
 ### 5.1 `easydev_todo` 账本、依赖图与派发门禁
 
 - **账本与原子存储**：主会话通过 `easydev_todo`（`init` / `add` / `update` / `get`）维护会话级任务清单，存入 `state-store.js` 的 `todo-<sessionId>` 键（特殊字符自动哈希为 `todo-h-<sha256前32位>`）。所有写入与单调自增 ID（`t1`, `t2`…，`replace: true` 重建时 `nextSeq` 保持递增）在 `withKeyLock` 内原子完成；存在未完成项时 `init` 需显式传 `replace: true`（否则 `TODO_REPLACE_REQUIRED`）。`todo-` 记录仅在超过 24 小时冷启动窗且确认会话永久删除时清理。
-- **依赖图与并行建议**：任务项支持 `writeSet`（1..64 条，传 `todoId` 派发 `delegate_dev` 且未显式指定 `writeSet` 时自动继承）与 `dependsOn`（最多 16 项，写入时拒绝自依赖、悬空引用与全图环路）。每次响应附带只读 `parallelHint`（`advisory: true`，含 `readyTodoIds`、`readyBatch`、`conflictPairs`、`remainingSlots`、`maxActiveShards`）。`update` 支持 `decision: "user|parent|default: <摘要>"`（1..500 字符，脱敏落盘为 `{ runId, source, summary, resolvedAt }`）。
+- **依赖图与并行建议**：任务项支持 `writeSet`（1..64 条，传 `todoId` 派发 `delegate_dev` 且未显式指定 `writeSet` 时自动继承）与 `dependsOn`（最多 16 项，写入时拒绝自依赖、悬空引用与全图环路）。每次响应附带只读 `parallelHint`（`advisory: true`，含 `readyTodoIds`、`readyBatch`、`conflictPairs`、`remainingSlots`、`maxActiveShards`，以及伪依赖 `disjointDependsOn` 与缺写集就绪项 `unscopedReadyIds`）。`wait_agent` 入口（等待前）经 `getMissedParallelReady` 探测单派 `dev` 漏并行：存在恰好 1 个在途 `dev`（带非空 `writeSet`）、剩余槽位 `>=1` 且仍有写集互斥的就绪任务时，经模块级 `WeakMap` 在非 error 返回时投递非阻断 `[easydev parallel]` 提醒（DSH 追加 `content` 文本块、`agy`/混合写 `enrichedPayload.parallelNotice`，不改动 `decision.value`）并记入 `wait_cycle.missedParallelReadyCount`。`update` 支持 `decision: "user|parent|default: <摘要>"`（1..500 字符，脱敏落盘为 `{ runId, source, summary, resolvedAt }`）。
 - **硬门禁（G1 / G2 / B1 / B2）**：
   - **G1（标 `done` 门禁）**：`easydev_todo(op:"update")` 将任务置为 `done` 时校验会话 run 快照——存在未裁决 `blockedQuestions` 且未带 `decision` 报 `UNRESOLVED_DECISIONS`，存在未核销 `writeSetViolation` 且未带 `decision` 报 `WRITESET_VIOLATION`；携带 `decision` 可与 `status: "done"` 同次原子核销。
   - **G2 + B1/B2（派发前唯一校验边界）**：`dispatchRole` 在纯参数校验后调用一次 `normalizeTodoId`，仅在显式传 `todoId` 或角色为 `dev` / `review` 时单次读取任务清单，并在快照与占槽前执行 `checkDispatchGates`：
@@ -288,7 +288,7 @@ EasyDev/
 - **出网输入防泄密护栏（G-Web，`guard.js`，不受 `enableChecker` 开关影响）**：在 `if (!cfg.enableChecker) return` 之前无条件挂载于 `tools/pre-execute`，覆盖 `web_search` 与 `web_fetch`。规则包不可用时 fail-closed 拒绝（审计 `ruleId: 'pack_unavailable'`）；`web_search` 扫描 `query` 中的固定前缀密钥、`/Users/...` 或 `/home/...` 本地路径及当前工作区路径段（`cwd` 至少两级且按完整路径段匹配）；`web_fetch` 对 `url` 原文及 `decodeURIComponent(url)` 扫描固定前缀密钥与完整 `cwd` 路径段；命中即拦截并记 `guard` 审计（`ruleId: 'web_input_guard'`）。
 - **写回护栏（`write-guard.js`，不可豁免）**：硬拦截向工作区文件写入 `[REDACTED:<Rule>]`（计数增长）、网关占位符（`/\{\{[A-Z][A-Z0-9_]*_[a-z2-7]{8}\}\}/`）与固定前缀密钥。
 - **命令防呆/防卡死护栏（`command-guard.js`）**：拦截交互命令、无超时网络命令、破坏性操作（`rm -rf` 仅放行 `/tmp`、`/var/tmp`、工作区内 `scratch/`、`node_modules`、`dist`、`build`、`test-results` 及 `.tmp-*`）；闭合且定界符被引用的多行 heredoc 正文在语句切分前剥离以避免提交信息误判（`findFixedSecret` 始终扫原文）；`env`/`printenv` 管道仅放行无选项单变量精确匹配；`file://` URL 还原为本地路径并配合引号/反斜杠感知的重定向扫描执行敏感路径检查；**G-Agy** 拦截通过 `bash` 直启 `agy` CLI（仅放行单参数探针 `--version`/`--help`/`-V`/`-v`/`-h`，受 `enableChecker` 控制）；**G-Git** 当传入 `gitReadOnly: true`（由 DSH `dev` 的 `attachDevPreExecuteGuard` 与 `agy dev` 的 `agy/permission.js` 共同启用）时，仅放行 15 个只读 `git` 子命令（`DEV_GIT_SUBCOMMANDS`：`diff`/`log`/`show`/`status`/`grep`/`blame`/`ls-files`/`rev-parse`/`describe`/`rev-list`/`merge-base`/`ls-tree`/`check-ignore`/`cat-file`/`shortlog`，不含 `symbolic-ref`，支持 `git -C <dir>` 并向下传播至命令替换与 `bash -c`），拒绝所有写子命令及 `diff`/`log`/`show` 的 `--output` 写盘参数。
-- **输出脱敏与大输出运行期提示（`result-guard.js`）**：`tools/execute` 与 `tools/post-execute` 对输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。脱敏后对非 error 且含 `content` 数组的超限结果（`bash`/`execute` >8192 字符，读取/搜索及 `easydev_git_read`/`easydev_todo`/`web_search`/`web_fetch` >32768 字符）克隆 `content` 追加一条模型可见提示，并在 `tool_io` 记 `largeOutput: true` 与首行脱敏命令摘要 `commandSummary`（≤120 字符）。
+- **输出脱敏与大输出运行期提示（`result-guard.js`）**：`tools/execute` 与 `tools/post-execute` 对输出执行不可逆 `[REDACTED:<Rule>]` 脱敏。脱敏后对非 error 且含 `content` 数组的超限结果（`bash`/`execute` >8192 字符，读取/搜索及 `easydev_git_read`/`easydev_todo`/`web_search`/`web_fetch` >32768 字符）克隆 `content` 追加一条中性提示（不含「已完整返回」，不宣称全文落盘，兼容宿主 `spill-policy` 截头行为），并在 `tool_io` 记 `largeOutput: true` 与首行脱敏命令摘要 `commandSummary`（≤120 字符）；`tools/post-execute` 无改写时原样透传上游 `decision`（不增 `value` 自有键）。
 - **误报豁免（`waiver.js`，opt-in）**：支持单行 `easydev-guard:allow` 与仓外忽略文件 `$DSH_HOME/easydev-guard-ignore`（仅豁免固定前缀扫描与上下文密钥，硬不变量永不豁免，每次豁免记 `guard(action: "waive")` 审计）。
 
 ### 7.2 脱敏分层与联动配置
@@ -308,12 +308,12 @@ EasyDev/
 | `dispatch` | 派发归因（`dispatchId` / `trigger`）、`preDevSnapshot`、`reasoningEffortDegraded` |
 | `dispatch_rejected` | 派发前置拒绝码与白名单 `reasonClass`（含 `missing_stage_with_spec_ref`） |
 | `settlement` | 单轮结算 21 键固定白名单（含 `turnSeq` / `verdict` / `durationMs` / `toolCallCount` / `outputChars` / `specApprovalOutcome` / `designOutputOutcome`）；`agy` 按需附 `deniedPermissionCount` / `tokens` / `toolKindCounts` |
-| `wait_cycle` | `wait_agent` 超时周期、模式与在途角色 |
+| `wait_cycle` | `wait_agent` 超时周期、模式、在途角色与 `>0` 时的 `missedParallelReadyCount` |
 | `tool_io` | 工具输出字符数、`bash` 命令分类、`grep` 截断、`read` 范围/重复读、`largeOutput` 与脱敏 `commandSummary` |
 | `compaction` | 宿主 `compaction/start|summary|end|prune` 遥测（由 `compaction-telemetry.js` 映射） |
 | `todo_gate` | 回合结束闸门触发轮次、待验收/越界 ID、`injected` 与白名单 `reason` |
 
-配套零依赖离线聚合脚本 `scripts/audit-report.mjs`（`npm run audit:report`，支持 `--file` / `--all-rotations` / `--since` / `--session` / `--top` / `--json`），按审批健康、设计交接与审查打回率、工具 I/O 效率、等待周期与压缩健康输出汇总报告。
+配套零依赖离线聚合脚本 `scripts/audit-report.mjs`（`npm run audit:report`，支持 `--file` / `--all-rotations` / `--since` / `--session` / `--top` / `--json`），按审批健康、设计交接与审查打回率、工具 I/O 效率（含 `bash`/`grep`/`read`/`web_fetch` 4 档 `modelChars` 分桶 `lt8k`/`8kTo16k`/`16kTo45k`/`gt45k`，边界 `8192`/`16384`/`46080`，`execute` 归 `bash`，输出 `midBucketSharePct`）、等待周期（含 `waitCycle.{missedParallelCycles,missedParallelRatePct,missedParallelReadyTotal}`）与压缩健康输出汇总报告。
 
 ### 7.4 Runner 能力矩阵与 Enforced vs Told 治理边界
 

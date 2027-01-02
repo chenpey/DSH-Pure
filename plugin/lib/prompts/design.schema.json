@@ -11,7 +11,7 @@
     "validation_boundary",
     "change_manifest",
     "design",
-    "test_plan",
+    "acceptance",
     "alternatives",
     "decisions",
     "risks",
@@ -33,7 +33,7 @@
     },
     "change_manifest": {
       "type": "array",
-      "description": "Exhaustive file- and symbol-level index anchors (one line per file: path, action, exact symbol names, one-sentence responsibility; put complex signatures and error-code contracts in design only).",
+      "description": "Exhaustive file- and symbol-level index anchors for production, config, docs, and shared test harnesses only (one line per file: path, action, exact symbol names, one-sentence responsibility; put complex signatures and error-code contracts in design only).",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -53,31 +53,12 @@
       "type": "string",
       "description": "Concise Markdown contract body: complex interfaces/signatures, data structures, error-code literals and semantics, data/state invariants, reachable failure recovery, and migration/compatibility when public contracts change. Do not repeat change_manifest rows, summary/recommendation, or renderer top-level headings. No line-by-line pseudocode or unrequested boilerplate."
     },
-    "test_plan": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["budget", "e2e_cases", "do_not_test"],
-      "properties": {
-        "budget": { "type": "string" },
-        "e2e_cases": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["entrypoint", "scenario", "expected", "target_test_file"],
-            "properties": {
-              "entrypoint": { "type": "string" },
-              "scenario": { "type": "string" },
-              "expected": { "type": "string" },
-              "target_test_file": { "type": "string" }
-            }
-          }
-        },
-        "do_not_test": {
-          "type": "array",
-          "items": { "type": "string" }
-        }
-      }
+    "acceptance": {
+      "type": "array",
+      "description": "1-5 observable external behaviors or boundary invariants that define done (no test case tables or test file paths).",
+      "minItems": 1,
+      "maxItems": 5,
+      "items": { "type": "string", "minLength": 1 }
     },
     "alternatives": {
       "type": "array",

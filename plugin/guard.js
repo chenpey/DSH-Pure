@@ -247,10 +247,10 @@ const LARGE_OUTPUT_LIMITS = new Map([
 const SHELL_TOOLS = new Set(['bash', 'execute'])
 
 function largeOutputHint(tool, modelChars, limit) {
-  if (SHELL_TOOLS.has(tool)) {
-    return `[easydev guard] 本次 ${tool} 输出 ${modelChars} 字符（> ${limit}）：已完整返回；后续请只取所需片段（如 head/grep/sed -n 或先落盘再按需读取），避免上下文膨胀。`
-  }
-  return `[easydev guard] 本次 ${tool} 输出 ${modelChars} 字符（> ${limit}）：已完整返回；后续请只取所需片段（使用 limit/offset 或更窄的 pattern），避免上下文膨胀。`
+  const tip = SHELL_TOOLS.has(tool)
+    ? '如 head/grep/sed -n 或先落盘再按需读取'
+    : '使用 limit/offset 或更窄的 pattern'
+  return `[easydev guard] 本次 ${tool} 输出较大（${modelChars} 字符 > ${limit}）；后续请只取所需片段（${tip}），避免上下文膨胀。`
 }
 
 // Redacted first-line command summary for `tool_io` (never the raw long command
