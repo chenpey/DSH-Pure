@@ -2,7 +2,7 @@
 
 - **包名 / 模式 ID**：`@local/easydev` / `easydev`
 - **运行底座**：DeepSeek Harness `>=0.4.0-rc.1`，Node `>=22.19.0`
-- **版本**：`v0.54.1`
+- **版本**：`v0.55.0`
 
 EasyDev 是面向 DeepSeek Harness 的全栈单模式扩展包，在模式选择器中暴露唯一预设 `easydev`，提供五角色委派隔离（DSH 原生子代理与 `agy acp` ACP 适配器）、分时模型路由与熔断、按模型自动压缩阈值、纯 JS 运行期安全护栏、内置规则与技能，以及 Plugins 设置卡、输入框上方任务 Dock 与会话侧栏 Agy 监控面板。
 
@@ -183,8 +183,8 @@ EasyDev/
   - DSH 路径：仅当 `completed`、审中文件未变、首行不以 `[条件放行]` 起头且末尾非空行唯一匹配 `EASYDEV_DESIGN_VERDICT: approve` 时记 `approved`。
   - 续审在新轮开始时重算磁盘 `sha256`，通过即刷新审批指纹；`spec-` 记录满 7 天惰性 GC。
 - **设计产物原子落盘（`plugin/lib/design-output.js`）**：`delegate_design(outputPath=…)` 在结算前将设计稿原子写入工作区（限定工作区内、非 `.git`、非敏感路径、过 `write-guard.js` 校验；首轮遇既有文件报 `EEXIST`，续聊允许覆盖本 run 自有稿）：
-  - `agy` 路径：契约改用 `acceptance`（1–5 条非空可观测行为）替代原 `test_plan`，`validateAgyStructuredShape('design')` 拒绝 0/超 5 条 `acceptance` 与残余 `test_plan`（`test_plan(forbidden)`）；由 `renderDesignMarkdown` 渲染为完整 `design.md` 并固定输出 `### 验收标准（acceptance）`（空回退 `- （无）`），对正文围栏外的 `#`/`##`/`###` 标题降级为 `####`（围栏内保持原样），检测同名渲染节（`DESIGN_HEADING_COLLISION`）、同父节重复标题（`DESIGN_DUPLICATE_HEADING`）、禁写标题（`DESIGN_FORBIDDEN_SECTION`）、>16 KB 软上限（`DESIGN_OUTPUT_SOFT_CAP`，经 `formatSoftCapWarning` 附 Top-3 分节字节占比 `sectionBytes` 与精简/按 Stage 拆稿指引）及 `lintDesignRedundancy` 三条规则（`DESIGN_MANIFEST_VERBOSE`、`DESIGN_MANIFEST_BULK_DELETE`、`DESIGN_CROSS_SECTION_DUP`，不检查正文 `file:line`）并随 `warnings` 回报；JSON 截断或形状校验失败（`DESIGN_OUTPUT_TRUNCATED`）时由 `renderTruncatedDesignDraft` 将原始输出（≤256 KiB）带「截断稿 · 仅供回收」横幅落盘，终态标 `designOutputTruncated: true`、`designOutputOutcome: 'truncated_salvaged'`，严禁直接作为冻结设计。
-  - DSH 路径：由 `inspectDesignMarkdown` 检查首行版本头（`版本: vN`）、多份顶层 `## 冻结施工规格`、同父节重复标题、禁写标题（`DESIGN_FORBIDDEN_SECTION`）、缺 `### 验收标准` 节告警（`DESIGN_MISSING_ACCEPTANCE`）、16 KB 软上限（附 Top-3 `sectionBytes`）与 `lintDesignRedundancy` 三条规则；续聊（`turnSeq > 1`）首行缺版本头时拒绝覆盖并报 `MISSING_VERSION_HEADER`。所有落盘结果均以 `designOutputOutcome` 透传进 `settlement` 审计。
+  - `agy` 路径：契约改用 `acceptance`（1–5 条非空可观测行为）替代原 `test_plan`，`validateAgyStructuredShape('design')` 拒绝 0/超 5 条 `acceptance` 与残余 `test_plan`（`test_plan(forbidden)`）；由 `renderDesignMarkdown` 渲染为完整 `design.md` 并固定输出 `### 验收标准（acceptance）`（空回退 `- （无）`），对正文围栏外的 `#`/`##`/`###` 标题降级为 `####`（围栏内保持原样），检测同名渲染节（`DESIGN_HEADING_COLLISION`）、同父节重复标题（`DESIGN_DUPLICATE_HEADING`）、禁写标题（`DESIGN_FORBIDDEN_SECTION`）、>16 KB 软上限（`DESIGN_OUTPUT_SOFT_CAP`，经 `formatSoftCapWarning` 附 Top-3 分节字节占比 `sectionBytes` 与精简/按 Stage 拆稿指引）及 `lintDesignRedundancy` 五条规则（`DESIGN_MANIFEST_VERBOSE`、`DESIGN_MANIFEST_BULK_DELETE`、`DESIGN_CROSS_SECTION_DUP`、`DESIGN_REFERENCES_MISPLACED`、`DESIGN_DECISION_IN_APPENDIX`，每规则上限 3 条；不检查正文 `file:line`）并随 `warnings` 回报；JSON 截断或形状校验失败（`DESIGN_OUTPUT_TRUNCATED`）时由 `renderTruncatedDesignDraft` 将原始输出（≤256 KiB）带「截断稿 · 仅供回收」横幅落盘，终态标 `designOutputTruncated: true`、`designOutputOutcome: 'truncated_salvaged'`，严禁直接作为冻结设计。
+  - DSH 路径：由 `inspectDesignMarkdown` 检查首行版本头（`版本: vN`）、多份顶层 `## 冻结施工规格`、同父节重复标题、禁写标题（`DESIGN_FORBIDDEN_SECTION`）、缺 `### 验收标准` 节告警（`DESIGN_MISSING_ACCEPTANCE`）、16 KB 软上限（附 Top-3 `sectionBytes`）与 `lintDesignRedundancy` 五条规则；续聊（`turnSeq > 1`）首行缺版本头时拒绝覆盖并报 `MISSING_VERSION_HEADER`。所有落盘结果均以 `designOutputOutcome` 透传进 `settlement` 审计。
 
 ---
 
@@ -313,7 +313,7 @@ EasyDev/
 | `compaction` | 宿主 `compaction/start|summary|end|prune` 遥测（由 `compaction-telemetry.js` 映射） |
 | `todo_gate` | 回合结束闸门触发轮次、待验收/越界 ID、`injected` 与白名单 `reason` |
 
-配套零依赖离线聚合脚本 `scripts/audit-report.mjs`（`npm run audit:report`，支持 `--file` / `--all-rotations` / `--since` / `--session` / `--top` / `--json`），按审批健康、设计交接与审查打回率、工具 I/O 效率（含 `bash`/`grep`/`read`/`web_fetch` 4 档 `modelChars` 分桶 `lt8k`/`8kTo16k`/`16kTo45k`/`gt45k`，边界 `8192`/`16384`/`46080`，`execute` 归 `bash`，输出 `midBucketSharePct`）、等待周期（含 `waitCycle.{missedParallelCycles,missedParallelRatePct,missedParallelReadyTotal}`）与压缩健康输出汇总报告。
+配套零依赖离线聚合脚本 `scripts/audit-report.mjs`（`npm run audit:report`，支持 `--file` / `--all-rotations` / `--since` / `--session` / `--top` / `--json`），按审批健康、设计交接与审查打回率、工具 I/O 效率（含 `bash`/`grep`/`read`/`web_fetch` 4 档 `modelChars` 分桶 `lt8k`/`8kTo16k`/`16kTo45k`/`gt45k`，边界 `8192`/`16384`/`46080`，`execute` 归 `bash`，输出 `midBucketSharePct`）、等待周期（含 `waitCycle.{missedParallelCycles,missedParallelRatePct,missedParallelReadyTotal}`）与压缩健康输出汇总报告；另输出 Phase 5A 决策闸门 `phase5aGate`（7 天窗口、最小样本门槛与 O1–O4 四态 `verdict`，`formatAuditReport` 追加第 6 节，原第 5 节与 `gateSignals` 保留，阈值单源 `PHASE5A_GATE_THRESHOLDS`）。
 
 ### 7.4 Runner 能力矩阵与 Enforced vs Told 治理边界
 

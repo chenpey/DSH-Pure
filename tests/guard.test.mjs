@@ -3246,3 +3246,125 @@ test('optnext PR1 post-execute passes through upstream accept decision unchanged
   assert.equal(Object.hasOwn(out, 'value'), false, 'passthrough decision must not gain an own value property')
 })
 
+test('F5: checkWritePayload dual-check blocks incremental edit redaction markers, preserves paired existing markers, and keeps write regression', t => {
+  const pack = loadRulePack()
+  const marker = '[' + 'REDACTED:' + 'GitHub Token]'
+  const dir = mkdtempSync(join(tmpdir(), 'easydev-f5-write-guard-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  const cleanFile = join(dir, 'clean.js')
+  const markedFile = join(dir, 'marked.js')
+  const bigFile = join(dir, 'big.js')
+  const missingFile = join(dir, 'missing.js')
+  writeFileSync(cleanFile, 'export const a = 1\n')
+  writeFileSync(markedFile, `export const a = 1 // ${marker}\n`)
+  writeFileSync(bigFile, 'x'.repeat(2 * 1024 * 1024 + 64))
+
+  // 1. Unpaired incremental edit adding a known marker to a clean file -> reject.
+  const unpaired = checkWritePayload(
+    { name: 'edit', arguments: { file_path: cleanFile, edits: [{ new_string: `const x = 1 // ${marker}` }] } },
+    pack,
+  )
+  assert.equal(typeof unpaired, 'string', 'unpaired incremental edit adding redaction marker must be rejected')
+  assert.ok(unpaired.length > 0)
+
+  // 2. Paired edit preserving an existing marker (new 1 <= old 1 <= disk 1) -> allow.
+  const preserved = checkWritePayload(
+    { name: 'edit', arguments: { file_path: markedFile, edits: [{ old_string: `a = 1 // ${marker}`, new_string: `b = 2 // ${marker}` }] } },
+    pack,
+  )
+  assert.equal(preserved, undefined, 'preserving an existing paired marker must not false-positive')
+
+  // 3. Paired net increase rejected across clean, missing, and >2 MiB files (disk check skipped, pair check still runs).
+  for (const [label, filePath] of [['clean', cleanFile], ['missing', missingFile], ['>2MiB', bigFile]]) {
+    const netIncrease = checkWritePayload(
+      { name: 'edit', arguments: { file_path: filePath, edits: [{ old_string: 'x', new_string: marker }] } },
+      pack,
+    )
+    assert.equal(typeof netIncrease, 'string', `${label}: paired net increase of redaction marker must be rejected`)
+    assert.ok(netIncrease.length > 0)
+  }
+
+  // 4. Regression: whole-file `write` keeps rejecting increased marker count and allowing preserved count.
+  const writeReject = checkWritePayload({ name: 'write', arguments: { file_path: cleanFile, content: `// ${marker}\n` } }, pack)
+  assert.equal(typeof writeReject, 'string')
+  assert.match(writeReject, /整文件写入/u)
+  assert.equal(
+    checkWritePayload({ name: 'write', arguments: { file_path: markedFile, content: `export const a = 2 // ${marker}\n` } }, pack),
+    undefined,
+  )
+})
+
+test('optfix G2: bash and grep tools/execute -> tools/post-execute pass through upstream accept decision by reference without own value', async () => {
+  const handlers = new Map()
+  const guardEvents = []
+  const ctx = { logger: { warn() {} }, on(event, fn) { handlers.set(event, fn) } }
+  applyGuard(ctx, {}, { auditLog: { recordGuard(ev) { guardEvents.push(ev) }, recordToolIo() {} } })
+  const execHook = handlers.get('tools/execute')
+  const postHook = handlers.get('tools/post-execute')
+  const agent = { session: { id: 'sess-optfix-g2-passthrough' } }
+  const fakeGhToken = 'ghp_' + 'a'.repeat(36)
+
+  const cases = [
+    {
+      name: 'bash',
+      arguments: { command: 'echo token' },
+      rawResult: {
+        isError: false,
+        value: { stdout: `token=${fakeGhToken}`, exitCode: 0 },
+        content: [{ type: 'text', text: `token=${fakeGhToken}` }],
+      },
+      valueText: result => result.value.stdout,
+    },
+    {
+      name: 'grep',
+      arguments: { pattern: 'token', path: 'src' },
+      rawResult: {
+        isError: false,
+        value: { matches: [{ path: 'src/a.js', line: 1, text: `token=${fakeGhToken}` }] },
+        content: [{ type: 'text', text: `src/a.js:1:token=${fakeGhToken}` }],
+      },
+      valueText: result => result.value.matches[0].text,
+    },
+  ]
+
+  for (const sample of cases) {
+    guardEvents.length = 0
+    const exec = { name: sample.name, arguments: sample.arguments, agent }
+    const execResult = await execHook(exec, async () => sample.rawResult)
+    assert.equal(
+      sample.valueText(execResult).includes(fakeGhToken),
+      false,
+      `${sample.name}: tools/execute must redact raw secret in value`,
+    )
+    assert.equal(
+      sample.valueText(execResult).includes('[REDACTED:GitHub Token]'),
+      true,
+      `${sample.name}: tools/execute must insert redaction marker in value`,
+    )
+    assert.equal(
+      execResult.content[0].text.includes(fakeGhToken),
+      false,
+      `${sample.name}: tools/execute must redact raw secret in content`,
+    )
+    assert.equal(
+      execResult.content[0].text.includes('[REDACTED:GitHub Token]'),
+      true,
+      `${sample.name}: tools/execute must insert redaction marker in content`,
+    )
+
+    const upstreamDecision = {
+      kind: 'accept',
+      content: execResult.content,
+    }
+    const out = await postHook(exec, execResult, async () => upstreamDecision)
+    assert.equal(out, upstreamDecision, `${sample.name}: post-execute must pass through upstream accept decision by strict reference`)
+    assert.equal(Object.hasOwn(out, 'value'), false, `${sample.name}: passthrough decision must not gain an own value property`)
+    assert.deepEqual(
+      guardEvents.map(ev => [ev.action, ev.ruleId, ev.summary]),
+      [['redact', 'result_redact', 'execute']],
+      `${sample.name}: post-execute must not emit an extra redact event when unchanged`,
+    )
+  }
+})
+

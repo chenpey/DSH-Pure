@@ -873,6 +873,13 @@ test('T2: execute IsDaemon truthy values deny as daemon_denied for both canShell
   const daemon = readonly({ kind: 'execute', rawInput: { CommandLine: 'ls', IsDaemon: true } })
   assert.equal(daemon.category, 'daemon_denied')
   assert.notEqual(daemon.category, 'readonly_shell_allowlist')
+  // Bypass flags take precedence over daemon denials.
+  const writable = buildAgyPermissionPolicy({ cwd: ws, canWrite: true, canShell: true, commandCheck: () => undefined })
+  for (const policy of [readonly, writable]) {
+    const bypassDaemon = policy({ kind: 'execute', rawInput: { CommandLine: 'ls', IsDaemon: true, BypassSandbox: true } })
+    assert.equal(bypassDaemon.action, 'deny')
+    assert.equal(bypassDaemon.category, 'bypass_sandbox')
+  }
 })
 
 test('T2: switch_mode and other/unknown kinds fail closed with unknown_kind', t => {
@@ -1008,4 +1015,141 @@ test('Stage 1 P2-1/E6: isReadOnlyShellCommand rejects bare/rtk/-C git when root 
   for (const cmd of ['git log -n 1', 'rtk git status', 'git -C . log -n 1']) {
     assert.equal(isReadOnlyShellCommand(cmd, { cwd: ws }), true, `normal .git must allow: ${cmd}`)
   }
+})
+
+test('F5: rulePackLoader fail-closed covers read/search/WRITE_KINDS and checkWritePayload catch', t => {
+  const { ws } = makeSandbox(t)
+  writeFileSync(join(ws, '.env'), 'SECRET=1\n')
+  const brokenLoader = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['src/a.js'],
+    rulePackLoader: () => { throw new Error('pack-broken') },
+  })
+  for (const call of [
+    { kind: 'read', rawInput: { Path: 'src/a.js' } },
+    { kind: 'search', rawInput: { Path: 'src' } },
+    { kind: 'edit', rawInput: { Path: 'src/a.js', Content: 'export const a = 1\n' } },
+    { kind: 'delete', rawInput: { Path: 'src/a.js' } },
+    { kind: 'move', rawInput: { Path: 'src/a.js' } },
+  ]) {
+    const res = brokenLoader(call)
+    assert.equal(res.action, 'deny', `${call.kind} must fail-closed when rulePackLoader throws`)
+    assert.equal(res.category, 'sensitive_path', `${call.kind} category`)
+    assert.match(res.reason, /敏感路径守卫不可用/u)
+  }
+
+  // Third fail-closed catch: pass a minimal path-guard-valid pack with malformed
+  // `fixed: 42` so `isSensitivePath` succeeds and `checkWritePayload` throws.
+  const malformedPack = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['src/a.js'],
+    rulePackLoader: () => ({
+      envFile: { regex: /(?!)/u },
+      homeOnlyCredentialDirNames: new Set(),
+      credentialDirNames: new Set(),
+      credentialSubpaths: [],
+      fixed: 42,
+    }),
+  })
+  const malformedRes = malformedPack({ kind: 'edit', rawInput: { Path: 'src/a.js', Content: 'export const a = 2\n' } })
+  assert.equal(malformedRes.action, 'deny')
+  assert.equal(malformedRes.category, 'write_guard_rejected')
+  assert.match(malformedRes.reason, /写入载荷守卫不可用/u)
+
+  // Default (omitted rulePackLoader) keeps existing behavior.
+  const defaultPolicy = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['src/a.js'],
+  })
+  assert.equal(defaultPolicy({ kind: 'read', rawInput: { Path: 'src/a.js' } }).action, 'allow')
+  assert.equal(defaultPolicy({ kind: 'read', rawInput: { Path: '.env' } }).category, 'sensitive_path')
+  assert.equal(defaultPolicy({ kind: 'edit', rawInput: { Path: 'src/a.js', Content: 'export const a = 2\n' } }).action, 'allow')
+})
+
+test('F5: extended write payload keys, incremental redacted marker denial, rawInput===args dedup, and .env search/delete/move', t => {
+  const { ws } = makeSandbox(t)
+  writeFileSync(join(ws, '.env'), 'SECRET=1\n')
+  const writer = buildAgyPermissionPolicy({
+    cwd: ws,
+    canWrite: true,
+    canShell: false,
+    writeSet: ['src/a.js', 'src/missing.js', '.env'],
+  })
+
+  // .env must be denied as sensitive_path for search, delete, and move.
+  for (const kind of ['search', 'delete', 'move']) {
+    const res = writer({ kind, rawInput: { Path: '.env' } })
+    assert.equal(res.action, 'deny', `${kind} .env must be denied`)
+    assert.equal(res.category, 'sensitive_path')
+  }
+
+  // Full extended write payload key matrix carrying a synthetic fixed-prefix secret
+  // or gateway placeholder must deny with write_guard_rejected.
+  const fakeSecret = 'ghp_' + 'x'.repeat(36)
+  const fakePlaceholder = '{{' + 'API_KEY_' + 'abcdefgh' + '}}'
+  for (const [kindLabel, value] of [['secret', fakeSecret], ['placeholder', fakePlaceholder]]) {
+    const line = `const t = '${value}'\n`
+    for (const [keyLabel, payload] of [
+      ['rawInput.text', { rawInput: { Path: 'src/a.js', text: line } }],
+      ['args.replacement', { args: { Path: 'src/a.js', replacement: line } }],
+      ['rawInput.replacementContent', { rawInput: { Path: 'src/a.js', replacementContent: line } }],
+      ['rawInput.CodeContent', { rawInput: { Path: 'src/a.js', CodeContent: line } }],
+      ['rawInput.codeContent', { rawInput: { Path: 'src/a.js', codeContent: line } }],
+      ['rawInput.ReplacementChunks', { rawInput: { Path: 'src/a.js', ReplacementChunks: [{ ReplacementContent: line }] } }],
+      ['rawInput.replacementChunks', { rawInput: { Path: 'src/a.js', replacementChunks: [{ replacementContent: line }] } }],
+    ]) {
+      const res = writer({ kind: 'edit', ...payload })
+      assert.equal(res.action, 'deny', `${keyLabel} (${kindLabel}) must be denied`)
+      assert.equal(res.category, 'write_guard_rejected', `${keyLabel} (${kindLabel}) category`)
+    }
+  }
+
+  // Incremental edit introducing a known redaction marker must deny with write_guard_rejected.
+  const marker = '[' + 'REDACTED:' + 'GitHub Token]'
+  const incAdd = writer({
+    kind: 'edit',
+    rawInput: { Path: 'src/a.js', target: 'export const a = 1', replacement: `export const a = 1 // ${marker}` },
+  })
+  assert.equal(incAdd.action, 'deny')
+  assert.equal(incAdd.category, 'write_guard_rejected')
+
+  // Paired net-increase check runs even when the target file does not exist on disk.
+  const missingAdd = writer({
+    kind: 'edit',
+    rawInput: { Path: 'src/missing.js', target: 'const x = 1', replacement: `const x = 1 // ${marker}` },
+  })
+  assert.equal(missingAdd.action, 'deny')
+  assert.equal(missingAdd.category, 'write_guard_rejected')
+
+  // Unknown rule markers are allowed in incremental edits.
+  const unknownMarker = '[' + 'REDACTED:' + 'Unknown Example Rule]'
+  assert.equal(writer({
+    kind: 'edit',
+    rawInput: { Path: 'src/a.js', target: 'export const a = 1', replacement: `export const a = 1 // ${unknownMarker}` },
+  }).action, 'allow')
+
+  // Existing marker on disk: introducing another copy on a different line still denies via paired net-increase (new 1 > old 0, even though new 1 <= disk 1).
+  writeFileSync(join(ws, 'src', 'a.js'), `export const a = 1 // ${marker}\nexport const b = 2\n`)
+  const dupElsewhere = writer({
+    kind: 'edit',
+    rawInput: { Path: 'src/a.js', target: 'export const b = 2', replacement: `export const b = 2 // ${marker}` },
+  })
+  assert.equal(dupElsewhere.action, 'deny')
+  assert.equal(dupElsewhere.category, 'write_guard_rejected')
+
+  // Preserving an existing marker (new <= old and new <= disk) is allowed.
+  assert.equal(writer({
+    kind: 'edit',
+    rawInput: { Path: 'src/a.js', target: `a = 1 // ${marker}`, replacement: `a = 2 // ${marker}` },
+  }).action, 'allow')
+
+  // When rawInput === args (same object reference), preserving an existing marker must not double-count into a false deny.
+  const shared = { Path: 'src/a.js', target: `a = 1 // ${marker}`, replacement: `a = 2 // ${marker}` }
+  assert.equal(writer({ kind: 'edit', rawInput: shared, args: shared }).action, 'allow')
 })

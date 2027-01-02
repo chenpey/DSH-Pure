@@ -98,5 +98,7 @@ improvise error codes, or add defensive bloat.
 - Always emit `open_questions` (`[]` when resolved). Only populate `decisions`,
   `risks`, and `alternatives` when there is substantive content (return `[]`
   otherwise; multi-option selection tasks must populate `alternatives`), plus
-  1-5 `acceptance` items and workspace or external `references` you actually
-  read.
+  1-5 `acceptance` items and `references` you actually read. Put only external
+  URLs or cross-doc paths (e.g. `references/*.md`) in `references` (code
+  anchors belong in `change_manifest` or `design`), and put key trade-offs or
+  deviations from plan in `decisions` (never hide them in `alternatives`).

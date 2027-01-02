@@ -3,7 +3,7 @@
  * (`plugin/lib/dsh-subagent-provider.js`).
  *
  * Owns everything DSH-`subagents`-specific, symmetric to
- * `agy-subagent-provider.js` on the agy side:
+ * `agy/subagent-provider.js` on the agy side:
  *  - `onAgentCreated`: the `subagent/descriptor` / stored-record truth table and
  *    its three-layer fail-closed lockdown;
  *  - `dispatch`: `subagents.startActivation` with `delivery: "parent"`, childId
@@ -404,8 +404,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   // follow-up turns report the concrete binding to routeBreaker.
   const handleBindings = new Map()
   // Child session id -> { requestedReasoningEffort, effectiveReasoningEffort },
-  // written at dispatch time (requested role config vs actually dispatched
-  // value) and reused by a cold-resumed turn without re-probing capabilities.
+  // 派发期写入供本轮结算遥测，在结算、失败回滚或 dispose 时删除，冷续聊缺失时记 null。
   const turnEffortByChild = new Map()
   // Child session id -> active turn metadata, consumed synchronously on the
   // first settlement path (`activation.result` or `subagent/end`) so double
@@ -426,11 +425,17 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   const pendingDesignOutputNotices = new Map()
   // Parent session id -> unconsumed persisted DSH terminal settlement count.
   const pendingDshSettlements = new Map()
-  // Parent session id -> Set of settlement signal waiter callbacks `(aborted?) => void`.
+  // Parent session id -> Set of settlement signal waiter callbacks `(aborted?) => boolean`.
   const dshSettleWaiters = new Map()
   // Parent session id -> { count, at } credits recorded when a pure DSH wait_agent
   // delivers a result before `notifyTerminalPersisted` fires.
   const dshDeliveryCredits = new Map()
+
+  const hasPendingDshSettlement = parentSessionId => (
+    typeof parentSessionId === 'string'
+    && parentSessionId.length > 0
+    && (pendingDshSettlements.get(parentSessionId) ?? 0) > 0
+  )
 
   const consumeDshSettlement = parentSessionId => {
     if (typeof parentSessionId !== 'string' || parentSessionId.length === 0) return false
@@ -461,7 +466,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
   }
 
   const waitDshSettlementSignal = ({ parentSessionId, timeoutMs = 30_000, signal = null } = {}) => {
-    if (consumeDshSettlement(parentSessionId)) {
+    if (hasPendingDshSettlement(parentSessionId)) {
       return Promise.resolve({ settled: true, timedOut: false, aborted: false })
     }
     if (signal?.aborted) {
@@ -497,14 +502,16 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
       }
 
       const onNotify = (aborted = false) => {
-        if (done) return
+        if (done) return false
         if (aborted === true) {
           finish({ settled: false, timedOut: false, aborted: true })
-          return
+          return true
         }
-        if (consumeDshSettlement(parentSessionId)) {
+        if (hasPendingDshSettlement(parentSessionId)) {
           finish({ settled: true, timedOut: false, aborted: false })
+          return true
         }
+        return false
       }
 
       const onAbort = () => {
@@ -612,7 +619,9 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
     const waiters = dshSettleWaiters.get(parentSessionId)
     if (waiters && waiters.size > 0) {
       for (const wake of [...waiters]) {
-        try { wake(false) } catch { /* best-effort */ }
+        try {
+          if (wake(false) === true) break
+        } catch { /* best-effort */ }
       }
     }
   }
@@ -1670,8 +1679,7 @@ export function createDshSubagentProvider({ ctx, getStore, getHandles, getEasyDe
           workspaceReal: record.outputWorkspaceReal,
         }
       : null
-    // Cold resume reuses the dispatch-time effort cache; a missing entry stays
-    // `null` (no second capability probe on a resumed turn).
+    // 派发期写入供本轮结算遥测，在结算、失败回滚或 dispose 时删除，冷续聊缺失时记 null。
     const effort = turnEffortByChild.get(childId) ?? null
     activeTurns.set(childId, {
       ...binding,

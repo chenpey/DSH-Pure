@@ -208,29 +208,93 @@ function createHarness(clientOptions = {}, serverOverrides = {}, fakeOptions = {
   return { child, server, client, spawnCalls }
 }
 
+function stripJsComments(source) {
+  let out = ''
+  let i = 0
+  let quote = null
+  while (i < source.length) {
+    const ch = source[i]
+    const next = source[i + 1]
+    if (quote) {
+      out += ch
+      if (ch === '\\' && next !== undefined) {
+        out += next
+        i += 2
+        continue
+      }
+      if (ch === quote) quote = null
+      i++
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      out += ch
+      i++
+      continue
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') {
+        out += ' '
+        i++
+      }
+      continue
+    }
+    if (ch === '/' && next === '*') {
+      out += '  '
+      i += 2
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+        out += source[i] === '\n' ? '\n' : ' '
+        i++
+      }
+      if (i < source.length) {
+        out += '  '
+        i += 2
+      }
+      continue
+    }
+    out += ch
+    i++
+  }
+  return out
+}
+
+function assertStaticKernelImports(fileLabel, source, allowedTargetRe) {
+  assert.equal(source.includes('require('), false, `${fileLabel} must not contain require(`)
+  assert.equal(source.includes('createRequire'), false, `${fileLabel} must not contain createRequire`)
+
+  const code = stripJsComments(source)
+  assert.equal(/(?<!\.)\bimport\s*\(/u.test(code), false, `${fileLabel} must not contain dynamic import()`)
+  assert.equal(
+    /(?:^|[;\n])[ \t]*export\s+(?:\*(?:\s+as\s+[A-Za-z_$][\w$]*)?|\{[^;{}]*\})\s+from\s+['"][^'"]+['"]/u.test(code),
+    false,
+    `${fileLabel} must not contain export ... from re-exports`,
+  )
+
+  const targets = []
+  const staticImportRe = /(?:^|[;\n])[ \t]*import\s+(?:['"]([^'"]+)['"]|(?:[^;'"]|\n)*?\bfrom\s+['"]([^'"]+)['"])/gu
+  let match
+  while ((match = staticImportRe.exec(code)) !== null) {
+    targets.push(match[1] ?? match[2])
+  }
+  assert.ok(targets.length >= 1, `${fileLabel} should have at least one static import`)
+  for (const target of targets) {
+    assert.match(target, allowedTargetRe, `${fileLabel} disallowed import target: ${target}`)
+  }
+}
+
 test('module only imports node: builtins and never references non-standard _meta or bypass flags', async () => {
   const source = readFileSync(fileURLToPath(new URL('../plugin/lib/agy/acp-client.js', import.meta.url)), 'utf8')
-  const imports = source.split('\n').filter(line => line.startsWith('import '))
-  assert.ok(imports.length >= 1)
-  for (const line of imports) assert.match(line, /^import .* from 'node:[a-z_]+'$/u)
+  assertStaticKernelImports('acp-client.js', source, /^node:[a-z_]+$/u)
   assert.equal(source.includes('systemPrompt.append'), false)
   assert.equal(source.includes('--dangerously-skip-permissions'), false)
 
-  // E5: static import whitelist across the agy/ kernel modules.
+  // E5 / F6: static import whitelist across the agy/ kernel modules.
   const providerSrc = readFileSync(fileURLToPath(new URL('../plugin/lib/agy/provider.js', import.meta.url)), 'utf8')
-  const providerImports = providerSrc.split('\n').filter(line => line.startsWith('import '))
-  assert.ok(providerImports.length >= 1)
-  for (const line of providerImports) {
-    assert.match(line, /^import .* from '(?:node:[a-z_]+|\.\/acp-client\.js)'$/u)
-  }
+  assertStaticKernelImports('provider.js', providerSrc, /^(?:node:[a-z_]+|\.\/acp-client\.js)$/u)
   assert.equal(providerSrc.includes('design-output.js'), false)
 
   const modelsSrc = readFileSync(fileURLToPath(new URL('../plugin/lib/agy/models.js', import.meta.url)), 'utf8')
-  const modelsImports = modelsSrc.split('\n').filter(line => line.startsWith('import '))
-  assert.ok(modelsImports.length >= 1)
-  for (const line of modelsImports) {
-    assert.match(line, /^import .* from '(?:node:[a-z_]+|\.\.\/shared\.js)'$/u)
-  }
+  assertStaticKernelImports('models.js', modelsSrc, /^(?:node:[a-z_]+|\.\.\/shared\.js)$/u)
 
   // Facade exports exactly the 10 contracted symbols and no default export.
   const indexMod = await import('../plugin/lib/agy/index.js')
@@ -1684,5 +1748,256 @@ test('E3: forbidden orchestration tool calls SIGKILL child with AGY_FORBIDDEN_TO
     assert.equal(res.stopReason, 'end_turn')
   } finally {
     h4.client.dispose()
+  }
+})
+
+test('F2: normalizeAgyToolName and matchForbiddenOtherTool pure contract', async () => {
+  assert.deepEqual(
+    [...FORBIDDEN_OTHER_TOOL_NAMES].sort(),
+    [
+      'ask_question',
+      'define_subagent',
+      'invoke_subagent',
+      'manage_subagents',
+      'manage_task',
+      'run_workflow',
+      'schedule',
+      'swarm',
+    ],
+  )
+  assert.equal(FORBIDDEN_OTHER_TOOL_NAMES.has('update_steps'), false)
+
+  const mod = await import('../plugin/lib/agy/acp-client.js')
+  assert.equal(typeof mod.normalizeAgyToolName, 'function', 'acp-client.js must export normalizeAgyToolName')
+  assert.equal(mod.normalizeAgyToolName(' Default_API:Invoke_Subagent '), 'invokesubagent')
+  assert.equal(mod.normalizeAgyToolName('default_api:default_api:swarm'), 'swarm')
+  assert.equal(mod.normalizeAgyToolName('mcp__my-server__invoke_subagent'), 'invokesubagent')
+  assert.equal(mod.normalizeAgyToolName('MCP__srv__default_api:schedule'), 'schedule')
+  assert.equal(mod.normalizeAgyToolName('ns.sub.ask_question'), 'askquestion')
+  assert.equal(mod.normalizeAgyToolName('pkg:manage_subagents'), 'managesubagents')
+  assert.equal(mod.normalizeAgyToolName('a__b__define_subagent'), 'definesubagent')
+  assert.equal(mod.normalizeAgyToolName('  Run-Workflow  '), 'runworkflow')
+  assert.equal(mod.normalizeAgyToolName('Read swarm.js'), 'readswarm.js')
+  assert.equal(mod.normalizeAgyToolName('dir/swarm'), 'dir/swarm')
+  assert.equal(mod.normalizeAgyToolName('dir\\swarm'), 'dir\\swarm')
+  for (const nonStr of [null, undefined, 123, {}, []]) {
+    assert.equal(mod.normalizeAgyToolName(nonStr), '')
+  }
+
+  assert.equal(typeof mod.matchForbiddenOtherTool, 'function', 'acp-client.js must export matchForbiddenOtherTool')
+  assert.equal(mod.matchForbiddenOtherTool(), null)
+  // Strong signal: normalized `name` matches regardless of `kind`.
+  assert.equal(mod.matchForbiddenOtherTool({ name: 'invoke_subagent', kind: 'read' }), 'invoke_subagent')
+  for (const kind of ['read', 'execute', 'edit', 'other', '', undefined, null]) {
+    assert.equal(mod.matchForbiddenOtherTool({ name: 'mcp__s__DEFAULT_API:Manage-Task', kind }), 'manage_task')
+  }
+  for (const canonical of FORBIDDEN_OTHER_TOOL_NAMES) {
+    assert.equal(mod.matchForbiddenOtherTool({ name: canonical, kind: 'execute' }), canonical)
+  }
+  // Weak signal: `title` exact match when `name` is absent/blank and `kind` is other/empty.
+  assert.equal(mod.matchForbiddenOtherTool({ title: 'schedule', kind: 'other' }), 'schedule')
+  assert.equal(mod.matchForbiddenOtherTool({ name: '   ', title: 'Invoke Subagent', kind: ' OTHER ' }), 'invoke_subagent')
+  assert.equal(mod.matchForbiddenOtherTool({ name: null, title: 'default_api:swarm', kind: '' }), 'swarm')
+  assert.equal(mod.matchForbiddenOtherTool({ title: 'mcp__srv__run_workflow' }), 'run_workflow')
+  assert.equal(mod.matchForbiddenOtherTool({ title: 'schedule', kind: 'read' }), null)
+  assert.equal(mod.matchForbiddenOtherTool({ title: 'schedule', kind: 123 }), null)
+  assert.equal(mod.matchForbiddenOtherTool({ title: 'Read swarm.js', kind: 'other' }), null)
+  assert.equal(mod.matchForbiddenOtherTool({ title: 'schedule.md', kind: 'other' }), null)
+  // Once a non-empty allowed `name` is present, weak signal from `title` or `toolCallId` is disabled.
+  assert.equal(mod.matchForbiddenOtherTool({ name: 'update_steps', title: 'schedule', kind: 'other' }), null)
+  assert.equal(mod.matchForbiddenOtherTool({ name: 'update_steps', toolCallId: 'swarm-123-0', kind: 'other' }), null)
+  // Weak signal: `toolCallId` prefix form `<prefix>-<digits>(-<digits>)?` without `name`.
+  assert.equal(mod.matchForbiddenOtherTool({ toolCallId: 'invoke_subagent-1767225600000-0', kind: 'other' }), 'invoke_subagent')
+  assert.equal(mod.matchForbiddenOtherTool({ toolCallId: 'swarm-42', kind: '' }), 'swarm')
+  assert.equal(mod.matchForbiddenOtherTool({ toolCallId: '  DEFAULT_API:define_subagent-1-2  ', kind: 'other' }), 'define_subagent')
+  assert.equal(mod.matchForbiddenOtherTool({ toolCallId: 'ask_question-9', kind: 'execute' }), null)
+  for (const nonMatchId of ['', null, undefined, 'swarm-abc', 'swarm-1-2-3', 'invoke_subagent-', 'my-swarm-123']) {
+    assert.equal(mod.matchForbiddenOtherTool({ toolCallId: nonMatchId, kind: 'other' }), null, `non-matching toolCallId: ${String(nonMatchId)}`)
+  }
+})
+
+test('F2: title-only, normalized name variants, and missing toolCallId trigger immediate SIGKILL and AGY_FORBIDDEN_TOOL warning', async () => {
+  const cases = [
+    {
+      label: 'title-only Invoke Subagent (kind=other, no name)',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-title-1', title: 'Invoke Subagent', kind: 'other', status: 'in_progress' },
+      expectedName: 'invoke_subagent',
+    },
+    {
+      label: 'title-only invoke_subagent (kind=other, no name)',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-title-2', title: 'invoke_subagent', kind: 'other', status: 'in_progress' },
+      expectedName: 'invoke_subagent',
+    },
+    {
+      label: 'prefixed name default_api:invoke_subagent',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-pref-1', name: 'default_api:invoke_subagent', kind: 'other', status: 'in_progress' },
+      expectedName: 'invoke_subagent',
+    },
+    {
+      label: 'padded uppercase name INVOKE_SUBAGENT',
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-pad-1', name: '  INVOKE_SUBAGENT  ', kind: 'other', status: 'in_progress' },
+      expectedName: 'invoke_subagent',
+    },
+    {
+      label: 'missing toolCallId (null) with name invoke_subagent',
+      update: { sessionUpdate: 'tool_call', toolCallId: null, name: 'invoke_subagent', kind: 'other', status: 'in_progress' },
+      expectedName: 'invoke_subagent',
+    },
+    {
+      label: 'omitted toolCallId with name invoke_subagent',
+      update: { sessionUpdate: 'tool_call', name: 'invoke_subagent', kind: 'other', status: 'in_progress' },
+      expectedName: 'invoke_subagent',
+    },
+  ]
+
+  for (const { label, update, expectedName } of cases) {
+    const { child, server, client } = createHarness({}, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const pendingPrompt = client.prompt('run')
+      pendingPrompt.catch(() => {})
+      await sleep(5)
+      server.notify(update)
+      await sleep(25)
+      // Assert fast-fail signals/warnings before disposing so red cases never hang.
+      assert.deepEqual(child.signals, ['SIGKILL'], `${label}: must SIGKILL immediately`)
+      assert.ok(
+        client.state.warnings.some(w => w.toLowerCase().includes(expectedName) || w.includes('AGY_FORBIDDEN_TOOL')),
+        `${label}: warnings must record forbidden tool (${JSON.stringify(client.state.warnings)})`,
+      )
+      await assert.rejects(pendingPrompt, error => error.code === 'AGY_FORBIDDEN_TOOL', `${label}: must reject with AGY_FORBIDDEN_TOOL`)
+    } finally {
+      client.dispose()
+    }
+  }
+})
+
+test('F2: toolCallId prefix-only, deferred title update, update_steps caching, null-name preservation, and replay safety', async () => {
+  // 1. toolCallId prefix-only without name/title (kind=other) triggers SIGKILL + AGY_FORBIDDEN_TOOL.
+  {
+    const { child, server, client } = createHarness({}, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const pendingPrompt = client.prompt('run')
+      pendingPrompt.catch(() => {})
+      await sleep(5)
+      server.notify({ sessionUpdate: 'tool_call', toolCallId: 'swarm-1767225600000-0', kind: 'other', status: 'in_progress' })
+      await assert.rejects(pendingPrompt, error => error.code === 'AGY_FORBIDDEN_TOOL')
+      assert.deepEqual(child.signals, ['SIGKILL'])
+      assert.ok(client.state.warnings.some(w => w.includes('agy 调用了禁用编排工具（swarm），已立即终止子进程')))
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // 2. tool_call with kind=other and no name, followed by tool_call_update supplying forbidden title, kills child and suppresses event.
+  {
+    const events = []
+    const { child, server, client } = createHarness({ onEvent: e => events.push(e) }, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const pendingPrompt = client.prompt('run')
+      pendingPrompt.catch(() => {})
+      await sleep(5)
+      server.notify({ sessionUpdate: 'tool_call', toolCallId: 'tc-def-1', kind: 'other', status: 'pending' })
+      server.notify({ sessionUpdate: 'tool_call_update', toolCallId: 'tc-def-1', title: 'define_subagent', status: 'in_progress' })
+      await assert.rejects(pendingPrompt, error => error.code === 'AGY_FORBIDDEN_TOOL')
+      assert.deepEqual(child.signals, ['SIGKILL'])
+      assert.ok(client.state.warnings.some(w => w.includes('define_subagent')))
+      assert.equal(events.some(e => e.type === 'tool_call_update' && e.toolCall?.toolCallId === 'tc-def-1'), false)
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // 3. update_steps followed by name: null / '' and title: 'schedule' keeps cached name and never false-kills.
+  {
+    const { child, server, client } = createHarness({}, {
+      handle(message, api) {
+        if (message.method === 'session/prompt') {
+          api.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-steps', name: 'update_steps', kind: 'other', status: 'pending' } },
+          })
+          api.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-steps', name: null, title: 'schedule', status: 'in_progress' } },
+          })
+          api.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-steps', name: '', status: 'completed' } },
+          })
+          api.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-read', name: 'read_file', kind: 'read', status: 'pending' } },
+          })
+          api.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-read', name: null, status: 'completed' } },
+          })
+          api.send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: 'sess-test-1', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-read', name: '', status: 'completed' } },
+          })
+          api.reply(message.id, { stopReason: 'end_turn' })
+          return 'handled'
+        }
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const res = await client.prompt('work')
+      assert.equal(res.stopReason, 'end_turn')
+      assert.deepEqual(child.signals, [])
+      assert.equal(client.state.toolCalls.find(t => t.toolCallId === 'tc-steps')?.name, 'update_steps')
+      assert.equal(client.state.toolCalls.find(t => t.toolCallId === 'tc-steps')?.title, 'schedule')
+      assert.equal(client.state.toolCalls.find(t => t.toolCallId === 'tc-read')?.name, 'read_file')
+    } finally {
+      client.dispose()
+    }
+  }
+
+  // 4. Missing toolCallId (null) with title-only forbidden tool also kills child.
+  {
+    const { child, server, client } = createHarness({}, {
+      handle(message) {
+        if (message.method === 'session/prompt') return 'ignore'
+        return undefined
+      },
+    })
+    try {
+      await client.start()
+      const pendingPrompt = client.prompt('run')
+      pendingPrompt.catch(() => {})
+      await sleep(5)
+      server.notify({ sessionUpdate: 'tool_call', toolCallId: null, title: 'schedule', kind: 'other', status: 'in_progress' })
+      await assert.rejects(pendingPrompt, error => error.code === 'AGY_FORBIDDEN_TOOL')
+      assert.deepEqual(child.signals, ['SIGKILL'])
+      assert.ok(client.state.warnings.some(w => w.includes('schedule')))
+    } finally {
+      client.dispose()
+    }
   }
 })

@@ -1075,3 +1075,24 @@ test('P3-3: parseRetryAfterMs and recordFailure parse RFC 9110 HTTP-date relativ
   assert.equal(breaker.isCoolingDown(binding, baseNow + 89_000), true)
   assert.equal(breaker.isCoolingDown(binding, baseNow + 90_001), false)
 })
+
+test('F2: isFailoverError never fails over on AGY_FORBIDDEN_TOOL even when message contains retryable terms', () => {
+  const envelope = (message, code) => ({
+    isError: true,
+    content: [{ type: 'text', text: `Error: ${message}` }],
+    error: { message, info: { name: 'EasyDevDelegationError', code } },
+  })
+  for (const message of [
+    'upstream unavailable after forbidden tool',
+    'request timeout during tool termination',
+    'HTTP 503 service error while stopping forbidden tool',
+    'HTTP 429 Too Many Requests quota exhausted',
+    'GoUsageLimitError',
+    '400 [code=upstream_error] ECONNRESET ETIMEDOUT',
+  ]) {
+    assert.equal(isFailoverError(envelope(message, 'AGY_FORBIDDEN_TOOL')), false, `AGY_FORBIDDEN_TOOL must beat: ${message}`)
+  }
+  assert.equal(isFailoverError(envelope('rate_limit reached', 'agy_forbidden_tool')), false)
+  assert.equal(isFailoverError({ code: 'AGY_FORBIDDEN_TOOL', message: 'unavailable timeout 503' }), false)
+  assert.equal(isFailoverError(Object.assign(new Error('HTTP 429 quota exhausted'), { code: 'AGY_FORBIDDEN_TOOL' })), false)
+})

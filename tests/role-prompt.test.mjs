@@ -446,3 +446,19 @@ test('composeAgyFollowUp keeps non-template roles (dev / scout / research) plain
     assert.ok(followUp.endsWith('Rename the helper to foo\n'), 'the follow-up text is delivered verbatim')
   }
 })
+
+test('F4: composeAgyPrompt dev safety rule reflects runtime AGY_FORBIDDEN_TOOL hard block within 600 B', () => {
+  const dev = composeAgyPrompt({ role: 'dev', promptText: 'Do X' })
+  const safetyStart = dev.indexOf('## 主机安全规则（agy dev）\n')
+  assert.ok(safetyStart >= 0, 'dev carries the host safety rules section')
+  const safetyRule = dev.slice(safetyStart, dev.indexOf('\n\nDo X'))
+  assert.equal(safetyRule.includes('主机无法拦截'), false, 'dev safety rule must no longer claim host cannot block forbidden tools')
+  assert.ok(safetyRule.includes('AGY_FORBIDDEN_TOOL'), 'dev safety rule must cite runtime AGY_FORBIDDEN_TOOL hard block')
+  for (const tool of ['invoke_subagent', 'swarm', 'run_workflow', 'schedule', 'manage_task', 'update_steps', 'define_subagent', 'manage_subagents', 'ask_question']) {
+    assert.ok(safetyRule.includes(tool), `dev safety rule must name ${tool}`)
+  }
+  assert.ok(safetyRule.includes('session/request_permission'))
+  assert.ok(safetyRule.includes('toolKindCounts.other'))
+  assert.ok(safetyRule.includes('search_web'))
+  assert.ok(Buffer.byteLength(safetyRule, 'utf8') <= 600, `dev safety rule must stay <= 600 B, got ${Buffer.byteLength(safetyRule, 'utf8')} B`)
+})

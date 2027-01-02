@@ -1867,7 +1867,7 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
     assert.equal(payload.runningDsh[0].name, 'dev-1')
   }
 
-  // 2. Mixed race: dsh settled wins -> exact 1 call to next(), agyAbort triggered, no re-consume/re-credit
+  // 2. Mixed race: dsh settled wins -> exact 1 call to next(), agyAbort triggered, single-point claim, no re-credit
   {
     const auditLog = createAuditLog()
     let nextCalls = 0
@@ -1878,7 +1878,7 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
       getAuditLog: () => auditLog,
       hasAgyPendingOrActive: () => true,
       collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
-      consumeDshSettlement: () => { consumeCalls += 1; return false },
+      consumeDshSettlement: () => { consumeCalls += 1; return consumeCalls === 2 },
       recordDshSettlementDelivery: () => { creditCalls += 1 },
       countActiveDsh: async () => 1,
       activeDshSummaries: () => [],
@@ -1895,19 +1895,21 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
       return { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh done' }] }
     })
     assert.equal(nextCalls, 1)
-    assert.equal(consumeCalls, 1, 'only pre-check should call consumeDshSettlement')
+    assert.equal(consumeCalls, 2, 'pre-check returns false, mixed DSH winner claims token once')
     assert.equal(creditCalls, 0, 'mixed dsh winner must not record delivery credit')
     assert.equal(agyAborted, true)
     assert.deepEqual(res.value, { timedOut: false })
   }
 
-  // 3. Mixed race: abort path cleans up both sides and calls next() 0 times
+  // 3. Mixed race: abort path cleans up both sides, calls next() 0 times, and reports aborted:true / timedOut:false
   {
+    const auditLog = createAuditLog()
     const controller = new AbortController()
     let nextCalls = 0
     let dshAborted = false
     let agyAborted = false
     const delegation = {
+      getAuditLog: () => auditLog,
       hasAgyPendingOrActive: () => true,
       collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
       consumeDshSettlement: () => false,
@@ -1926,14 +1928,22 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
       }),
     }
     const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
     const exec = { name: 'wait_agent', arguments: { timeout_ms: 20_000 }, agent: { session: { id: parentId } }, signal: controller.signal }
     const pending = execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
     setTimeout(() => controller.abort(), 15)
     const res = await pending
+    const dec = await contentMw(exec, res, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+    const payload = JSON.parse(dec.content[0].text)
     assert.equal(nextCalls, 0)
     assert.equal(dshAborted, true)
     assert.equal(agyAborted, true)
-    assert.deepEqual(res.value, { timedOut: true })
+    assert.equal(payload.aborted, true)
+    assert.deepEqual(res.value, { timedOut: false })
+    const abortEvents = auditLog.recent({ sessionId: parentId, kind: 'wait_cycle' })
+    assert.equal(abortEvents.length, 1)
+    assert.equal(abortEvents[0].timedOut, false)
+    assert.equal(abortEvents[0].settledCount, 0)
   }
 
   // 4. Pre-check before countActiveDsh: consumeDshSettlement()===true -> immediate 1 next(), mode:'mixed', no countActiveDsh or re-consume
@@ -2006,7 +2016,7 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
       await provider.onSubagentEnd({ childId, stopReason: 'completed' })
     }
 
-    // Two waiters: one settlement wakes only one winner; the other waits until next settlement.
+    // Two waiters: one settlement wakes only one winner (non-consuming); the other waits until next settlement.
     const w1 = provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 2_000 })
     const w2 = provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 2_000 })
     await settleChild('c-1')
@@ -2014,11 +2024,22 @@ test('P1-3: unified-control mixed wait_agent decision table, credits anti-ghost-
       w1.then(r => ({ which: 'w1', r })),
       w2.then(r => ({ which: 'w2', r })),
     ])
+    assert.equal(firstWinner.which, 'w1')
     assert.deepEqual(firstWinner.r, { settled: true, timedOut: false, aborted: false })
+    const w2StillPending = await Promise.race([
+      w2.then(() => 'w2'),
+      new Promise(r => setTimeout(() => r('pending'), 20)),
+    ])
+    assert.equal(w2StillPending, 'pending', 'first settlement must wake only one waiter')
     await settleChild('c-2')
     const [r1, r2] = await Promise.all([w1, w2])
     assert.deepEqual(r1, { settled: true, timedOut: false, aborted: false })
     assert.deepEqual(r2, { settled: true, timedOut: false, aborted: false })
+
+    // Non-consuming signals must leave both settlement tokens intact until explicitly consumed.
+    assert.equal(provider.consumeDshSettlement(parentId), true)
+    assert.equal(provider.consumeDshSettlement(parentId), true)
+    assert.equal(provider.consumeDshSettlement(parentId), false)
 
     // Timeout & abort & dispose
     const timeoutRes = await provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 20 })
@@ -2367,4 +2388,862 @@ test('PR#3 & 5A integration: wait_agent missed-parallel notice, sparse audit-log
   } finally {
     rmSync(ws, { recursive: true, force: true })
   }
+})
+
+test('F1: non-consuming waitDshSettlementSignal, parent abort aborted:true/timedOut:false, and mixed claimed===false', async () => {
+  const parentId = 'f1-parent'
+  const agyRow = { runId: 'agy-1', name: 'design-1', role: 'design', status: 'running' }
+
+  // 1. Provider-level non-consuming signal: two consecutive waits both see settled:true;
+  //    consumeDshSettlement then returns true once and false on the second call.
+  {
+    const clock = 1_000_000
+    const records = new Map()
+    const handles = new Map()
+    const store = {
+      getSubagent: async id => records.get(id) ?? null,
+      updateSubagentStatus: async (id, status, patch = {}) => {
+        const prev = records.get(id)
+        if (prev) records.set(id, { ...prev, status, ...patch })
+      },
+      listSubagentsByParent: async () => [...records.values()],
+      runLazyGc: async () => {},
+    }
+    const provider = createDshSubagentProvider({
+      ctx: { logger: { warn() {}, debug() {} } },
+      getStore: () => store,
+      getHandles: () => handles,
+      getEasyDevService: () => null,
+      presetId: 'test',
+      now: () => clock,
+    })
+    try {
+      records.set('c-f1-1', {
+        childId: 'c-f1-1',
+        parentSessionId: parentId,
+        name: 'c-f1-1',
+        role: 'scout',
+        status: 'active',
+        createdAt: clock,
+      })
+      await provider.onSubagentStart({ childId: 'c-f1-1' })
+      await provider.onSubagentEnd({ childId: 'c-f1-1', stopReason: 'completed' })
+
+      const firstWait = await provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 100 })
+      const secondWait = await provider.waitDshSettlementSignal({ parentSessionId: parentId, timeoutMs: 100 })
+      assert.deepEqual(firstWait, { settled: true, timedOut: false, aborted: false })
+      assert.deepEqual(secondWait, { settled: true, timedOut: false, aborted: false })
+      assert.equal(provider.consumeDshSettlement(parentId), true)
+      assert.equal(provider.consumeDshSettlement(parentId), false)
+    } finally {
+      provider.dispose()
+    }
+  }
+
+  // 2. Mixed branch parent abort: payload.aborted===true, value:{timedOut:false}, wait_cycle.timedOut===false.
+  {
+    const auditLog = createAuditLog()
+    const controller = new AbortController()
+    let nextCalls = 0
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: ({ signal }) => new Promise(resolve => {
+        signal?.addEventListener?.('abort', () => {
+          resolve({ settled: false, timedOut: false, aborted: true })
+        }, { once: true })
+      }),
+      waitAnyAgy: () => new Promise(() => {}),
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const exec = {
+      name: 'wait_agent',
+      arguments: { timeout_ms: 20_000 },
+      agent: { session: { id: parentId } },
+      signal: controller.signal,
+    }
+    const pending = execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
+    setTimeout(() => controller.abort(), 15)
+    const res = await pending
+    const dec = await contentMw(exec, res, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(nextCalls, 0)
+    assert.equal(payload.aborted, true)
+    assert.deepEqual(res.value, { timedOut: false })
+    assert.equal(auditLog.recent({ sessionId: parentId, kind: 'wait_cycle' })[0].timedOut, false)
+  }
+
+  // 3. Mixed branch claimed===false:
+  //    (a) immediate agy results -> next()===0, payload carries agyResults/pendingAgyResults, wait_cycle mode:'mixed', timedOut:false
+  {
+    const auditLog = createAuditLog()
+    let nextCalls = 0
+    let collectCalls = 0
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => {
+        collectCalls += 1
+        return collectCalls === 1
+          ? { results: [], remaining: 0 }
+          : { results: [{ runId: 'agy-1', status: 'completed' }], remaining: 2 }
+      },
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: async () => ({ settled: true, timedOut: false, aborted: false }),
+      waitAnyAgy: () => new Promise(() => {}),
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } }
+    const res = await execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
+    const dec = await contentMw(exec, res, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(nextCalls, 0)
+    assert.equal(collectCalls, 2, 'must enter mixed race and hit claimed===false fallback')
+    assert.equal(payload.agyResults[0].runId, 'agy-1')
+    assert.equal(payload.pendingAgyResults, 2)
+    assert.deepEqual(res.value, { timedOut: false })
+    const cycle = auditLog.recent({ sessionId: parentId, kind: 'wait_cycle' })[0]
+    assert.equal(cycle.mode, 'mixed')
+    assert.equal(cycle.timedOut, false)
+    assert.equal(cycle.settledCount, 1)
+  }
+
+  //    (b) no immediate agy results -> next()===0, mode:'mixed', timedOut:true, settledCount:0
+  {
+    const auditLog = createAuditLog()
+    let nextCalls = 0
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: async () => ({ settled: true, timedOut: false, aborted: false }),
+      waitAnyAgy: () => new Promise(() => {}),
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } }
+    const res = await execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
+    const dec = await contentMw(exec, res, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(nextCalls, 0)
+    assert.deepEqual(res.value, { timedOut: true })
+    assert.equal(payload.timedOut, true)
+    assert.equal(payload.aborted, undefined)
+    const cycle = auditLog.recent({ sessionId: parentId, kind: 'wait_cycle' })[0]
+    assert.equal(cycle.mode, 'mixed')
+    assert.equal(cycle.timedOut, true)
+    assert.equal(cycle.settledCount, 0)
+  }
+
+  //    (c) parentSignal already aborted when claimed===false -> abort path (mode:'mixed', aborted:true, timedOut:false, settledCount:0)
+  {
+    const auditLog = createAuditLog()
+    const controller = new AbortController()
+    let nextCalls = 0
+    let collectCalls = 0
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => {
+        collectCalls += 1
+        return collectCalls === 1
+          ? { results: [], remaining: 0 }
+          : { results: [{ runId: 'agy-1', status: 'completed' }], remaining: 0 }
+      },
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [agyRow],
+      waitDshSettlementSignal: async () => {
+        controller.abort()
+        return { settled: true, timedOut: false, aborted: false }
+      },
+      waitAnyAgy: () => new Promise(() => {}),
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const exec = {
+      name: 'wait_agent',
+      arguments: { timeout_ms: 15_000 },
+      agent: { session: { id: parentId } },
+      signal: controller.signal,
+    }
+    const res = await execMw(exec, async () => { nextCalls += 1; return { isError: false, value: { timedOut: false } } })
+    const dec = await contentMw(exec, res, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(nextCalls, 0)
+    assert.equal(collectCalls, 1, 'abort path must return before calling collectSettledAgyRuns a second time')
+    assert.equal(payload.aborted, true)
+    assert.deepEqual(res.value, { timedOut: false })
+    const cycle = auditLog.recent({ sessionId: parentId, kind: 'wait_cycle' })[0]
+    assert.equal(cycle.mode, 'mixed')
+    assert.equal(cycle.timedOut, false)
+    assert.equal(cycle.settledCount, 0)
+  }
+
+  // 4. Two-round serial race: round 1 DSH active + agy wins in 50ms with next()===0 and preserves token
+  //    (even if DSH settles concurrently), then round 2 with activeDsh===0 retrieves the DSH settlement.
+  {
+    const clock = 2_000_000
+    const records = new Map()
+    const handles = new Map()
+    const store = {
+      getSubagent: async id => records.get(id) ?? null,
+      updateSubagentStatus: async (id, status, patch = {}) => {
+        const prev = records.get(id)
+        if (prev) records.set(id, { ...prev, status, ...patch })
+      },
+      listSubagentsByParent: async () => [...records.values()],
+      runLazyGc: async () => {},
+    }
+    const provider = createDshSubagentProvider({
+      ctx: { logger: { warn() {}, debug() {} } },
+      getStore: () => store,
+      getHandles: () => handles,
+      getEasyDevService: () => null,
+      presetId: 'test',
+      now: () => clock,
+    })
+    try {
+      const auditLog = createAuditLog()
+      let activeDsh = 1
+      let countActiveCalls = 0
+      let nextCalls = 0
+      let dshAborted = false
+      const settleChild = async childId => {
+        records.set(childId, {
+          childId,
+          parentSessionId: parentId,
+          name: childId,
+          role: 'dev',
+          status: 'active',
+          createdAt: clock,
+        })
+        await provider.onSubagentStart({ childId })
+        await provider.onSubagentEnd({ childId, stopReason: 'completed' })
+        activeDsh = 0
+      }
+
+      const delegation = {
+        getAuditLog: () => auditLog,
+        hasAgyPendingOrActive: () => true,
+        collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+        consumeDshSettlement: p => provider.consumeDshSettlement(p),
+        recordDshSettlementDelivery: p => provider.recordDshSettlementDelivery(p),
+        waitDshSettlementSignal: opts => {
+          opts.signal?.addEventListener?.('abort', () => { dshAborted = true }, { once: true })
+          return provider.waitDshSettlementSignal(opts)
+        },
+        countActiveDsh: async () => { countActiveCalls += 1; return activeDsh },
+        activeDshSummaries: () => (activeDsh > 0 ? [{ childId: 'c-f1-serial', name: 'dev-1', role: 'dev', elapsedSec: 1, toolCallCount: 0 }] : []),
+        activeAgySummaries: () => [agyRow],
+        waitAnyAgy: async () => {
+          await new Promise(r => setTimeout(r, 50))
+          return { timedOut: false, results: [{ runId: 'agy-serial-1', status: 'completed' }], remaining: 0, running: [] }
+        },
+      }
+      const execMw = createUnifiedControlMiddleware({ delegation })
+      const contentMw = createUnifiedControlContentMiddleware({ delegation })
+      const exec = { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } }
+
+      // Round 1: agy wins in 50ms while DSH is still running -> next()===0, dshAbort fired
+      const r1 = await execMw(exec, async () => {
+        nextCalls += 1
+        return { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh serial done' }] }
+      })
+      const d1 = await contentMw(exec, r1, async () => ({ kind: 'accept', content: [{ type: 'text', text: '{}' }] }))
+      const p1 = JSON.parse(d1.content[0].text)
+      assert.equal(nextCalls, 0)
+      assert.equal(dshAborted, true)
+      assert.equal(p1.agyResults[0].runId, 'agy-serial-1')
+
+      // DSH now settles and activeDsh drops to 0.
+      await settleChild('c-f1-serial')
+      assert.equal(activeDsh, 0)
+      assert.equal(countActiveCalls, 1)
+
+      // Round 2: pre-check 1b retrieves the persisted DSH settlement even though activeDsh===0.
+      const r2 = await execMw(exec, async () => {
+        nextCalls += 1
+        return { isError: false, value: { timedOut: false }, content: [{ type: 'text', text: 'dsh serial done' }] }
+      })
+      assert.equal(nextCalls, 1)
+      assert.equal(countActiveCalls, 1, 'round 2 must drain persisted DSH token via step 1b before countActiveDsh')
+      assert.deepEqual(r2.value, { timedOut: false })
+      assert.equal(r2.content[0].text, 'dsh serial done')
+      assert.equal(provider.consumeDshSettlement(parentId), false)
+    } finally {
+      provider.dispose()
+    }
+  }
+
+  // 5. Pure DSH path: !consumeDshSettlement() still calls recordDshSettlementDelivery().
+  {
+    let creditCalls = 0
+    let consumeResult = false
+    const delegation = {
+      hasAgyPendingOrActive: () => false,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => consumeResult,
+      recordDshSettlementDelivery: () => { creditCalls += 1 },
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [],
+    }
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const exec = { name: 'wait_agent', arguments: { timeout_ms: 15_000 }, agent: { session: { id: parentId } } }
+
+    const resNoToken = await execMw(exec, async () => ({ isError: false, value: { timedOut: false } }))
+    assert.deepEqual(resNoToken.value, { timedOut: false })
+    assert.equal(creditCalls, 1)
+
+    consumeResult = true
+    const resWithToken = await execMw(exec, async () => ({ isError: false, value: { timedOut: false } }))
+    assert.deepEqual(resWithToken.value, { timedOut: false })
+    assert.equal(creditCalls, 1, 'when token is consumed, pure DSH path must not record a delivery credit')
+  }
+})
+
+function assertNoNonFiniteNumbers(value, path = 'phase5aGate') {
+  if (typeof value === 'number') {
+    assert.equal(Number.isFinite(value), true, `${path} must be a finite number, got ${value}`)
+    return
+  }
+  if (Array.isArray(value)) {
+    value.forEach((item, i) => assertNoNonFiniteNumbers(item, `${path}[${i}]`))
+    return
+  }
+  if (value && typeof value === 'object') {
+    for (const [key, item] of Object.entries(value)) {
+      assertNoNonFiniteNumbers(item, `${path}.${key}`)
+    }
+  }
+}
+
+const PHASE5A_CANDIDATE_KEYS = [
+  'o1EasydevOutline',
+  'o2SpillPolicy',
+  'o3CompactionSnapshot',
+  'o4ColdStartBatchSearch',
+]
+
+test('F3: phase5aGate empty log defers all candidates with finite numbers and no >7d hint', () => {
+  const summary = summarizeAuditEvents([])
+  assert.ok(summary.phase5aGate && typeof summary.phase5aGate === 'object', 'summary.phase5aGate must exist')
+  const gate = summary.phase5aGate
+  assert.equal(gate.window.targetDays, 7)
+  assert.equal(gate.window.spanDays, 0)
+  assert.equal(gate.window.withinTarget, false)
+  assert.equal(gate.window.exceedsTargetWindow, false)
+  assert.deepEqual(gate.sample, {
+    validSessions: 0,
+    longSessions: 0,
+    meetsMinSessions: false,
+    meetsMinLongSessions: false,
+    windowWithinTarget: false,
+  })
+  for (const key of PHASE5A_CANDIDATE_KEYS) {
+    assert.equal(gate.candidates[key]?.verdict, 'defer_insufficient_sample', `${key} must defer on empty log`)
+  }
+  assertNoNonFiniteNumbers(gate)
+
+  const report = formatAuditReport(summary)
+  assert.equal(report.includes('window exceeds 7d: pass --since 7d'), false, 'empty log report must not include >7d hint')
+  assert.match(report, /--- 5\. Phase 3 \/ P2-5 Gate Snapshot ---/u)
+  assert.match(report, /easydev_search signal: grep share=0%, truncated=0%, read repeat=0%/u)
+})
+
+test('F3: phase5aGate O1 pass/fail within 7d window and preserves gateSignals report section', () => {
+  const baseTs = Date.parse('2027-01-01T12:00:00.000Z')
+  const makeO1Events = ({ unrangedReads, readChars, bashChars, spanMs = 86_400_000 }) => {
+    const events = []
+    for (let i = 0; i < 50; i++) {
+      const sid = `s-${i % 10}`
+      const ts = baseTs + (i === 49 ? spanMs : i * 1_000)
+      events.push({
+        ts,
+        kind: 'tool_io',
+        sessionId: sid,
+        tool: 'read',
+        modelChars: readChars,
+        hasRange: i >= unrangedReads,
+      })
+      events.push({
+        ts,
+        kind: 'tool_io',
+        sessionId: sid,
+        tool: 'bash',
+        modelChars: bashChars,
+      })
+    }
+    return events
+  }
+
+  // Pass: 10 sessions, 50 reads, readShare=50% (>=35%), unrangedRead=50% (>=40%) within 1d.
+  const passSummary = summarizeAuditEvents(makeO1Events({ unrangedReads: 25, readChars: 1000, bashChars: 1000 }))
+  assert.ok(passSummary.phase5aGate, 'phase5aGate must exist for CLI --json pass-through')
+  const passGate = passSummary.phase5aGate
+  assert.equal(passGate.window.withinTarget, true)
+  assert.equal(passGate.window.exceedsTargetWindow, false)
+  assert.equal(passGate.sample.validSessions, 10)
+  assert.equal(passGate.sample.meetsMinSessions, true)
+  const o1Pass = passGate.candidates.o1EasydevOutline
+  assert.equal(o1Pass.id, 'O1')
+  assert.equal(o1Pass.sampleSufficient, true)
+  assert.equal(o1Pass.sampleCount, 50)
+  assert.equal(o1Pass.minSample, 50)
+  assert.ok(Math.abs(o1Pass.metrics.readSharePct - 50) <= 0.1)
+  assert.ok(Math.abs(o1Pass.metrics.unrangedReadPct - 50) <= 0.1)
+  assert.equal(o1Pass.metricsMet, true)
+  assert.equal(o1Pass.verdict, 'pass')
+  assertNoNonFiniteNumbers(passGate)
+
+  // Compatibility: Section 5 + gateSignals remain intact alongside Section 6.
+  const passReport = formatAuditReport(passSummary)
+  assert.match(passReport, /--- 5\. Phase 3 \/ P2-5 Gate Snapshot ---/u)
+  assert.match(passReport, new RegExp(`read=${passSummary.gateSignals.docSlimming.readSharePct}%`, 'u'))
+  assert.match(passReport, /--- 6\. Phase 5A Decision Gate \(7d Window\) ---/u)
+
+  // Fail: 10 sessions, 50 reads, readShare=9.1% (<35%), unrangedRead=0% (<40%).
+  const failSummary = summarizeAuditEvents(makeO1Events({ unrangedReads: 0, readChars: 100, bashChars: 1000 }))
+  const o1Fail = failSummary.phase5aGate.candidates.o1EasydevOutline
+  assert.equal(o1Fail.sampleSufficient, true)
+  assert.equal(o1Fail.metricsMet, false)
+  assert.equal(o1Fail.verdict, 'fail')
+})
+
+test('F3: phase5aGate defers all candidates when window exceeds 7d and appends CLI hint', () => {
+  const baseTs = Date.parse('2027-01-01T12:00:00.000Z')
+  const events = []
+  for (let i = 0; i < 50; i++) {
+    const sid = `s-${i % 10}`
+    const ts = baseTs + (i === 49 ? 23 * 86_400_000 : i * 1_000)
+    events.push({ ts, kind: 'tool_io', sessionId: sid, tool: 'read', modelChars: 1000, hasRange: i >= 25 })
+    events.push({ ts, kind: 'tool_io', sessionId: sid, tool: 'bash', modelChars: 1000 })
+  }
+  const summary = summarizeAuditEvents(events)
+  const gate = summary.phase5aGate
+  assert.ok(gate, 'summary.phase5aGate must exist')
+  assert.equal(gate.window.withinTarget, false)
+  assert.equal(gate.window.exceedsTargetWindow, true)
+  assert.equal(gate.window.spanDays >= 23, true)
+  for (const key of PHASE5A_CANDIDATE_KEYS) {
+    assert.equal(gate.candidates[key]?.verdict, 'defer_insufficient_sample', `${key} must defer when span > 7d`)
+  }
+  const report = formatAuditReport(summary)
+  assert.match(report, /--- 6\. Phase 5A Decision Gate \(7d Window\) ---/u)
+  assert.match(report, /window exceeds 7d: pass --since 7d/u)
+})
+
+test('F3: phase5aGate O2, O3, and O4 metrics and verdict semantics', () => {
+  const baseTs = Date.parse('2027-01-01T12:00:00.000Z')
+
+  // O2 meets threshold (10/50 = 20% in 16kTo45k across bash/execute/grep/web_fetch) -> needs_manual_check (not pass).
+  const o2Tools = ['bash', 'bash', 'execute', 'grep', 'web_fetch']
+  const o2PassEvents = []
+  for (let i = 0; i < 50; i++) {
+    o2PassEvents.push({
+      ts: baseTs + i * 1_000,
+      kind: 'tool_io',
+      sessionId: `s-${i % 10}`,
+      tool: o2Tools[i % o2Tools.length],
+      modelChars: i < 10 ? 20_000 : 1_000,
+    })
+  }
+  const o2PassSummary = summarizeAuditEvents(o2PassEvents)
+  assert.ok(o2PassSummary.phase5aGate, 'summary.phase5aGate must exist')
+  const o2Pass = o2PassSummary.phase5aGate.candidates.o2SpillPolicy
+  assert.equal(o2Pass.id, 'O2')
+  assert.equal(o2Pass.sampleSufficient, true)
+  assert.equal(o2Pass.sampleCount, 50)
+  assert.equal(o2Pass.metrics.midBucketCount, 10)
+  assert.ok(Math.abs(o2Pass.metrics.midBucketSharePct - 20) <= 0.1)
+  assert.equal(o2Pass.metricsMet, true)
+  assert.equal(o2Pass.verdict, 'needs_manual_check')
+
+  // O2 below threshold (2/50 = 4%) -> fail; insufficient sample (10 calls) -> defer_insufficient_sample.
+  const o2FailEvents = o2PassEvents.map((ev, i) => ({ ...ev, modelChars: i < 2 ? 20_000 : 1_000 }))
+  const o2Fail = summarizeAuditEvents(o2FailEvents).phase5aGate.candidates.o2SpillPolicy
+  assert.equal(o2Fail.sampleSufficient, true)
+  assert.equal(o2Fail.metricsMet, false)
+  assert.equal(o2Fail.verdict, 'fail')
+
+  const o2DeferEvents = o2PassEvents.slice(0, 10)
+  const o2Defer = summarizeAuditEvents(o2DeferEvents).phase5aGate.candidates.o2SpillPolicy
+  assert.equal(o2Defer.sampleSufficient, false)
+  assert.equal(o2Defer.verdict, 'defer_insufficient_sample')
+
+  // O3 longSessions counts compaction sessions + sessions with cumulative modelChars >= 46080.
+  const o3WithCompaction = []
+  const o3NoCompaction = []
+  for (let s = 0; s < 10; s++) {
+    const sid = `ls-${s}`
+    if (s < 5) {
+      o3WithCompaction.push({ ts: baseTs + s * 1_000, kind: 'compaction', sessionId: sid, event: 'start', turn: 5 })
+    } else {
+      o3WithCompaction.push({ ts: baseTs + s * 1_000, kind: 'tool_io', sessionId: sid, tool: 'read', modelChars: 46_080 })
+    }
+    o3NoCompaction.push({ ts: baseTs + s * 1_000, kind: 'tool_io', sessionId: sid, tool: 'read', modelChars: 46_080 })
+  }
+  const o3GateHit = summarizeAuditEvents(o3WithCompaction).phase5aGate
+  assert.equal(o3GateHit.sample.longSessions, 10)
+  assert.equal(o3GateHit.sample.meetsMinLongSessions, true)
+  assert.equal(o3GateHit.candidates.o3CompactionSnapshot.metrics.sessionsWithCompaction, 5)
+  assert.equal(o3GateHit.candidates.o3CompactionSnapshot.metricsMet, true)
+  assert.equal(o3GateHit.candidates.o3CompactionSnapshot.verdict, 'needs_manual_check')
+
+  const o3GateMiss = summarizeAuditEvents(o3NoCompaction).phase5aGate
+  assert.equal(o3GateMiss.sample.longSessions, 10)
+  assert.equal(o3GateMiss.candidates.o3CompactionSnapshot.metricsMet, false)
+  assert.equal(o3GateMiss.candidates.o3CompactionSnapshot.verdict, 'fail')
+
+  // O4: metricsMet === null, needs_manual_check once exploration calls >= 50 within 7d window.
+  const o4Tools = ['read', 'read', 'grep', 'grep', 'glob']
+  const o4Events = Array.from({ length: 50 }, (_, i) => ({
+    ts: baseTs + i * 1_000,
+    kind: 'tool_io',
+    sessionId: `s-${i % 10}`,
+    tool: o4Tools[i % o4Tools.length],
+    modelChars: 500,
+  }))
+  const o4 = summarizeAuditEvents(o4Events).phase5aGate.candidates.o4ColdStartBatchSearch
+  assert.equal(o4.id, 'O4')
+  assert.equal(o4.sampleSufficient, true)
+  assert.equal(o4.sampleCount, 50)
+  assert.equal(o4.metrics.explorationCalls, 50)
+  assert.equal(o4.metricsMet, null)
+  assert.equal(o4.verdict, 'needs_manual_check')
+})
+
+test('F4: DESIGN_MANIFEST_BULK_DELETE strips backtick action on both paths and preserves structured path case', () => {
+  const md = [
+    '版本: v1｜冻结时间: 2027-01-01T00:00:00Z',
+    '',
+    '## 冻结施工规格',
+    '### 变更锚点清单（change_manifest）',
+    '| 路径 | 动作 | 符号 | 职责 |',
+    '| --- | --- | --- | --- |',
+    '| `src/old/a.js` | `delete` | - | 删除 |',
+    '| `src/old/b.js` | `delete` | - | 删除 |',
+    '| `src/old/c.js` | `delete` | - | 删除 |',
+  ].join('\n')
+  const inspected = inspectDesignMarkdown(md)
+  const lintedMd = lintDesignRedundancy({ markdown: md })
+  assert.ok(inspected.warnings.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE') && w.includes('src/old')))
+  assert.ok(lintedMd.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE') && w.includes('src/old')))
+
+  const structuredWarnings = lintDesignRedundancy({
+    markdown: '',
+    structured: {
+      change_manifest: [
+        { path: 'src/x/1.js', action: '`delete`', responsibility: '删除' },
+        { path: 'src/x/2.js', action: '`delete`', responsibility: '删除' },
+        { path: 'src/x/3.js', action: '`delete`', responsibility: '删除' },
+      ],
+    },
+  })
+  assert.ok(structuredWarnings.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE') && w.includes('src/x')))
+
+  // Mixed-case directories in structured change_manifest must not be lowercased and merged.
+  const caseWarnings = lintDesignRedundancy({
+    markdown: '',
+    structured: {
+      change_manifest: [
+        { path: 'docs/Spec/A.js', action: 'delete', responsibility: '删除' },
+        { path: 'docs/Spec/B.js', action: 'delete', responsibility: '删除' },
+        { path: 'docs/spec/C.js', action: 'delete', responsibility: '删除' },
+      ],
+    },
+  })
+  assert.equal(caseWarnings.some(w => w.includes('DESIGN_MANIFEST_BULK_DELETE')), false)
+})
+
+test('F4: rule 4 DESIGN_REFERENCES_MISPLACED flags non-doc references and skips URLs, .md, CJK-leading lines, and fences', () => {
+  const badStructured = lintDesignRedundancy({
+    markdown: '',
+    structured: { references: [{ path: 'src/a.js:12', why: 'x' }] },
+  })
+  assert.ok(badStructured.some(w => w.includes('DESIGN_REFERENCES_MISPLACED') && w.includes('src/a.js:12')))
+
+  const validStructured = lintDesignRedundancy({
+    markdown: '',
+    structured: {
+      references: [
+        { path: 'https://example.com/spec', why: 'external' },
+        { path: 'OPTIMIZATION-PLAN-next.md:117-134', why: 'doc' },
+        { path: '', why: 'empty ignored' },
+      ],
+    },
+  })
+  assert.equal(validStructured.some(w => w.includes('DESIGN_REFERENCES_MISPLACED')), false)
+
+  const mdHit = [
+    '### 参考依据（references）',
+    '- `plugin/lib/foo.js:12`：说明',
+  ].join('\n')
+  assert.ok(lintDesignRedundancy({ markdown: mdHit }).some(w => w.includes('DESIGN_REFERENCES_MISPLACED') && w.includes('plugin/lib/foo.js:12')))
+
+  const mdSkip = [
+    '### 参考依据（references）',
+    '- 详见 OPTIMIZATION-PLAN-next.md:117：说明',
+    '```md',
+    '- `plugin/lib/fenced.js:9`：围栏内示例',
+    '```',
+  ].join('\n')
+  assert.equal(lintDesignRedundancy({ markdown: mdSkip }).some(w => w.includes('DESIGN_REFERENCES_MISPLACED')), false)
+})
+
+test('F4: rule 5 DESIGN_DECISION_IN_APPENDIX flags decision assertions and ignores conditions and normal alternatives', () => {
+  const badStructured = lintDesignRedundancy({
+    markdown: '',
+    structured: {
+      alternatives: [{ option: '方案 B（已采纳该方案）', pros: 'p', cons: 'c', when_to_choose: 'w' }],
+    },
+  })
+  assert.ok(badStructured.some(w => w.includes('DESIGN_DECISION_IN_APPENDIX')))
+
+  const condStructured = lintDesignRedundancy({
+    markdown: '',
+    structured: {
+      alternatives: [{ option: '方案 B', pros: 'p', cons: 'c', when_to_choose: '仅当团队已采纳该协议后适用' }],
+    },
+  })
+  assert.equal(condStructured.some(w => w.includes('DESIGN_DECISION_IN_APPENDIX')), false)
+
+  const mdHit = [
+    '## 附录：已排除备选方案（施工忽略，严禁实现）',
+    '- 方案 C：偏离原计划改为单线程队列',
+  ].join('\n')
+  assert.ok(lintDesignRedundancy({ markdown: mdHit }).some(w => w.includes('DESIGN_DECISION_IN_APPENDIX')))
+
+  const mdClean = [
+    '## 附录：已排除备选方案（施工忽略，严禁实现）',
+    '- 方案 C：实现更简单，但在高并发下延迟较高；仅当吞吐极低时考虑',
+  ].join('\n')
+  assert.equal(lintDesignRedundancy({ markdown: mdClean }).some(w => w.includes('DESIGN_DECISION_IN_APPENDIX')), false)
+})
+
+test('PR#3 & 5A: pure agy and mixed wait_agent missed-parallel notice, audit field, and agy dev shard todoManager wiring', async t => {
+  const runUnifiedWait = async ({ delegation, sid = 'sess-mp-branch', cwd = '/repo/ws' }) => {
+    const execMw = createUnifiedControlMiddleware({ delegation })
+    const contentMw = createUnifiedControlContentMiddleware({ delegation })
+    const exec = {
+      name: 'wait_agent',
+      arguments: { timeout_ms: 15_000 },
+      agent: { session: { id: sid, header: { cwd } } },
+    }
+    const raw = await execMw(exec, async () => {
+      throw new Error('next() must not be called on pure agy or agy-winner mixed wait')
+    })
+    const dec = await contentMw(exec, raw, async () => ({
+      kind: 'accept',
+      content: raw.content ?? [{ type: 'text', text: '{}' }],
+    }))
+    return { raw, dec, events: delegation.getAuditLog().recent({ sessionId: sid, kind: 'wait_cycle' }) }
+  }
+
+  // (1) Pure agy wait branch (hasAgyPendingOrActive=true, activeDsh=0, no immediate settled agy run)
+  {
+    const auditLog = createAuditLog()
+    const seen = []
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 0,
+      activeDshSummaries: () => [],
+      activeAgySummaries: () => [{ runId: 'agy-1', role: 'dev', status: 'running' }],
+      waitAnyAgy: async () => ({
+        timedOut: false,
+        results: [{ runId: 'agy-1', status: 'completed' }],
+        remaining: 1,
+        running: [{ runId: 'agy-2', role: 'dev', status: 'running' }],
+      }),
+      checkMissedParallelReady: async (sid, cwd) => {
+        seen.push([sid, cwd])
+        return { count: 2, readyIds: ['t2', 't3'] }
+      },
+    }
+    const { raw, dec, events } = await runUnifiedWait({ delegation, sid: 'sess-mp-agy' })
+    assert.deepEqual(raw.value, { timedOut: false })
+    assert.equal(Object.hasOwn(dec, 'value'), false)
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(
+      payload.parallelNotice,
+      '[easydev parallel] 仍有 2 个写集互斥的就绪任务（t2, t3）可与在途分片并行；非合法串行 S1–S4 时下轮请同轮并发派齐再 wait_agent',
+    )
+    assert.equal(events.length, 1)
+    assert.equal(events[0].mode, 'agy')
+    assert.equal(events[0].missedParallelReadyCount, 2)
+    assert.deepEqual(seen, [['sess-mp-agy', '/repo/ws']])
+  }
+
+  // (2) Mixed wait branch (agy + DSH both active; agy settles first in race)
+  {
+    const auditLog = createAuditLog()
+    const delegation = {
+      getAuditLog: () => auditLog,
+      hasAgyPendingOrActive: () => true,
+      collectSettledAgyRuns: () => ({ results: [], remaining: 0 }),
+      consumeDshSettlement: () => false,
+      recordDshSettlementDelivery: () => {},
+      countActiveDsh: async () => 1,
+      activeDshSummaries: () => [{ id: 'dsh-1', role: 'dev', status: 'active' }],
+      activeAgySummaries: () => [{ runId: 'agy-1', role: 'dev', status: 'running' }],
+      waitDshSettlementSignal: () => new Promise(() => {}),
+      waitAnyAgy: async () => ({
+        timedOut: false,
+        results: [{ runId: 'agy-1', status: 'completed' }],
+        remaining: 0,
+        running: [],
+      }),
+      checkMissedParallelReady: async () => ({ count: 1, readyIds: ['t4'] }),
+    }
+    const { raw, dec, events } = await runUnifiedWait({ delegation, sid: 'sess-mp-mixed' })
+    assert.deepEqual(raw.value, { timedOut: false })
+    assert.equal(Object.hasOwn(dec, 'value'), false)
+    const payload = JSON.parse(dec.content[0].text)
+    assert.equal(
+      payload.parallelNotice,
+      '[easydev parallel] 仍有 1 个写集互斥的就绪任务（t4）可与在途分片并行；非合法串行 S1–S4 时下轮请同轮并发派齐再 wait_agent',
+    )
+    assert.equal(events.length, 1)
+    assert.equal(events[0].mode, 'mixed')
+    assert.equal(events[0].missedParallelReadyCount, 1)
+  }
+
+  // (3) Real agy active dev shard wired to todoManager via delegation.checkMissedParallelReady
+  const ws = mkdtempSync(join(tmpdir(), 'easydev-mp-agy-wire-'))
+  try {
+    const agyDevConfig = {
+      ...DEFAULT_CONFIG,
+      roles: {
+        ...DEFAULT_CONFIG.roles,
+        dev: { ...DEFAULT_CONFIG.roles.dev, provider: 'agy', model: 'dev-high' },
+      },
+    }
+    const { agyClientFactory } = makeAgyClientFactory()
+    const { delegation } = makeDelegationHarness({ config: agyDevConfig, agyClientFactory })
+    t.after(() => delegation.abortAgyRuns())
+    const parent = { id: 'sess-mp-agy-wire', session: { id: 'sess-mp-agy-wire', header: { cwd: ws } } }
+    const init = await delegation.handleTodo(parent, {
+      op: 'init',
+      items: [
+        { title: 'Task A', writeSet: ['src/a.js'] },
+        { title: 'Task B', writeSet: ['src/b.js'] },
+      ],
+    })
+    assert.equal(init.isError, false)
+    assert.deepEqual(await delegation.checkMissedParallelReady('sess-mp-agy-wire', ws), { count: 0, readyIds: [] })
+
+    const devA = await delegation.dispatchRole(parent, 'dev', {
+      prompt: 'Edit A on agy',
+      todoId: 't1',
+      writeSet: ['src/a.js'],
+      name: 'agy-dev-a',
+    })
+    assert.equal(devA.isError, false, JSON.stringify(devA.error ?? {}))
+    assert.deepEqual(await delegation.checkMissedParallelReady('sess-mp-agy-wire', ws), { count: 1, readyIds: ['t2'] })
+  } finally {
+    rmSync(ws, { recursive: true, force: true })
+  }
+})
+
+test('F3: phase5aGate O2 links grep/web_fetch non-zero 16kTo45k buckets to byTool, midBucketSharePct, and section 6 report', () => {
+  const baseTs = Date.parse('2027-01-01T12:00:00.000Z')
+  const events = []
+  const push = (tool, count, midCount) => {
+    for (let i = 0; i < count; i++) {
+      const idx = events.length
+      events.push({
+        ts: baseTs + idx * 1_000,
+        kind: 'tool_io',
+        sessionId: `s-${idx % 10}`,
+        tool,
+        modelChars: i < midCount ? 20_000 : 1_000,
+      })
+    }
+  }
+  // 50 calls across 10 sessions within 7d:
+  // bash (20) + execute (10) -> 30 total, 3 mid (10%)
+  // grep (10) -> 10 total, 4 mid (40%)
+  // web_fetch (10) -> 10 total, 3 mid (30%)
+  push('bash', 20, 3)
+  push('execute', 10, 0)
+  push('grep', 10, 4)
+  push('web_fetch', 10, 3)
+
+  const summary = summarizeAuditEvents(events)
+  assert.deepEqual(summary.toolIo.buckets.bash, { total: 30, lt8k: 27, '8kTo16k': 0, '16kTo45k': 3, gt45k: 0, midBucketSharePct: 10 })
+  assert.deepEqual(summary.toolIo.buckets.grep, { total: 10, lt8k: 6, '8kTo16k': 0, '16kTo45k': 4, gt45k: 0, midBucketSharePct: 40 })
+  assert.deepEqual(summary.toolIo.buckets.web_fetch, { total: 10, lt8k: 7, '8kTo16k': 0, '16kTo45k': 3, gt45k: 0, midBucketSharePct: 30 })
+
+  const o2 = summary.phase5aGate.candidates.o2SpillPolicy
+  assert.equal(o2.id, 'O2')
+  assert.equal(o2.sampleSufficient, true)
+  assert.equal(o2.metrics.totalCalls, 50)
+  assert.equal(o2.metrics.midBucketCount, 10)
+  assert.equal(o2.metrics.midBucketSharePct, 20)
+  assert.deepEqual(o2.metrics.byTool, { bash: 10, grep: 40, web_fetch: 30 })
+  assert.equal(o2.metricsMet, true)
+  assert.equal(o2.verdict, 'needs_manual_check')
+  assertNoNonFiniteNumbers(summary.phase5aGate)
+
+  const report = formatAuditReport(summary)
+  assert.match(report, /- grep: n=10, lt8k=6, 8kTo16k=0, 16kTo45k=4 \(40%\), gt45k=0/u)
+  assert.match(report, /- web_fetch: n=10, lt8k=7, 8kTo16k=0, 16kTo45k=3 \(30%\), gt45k=0/u)
+  assert.match(report, /--- 6\. Phase 5A Decision Gate \(7d Window\) ---[\s\S]*?- O2 \[needs_manual_check\] 50\/50 \| midBucket16kTo45k=20% \(min 15%\)/u)
+})
+
+test('PR#2/#4: lintDesignRedundancy flags >=30-char body cross-section duplicate once', () => {
+  const repeated = '当远端服务返回超时或临时不可用错误时调用方必须执行幂等重试并保留诊断上下文'
+  assert.ok(Array.from(repeated).length >= 30, 'fixture sentence must reach the 30-char threshold')
+  const markdown = [
+    '## 概要',
+    `${repeated}。`,
+    '',
+    '### 实现说明',
+    `${repeated}。`,
+  ].join('\n')
+  const warnings = lintDesignRedundancy({ markdown })
+  assert.equal(warnings.length, 1)
+  assert.match(warnings[0], /^DESIGN_CROSS_SECTION_DUP:/u)
+})
+
+test('PR#2/#4: lintDesignRedundancy returns empty array when duplicate sentence appears only inside code fences', () => {
+  const repeated = '当远端服务返回超时或临时不可用错误时调用方必须执行幂等重试并保留诊断上下文'
+  assert.ok(Array.from(repeated).length >= 30, 'fixture sentence must reach the 30-char threshold')
+  const markdown = [
+    '## 概要',
+    '本节正文仅描述模块入口。',
+    '```js',
+    `// ${repeated}`,
+    '```',
+    '',
+    '### 实现说明',
+    '本节正文仅描述退出条件。',
+    '```js',
+    `// ${repeated}`,
+    '```',
+  ].join('\n')
+  assert.deepEqual(lintDesignRedundancy({ markdown }), [])
 })

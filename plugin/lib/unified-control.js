@@ -680,60 +680,116 @@ export function createUnifiedControlMiddleware({ delegation, sleep }) {
 
       agyAbort.abort()
       if (raced.value?.settled === true) {
-        // Pending token already consumed by `waitDshSettlementSignal`: call `next()`
-        // once and do NOT re-consume or record a delivery credit.
-        const dshResult = await next()
-        const runningAgy = safeActiveAgySummaries()
-        const runningDsh = safeActiveDshSummaries()
-        if (dshResult && !dshResult.isError && dshResult.value?.timedOut === true) {
+        const claimed = typeof delegation.consumeDshSettlement === 'function'
+          ? consumeDshSettlement()
+          : true
+        if (claimed) {
+          // Single-point claim succeeded: call `next()` once and do NOT record
+          // a delivery credit.
+          const dshResult = await next()
+          const runningAgy = safeActiveAgySummaries()
+          const runningDsh = safeActiveDshSummaries()
+          if (dshResult && !dshResult.isError && dshResult.value?.timedOut === true) {
+            emitWaitCycle({
+              mode: 'mixed',
+              timedOut: true,
+              settledCount: 0,
+              activeCount: runningAgy.length + runningDsh.length,
+              activeRoles: rolesOf(runningAgy, runningDsh),
+            })
+            if (runningAgy.length > 0 || runningDsh.length > 0) {
+              return agyControlResult(
+                exec,
+                { timedOut: true },
+                {
+                  timedOut: true,
+                  ...(runningAgy.length > 0 ? { runningAgy } : {}),
+                  ...(runningDsh.length > 0 ? { runningDsh } : {}),
+                },
+              )
+            }
+            return dshResult
+          }
           emitWaitCycle({
             mode: 'mixed',
-            timedOut: true,
+            timedOut: false,
+            settledCount: dshResult?.isError === true ? 0 : 1,
+            activeCount: runningAgy.length + runningDsh.length,
+            activeRoles: rolesOf(runningAgy, runningDsh),
+          })
+          return dshResult
+        }
+
+        // Token already claimed by another waiter or cleared by dispose():
+        // MUST NOT call `next()`.
+        if (parentSignal?.aborted === true) {
+          const runningAgy = safeActiveAgySummaries()
+          const runningDsh = safeActiveDshSummaries()
+          emitWaitCycle({
+            mode: 'mixed',
+            timedOut: false,
             settledCount: 0,
             activeCount: runningAgy.length + runningDsh.length,
             activeRoles: rolesOf(runningAgy, runningDsh),
           })
-          if (runningAgy.length > 0 || runningDsh.length > 0) {
-            return agyControlResult(
-              exec,
-              { timedOut: true },
-              {
-                timedOut: true,
-                ...(runningAgy.length > 0 ? { runningAgy } : {}),
-                ...(runningDsh.length > 0 ? { runningDsh } : {}),
-              },
-            )
-          }
-          return dshResult
+          return buildAgyWaitResult(exec, {
+            aborted: true,
+            timedOut: false,
+            running: runningAgy,
+            runningDsh,
+          })
+        }
+        const immediate = delegation.collectSettledAgyRuns(parentSessionId)
+        const runningAgy = safeActiveAgySummaries()
+        const runningDsh = safeActiveDshSummaries()
+        if (immediate.results.length > 0) {
+          emitWaitCycle({
+            mode: 'mixed',
+            timedOut: false,
+            settledCount: immediate.results.length,
+            activeCount: runningAgy.length + runningDsh.length,
+            activeRoles: rolesOf(runningAgy, runningDsh),
+          })
+          return buildAgyWaitResult(exec, {
+            timedOut: false,
+            results: immediate.results,
+            remaining: immediate.remaining,
+            running: runningAgy,
+            runningDsh,
+          })
         }
         emitWaitCycle({
           mode: 'mixed',
-          timedOut: false,
-          settledCount: dshResult?.isError === true ? 0 : 1,
+          timedOut: true,
+          settledCount: 0,
           activeCount: runningAgy.length + runningDsh.length,
           activeRoles: rolesOf(runningAgy, runningDsh),
         })
-        return dshResult
+        return buildAgyWaitResult(exec, {
+          aborted: false,
+          timedOut: true,
+          running: runningAgy,
+          runningDsh,
+        })
       }
 
+      const aborted = raced.value?.aborted === true || parentSignal?.aborted === true
+      const timedOut = !aborted
       const runningAgy = safeActiveAgySummaries()
       const runningDsh = safeActiveDshSummaries()
       emitWaitCycle({
         mode: 'mixed',
-        timedOut: true,
+        timedOut,
         settledCount: 0,
         activeCount: runningAgy.length + runningDsh.length,
         activeRoles: rolesOf(runningAgy, runningDsh),
       })
-      return agyControlResult(
-        exec,
-        { timedOut: true },
-        {
-          timedOut: true,
-          ...(runningAgy.length > 0 ? { runningAgy } : {}),
-          ...(runningDsh.length > 0 ? { runningDsh } : {}),
-        },
-      )
+      return buildAgyWaitResult(exec, {
+        aborted,
+        timedOut,
+        running: runningAgy,
+        runningDsh,
+      })
     } finally {
       if (onParentAbort && parentSignal && typeof parentSignal.removeEventListener === 'function') {
         parentSignal.removeEventListener('abort', onParentAbort)

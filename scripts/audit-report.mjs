@@ -19,6 +19,17 @@ import { isMainModule } from './lib/cli-utils.mjs'
 export const TOOL_IO_BUCKET_TOOLS = Object.freeze(['bash', 'grep', 'read', 'web_fetch'])
 export const TOOL_IO_BUCKET_KEYS = Object.freeze(['lt8k', '8kTo16k', '16kTo45k', 'gt45k'])
 
+export const PHASE5A_GATE_THRESHOLDS = Object.freeze({
+  windowDays: 7,
+  minValidSessions: 10,
+  minToolCalls: 50,
+  minLongSessions: 10,
+  longSessionMinModelChars: 46080,
+  o1ReadSharePct: 35,
+  o1UnrangedReadPct: 40,
+  o2MidBucketSharePct: 15,
+})
+
 function toolIoBucketKey(modelChars) {
   if (modelChars < 8192) return 'lt8k'
   if (modelChars < 16384) return '8kTo16k'
@@ -400,6 +411,161 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
   const docReadModelChars = bashByClass.get('doc_read')?.totalModelChars ?? 0
   const readModelChars = toolStats.get('read')?.totalModelChars ?? 0
 
+  // Phase 5A decision gate (single threshold source: PHASE5A_GATE_THRESHOLDS)
+  const T = PHASE5A_GATE_THRESHOLDS
+  const dayMs = DURATION_UNITS_MS.d
+  const windowHasBounds = firstTs !== null && lastTs !== null
+  const windowSpanMs = windowHasBounds ? Math.max(0, lastTs - firstTs) : 0
+  const windowWithinTarget = windowHasBounds ? windowSpanMs <= T.windowDays * dayMs : false
+  const windowInfo = {
+    targetDays: T.windowDays,
+    firstTs,
+    lastTs,
+    spanDays: windowHasBounds ? Math.round((windowSpanMs / dayMs) * 100) / 100 : 0,
+    withinTarget: windowWithinTarget,
+    exceedsTargetWindow: windowHasBounds ? !windowWithinTarget : false,
+  }
+
+  const validSessions = sessions.size
+  let longSessions = 0
+  for (const sid of sessions) {
+    if (compactionSessions.has(sid) || (sessionModelChars.get(sid) ?? 0) >= T.longSessionMinModelChars) {
+      longSessions++
+    }
+  }
+  const meetsMinSessions = validSessions >= T.minValidSessions
+  const meetsMinLongSessions = meetsMinSessions && longSessions >= T.minLongSessions
+  const sampleInfo = {
+    validSessions,
+    longSessions,
+    meetsMinSessions,
+    meetsMinLongSessions,
+    windowWithinTarget: windowInfo.withinTarget,
+  }
+
+  const o1ReadSharePct = pct(readModelChars, totalToolModelChars)
+  const o1UnrangedReadCount = readTotal - readHasRange
+  const o1UnrangedReadPct = pct(o1UnrangedReadCount, readTotal)
+  const o1SampleSufficient = meetsMinSessions && readTotal >= T.minToolCalls
+  const o1MetricsMet = o1ReadSharePct >= T.o1ReadSharePct && o1UnrangedReadPct >= T.o1UnrangedReadPct
+
+  const o2BashBucket = toolIoBuckets.bash
+  const o2GrepBucket = toolIoBuckets.grep
+  const o2WebFetchBucket = toolIoBuckets.web_fetch
+  const o2Total = o2BashBucket.total + o2GrepBucket.total + o2WebFetchBucket.total
+  const o2Mid = o2BashBucket['16kTo45k'] + o2GrepBucket['16kTo45k'] + o2WebFetchBucket['16kTo45k']
+  const o2MidBucketSharePct = pct(o2Mid, o2Total)
+  const o2SampleSufficient = meetsMinSessions && o2Total >= T.minToolCalls
+  const o2MetricsMet = o2MidBucketSharePct >= T.o2MidBucketSharePct
+
+  const o3SampleSufficient = meetsMinLongSessions
+  const o3MetricsMet = compactionSessions.size > 0
+
+  const explorationCalls = readTotal + grepTotal + (toolStats.get('glob')?.count ?? 0)
+  const o4SampleSufficient = meetsMinSessions && explorationCalls >= T.minToolCalls
+
+  const phase5aGate = {
+    window: windowInfo,
+    sample: sampleInfo,
+    candidates: {
+      o1EasydevOutline: {
+        id: 'O1',
+        sampleSufficient: o1SampleSufficient,
+        sampleCount: readTotal,
+        minSample: T.minToolCalls,
+        metrics: {
+          readSharePct: o1ReadSharePct,
+          unrangedReadCount: o1UnrangedReadCount,
+          unrangedReadPct: o1UnrangedReadPct,
+        },
+        thresholds: {
+          minValidSessions: T.minValidSessions,
+          minToolCalls: T.minToolCalls,
+          readSharePct: T.o1ReadSharePct,
+          unrangedReadPct: T.o1UnrangedReadPct,
+        },
+        metricsMet: o1MetricsMet,
+        verdict: !sampleInfo.windowWithinTarget || !o1SampleSufficient
+          ? 'defer_insufficient_sample'
+          : (o1MetricsMet ? 'pass' : 'fail'),
+        fallbackAction: '暂缓，优化分段读引导',
+      },
+      o2SpillPolicy: {
+        id: 'O2',
+        sampleSufficient: o2SampleSufficient,
+        sampleCount: o2Total,
+        minSample: T.minToolCalls,
+        metrics: {
+          totalCalls: o2Total,
+          midBucketCount: o2Mid,
+          midBucketSharePct: o2MidBucketSharePct,
+          byTool: {
+            bash: pct(o2BashBucket['16kTo45k'], o2BashBucket.total),
+            grep: pct(o2GrepBucket['16kTo45k'], o2GrepBucket.total),
+            web_fetch: pct(o2WebFetchBucket['16kTo45k'], o2WebFetchBucket.total),
+          },
+        },
+        thresholds: {
+          minValidSessions: T.minValidSessions,
+          minToolCalls: T.minToolCalls,
+          midBucketSharePct: T.o2MidBucketSharePct,
+          requiresPresetIsolationCheck: true,
+        },
+        metricsMet: o2MetricsMet,
+        verdict: !sampleInfo.windowWithinTarget || !o2SampleSufficient
+          ? 'defer_insufficient_sample'
+          : (o2MetricsMet ? 'needs_manual_check' : 'fail'),
+        fallbackAction: '不可隔离或未达标即放弃，沿用默认 12500',
+      },
+      o3CompactionSnapshot: {
+        id: 'O3',
+        sampleSufficient: o3SampleSufficient,
+        sampleCount: longSessions,
+        minSample: T.minLongSessions,
+        metrics: {
+          longSessions,
+          sessionsWithCompaction: compactionSessions.size,
+          compactionSessionRatePct: pct(compactionSessions.size, longSessions),
+          totalCompactionStarts: compactionByEvent.get('start') ?? 0,
+          loopCompactionSessionCount: loopCompactionSessions.length,
+        },
+        thresholds: {
+          minValidSessions: T.minValidSessions,
+          minLongSessions: T.minLongSessions,
+          requiresManualForgottenCheck: true,
+        },
+        metricsMet: o3MetricsMet,
+        verdict: !sampleInfo.windowWithinTarget || !o3SampleSufficient
+          ? 'defer_insufficient_sample'
+          : (o3MetricsMet ? 'needs_manual_check' : 'fail'),
+        fallbackAction: '跳过不做，维持纯遥测',
+      },
+      o4ColdStartBatchSearch: {
+        id: 'O4',
+        sampleSufficient: o4SampleSufficient,
+        sampleCount: explorationCalls,
+        minSample: T.minToolCalls,
+        metrics: {
+          explorationCalls,
+          waitCycles: waitTotal,
+          missedParallelCycles,
+          missedParallelRatePct: pct(missedParallelCycles, waitTotal),
+          missedParallelReadyTotal,
+        },
+        thresholds: {
+          minValidSessions: T.minValidSessions,
+          minToolCalls: T.minToolCalls,
+          requiresManualSampling: true,
+        },
+        metricsMet: null,
+        verdict: !sampleInfo.windowWithinTarget || !o4SampleSufficient
+          ? 'defer_insufficient_sample'
+          : 'needs_manual_check',
+        fallbackAction: '保持暂缓/放弃（严禁借道给 scout/design 扩 git/shell 权限）',
+      },
+    },
+  }
+
   return {
     overview: {
       totalEvents: events.length,
@@ -516,6 +682,7 @@ export function summarizeAuditEvents(rawEvents, { sinceMs = null, sessionId = nu
         readSharePct: pct(readModelChars, totalToolModelChars),
       },
     },
+    phase5aGate,
   }
 }
 
@@ -619,6 +786,38 @@ export function formatAuditReport(summary, { files = [], parseErrors = 0 } = {})
   lines.push(`test-folding signal: bash/test share=${gs.testFolding.bashTestSharePct}% of all (${gs.testFolding.bashTestShareOfBashPct}% of bash)`)
   lines.push(`lossless-clean signal: bash largeOutput=${gs.losslessClean.bashLargeOutputTotal}`)
   lines.push(`P2-5 doc-read signal: bash/doc_read=${gs.docSlimming.docReadSharePct}%, read=${gs.docSlimming.readSharePct}%`)
+
+  lines.push('')
+  const T = PHASE5A_GATE_THRESHOLDS
+  const gate = summary.phase5aGate
+  lines.push(`--- 6. Phase 5A Decision Gate (${gate.window.targetDays}d Window) ---`)
+  const windowHint = gate.window.exceedsTargetWindow
+    ? ` | window exceeds ${gate.window.targetDays}d: pass --since ${gate.window.targetDays}d`
+    : ''
+  lines.push(
+    `spanDays=${gate.window.spanDays} | sessions=${gate.sample.validSessions}/${T.minValidSessions} | longSessions=${gate.sample.longSessions}/${T.minLongSessions}${windowHint}`,
+  )
+  const formatGateLine = (candidate, detail) => {
+    const action = candidate.verdict !== 'pass' ? ` | action: ${candidate.fallbackAction}` : ''
+    return `  - ${candidate.id} [${candidate.verdict}] ${candidate.sampleCount}/${candidate.minSample} | ${detail}${action}`
+  }
+  const { o1EasydevOutline: o1, o2SpillPolicy: o2, o3CompactionSnapshot: o3, o4ColdStartBatchSearch: o4 } = gate.candidates
+  lines.push(formatGateLine(
+    o1,
+    `readShare=${o1.metrics.readSharePct}% (min ${o1.thresholds.readSharePct}%), unrangedRead=${o1.metrics.unrangedReadPct}% (min ${o1.thresholds.unrangedReadPct}%)`,
+  ))
+  lines.push(formatGateLine(
+    o2,
+    `midBucket16kTo45k=${o2.metrics.midBucketSharePct}% (min ${o2.thresholds.midBucketSharePct}%), mid=${o2.metrics.midBucketCount}/${o2.metrics.totalCalls}, manual preset isolation check`,
+  ))
+  lines.push(formatGateLine(
+    o3,
+    `compactionSessions=${o3.metrics.sessionsWithCompaction}/${o3.metrics.longSessions} (${o3.metrics.compactionSessionRatePct}%), starts=${o3.metrics.totalCompactionStarts}, loops=${o3.metrics.loopCompactionSessionCount}`,
+  ))
+  lines.push(formatGateLine(
+    o4,
+    `exploration=${o4.metrics.explorationCalls}, waitCycles=${o4.metrics.waitCycles}, missedParallel=${o4.metrics.missedParallelCycles} (${o4.metrics.missedParallelRatePct}%)`,
+  ))
   return `${lines.join('\n')}\n`
 }
 

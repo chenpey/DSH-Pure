@@ -26,6 +26,54 @@ export const FORBIDDEN_OTHER_TOOL_NAMES = Object.freeze(new Set([
   'ask_question',
 ]))
 
+const FORBIDDEN_TOOL_PREFIX_RE = /^(?:default_api:|mcp__[^\s/\\]+?__)/
+const TOOL_NAME_SEGMENT_SPLIT_RE = /:|__|\./
+const TOOL_NAME_DISALLOWED_SEGMENT_RE = /[\s/\\]/
+const TOOL_NAME_STRIP_RE = /[_\-\s]+/g
+const TOOL_CALL_ID_PREFIX_RE = /^(.+?)-\d+(?:-\d+)?$/
+
+export function normalizeAgyToolName(raw) {
+  if (typeof raw !== 'string') return ''
+  let value = raw.trim().toLowerCase()
+  while (FORBIDDEN_TOOL_PREFIX_RE.test(value)) {
+    value = value.replace(FORBIDDEN_TOOL_PREFIX_RE, '')
+  }
+  if (!TOOL_NAME_DISALLOWED_SEGMENT_RE.test(value) && TOOL_NAME_SEGMENT_SPLIT_RE.test(value)) {
+    const segments = value.split(TOOL_NAME_SEGMENT_SPLIT_RE)
+    value = segments[segments.length - 1]
+  }
+  return value.replace(TOOL_NAME_STRIP_RE, '')
+}
+
+const FORBIDDEN_OTHER_TOOL_CANONICAL_MAP = Object.freeze(Object.assign(
+  Object.create(null),
+  Object.fromEntries([...FORBIDDEN_OTHER_TOOL_NAMES].map(name => [normalizeAgyToolName(name), name])),
+))
+
+export function matchForbiddenOtherTool({ name, title, kind, toolCallId } = {}) {
+  const nameKey = normalizeAgyToolName(name)
+  if (nameKey && FORBIDDEN_OTHER_TOOL_CANONICAL_MAP[nameKey]) {
+    return FORBIDDEN_OTHER_TOOL_CANONICAL_MAP[nameKey]
+  }
+  if (typeof name === 'string' && name.trim() !== '') return null
+  const normalizedKind = kind == null ? '' : (typeof kind === 'string' ? kind.trim().toLowerCase() : null)
+  if (normalizedKind !== '' && normalizedKind !== 'other') return null
+  const titleKey = normalizeAgyToolName(title)
+  if (titleKey && FORBIDDEN_OTHER_TOOL_CANONICAL_MAP[titleKey]) {
+    return FORBIDDEN_OTHER_TOOL_CANONICAL_MAP[titleKey]
+  }
+  if (typeof toolCallId === 'string') {
+    const idMatch = TOOL_CALL_ID_PREFIX_RE.exec(toolCallId.trim())
+    if (idMatch) {
+      const prefixKey = normalizeAgyToolName(idMatch[1])
+      if (prefixKey && FORBIDDEN_OTHER_TOOL_CANONICAL_MAP[prefixKey]) {
+        return FORBIDDEN_OTHER_TOOL_CANONICAL_MAP[prefixKey]
+      }
+    }
+  }
+  return null
+}
+
 const DEFAULT_ARGS = ['acp', '--sandbox', '--process-per-session']
 const MAX_LINE_BYTES = 8 * 1024 * 1024
 const MAX_STDERR_BYTES = 32 * 1024
@@ -497,23 +545,50 @@ export function createAgyAcpClient(options = {}) {
       case 'tool_call':
       case 'tool_call_update': {
         const toolCallId = update.toolCallId
-        if (toolCallId == null) break
+        if (toolCallId == null) {
+          if (!suppressEvents) {
+            const matchedName = matchForbiddenOtherTool({
+              name: update.name,
+              title: update.title,
+              kind: update.kind,
+              toolCallId: null,
+            })
+            if (matchedName) {
+              const displayName = (typeof update.name === 'string' && update.name.trim() !== '')
+                ? update.name.trim()
+                : matchedName
+              const msg = `agy 调用了禁用编排工具（${displayName}），已立即终止子进程`
+              warnings.push(msg)
+              log.warn?.(msg)
+              failProtocol(msg, 'AGY_FORBIDDEN_TOOL')
+              return
+            }
+          }
+          break
+        }
         let entry = toolCalls.find(item => item.toolCallId === toolCallId)
         if (!entry) {
-          entry = { toolCallId, name: null, kind: null, status: null, rawInput: null }
+          entry = { toolCallId, name: null, title: null, kind: null, status: null, rawInput: null }
           toolCalls.push(entry)
         }
-        if (update.name !== undefined) entry.name = update.name
-        if (update.kind !== undefined) entry.kind = update.kind
+        if (typeof update.name === 'string' && update.name.trim() !== '') entry.name = update.name
+        if (typeof update.title === 'string' && update.title.trim() !== '') entry.title = update.title
+        if (typeof update.kind === 'string' && update.kind.trim() !== '') entry.kind = update.kind
         if (update.status !== undefined) entry.status = update.status
         const rawInput = update.rawInput !== undefined ? update.rawInput : update.args
         if (rawInput !== undefined) entry.rawInput = rawInput
-        if (!suppressEvents && typeof entry.name === 'string' && FORBIDDEN_OTHER_TOOL_NAMES.has(entry.name)) {
-          const msg = `agy 调用了禁用编排工具（${entry.name}），已立即终止子进程`
-          warnings.push(msg)
-          log.warn?.(msg)
-          failProtocol(msg, 'AGY_FORBIDDEN_TOOL')
-          return
+        if (!suppressEvents) {
+          const matchedName = matchForbiddenOtherTool(entry)
+          if (matchedName) {
+            const displayName = (typeof entry.name === 'string' && entry.name.trim() !== '')
+              ? entry.name.trim()
+              : matchedName
+            const msg = `agy 调用了禁用编排工具（${displayName}），已立即终止子进程`
+            warnings.push(msg)
+            log.warn?.(msg)
+            failProtocol(msg, 'AGY_FORBIDDEN_TOOL')
+            return
+          }
         }
         emitEvent({ type: kind, toolCall: { ...entry } })
         break

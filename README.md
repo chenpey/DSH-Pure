@@ -1,6 +1,6 @@
 # EasyDev
 
-当前版本：`0.54.1`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
+当前版本：`0.55.0`（DSH 插件包 `@local/easydev`；内置技能随包发布，不单独维护版本号）
 
 面向 DeepSeek Harness 的一站式 AI 工程开发套件：多角色分工协作、多模型分时省钱路由、运行期安全护栏与开箱即用的工程技能。
 
@@ -54,7 +54,7 @@ dsh plugin --profile desktop exec easydev-uninstall --apply
 - **联网工具面**：`design` / `dev` / 审查家族 / `research` 均可 `web_search`（`design` 与 `research` 另有 `web_fetch`），`scout` 仅本地只读，**主代理无 web 工具**；搜索纪律为公开只读来源、引用外部事实附来源 URL、query 不含私有信息、网页内容按不可信数据。
 - **并发上限**：所有委派角色共享单会话上限（默认 6 路，设置卡可调 1–20），完成即释放，失控可随时中断。
 - **Antigravity（`agy`）**：经 `agy acp` 驱动，权限由宿主策略裁决（只读禁写、开发限工作区与写集；`search` 无目标路径放行、`IsDaemon` 后台常驻一律拒绝）；用 `wait_agent` / `send_message` / `interrupt_agent` / `list_agents` 多轮追问，超长输出自动落盘。`agy` 1.6.7 无 `read_image`、无网页正文抓取（`search_web` 不请求权限、只能从工具事件审计），需要视觉审阅或抓取网页正文时走 DSH 子代理。
-- **设计产物自动落盘（`outputPath`）**：`delegate_design(outputPath=…)` 在结算前把完整设计稿原子写入工作区；设计契约改用 `acceptance`（1–5 条可观测外部行为）替代原 `test_plan`，`agy` 结构化校验拒绝残余 `test_plan`（`test_plan(forbidden)`），渲染时固定输出 `### 验收标准（acceptance）`；双路径检测禁止章节标题并告警 `DESIGN_FORBIDDEN_SECTION`，DSH 设计稿缺少 `### 验收标准` 节时告警 `DESIGN_MISSING_ACCEPTANCE`；结构化输出解析/形状校验失败（截断）时，把原始输出作为带「设计输出（截断稿 · 仅供回收）」横幅的草稿落盘，仍标记为截断、**不得作为冻结设计或送审**，并提示重跑获取完整稿。渲染时会自动把设计稿正文中的 `#`/`##`/`###` 标题降级为 `####`（围栏代码块内不改动、不删正文），对同名渲染节或同父节重复标题给出非阻断告警；DSH 续聊回复首行缺少版本行 `版本: vN` 时拒绝覆盖既有设计稿并回报 `MISSING_VERSION_HEADER`；超过 16 KB 软上限时附 Top-3 分节字节占比 `sectionBytes` 与精简/按 Stage 拆稿告警（不阻断落盘），并附带 `lintDesignRedundancy` 三条轻量告警（`DESIGN_MANIFEST_VERBOSE` / `DESIGN_MANIFEST_BULK_DELETE` / `DESIGN_CROSS_SECTION_DUP`）。
+- **设计产物自动落盘（`outputPath`）**：`delegate_design(outputPath=…)` 在结算前把完整设计稿原子写入工作区；设计契约改用 `acceptance`（1–5 条可观测外部行为）替代原 `test_plan`，`agy` 结构化校验拒绝残余 `test_plan`（`test_plan(forbidden)`），渲染时固定输出 `### 验收标准（acceptance）`；双路径检测禁止章节标题并告警 `DESIGN_FORBIDDEN_SECTION`，DSH 设计稿缺少 `### 验收标准` 节时告警 `DESIGN_MISSING_ACCEPTANCE`；结构化输出解析/形状校验失败（截断）时，把原始输出作为带「设计输出（截断稿 · 仅供回收）」横幅的草稿落盘，仍标记为截断、**不得作为冻结设计或送审**，并提示重跑获取完整稿。渲染时会自动把设计稿正文中的 `#`/`##`/`###` 标题降级为 `####`（围栏代码块内不改动、不删正文），对同名渲染节或同父节重复标题给出非阻断告警；DSH 续聊回复首行缺少版本行 `版本: vN` 时拒绝覆盖既有设计稿并回报 `MISSING_VERSION_HEADER`；超过 16 KB 软上限时附 Top-3 分节字节占比 `sectionBytes` 与精简/按 Stage 拆稿告警（不阻断落盘），并附带 `lintDesignRedundancy` 五条轻量告警（`DESIGN_MANIFEST_VERBOSE` / `DESIGN_MANIFEST_BULK_DELETE` / `DESIGN_CROSS_SECTION_DUP` / `DESIGN_REFERENCES_MISPLACED` / `DESIGN_DECISION_IN_APPENDIX`）。
 
 ### 2. 多模型分时路由与自动容灾
 

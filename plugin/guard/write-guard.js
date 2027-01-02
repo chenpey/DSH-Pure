@@ -16,70 +16,153 @@ import { GATEWAY_PLACEHOLDER_RE, findFixedSecret } from './rules.js'
 import { cwdOf, normalizePath } from './path-guard.js'
 import { isPathGuardIgnored, stripInlineAllowLines } from './waiver.js'
 
+const WHOLE_FILE_KEYS = ['Content', 'content', 'CodeContent', 'codeContent']
+const INCREMENTAL_TEXT_KEYS = [
+  'Replacement', 'replacement',
+  'ReplacementContent', 'replacementContent',
+  'NewText', 'newText',
+  'new_string', 'newString',
+  'Text', 'text',
+]
+const OLD_TEXT_KEYS = [
+  'Target', 'target',
+  'TargetContent', 'targetContent',
+  'OldText', 'oldText',
+  'old_string', 'oldString',
+]
+const EDITS_ARRAY_KEYS = ['Edits', 'edits', 'ReplacementChunks', 'replacementChunks']
+const MAX_DISK_COMPARE_BYTES = 2 * 1024 * 1024
+const EDIT_REDACTION_DENY_MSG = '增量编辑会让脱敏标记计数增加，疑似把脱敏视图写回磁盘；请重新读取原始文件后再修改。'
+
+function readDiskText(filePath, cwd) {
+  if (typeof filePath !== 'string' || filePath.trim().length === 0) return null
+  // `normalizePath` expands `~` like the path guard does; a plain `resolve` would
+  // look up a literal `~/...` under the cwd, find nothing and silently skip the
+  // redaction write-back comparison.
+  const targetPath = normalizePath(filePath, cwd)
+  try {
+    if (targetPath !== undefined) {
+      const st = statSync(targetPath)
+      if (st.isFile() && st.size <= MAX_DISK_COMPARE_BYTES) return readFileSync(targetPath, 'utf8')
+    }
+  } catch { /* skip the disk comparison only; the payload checks below still run */ }
+  return null
+}
+
+function buildKnownRuleNames(pack) {
+  return new Set(
+    [...(pack?.fixed ?? []), ...(pack?.contextual ?? []), pack?.contextualSecret]
+      .filter(Boolean)
+      .map(r => r.name),
+  )
+}
+
+function countKnownInText(text, knownNames, counts = new Map()) {
+  // Known rule marker multiset; unknown markers (e.g. doc examples) are ignored,
+  // and the literal regex keeps no shared `lastIndex` state.
+  for (const m of text.matchAll(/\[REDACTED:([^\]\n]+)\]/gu)) {
+    if (knownNames.has(m[1])) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
+  }
+  return counts
+}
+
+function countKnownAll(texts, knownNames) {
+  const counts = new Map()
+  for (const text of texts) countKnownInText(text, knownNames, counts)
+  return counts
+}
+
+function hasCountIncrease(nextCounts, baseCounts) {
+  for (const [name, count] of nextCounts) {
+    if (count > (baseCounts.get(name) ?? 0)) return true
+  }
+  return false
+}
+
+function collectEditUnit(obj, includeLines, newTexts, oldTexts, state) {
+  let unitWhole = 0
+  let unitNew = 0
+  for (const key of WHOLE_FILE_KEYS) {
+    if (typeof obj[key] === 'string') {
+      newTexts.push(obj[key])
+      unitWhole += 1
+    }
+  }
+  for (const key of INCREMENTAL_TEXT_KEYS) {
+    if (typeof obj[key] === 'string') {
+      newTexts.push(obj[key])
+      unitNew += 1
+    }
+  }
+  let hasLines = false
+  if (includeLines && Array.isArray(obj.lines)) {
+    hasLines = true
+    for (const line of obj.lines) {
+      if (typeof line === 'string') newTexts.push(line)
+    }
+  }
+  const unitOld = []
+  for (const key of OLD_TEXT_KEYS) {
+    if (typeof obj[key] === 'string') unitOld.push(obj[key])
+  }
+  if (unitWhole > 0 || unitNew > 0 || hasLines) {
+    state.unitCount += 1
+    if (unitWhole === 0 && unitNew === 1 && unitOld.length === 1 && !hasLines) {
+      oldTexts.push(unitOld[0])
+    } else {
+      state.allPairedWithOld = false
+    }
+  }
+}
+
 export function checkWritePayload(exec, pack, { onWaiver = null } = {}) {
   const args = isRecord(exec?.arguments) ? exec.arguments : {}
+  const cwd = cwdOf(exec)
   // Skip-only branch: disk stat/read failures or files >2MB never short-circuit the checks below.
-  if (exec?.name === 'write'
-    && typeof args.content === 'string'
-    && typeof args.file_path === 'string'
-    && args.file_path.trim().length > 0) {
-    // `normalizePath` expands `~` like the path guard does; a plain `resolve` would
-    // look up a literal `~/...` under the cwd, find nothing and silently skip the
-    // redaction write-back comparison.
-    const targetPath = normalizePath(args.file_path, cwdOf(exec))
-    let diskText = null
-    try {
-      if (targetPath !== undefined) {
-        const st = statSync(targetPath)
-        if (st.isFile() && st.size <= 2 * 1024 * 1024) diskText = readFileSync(targetPath, 'utf8')
-      }
-    } catch { /* skip the disk comparison only; the payload checks below still run */ }
+  if (exec?.name === 'write' && typeof args.content === 'string') {
+    const diskText = readDiskText(args.file_path, cwd)
     if (diskText !== null) {
-      const knownNames = new Set(
-        [...(pack?.fixed ?? []), ...(pack?.contextual ?? []), pack?.contextualSecret]
-          .filter(Boolean)
-          .map(r => r.name),
-      )
-      // `[REDACTED:<Rule>]` multiset per known rule; unknown markers (e.g. doc examples)
-      // are ignored, and the literal regex keeps no shared `lastIndex` state.
-      const countKnown = text => {
-        const counts = new Map()
-        for (const m of text.matchAll(/\[REDACTED:([^\]\n]+)\]/gu)) {
-          if (knownNames.has(m[1])) counts.set(m[1], (counts.get(m[1]) ?? 0) + 1)
-        }
-        return counts
-      }
-      const payloadCounts = countKnown(args.content)
-      const diskCounts = countKnown(diskText)
-      for (const [name, count] of payloadCounts) {
-        if (count > (diskCounts.get(name) ?? 0)) {
-          return '整文件写入会让脱敏标记计数增加，疑似把脱敏视图写回磁盘；请重新读取原始文件，或改用 edit 增量修改。'
-        }
+      const knownNames = buildKnownRuleNames(pack)
+      const payloadCounts = countKnownInText(args.content, knownNames)
+      const diskCounts = countKnownInText(diskText, knownNames)
+      if (hasCountIncrease(payloadCounts, diskCounts)) {
+        return '整文件写入会让脱敏标记计数增加，疑似把脱敏视图写回磁盘；请重新读取原始文件，或改用 edit 增量修改。'
       }
     }
   }
 
-  const texts = []
-  for (const key of ['content', 'new_string', 'newText', 'ReplacementContent']) {
-    if (typeof args[key] === 'string') texts.push(args[key])
-  }
-  if (Array.isArray(args.edits)) {
-    for (const item of args.edits) {
+  const newTexts = []
+  const oldTexts = []
+  const pairState = { unitCount: 0, allPairedWithOld: true }
+  collectEditUnit(args, false, newTexts, oldTexts, pairState)
+  for (const editsKey of EDITS_ARRAY_KEYS) {
+    if (!Array.isArray(args[editsKey])) continue
+    for (const item of args[editsKey]) {
       if (!isRecord(item)) continue
-      for (const key of ['new_string', 'newText', 'content', 'ReplacementContent']) {
-        if (typeof item[key] === 'string') texts.push(item[key])
+      collectEditUnit(item, true, newTexts, oldTexts, pairState)
+    }
+  }
+
+  if (exec?.name === 'edit' && newTexts.length > 0) {
+    const knownNames = buildKnownRuleNames(pack)
+    const newCounts = countKnownAll(newTexts, knownNames)
+    if (newCounts.size > 0) {
+      if (pairState.unitCount >= 1 && pairState.allPairedWithOld) {
+        const oldCounts = countKnownAll(oldTexts, knownNames)
+        if (hasCountIncrease(newCounts, oldCounts)) return EDIT_REDACTION_DENY_MSG
       }
-      if (Array.isArray(item.lines)) {
-        for (const line of item.lines) {
-          if (typeof line === 'string') texts.push(line)
-        }
+      const diskText = readDiskText(args.file_path, cwd)
+      if (diskText !== null) {
+        const diskCounts = countKnownInText(diskText, knownNames)
+        if (hasCountIncrease(newCounts, diskCounts)) return EDIT_REDACTION_DENY_MSG
       }
     }
   }
-  const pathIgnored = typeof args.file_path === 'string' && isPathGuardIgnored(args.file_path, cwdOf(exec))
+
+  const pathIgnored = typeof args.file_path === 'string' && isPathGuardIgnored(args.file_path, cwd)
   let waivedByIgnore = false
   let waivedByInline = false
-  for (const text of texts) {
+  for (const text of newTexts) {
     // Gateway (Magpie) placeholders are reversible only inside the gateway pipeline; a
     // placeholder baked into a file can never be restored, so refuse to write it.
     if (GATEWAY_PLACEHOLDER_RE.test(text)) {

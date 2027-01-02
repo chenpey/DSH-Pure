@@ -20,9 +20,21 @@ import { checkWritePayload } from '../../guard/write-guard.js'
 export { isReadOnlyShellCommand }
 
 const WRITE_KINDS = new Set(['edit', 'delete', 'move'])
-const WHOLE_FILE_KEYS = ['Content', 'content']
-const INCREMENTAL_TEXT_KEYS = ['Replacement', 'ReplacementContent', 'NewText', 'newText', 'new_string', 'Text']
-const EDITS_ARRAY_KEYS = ['Edits', 'edits']
+const WHOLE_FILE_KEYS = ['Content', 'content', 'CodeContent', 'codeContent']
+const INCREMENTAL_TEXT_KEYS = [
+  'Replacement', 'replacement',
+  'ReplacementContent', 'replacementContent',
+  'NewText', 'newText',
+  'new_string', 'newString',
+  'Text', 'text',
+]
+const OLD_TEXT_KEYS = [
+  'Target', 'target',
+  'TargetContent', 'targetContent',
+  'OldText', 'oldText',
+  'old_string', 'oldString',
+]
+const EDITS_ARRAY_KEYS = ['Edits', 'edits', 'ReplacementChunks', 'replacementChunks']
 
 let cachedRulePack = null
 
@@ -34,18 +46,36 @@ function getRulePack() {
   return cachedRulePack
 }
 
+function firstStringValue(obj, keys) {
+  for (const key of keys) {
+    if (typeof obj[key] === 'string') return obj[key]
+  }
+  return null
+}
+
 function extractWriteGuardExec(toolCall, targetReal, cwdReal) {
   let wholeContent = null
   const edits = []
-  for (const bag of [toolCall?.rawInput, toolCall?.args]) {
+  const bags = toolCall?.rawInput === toolCall?.args
+    ? [toolCall?.rawInput]
+    : [toolCall?.rawInput, toolCall?.args]
+  for (const bag of bags) {
     if (!isRecord(bag)) continue
     for (const key of WHOLE_FILE_KEYS) {
       if (typeof bag[key] !== 'string') continue
       if (wholeContent === null) wholeContent = bag[key]
       else edits.push({ content: bag[key] })
     }
+    const bagOldText = firstStringValue(bag, OLD_TEXT_KEYS)
+    let bagOldPaired = false
     for (const key of INCREMENTAL_TEXT_KEYS) {
-      if (typeof bag[key] === 'string') edits.push({ new_string: bag[key] })
+      if (typeof bag[key] !== 'string') continue
+      if (bagOldText !== null && !bagOldPaired) {
+        edits.push({ new_string: bag[key], old_string: bagOldText })
+        bagOldPaired = true
+      } else {
+        edits.push({ new_string: bag[key] })
+      }
     }
     for (const editsKey of EDITS_ARRAY_KEYS) {
       if (!Array.isArray(bag[editsKey])) continue
@@ -54,8 +84,16 @@ function extractWriteGuardExec(toolCall, targetReal, cwdReal) {
         for (const key of WHOLE_FILE_KEYS) {
           if (typeof item[key] === 'string') edits.push({ content: item[key] })
         }
+        const itemOldText = firstStringValue(item, OLD_TEXT_KEYS)
+        let itemOldPaired = false
         for (const key of INCREMENTAL_TEXT_KEYS) {
-          if (typeof item[key] === 'string') edits.push({ new_string: item[key] })
+          if (typeof item[key] !== 'string') continue
+          if (itemOldText !== null && !itemOldPaired) {
+            edits.push({ new_string: item[key], old_string: itemOldText })
+            itemOldPaired = true
+          } else {
+            edits.push({ new_string: item[key] })
+          }
         }
         if (Array.isArray(item.lines)) edits.push({ lines: item.lines })
       }
@@ -133,7 +171,7 @@ function isDaemonRequest(toolCall) {
   return false
 }
 
-export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = false, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [], gitReadOnly = false }) {
+export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = false, writeSet, commandCheck, readOnlySandbox = false, extraReadRoots = [], gitReadOnly = false, rulePackLoader = getRulePack }) {
   const cwdReal = resolveRealWithTail(cwd)
   const extraReadRootReals = []
   if (Array.isArray(extraReadRoots)) {
@@ -205,7 +243,7 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
       if (resolved.ok) {
         let sensitive = false
         try {
-          const pack = getRulePack()
+          const pack = rulePackLoader()
           sensitive = isSensitivePath(rawPath, cwdReal, pack, { allowSafeCredentialPaths: true })
             || isSensitivePath(resolved.targetReal, cwdReal, pack, { allowSafeCredentialPaths: true })
         } catch {
@@ -229,7 +267,7 @@ export function buildAgyPermissionPolicy({ cwd, canWrite, canShell, canFetch = f
       let pack
       let sensitive = false
       try {
-        pack = getRulePack()
+        pack = rulePackLoader()
         sensitive = isSensitivePath(rawPath, cwdReal, pack, { allowSafeCredentialPaths: false })
           || isSensitivePath(resolved.targetReal, cwdReal, pack, { allowSafeCredentialPaths: false })
       } catch {

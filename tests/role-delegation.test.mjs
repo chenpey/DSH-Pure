@@ -9160,3 +9160,133 @@ test('Stage 1 P2-3: createDshSubagentProvider exposes idempotent dispose and col
   assert.equal(rec2.status, 'completed')
   assert.equal(rec2.turnSeq, 2)
 })
+
+test('F6: turnEffortByChild is released after first settlement, failure rejection, and dispose (cold resume telemetry is null)', async () => {
+  const makeEffortHarness = subagents => {
+    const auditLog = createAuditLog({ now: () => 1_000_000 })
+    const harness = makeHarness({
+      subagents: {
+        listAuthorizedModels: async () => [{ provider: 'magpie', model: 'test-effort-model' }],
+        ...subagents,
+      },
+      auditLog,
+      now: () => 1_000_000,
+      easydevServiceOverrides: {
+        resolveDshReasoningSupport: async () => ({
+          known: true,
+          source: 'catalog',
+          efforts: ['low', 'medium', 'high'],
+          defaultEffort: 'medium',
+        }),
+      },
+      config: normalizeEasyDevConfig({
+        roles: { scout: { provider: 'magpie', model: 'test-effort-model', reasoningEffort: 'high' } },
+      }),
+    })
+    return { ...harness, auditLog }
+  }
+
+  // 1) Normal first-turn settlement -> cold resume records null effort telemetry
+  {
+    let resolveFirst
+    const firstResult = new Promise(resolve => { resolveFirst = resolve })
+    const starts = []
+    const { delegation, store, auditLog } = makeEffortHarness({
+      async startActivation(opts) {
+        starts.push(opts)
+        return { childId: opts.childId, result: firstResult }
+      },
+    })
+    const parent = makeDelegationAgent('sess-f6-effort-settled', process.cwd())
+    const d1 = await delegation.dispatchRole(parent, 'scout', { prompt: 'Round 1 settle' })
+    assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
+    const childId = d1.value.childId
+    assert.equal(starts[0].agentOptions.reasoningEffort, 'high')
+
+    resolveFirst({ stopReason: 'completed', output: [{ type: 'text', text: 'r1 ok' }] })
+    const rec1 = await waitForSubagent(store, childId, rec => rec?.status === 'completed')
+    assert.equal(rec1.turnSeq, 1)
+
+    await delegation.onSubagentStart({ childId, parentSessionId: parent.id })
+    await delegation.onSubagentEnd({ childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'r2 ok' }] })
+    const rec2 = await waitForSubagent(store, childId, rec => rec?.status === 'completed' && rec?.turnSeq === 2)
+    assert.equal(rec2.turnSeq, 2)
+
+    const settlements = auditLog.recent({ kind: 'settlement' }).filter(ev => ev.childId === childId)
+    assert.equal(settlements.length, 2)
+    assert.equal(settlements[0].turnSeq, 1)
+    assert.equal(settlements[0].requestedReasoningEffort, 'high')
+    assert.equal(settlements[0].effectiveReasoningEffort, 'high')
+    assert.equal(settlements[1].turnSeq, 2)
+    assert.equal(settlements[1].requestedReasoningEffort, null)
+    assert.equal(settlements[1].effectiveReasoningEffort, null)
+  }
+
+  // 2) Rejected first-turn failure -> cold resume records null effort telemetry
+  {
+    let rejectFirst
+    const firstResult = new Promise((_resolve, reject) => { rejectFirst = reject })
+    const { delegation, store, auditLog } = makeEffortHarness({
+      async startActivation(opts) {
+        return { childId: opts.childId, result: firstResult }
+      },
+    })
+    const parent = makeDelegationAgent('sess-f6-effort-failed', process.cwd())
+    const d1 = await delegation.dispatchRole(parent, 'scout', { prompt: 'Round 1 reject' })
+    assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
+    const childId = d1.value.childId
+
+    rejectFirst(new Error('simulated activation rejection'))
+    const rec1 = await waitForSubagent(store, childId, rec => rec?.status === 'failed')
+    assert.equal(rec1.turnSeq, 1)
+
+    await delegation.onSubagentStart({ childId, parentSessionId: parent.id })
+    await delegation.onSubagentEnd({ childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'r2 recovered' }] })
+    const rec2 = await waitForSubagent(store, childId, rec => rec?.status === 'completed' && rec?.turnSeq === 2)
+    assert.equal(rec2.turnSeq, 2)
+
+    const settlements = auditLog.recent({ kind: 'settlement' }).filter(ev => ev.childId === childId)
+    assert.equal(settlements.length, 2)
+    assert.equal(settlements[0].status, 'failed')
+    assert.equal(settlements[0].turnSeq, 1)
+    assert.equal(settlements[0].requestedReasoningEffort, 'high')
+    assert.equal(settlements[0].effectiveReasoningEffort, 'high')
+    assert.equal(settlements[1].status, 'completed')
+    assert.equal(settlements[1].turnSeq, 2)
+    assert.equal(settlements[1].requestedReasoningEffort, null)
+    assert.equal(settlements[1].effectiveReasoningEffort, null)
+  }
+
+  // 3) dispose() while in-flight -> cold resume re-attach records null effort telemetry
+  {
+    const starts = []
+    const { delegation, store, auditLog } = makeEffortHarness({
+      async startActivation(opts) {
+        starts.push(opts)
+        return { childId: opts.childId, result: new Promise(() => {}) }
+      },
+    })
+    const parent = makeDelegationAgent('sess-f6-effort-dispose', process.cwd())
+    const d1 = await delegation.dispatchRole(parent, 'scout', { prompt: 'Round 1 pending' })
+    assert.equal(d1.isError, false, JSON.stringify(d1.error ?? {}))
+    const childId = d1.value.childId
+    assert.equal(starts[0].agentOptions.reasoningEffort, 'high')
+    assert.equal(store.activeHandles.has(childId), true)
+
+    delegation.dispose()
+    // Simulate host handle table drop on cold re-attach after plugin dispose so
+    // `onSubagentStart` rebuilds the turn entry from `turnEffortByChild`.
+    store.activeHandles.delete(childId)
+
+    await delegation.onSubagentStart({ childId, parentSessionId: parent.id })
+    await delegation.onSubagentEnd({ childId, stopReason: 'completed', lastAssistantMessage: [{ type: 'text', text: 'r2 after dispose' }] })
+    const rec = await waitForSubagent(store, childId, candidate => candidate?.status === 'completed')
+    assert.equal(rec.status, 'completed')
+
+    const settlements = auditLog.recent({ kind: 'settlement' }).filter(ev => ev.childId === childId)
+    assert.equal(settlements.length, 1)
+    assert.equal(settlements[0].status, 'completed')
+    assert.equal(settlements[0].requestedReasoningEffort, null)
+    assert.equal(settlements[0].effectiveReasoningEffort, null)
+  }
+})

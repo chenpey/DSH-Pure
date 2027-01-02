@@ -62,6 +62,15 @@ const LONG_PARAM_RE = /(?:\([^()\n]{28,}\)|\{[^{}\n]{28,}\})/gu
 const MANIFEST_HEADING_RE = /change_manifest|变更(?:锚点)?清单/iu
 const URL_RE = /https?:\/\//iu
 const HAN_RE = /\p{Script=Han}/gu
+const REFERENCES_HEADING_RE = /参考依据|\breferences\b/iu
+const ALTERNATIVES_HEADING_RE = /附录.*备选|已排除备选|\balternatives\b/iu
+const VALID_REF_URL_RE = /^https?:\/\//iu
+const VALID_REF_DOC_EXT_RE = /\.(?:md|mdx|markdown|txt|rst|adoc|pdf|rfc)$/iu
+const REF_EMPTY_PLACEHOLDER_RE = /^(?:（无）|\(none\)|-)$/iu
+const REF_LIST_ITEM_RE = /^\s*(?:[-*+]|\d+\.)\s+(.+)$/u
+const CJK_LEADING_RE = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u
+const APPENDIX_DECISION_RE = /(?:已采纳该方案|已采纳此方案|已采纳本方案|已采纳方案|偏离原计划|偏离计划|覆盖原计划|改按此方案|已决定采用|adopted decision|deviation from (?:the )?plan)/iu
+const ALTERNATIVE_FIELDS = ['option', 'pros', 'cons', 'when_to_choose']
 
 function formatForbiddenSectionWarning(rawTitle) {
   return `DESIGN_FORBIDDEN_SECTION: 检测到禁止章节标题「${rawTitle}」（请改用「验收标准（acceptance）」1–5 条可观测行为，不要在设计稿中写测试计划/用例表）`
@@ -361,6 +370,10 @@ function splitMarkdownTableRow(line) {
   return cells
 }
 
+function stripCellCodeTicks(cell) {
+  return String(cell ?? '').trim().replace(/^`+|`+$/gu, '').trim()
+}
+
 function extractManifestRowsFromMarkdown(lines) {
   const rows = []
   let inManifest = false
@@ -380,15 +393,40 @@ function extractManifestRowsFromMarkdown(lines) {
     const cells = splitMarkdownTableRow(line)
     if (!cells || cells.length < 4) continue
     if (cells.every(c => /^:?-{1,}:?$/u.test(c))) continue
-    const firstLower = cells[0].replace(/^`|`$/gu, '').trim().toLowerCase()
-    if (cells[0] === '路径' || firstLower === 'path') continue
+    const first = stripCellCodeTicks(cells[0])
+    if (cells[0] === '路径' || first.toLowerCase() === 'path') continue
     rows.push({
-      path: cells[0].replace(/^`|`$/gu, '').trim(),
-      action: cells[1].trim().toLowerCase(),
+      path: first,
+      action: stripCellCodeTicks(cells[1]).toLowerCase(),
       resp: cells[3].trim(),
     })
   }
   return rows
+}
+
+function extractReferenceTargetFromLine(rawLine) {
+  const itemMatch = REF_LIST_ITEM_RE.exec(rawLine)
+  if (!itemMatch) return ''
+  const body = itemMatch[1].trim()
+  if (body === '' || REF_EMPTY_PLACEHOLDER_RE.test(body)) return ''
+  const tickMatch = /^`([^`\n]+)`/u.exec(body)
+  if (tickMatch) return tickMatch[1].trim()
+  const linkMatch = /\[[^\]]*\]\(([^)\s]+)\)/u.exec(body)
+  if (linkMatch) return linkMatch[1].trim()
+  const angleUrlMatch = /<(https?:\/\/[^>\s]+)>/iu.exec(body)
+  if (angleUrlMatch) return angleUrlMatch[1].trim()
+  if (CJK_LEADING_RE.test(body)) return ''
+  const token = body.split(/[\s：,，。;；]/u)[0].replace(/:+$/u, '')
+  if (token !== '' && (token.includes('/') || token.includes('.'))) return token
+  return ''
+}
+
+function isAllowedReferencePath(rawPath) {
+  if (VALID_REF_URL_RE.test(rawPath)) return true
+  const stripped = rawPath
+    .replace(/#.*$/u, '')
+    .replace(/:L?\d+(?:-L?\d+)?$/iu, '')
+  return VALID_REF_DOC_EXT_RE.test(stripped)
 }
 
 function parseNonFenceSections(lines) {
@@ -430,8 +468,8 @@ export function lintDesignRedundancy({ markdown, structured = null } = {}) {
   // Rule 1 & Rule 2 inspect change_manifest only (never design body prose).
   const manifestRows = Array.isArray(structured?.change_manifest)
     ? structured.change_manifest.map(item => ({
-      path: String(item?.path ?? '').trim(),
-      action: String(item?.action ?? '').trim().toLowerCase(),
+      path: stripCellCodeTicks(item?.path),
+      action: stripCellCodeTicks(item?.action).toLowerCase(),
       resp: String(item?.responsibility ?? '').trim(),
     }))
     : extractManifestRowsFromMarkdown(lines)
@@ -523,6 +561,57 @@ export function lintDesignRedundancy({ markdown, structured = null } = {}) {
           emittedDupKeys.add(norm)
           warnings.push(`DESIGN_CROSS_SECTION_DUP: 分节「${prev.title}」与「${sec.title}」存在重复内容「${previewSnippet(norm)}」（每事实只写一次）`)
           dupCount += 1
+        }
+      }
+    }
+  }
+
+  // Rule 4: references should only contain external URLs or cross-doc paths.
+  let refCount = 0
+  const referenceTargets = Array.isArray(structured?.references)
+    ? structured.references.map(r => String(r?.path ?? '').trim()).filter(p => p !== '')
+    : sections
+      .filter(sec => REFERENCES_HEADING_RE.test(sec.title))
+      .flatMap(sec => sec.lines.map(extractReferenceTargetFromLine))
+      .filter(p => p !== '')
+
+  for (const rawPath of referenceTargets) {
+    if (refCount >= DESIGN_LINT_MAX_PER_RULE) break
+    if (!isAllowedReferencePath(rawPath)) {
+      warnings.push(`DESIGN_REFERENCES_MISPLACED: references 项「${rawPath}」疑似仓内代码或非跨文档路径（references 仅列外部 URL 或 .md 等跨文档依据，代码锚点请放 change_manifest 或 design 正文）`)
+      refCount += 1
+    }
+  }
+
+  // Rule 5: appendix alternatives must not hide adopted decisions or deviations from plan.
+  let decisionInAppendixCount = 0
+  if (Array.isArray(structured?.alternatives)) {
+    for (const alt of structured.alternatives) {
+      if (decisionInAppendixCount >= DESIGN_LINT_MAX_PER_RULE) break
+      let hitText = ''
+      for (const field of ALTERNATIVE_FIELDS) {
+        const value = String(alt?.[field] ?? '').trim()
+        if (value !== '' && APPENDIX_DECISION_RE.test(value)) {
+          hitText = value
+          break
+        }
+      }
+      if (hitText !== '') {
+        warnings.push(`DESIGN_DECISION_IN_APPENDIX: 附录备选方案包含疑似已采纳或偏离原计划的决定「${previewSnippet(hitText)}」（偏离/权衡决定必须放「关键决策（decisions）」，禁止藏进附录）`)
+        decisionInAppendixCount += 1
+      }
+    }
+  } else {
+    for (const sec of sections) {
+      if (decisionInAppendixCount >= DESIGN_LINT_MAX_PER_RULE) break
+      if (!ALTERNATIVES_HEADING_RE.test(sec.title)) continue
+      for (const rawLine of sec.lines) {
+        if (decisionInAppendixCount >= DESIGN_LINT_MAX_PER_RULE) break
+        if (ATX_HEADING_RE.test(rawLine)) continue
+        const cleaned = rawLine.replace(/^\s*(?:[-*+]|\d+\.|>)\s+/u, '').trim()
+        if (cleaned !== '' && APPENDIX_DECISION_RE.test(cleaned)) {
+          warnings.push(`DESIGN_DECISION_IN_APPENDIX: 附录备选方案包含疑似已采纳或偏离原计划的决定「${previewSnippet(cleaned)}」（偏离/权衡决定必须放「关键决策（decisions）」，禁止藏进附录）`)
+          decisionInAppendixCount += 1
         }
       }
     }

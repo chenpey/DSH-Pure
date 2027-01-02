@@ -5,7 +5,7 @@
  * `writeSet`, `specRef`), the discriminated role-config → DSH/Host option
  * mapping, tool result envelopes, and the 8 tool definitions. No service
  * access, no locks, no handles — so both providers
- * (`agy-subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
+ * (`agy/subagent-provider.js` / `dsh-subagent-provider.js`) validate the exact
  * same boundary and this module is independently testable.
  */
 import { createHash } from 'node:crypto'

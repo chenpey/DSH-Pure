@@ -2499,6 +2499,57 @@ test('E3: AGY_FORBIDDEN_TOOL is preserved across startup/runtime/recovery, block
   assert.equal(rec.store.records.get(recRun.value.runId).errorCode, 'AGY_FORBIDDEN_TOOL')
 })
 
+test('F2: AGY_FORBIDDEN_TOOL settlement warning uses hard-stop wording when toolKindCounts.other > 0', async t => {
+  const { provider, clients, agent } = setup(t)
+  const forbiddenErr = Object.assign(new Error('agy 调用了禁用编排工具（invoke_subagent），已立即终止子进程'), { code: 'AGY_FORBIDDEN_TOOL' })
+  const dispatch = () => provider.dispatchAgy({ agent, role: 'dev', mode: 'dev', roleCfg: {}, args: {}, promptText: 'work' })
+  const waitOf = runId => provider.handleAgyWait({ parentSessionId: 'parent-1', args: { runId, timeoutSec: 2 } })
+
+  // Explicit toolKindCounts.other === 2 with AGY_FORBIDDEN_TOOL.
+  const r1 = await dispatch()
+  await nextTick()
+  clients[0].state.toolKindCounts = { other: 2, read: 1 }
+  clients[0].failPrompt(forbiddenErr)
+  const w1 = await waitOf(r1.value.runId)
+  assert.equal(w1.value.status, 'failed')
+  assert.equal(w1.value.errorCode, 'AGY_FORBIDDEN_TOOL')
+  assert.ok(
+    w1.value.warnings.some(w => w.includes('2 次 kind=other') && w.includes('已命中禁用编排工具黑名单并强制终止子进程') && w.includes('AGY_FORBIDDEN_TOOL') && w.includes('toolKindCounts.other')),
+    `expected hard-stop warning, got: ${JSON.stringify(w1.value.warnings)}`,
+  )
+  assert.equal(w1.value.warnings.some(w => w.includes('主机无法拦截')), false)
+
+  // Folded toolCalls yielding other === 1 with AGY_FORBIDDEN_TOOL.
+  const r2 = await dispatch()
+  await nextTick()
+  clients[1].state.toolCalls = [{ kind: 'other' }]
+  clients[1].failPrompt(forbiddenErr)
+  const w2 = await waitOf(r2.value.runId)
+  assert.equal(w2.value.errorCode, 'AGY_FORBIDDEN_TOOL')
+  assert.ok(w2.value.warnings.some(w => w.includes('1 次 kind=other') && w.includes('已命中禁用编排工具黑名单并强制终止子进程')))
+  assert.equal(w2.value.warnings.some(w => w.includes('主机无法拦截')), false)
+
+  // AGY_FORBIDDEN_TOOL with other === 0 stays silent on kind=other warning.
+  const r3 = await dispatch()
+  await nextTick()
+  clients[2].state.toolKindCounts = { other: 0, read: 1 }
+  clients[2].failPrompt(forbiddenErr)
+  const w3 = await waitOf(r3.value.runId)
+  assert.equal(w3.value.errorCode, 'AGY_FORBIDDEN_TOOL')
+  assert.equal(w3.value.warnings.some(w => w.includes('kind=other')), false)
+
+  // Non-AGY_FORBIDDEN_TOOL failure with other > 0 preserves original warning text.
+  const r4 = await dispatch()
+  await nextTick()
+  clients[3].state.toolKindCounts = { other: 1 }
+  clients[3].failPrompt(new Error('ordinary runtime failure'))
+  const w4 = await waitOf(r4.value.runId)
+  assert.equal(w4.value.status, 'failed')
+  assert.notEqual(w4.value.errorCode, 'AGY_FORBIDDEN_TOOL')
+  assert.ok(w4.value.warnings.some(w => w.includes('1 次 kind=other') && w.includes('主机无法拦截') && w.includes('session/request_permission')))
+  assert.equal(w4.value.warnings.some(w => w.includes('已命中禁用编排工具黑名单并强制终止子进程')), false)
+})
+
 test('E5: extractAgyStructuredOutput and createAgyProvider repair isolated backslashes only when repairJson is injected', async t => {
   const { repairIsolatedBackslashesInJson } = await import('../plugin/lib/design-output.js')
   const broken = '```json\n{"pattern":"\\d+"}\n```'

@@ -1228,3 +1228,50 @@ test('config/save passes the service saveConfig result through unchanged (single
   assert.equal(Object.hasOwn(plainSaved.value, 'compactionSummary'), false)
   assert.equal(Object.hasOwn(plainSaved.value, 'compactionSync'), false)
 })
+
+test('optfix G2: cross-realm agy/list singleton reads the feed registered via plugin/lib/agy/index.js and resets on dispose', async () => {
+  const seenSessions = []
+  const runningRow = agyRow('run-singleton-1', { role: 'design', model: 'gemini-singleton-high', effectModel: 'gemini-singleton-high' })
+  const historyRow = agyHistoryRow('hist-singleton-1', { role: 'dev', model: 'gemini-singleton-high', effectModel: 'gemini-singleton-high', outputSummary: 'singleton ok' })
+  const feed = {
+    async listRuns(sessionId) {
+      seenSessions.push(sessionId)
+      return { running: [runningRow], history: [historyRow] }
+    },
+    async cancelRun() {
+      throw notFoundError('run-singleton-1')
+    },
+  }
+
+  assert.deepEqual(listAgyFeeds(), [], 'precondition: no agy feeds registered before singleton test')
+  const dispose = registerAgyFeed(feed)
+  const handler = createSettingsRpcHandler(fakeService())
+  try {
+    const registered = listAgyFeeds()
+    assert.equal(registered.length, 1)
+    assert.equal(registered[0], feed, 'listAgyFeeds must expose the exact registered feed instance')
+
+    const listed = await handler('agy/list', { sessionId: 'sess-singleton' }, agySignal(), ownerPeer)
+    assert.equal(listed.ok, true)
+    assert.deepEqual(listed.value, {
+      sessionId: 'sess-singleton',
+      available: true,
+      running: [runningRow],
+      history: [historyRow],
+    })
+    assert.deepEqual(seenSessions, ['sess-singleton'])
+  } finally {
+    dispose()
+  }
+
+  assert.deepEqual(listAgyFeeds(), [], 'dispose must empty listAgyFeeds')
+  const afterDispose = await handler('agy/list', { sessionId: 'sess-singleton' }, agySignal(), ownerPeer)
+  assert.equal(afterDispose.ok, true)
+  assert.deepEqual(afterDispose.value, {
+    sessionId: 'sess-singleton',
+    available: false,
+    running: [],
+    history: [],
+  })
+  assert.deepEqual(seenSessions, ['sess-singleton'], 'disposed feed must not be queried again')
+})

@@ -501,7 +501,11 @@ export function createAgyProvider(options = {}) {
     // block them — surface every such call in settlement warnings instead.
     const otherToolCalls = toolKindCounts?.other
     if (Number.isInteger(otherToolCalls) && otherToolCalls > 0) {
-      warnings.push(`检测到 ${otherToolCalls} 次 kind=other 的非权限约束工具调用（编排/调度/提问/子代理类 agentic 工具不走 session/request_permission，主机无法拦截；已计入 toolKindCounts.other 供审计）`)
+      if (handle.failureCode === 'AGY_FORBIDDEN_TOOL') {
+        warnings.push(`检测到 ${otherToolCalls} 次 kind=other 工具调用，已命中禁用编排工具黑名单并强制终止子进程（AGY_FORBIDDEN_TOOL；已计入 toolKindCounts.other 供审计）`)
+      } else {
+        warnings.push(`检测到 ${otherToolCalls} 次 kind=other 的非权限约束工具调用（编排/调度/提问/子代理类 agentic 工具不走 session/request_permission，主机无法拦截；已计入 toolKindCounts.other 供审计）`)
+      }
     }
     const lastDenied = lastDeniedEventOf(handle)
     if (handle.failureCode === 'AGY_TOOL_DENIED') {

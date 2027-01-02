@@ -249,6 +249,7 @@ const NON_FAILOVER_CODES = Object.freeze([
   'CHILD_ID_MISMATCH',
   'UNKNOWN_ROLE',
   'SUBAGENTS_UNAVAILABLE',
+  'AGY_FORBIDDEN_TOOL',
 ])
 // Quota / rate-limit class wording, shared by `isFailoverError` and the
 // `route-breaker.js` `rate_limit` tier so one rule decides both. No `g` flag:
